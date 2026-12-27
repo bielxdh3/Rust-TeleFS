@@ -154,11 +154,15 @@ impl<S: RemoteStorage> Volume<S> {
             settled: false,
         };
         let reports = if self.bundles(node)? {
+            // the grouper guards the job from here: a second release would take it from whoever
+            // claimed it after the first
+            claim.settled = true;
             self.upload_bundle(node, token).await?
         } else {
-            vec![self.upload_claimed(node, token).await?]
+            let report = self.upload_claimed(node, token).await?;
+            claim.settled = true;
+            vec![report]
         };
-        claim.settled = true;
         Ok(Some(reports))
     }
 
@@ -202,9 +206,10 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(reports);
             }
             Some(Err(_)) => {
-                for id in std::mem::take(&mut claims.open) {
+                for id in claims.open.clone() {
                     let late = StorageError::transient("bundle upload exceeded its time budget");
                     reports.push(self.finish_attempt(id, Err(late.into()))?);
+                    claims.end(id);
                 }
                 return Ok(reports);
             }
@@ -213,8 +218,8 @@ impl<S: RemoteStorage> Volume<S> {
         match gathered {
             Gathered::Nothing => {}
             Gathered::Alone(id) => {
-                claims.end(id);
                 reports.push(self.upload_claimed(id, token).await?);
+                claims.end(id);
             }
             Gathered::Send {
                 namespace,
@@ -241,8 +246,8 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<Gathered<'_>> {
         let lock = self.inner.bundling.lock().await;
         if let Err(e) = self.settle_bundles().await {
-            claims.end(first);
             reports.push(self.finish_attempt(first, Err(e))?);
+            claims.end(first);
             return Ok(Gathered::Nothing);
         }
         // settling may have adopted this very file
@@ -326,8 +331,8 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.requeue(id)?;
                 }
                 Err(e) => {
-                    claims.end(id);
                     reports.push(self.finish_attempt(id, Err(e))?);
+                    claims.end(id);
                 }
             }
         }

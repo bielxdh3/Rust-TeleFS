@@ -2033,3 +2033,53 @@ async fn a_failed_read_under_ram_pressure_gives_the_job_back() {
     let reports = v.process_batch(&token).await.unwrap().expect("a due job");
     assert_eq!(reports[0].outcome, UploadOutcome::Confirmed);
 }
+
+/// Two queued small files. The second cannot be read, which fails the pass after the first one
+/// was classified. Whoever releases the first job sees it claimed again at once, as by another
+/// uploader.
+async fn job_claimed_again_on_release(fx: &Fx) -> (Vol, NodeId) {
+    let v = fx.open("boot");
+    v.set_bundle_limit(1000);
+    for path in ["/a", "/b"] {
+        let h = put(&v, path, b"data").await;
+        v.close(h).unwrap();
+    }
+    let (a, b) = (v.stat("/a").unwrap().id, v.stat("/b").unwrap().id);
+    let db = rusqlite::Connection::open(fx.dir.path().join("vol").join("catalog.db")).unwrap();
+    set_atime(&db, b, "x");
+    db.execute_batch(
+        "CREATE TABLE taken(node INTEGER);
+         CREATE TRIGGER claim_again AFTER UPDATE OF state ON upload_jobs
+         WHEN old.state = 'uploading' AND new.state = 'queued'
+              AND NOT EXISTS (SELECT 1 FROM taken)
+         BEGIN
+             INSERT INTO taken VALUES (new.node);
+             UPDATE upload_jobs SET state = 'uploading' WHERE node = new.node;
+         END;",
+    )
+    .unwrap();
+    (v, a)
+}
+
+fn job_state(v: &Vol, node: NodeId) -> crate::queue::JobState {
+    v.inner.queue.job(node).unwrap().unwrap().state
+}
+
+/// Regression: two guards released one claim, and the second release took the job from whoever
+/// had claimed it in between.
+#[tokio::test]
+async fn a_failed_bundle_pass_under_ram_pressure_releases_its_job_once() {
+    let fx = Fx::new(1 << 20);
+    let (v, a) = job_claimed_again_on_release(&fx).await;
+    assert!(v.process_batch(&CancellationToken::new()).await.is_err());
+    assert_eq!(job_state(&v, a), crate::queue::JobState::Uploading);
+}
+
+/// Regression: the same in the background uploader.
+#[tokio::test]
+async fn a_failed_bundle_upload_releases_its_job_once() {
+    let fx = Fx::new(1 << 20);
+    let (v, a) = job_claimed_again_on_release(&fx).await;
+    assert!(v.run_uploads(1).await.is_err());
+    assert_eq!(job_state(&v, a), crate::queue::JobState::Uploading);
+}
