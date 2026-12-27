@@ -83,11 +83,11 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         if (state.cancelled != null) Cancelled(model)
         if (state.uploads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
         if (current != null) Current(model, state, current)
-        for (upload in failed) if (upload.unverified) Unverified(model, upload) else Failed(model, upload)
+        for (upload in failed) if (upload.unverified) Unverified(model, upload) else Failed(model, upload, state.demo)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
             val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}"
-            ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name) }, below = narrow) {
+            ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name, state.demo) }, below = narrow) {
                 // "Pause all" holds rows that are not the large one: resume them from here.
                 if (upload.status == UploadStatus.Paused) {
                     IconButton({ model.togglePause(upload.id) }) {
@@ -101,7 +101,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         }
         if (done.isNotEmpty()) Section(stringResource(if (state.demo) R.string.demo_finished else R.string.completed))
         for (upload in done) {
-            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}", null, { Thumbnail(upload.id, upload.name) })
+            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}", null, { Thumbnail(upload.id, upload.name, state.demo) })
         }
     }
 
@@ -241,7 +241,7 @@ private fun Unverified(model: AppModel, upload: Upload) {
 /** An upload that stopped for good, with the reason and the two ways out. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Failed(model: AppModel, upload: Upload) {
+private fun Failed(model: AppModel, upload: Upload, demo: Boolean) {
     val retry = stringResource(R.string.retry_named, upload.name)
     val remove = stringResource(R.string.remove_named, upload.name)
     Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
@@ -251,7 +251,7 @@ private fun Failed(model: AppModel, upload: Upload) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Thumbnail(upload.id, upload.name) }
+            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Thumbnail(upload.id, upload.name, demo) }
             Column(Modifier.weight(1f)) {
                 Text(upload.name, style = MaterialTheme.typography.titleMedium)
                 Text(

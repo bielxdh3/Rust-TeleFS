@@ -386,7 +386,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                             else -> R.string.cloud_only
                         }
                         if (where != null) detail += " · " + stringResource(where)
-                        ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name) })
+                        ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name, state.demo) })
                     }
                     HorizontalDivider(Modifier.padding(start = 72.dp))
                 }
