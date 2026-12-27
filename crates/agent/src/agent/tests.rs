@@ -629,7 +629,7 @@ impl Routed {
 /// like any other.
 async fn keep_channel(
     agent: &FakeAgent,
-    drive: &Arc<Drive<FakeTransport>>,
+    drive: &Arc<FakeDrive>,
     channel: ChannelRef,
 ) -> Result<(), ErrorBody> {
     agent.change_routes(drive, |rec| {

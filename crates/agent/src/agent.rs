@@ -3066,7 +3066,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Saved with the route change: stopped before the folder is removed, the next mount
         // still removes it. It names the folder by node, which a rename does not change.
         let view = format!("{FOLDER_VIEW}{}", node.id);
-        let (previous, route_changed) = self.change_routes(drive, |rec| {
+        let changed = self.change_routes(drive, |rec| {
             let previous = rec.folder_channels.clone();
             let route_changed = rec.folder_channels.iter().any(|(existing, old)| {
                 of_folder(existing, old)
@@ -3087,6 +3087,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             Some((previous, route_changed))
         })?;
+        let Some((previous, route_changed)) = changed else {
+            return Ok(());
+        };
         let cleanup = route_changed.then(|| view.clone());
         let old_routes: Vec<_> = previous
             .iter()
