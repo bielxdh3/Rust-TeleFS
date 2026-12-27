@@ -41,6 +41,7 @@ impl<S: RemoteStorage> Drive<S> {
             cancel: cancel.token(),
             progress: Some(guarded(progress)),
             replace: false,
+            resume: true,
         };
         run(async move { volume.import_open(source, parent, &name, &options).await }).await
     }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
+use telefs_core::catalog::ROOT_ID;
 use telefs_core::error::{ErrorKind, StorageError};
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{ImportOptions, Volume};
@@ -539,4 +540,76 @@ async fn cancelling_during_the_retry_backoff_returns_at_once_and_keeps_its_entry
         1,
         "the failed try may have been accepted: its entry stays for reconciliation"
     );
+}
+
+fn one_part_at_a_time() -> Fx {
+    let mut config = config(1000, 1 << 20);
+    config.max_remote_concurrency = 1;
+    Fx::with_config(config)
+}
+
+fn resuming() -> ImportOptions {
+    ImportOptions {
+        resume: true,
+        ..ImportOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_import_sends_only_what_is_missing_when_tried_again() {
+    let mut fx = one_part_at_a_time();
+    let src_dir = tempfile::tempdir().unwrap();
+    let data = pattern(5500);
+    let src = source(src_dir.path(), "movie.bin", &data);
+    fx.storage.fail_nth(Op::Put, 4, Fault::Permanent);
+    let first = fx.vol.import_file(&src, "/movie.bin", &resuming()).await;
+    assert!(first.is_err());
+    let kept = fx.storage.part_count();
+    assert!(kept >= 3, "{kept}");
+
+    // As after the app was closed.
+    fx.reopen();
+    fx.vol
+        .import_file(&src, "/movie.bin", &resuming())
+        .await
+        .unwrap();
+    assert_eq!(fx.storage.part_count(), 6, "no part is sent twice");
+    fx.vol.discard_import(ROOT_ID, "movie.bin").await.unwrap();
+    assert_eq!(fx.storage.part_count(), 6, "a published file keeps its parts");
+    fx.reopen_with_cold_cache();
+    assert_eq!(read_back(&fx, "/movie.bin", 5500).await, data);
+}
+
+#[tokio::test]
+async fn cancelling_an_import_removes_what_it_sent() {
+    let fx = one_part_at_a_time();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "movie.bin", &pattern(5500));
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let options = ImportOptions {
+        cancel,
+        progress: Some(Arc::new(move |sent, _| {
+            if sent >= 2000 {
+                stop.cancel();
+            }
+        })),
+        ..resuming()
+    };
+    let result = fx.vol.import_file(&src, "/movie.bin", &options).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+    assert_eq!(fx.storage.part_count(), 0);
+}
+
+#[tokio::test]
+async fn an_abandoned_import_can_be_discarded() {
+    let fx = one_part_at_a_time();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "movie.bin", &pattern(5500));
+    fx.storage.fail_nth(Op::Put, 4, Fault::Permanent);
+    let first = fx.vol.import_file(&src, "/movie.bin", &resuming()).await;
+    assert!(first.is_err());
+
+    fx.vol.discard_import(ROOT_ID, "movie.bin").await.unwrap();
+    assert_eq!(fx.storage.part_count(), 0);
 }

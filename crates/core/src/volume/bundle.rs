@@ -399,7 +399,7 @@ impl<S: RemoteStorage> Volume<S> {
         };
         // identical to a published part: the ordinary path references that instead of sending
         if self
-            .identical_part(0, 0, node.size, block_size, overhead, hashes.content)?
+            .identical_part(0, 0, node.size, block_size, overhead, hashes.content, false)?
             .is_some()
         {
             data.truncate(at);

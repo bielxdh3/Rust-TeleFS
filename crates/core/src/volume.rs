@@ -2809,9 +2809,9 @@ impl<S: RemoteStorage> Volume<S> {
                     .resident_in(id, offset / r, (offset + len - 1) / r)?
                     .len() as u64
                     == (offset + len - 1) / r - offset / r + 1;
-            let reused = if resident && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+            let reused = if resident && self.has_reuse_candidate(idx, offset, len, bs, overhead, false)? {
                 match reader().and_then(|(r, _)| Ok(r.drain()?)) {
-                    Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                    Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content, false)?,
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e),
                 }
