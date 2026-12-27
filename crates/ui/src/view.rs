@@ -2943,6 +2943,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         .filter(|chat| chat.kind == ChatKind::Channel)
         .cloned()
         .collect();
+    let encrypted = match &model.dialog {
+        Some(Dialog::DriveSettings { drive, .. }) => {
+            model.drives.iter().any(|d| d.id == *drive && d.encrypted)
+        }
+        _ => false,
+    };
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3002,6 +3008,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         cache_dir,
                         unlimited,
                         retention,
+                        remember_password,
                         error,
                     } => {
                         drive_size_field(ui, size);
@@ -3050,6 +3057,14 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 actions.push(Action::AskClearCache(drive.clone()));
                             }
                             widgets::small_muted(ui, "Frees the files kept for reading. Files still waiting to upload are kept.");
+                        }
+                        if encrypted {
+                            ui.add_space(theme::space::S);
+                            ui.checkbox(remember_password, tr("Remember the password on this PC"));
+                            widgets::small_muted(
+                                ui,
+                                "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
+                            );
                         }
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save settings", busy, false);
@@ -4308,6 +4323,7 @@ mod tests {
                 auto_mount: false,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -4959,6 +4975,7 @@ mod tests {
                 auto_mount: false,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -5014,6 +5031,7 @@ mod tests {
                 auto_mount: false,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -5385,6 +5403,7 @@ mod tests {
                 auto_mount: true,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,

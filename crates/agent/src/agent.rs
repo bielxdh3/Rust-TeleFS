@@ -6,8 +6,9 @@
 use crate::config::Paths;
 use crate::distribution;
 use crate::drive::{
-    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
-    load_write_settings, local_data_dirs, new_drive_id, save_drives, volume_config,
+    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes,
+    is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, save_drives,
+    volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -221,9 +222,33 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
     safe
 }
 
-fn imported_chat_root(chat: &ImportedChatInfo) -> String {
+/// The folder of imported chats: in Portuguese and in English.
+const IMPORT_FOLDERS: [&str; 2] = ["Canais", "Channels"];
+
+/// The folder of imported chats on this drive: the one it already has, whatever the language is
+/// now; a drive without one gets the name in the app's language.
+fn imported_folder<S: telefs_core::storage::RemoteStorage>(
+    volume: &Volume<S>,
+    ui_settings: &Path,
+) -> &'static str {
+    IMPORT_FOLDERS
+        .into_iter()
+        .find(|folder| {
+            volume
+                .stat(&format!("/{folder}"))
+                .is_ok_and(|node| node.kind == telefs_core::catalog::NodeKind::Dir)
+        })
+        .unwrap_or_else(|| IMPORT_FOLDERS[usize::from(!is_portuguese(ui_settings))])
+}
+
+/// Every place the folder of `chat` may be on a drive.
+fn imported_chat_roots(chat: &ImportedChatInfo) -> [String; 2] {
+    IMPORT_FOLDERS.map(|folder| imported_chat_root(folder, chat))
+}
+
+fn imported_chat_root(folder: &str, chat: &ImportedChatInfo) -> String {
     format!(
-        "/Canais/{} ({})",
+        "/{folder}/{} ({})",
         safe_remote_file_name(&chat.title, chat.id),
         chat.id
     )
@@ -1505,6 +1530,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     paths: Paths,
     timings: Timings,
     write_settings: Mutex<WriteSettings>,
+    /// Where the passwords of drives that remember theirs are kept.
+    secrets: Arc<dyn SecretStore>,
     /// The RAM write buffer that all mounted volumes share: together they hold no more than the
     /// buffer size, not that much each.
     ram_budget: Arc<RamBudget>,
@@ -1587,6 +1614,11 @@ impl Drop for AuthCancellationReset<'_> {
 struct QrRun {
     cancel: CancellationToken,
     task: JoinHandle<()>,
+}
+
+/// Name of a drive's saved password in the secret store.
+fn password_key(drive: &str) -> String {
+    format!("drive-password-{drive}")
 }
 
 fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
@@ -1960,7 +1992,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let auth = Arc::new(Auth::new(
             transport.clone(),
             creds,
-            secrets,
+            secrets.clone(),
             telefs_telegram::auth::system_clock(),
         ));
         let write_settings = load_write_settings(&paths.ui_settings_file())?;
@@ -1989,6 +2021,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             paths,
             timings,
             write_settings: Mutex::new(write_settings),
+            secrets,
             ram_budget,
             events,
             drives: Mutex::new(map),
@@ -2166,6 +2199,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// A timed-out check lets existing local volumes mount while the check retries in the
     /// background. Reaching Telegram is still required before mounting from a remote snapshot.
     pub async fn start(self: &Arc<Self>) {
+        self.unlock_remembered().await;
         self.session_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // held until the mounts the answer allows are done, so a sign-out cannot run in between
@@ -2191,6 +2225,62 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // a mount may restore from the remote: auth requests must not wait for that
         drop(_auth_transition);
         self.mount_auto_drives(false).await;
+    }
+
+    /// Open the encrypted drives whose password this PC remembers. A saved value that is
+    /// missing, unreadable or wrong leaves the drive locked, to be asked for.
+    async fn unlock_remembered(&self) {
+        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+        for d in drives {
+            let (id, wanted) = {
+                let rec = lock(&d.rec);
+                (
+                    rec.id.clone(),
+                    rec.encrypted && rec.options.remember_password,
+                )
+            };
+            if !wanted {
+                continue;
+            }
+            let password = match self.secrets.get(&password_key(&id)) {
+                Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!("drive {id}: the saved password cannot be read: {error}");
+                    None
+                }
+            };
+            let Some(password) = password.map(Secret::new) else {
+                continue;
+            };
+            let ks = FileKeyStore(self.paths.drive_dir(&id).join("key.bin"));
+            match unlock_key(&ks, password.expose()) {
+                Ok(key) => d.run.lock().await.key = Some(key),
+                Err(_) => tracing::warn!("drive {id}: the saved password does not open it"),
+            }
+        }
+    }
+
+    /// Save a password that just opened `d`, if the drive remembers it. A failure only means
+    /// being asked again.
+    fn remember_password(&self, d: &Drive<T>, password: &Secret) {
+        let (id, wanted) = {
+            let rec = lock(&d.rec);
+            (rec.id.clone(), rec.options.remember_password)
+        };
+        if wanted
+            && let Err(error) = self
+                .secrets
+                .put(&password_key(&id), password.expose().as_bytes())
+        {
+            tracing::warn!("drive {id}: the password could not be saved: {error}");
+        }
+    }
+
+    fn forget_password(&self, id: &str) -> Result<(), ErrorBody> {
+        self.secrets
+            .remove(&password_key(id))
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))
     }
 
     fn spawn_session_retry(self: &Arc<Self>) {
@@ -2638,17 +2728,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn remove_imported_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
         let not_imported = || err(ErrorCode::NotFound, "this chat is not imported");
-        let root = lock(&self.imported_chats)
+        let roots = lock(&self.imported_chats)
             .get(&chat_id)
-            .map(imported_chat_root)
+            .map(imported_chat_roots)
             .ok_or_else(not_imported)?;
         let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
         // Intent first, then the folders, and the registry last: whatever fails, the chat is
         // still listed and can be removed again, and no folder is left without its cleanup.
         for drive in &drives {
             let mut record = lock(&drive.rec);
-            if !record.pending_remote_view_removals.contains(&root) {
-                record.pending_remote_view_removals.push(root.clone());
+            for root in &roots {
+                if !record.pending_remote_view_removals.contains(root) {
+                    record.pending_remote_view_removals.push(root.clone());
+                }
             }
         }
         self.save()?;
@@ -2662,9 +2754,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut removed = Vec::new();
         for (drive, (run, _)) in drives.iter().zip(&held) {
             if let Some(volume) = &run.volume {
-                volume
-                    .remove_readonly_remote_tree(&root)
-                    .map_err(core_err)?;
+                for root in &roots {
+                    volume.remove_readonly_remote_tree(root).map_err(core_err)?;
+                }
                 removed.push(drive);
             }
         }
@@ -2681,7 +2773,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         for drive in removed {
             lock(&drive.rec)
                 .pending_remote_view_removals
-                .retain(|pending| pending != &root);
+                .retain(|pending| !roots.contains(pending));
         }
         drop(held);
         // The removal is recorded now: an intent that stays behind is only redone at mount.
@@ -3450,7 +3542,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // a chat still listed had its removal stopped half way: its folder stays
             let listed: HashSet<_> = lock(&self.imported_chats)
                 .values()
-                .map(imported_chat_root)
+                .flat_map(imported_chat_roots)
                 .collect();
             let due: Vec<_> = rec
                 .pending_remote_view_removals
@@ -3788,6 +3880,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 self.events.clone(),
                 id.to_owned(),
             );
+            let ui_settings = self.paths.ui_settings_file();
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
                 loop {
@@ -3819,7 +3912,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 if lock(&chats).contains_key(&chat.id)
                                     && let Err(error) = apply_remote_tree(
                                         &vol,
-                                        &imported_chat_root(&chat),
+                                        &imported_chat_root(
+                                            imported_folder(&vol, &ui_settings),
+                                            &chat,
+                                        ),
                                         &tree.0,
                                         &tree.1,
                                     )
@@ -4535,6 +4631,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             return Err(e);
         }
+        if let Err(error) = self.forget_password(id) {
+            tracing::warn!("drive {id} removed, its saved password was not: {error:?}");
+        }
         // Telegram is never touched: only this PC's own copy of the drive goes away.
         let failures = tokio::task::spawn_blocking(move || {
             let mut failures = Vec::new();
@@ -4905,6 +5004,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             };
             run.key = Some(key);
+            self.remember_password(&d, password);
         } else {
             if lock(&d.rec).encrypted_data {
                 // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
@@ -4915,6 +5015,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 ));
             }
             run.key = None;
+            self.forget_password(id)?;
         }
         lock(&d.rec).encrypted = enabled;
         drop(run);
@@ -5512,6 +5613,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 // Fence: a mounted drive would keep uploading with the session being revoked. A
                 // drive that cannot stop keeps the session, so nothing is wiped from under it.
                 self.stop_all_drives("sign-out").await?;
+                let ids: Vec<_> = lock(&self.drives).keys().cloned().collect();
+                for id in ids {
+                    self.forget_password(&id)?;
+                }
                 let outcome = self.auth.logout().await;
                 self.signed_out
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5776,6 +5881,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
                 change_password(&ks, old.expose(), new.expose(), self.timings.kdf)
                     .map_err(core_err)?;
+                self.remember_password(&d, &new);
+                Ok(ResponseBody::Ack)
+            }
+            SetRememberPassword { drive, remember } => {
+                let d = self.need_drive(&drive)?;
+                {
+                    // held so that no unlock saves a password while it is being forgotten
+                    let _run = d.run.lock().await;
+                    let old =
+                        std::mem::replace(&mut lock(&d.rec).options.remember_password, remember);
+                    if let Err(error) = self.save() {
+                        lock(&d.rec).options.remember_password = old;
+                        return Err(error);
+                    }
+                    if !remember {
+                        self.forget_password(&drive)?;
+                    }
+                }
+                self.emit_drive(&d).await;
                 Ok(ResponseBody::Ack)
             }
             UnlockDrive { drive, password } => {
@@ -5787,6 +5911,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
                 let key = unlock_key(&ks, password.expose()).map_err(core_err)?;
                 run.key = Some(key);
+                self.remember_password(&d, &password);
                 drop(run);
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Drive(self.info(&d).await))

@@ -210,6 +210,7 @@ impl AddDriveForm {
                 auto_mount: self.auto_mount,
                 size_bytes,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                remember_password: false,
             },
         })
     }

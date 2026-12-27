@@ -257,6 +257,7 @@ pub enum Dialog {
         cache_dir: String,
         unlimited: bool,
         retention: telefs_ipc::protocol::CacheRetention,
+        remember_password: bool,
         error: Option<String>,
     },
     Unlock {
@@ -519,6 +520,7 @@ enum Pending {
     ClearCache(DriveId),
     SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16, u16),
+    RememberPassword(DriveId, bool),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -556,6 +558,7 @@ impl Pending {
                 | Self::ClearCache(_)
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
+                | Self::RememberPassword(..)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
@@ -1438,6 +1441,7 @@ impl Model {
                         cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
                         unlimited: d.options.cache_unlimited,
                         retention: d.options.cache_retention,
+                        remember_password: d.options.remember_password,
                         error: None,
                     });
                 }
@@ -1452,6 +1456,7 @@ impl Model {
                     cache_dir,
                     unlimited,
                     retention,
+                    remember_password,
                     error,
                 }) = &mut self.dialog
                 {
@@ -1482,6 +1487,7 @@ impl Model {
                         u64::from((*preview_gb).min(forms::MAX_PREVIEW_GB)) * forms::GB;
                     let (id, unlimited, retention) = (drive.clone(), *unlimited, *retention);
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
+                    let remember = *remember_password;
                     let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
                         return;
                     };
@@ -1492,6 +1498,17 @@ impl Model {
                     options.cache_retention = retention;
                     options.size_bytes = size_bytes;
                     options.preview_limit = preview_limit;
+                    if remember != options.remember_password
+                        && !self.is_busy(&Busy::Drive(id.clone()))
+                    {
+                        self.request(
+                            RequestBody::SetRememberPassword {
+                                drive: id.clone(),
+                                remember,
+                            },
+                            Pending::RememberPassword(id.clone(), remember),
+                        );
+                    }
                     self.drive_request(
                         &id,
                         RequestBody::SetStorageOptions {
@@ -2644,6 +2661,14 @@ impl Model {
                 | Pending::ChangePassword(_)),
                 r,
             ) => self.on_drive_reply(p, r),
+            (Pending::RememberPassword(id, on), r) => match r {
+                Ok(_) => {
+                    if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                        d.options.remember_password = on;
+                    }
+                }
+                Err(e) => self.fail(&id, &e),
+            },
             (Pending::ListUnverified(id), r) => {
                 self.busy.remove(&Busy::Unverified(id.clone()));
                 match r {
@@ -2989,7 +3014,10 @@ impl Model {
                     }
                     Pending::SetStorage(_, options) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                            // saved by its own request, which may have been refused
+                            let remember = d.options.remember_password;
                             d.options = *options;
+                            d.options.remember_password = remember;
                         }
                         tr("The drive settings apply the next time the drive is mounted.")
                             .into_owned()
