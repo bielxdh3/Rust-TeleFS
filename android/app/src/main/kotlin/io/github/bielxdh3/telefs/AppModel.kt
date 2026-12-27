@@ -151,6 +151,9 @@ data class AppState(
     /** What signing out would cancel. */
     val unfinished get() = uploads.count { it.status != UploadStatus.Done }
 
+    /** What the sign-out question warns about: a real drive keeps its queue on the phone. */
+    val lostBySigningOut get() = if (demo) unfinished else 0
+
     /** The upload the queue is on. A paused one is passed over, and shows only if nothing else can go. */
     val current
         get() = uploads.find { it.status == UploadStatus.Queued || it.status == UploadStatus.Uploading }

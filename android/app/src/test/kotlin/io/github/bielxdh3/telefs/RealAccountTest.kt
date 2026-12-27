@@ -19,7 +19,7 @@ import uniffi.telefs_android_bridge.NoHandle
 import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.OpenFile
-import uniffi.telefs_android_bridge.Upload
+import uniffi.telefs_android_bridge.Upload as Queued
 
 /** Telegram's side of a sign-in: no network, no account. */
 private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(NoHandle) {
@@ -88,7 +88,7 @@ private class FakeDrive : RemoteDrive(NoHandle) {
     override fun createFile(parent: ULong, name: String): OpenFile =
         FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
 
-    override fun uploads(dayStartMs: Long) = emptyList<Upload>()
+    override fun uploads(dayStartMs: Long) = emptyList<Queued>()
 }
 
 private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
@@ -206,6 +206,13 @@ class RealAccountTest {
         }
 
         assertEquals(emptyList<String>(), drive.nodes.values.map { it.name })
+    }
+
+    @Test
+    fun onlyTheDemonstrationSaysSigningOutLosesUploads() {
+        val queued = listOf(Upload(1, "a", null, 10, 0))
+        assertEquals(1, AppState(demo = true, uploads = queued).lostBySigningOut)
+        assertEquals(0, AppState(uploads = queued).lostBySigningOut)
     }
 
     @Test
