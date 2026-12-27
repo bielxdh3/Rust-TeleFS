@@ -190,7 +190,7 @@ impl PrefsFile {
         language: Lang,
         start_with_windows: bool,
     ) -> std::io::Result<()> {
-        let mut prefs = self.load();
+        let mut prefs = self.try_load()?;
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         self.save(&prefs)
@@ -203,7 +203,7 @@ impl PrefsFile {
         write_mode: WriteMode,
         write_buffer_mb: u16,
     ) -> std::io::Result<()> {
-        let mut prefs = self.load();
+        let mut prefs = self.try_load()?;
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         prefs.write_mode = write_mode;
@@ -215,29 +215,52 @@ impl PrefsFile {
         self.path.with_extension("json.bak")
     }
 
-    /// The saved preferences; the backup if the main file is unreadable; the first-run state if
-    /// there is none.
+    /// The saved preferences for a reader: ones that cannot be read show as the first-run state.
     pub fn load(&self) -> UiPrefs {
         self.load_for(telefs_ipc::write_buffer::machine_cap_mb())
     }
 
-    /// [`PrefsFile::load`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
-    /// default moves up to the new one until a save leaves the migration marker.
+    /// [`PrefsFile::load`] for a PC whose RAM buffer may be at most `cap_mb`.
     pub fn load_for(&self, cap_mb: u16) -> UiPrefs {
-        let found = [self.path.clone(), self.backup()].iter().find_map(|p| {
-            let bytes = std::fs::read(p).ok()?;
-            serde_json::from_slice::<UiPrefs>(&bytes).ok()
-        });
-        let Some(mut prefs) = found else {
-            return UiPrefs::first_run().sanitized_with_cap(cap_mb);
+        self.try_load_for(cap_mb)
+            .unwrap_or_else(|_| UiPrefs::first_run().sanitized_with_cap(cap_mb))
+    }
+
+    /// [`PrefsFile::load`] for a caller that saves what it read back, or acts on the write mode.
+    pub fn try_load(&self) -> std::io::Result<UiPrefs> {
+        self.try_load_for(telefs_ipc::write_buffer::machine_cap_mb())
+    }
+
+    /// The saved preferences; the backup if the main file is missing or damaged; the first-run
+    /// state if there is none. A failed read is an error: the backup holds the settings from
+    /// before the last save. The old 256 MiB default moves up to the new one until a save leaves
+    /// the migration marker.
+    pub fn try_load_for(&self, cap_mb: u16) -> std::io::Result<UiPrefs> {
+        let cannot_read = |file: &Path, e: std::io::Error| {
+            std::io::Error::new(e.kind(), format!("cannot read {}: {e}", file.display()))
         };
-        let migrated = self
-            .path
-            .parent()
-            .is_some_and(|d| d.join(telefs_ipc::write_buffer::MIGRATION_MARKER).exists());
+        let read = |file: &Path| match std::fs::read(file) {
+            Ok(bytes) => Ok(serde_json::from_slice::<UiPrefs>(&bytes).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(cannot_read(file, e)),
+        };
+        let found = match read(&self.path)? {
+            Some(prefs) => Some(prefs),
+            None => read(&self.backup())?,
+        };
+        let Some(mut prefs) = found else {
+            return Ok(UiPrefs::first_run().sanitized_with_cap(cap_mb));
+        };
+        let migrated = match self.path.parent() {
+            Some(dir) => {
+                let marker = dir.join(telefs_ipc::write_buffer::MIGRATION_MARKER);
+                marker.try_exists().map_err(|e| cannot_read(&marker, e))?
+            }
+            None => false,
+        };
         prefs.write_buffer_mb =
             telefs_ipc::write_buffer::effective_mb(prefs.write_buffer_mb, migrated, cap_mb);
-        prefs.sanitized_with_cap(cap_mb)
+        Ok(prefs.sanitized_with_cap(cap_mb))
     }
 
     /// Write atomically: temp file, flush, keep the current file as `.bak`, rename into place.

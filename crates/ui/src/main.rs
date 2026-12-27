@@ -61,6 +61,8 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                         "the per-user settings directory is unavailable",
                     )
                 })?;
+                // fails the installer's read instead of handing it another size to save
+                prefs.try_load()?;
                 std::fs::write(&args[1], prefs.load().write_buffer_mb.to_string())?;
                 return Ok(());
             }
@@ -174,7 +176,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
             fonts::install(&creation.egui_ctx);
             let platform = PlatformRuntime::new(creation.egui_ctx.clone(), instance)
                 .map_err(std::io::Error::other)?;
-            let prefs = platform.load_prefs();
+            let prefs = platform.load_prefs()?;
             let environment = platform.environment();
             let wake_context = creation.egui_ctx.clone();
             let backend = WorkerBackend::spawn(

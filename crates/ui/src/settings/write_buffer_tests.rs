@@ -71,3 +71,25 @@ fn the_choices_end_at_the_cap_of_the_pc() {
     );
     assert!(mid.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
 }
+
+/// Regression: a settings file that could not be read just then was taken for missing, and the
+/// next save put the backup's or the first-run settings over it. A folder in a file's place
+/// stands for a file that cannot be read.
+#[test]
+fn a_failed_read_of_the_settings_is_an_error_not_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("ui-settings.json");
+    let backup = dir.path().join("ui-settings.json.bak");
+    let f = PrefsFile::new(&main);
+    std::fs::create_dir(&main).unwrap();
+    assert!(f.try_load_for(3276).is_err());
+    std::fs::write(&backup, br#"{"write_mode":"save_ssd"}"#).unwrap();
+    assert!(f.try_load_for(3276).is_err());
+
+    // a damaged file with a backup that cannot be read is no better
+    std::fs::remove_dir(&main).unwrap();
+    std::fs::write(&main, b"{").unwrap();
+    std::fs::remove_file(&backup).unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    assert!(f.try_load_for(3276).is_err());
+}
