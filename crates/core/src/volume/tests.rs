@@ -2083,3 +2083,45 @@ async fn a_failed_bundle_upload_releases_its_job_once() {
     assert!(v.run_uploads(1).await.is_err());
     assert_eq!(job_state(&v, a), crate::queue::JobState::Uploading);
 }
+
+/// Two queued small files, and the next job that is given back fails to be.
+async fn two_jobs_and_a_failing_requeue(fx: &Fx) -> (Vol, NodeId) {
+    let v = fx.open("boot");
+    v.set_bundle_limit(1000);
+    for path in ["/a", "/b"] {
+        let h = put(&v, path, b"data").await;
+        v.close(h).unwrap();
+    }
+    let b = v.stat("/b").unwrap().id;
+    v.inner
+        .queue
+        .requeue_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    (v, b)
+}
+
+/// Regression: a member left to the ordinary path was taken off the grouper's list before it
+/// was given back, so a failed requeue left it claimed for good.
+#[tokio::test]
+async fn a_failed_requeue_of_a_busy_member_is_tried_again() {
+    let fx = Fx::new(1 << 20);
+    let (v, b) = two_jobs_and_a_failing_requeue(&fx).await;
+    let _busy = v.upload_lock(b).try_lock_owned().unwrap();
+
+    assert!(v.process_batch(&CancellationToken::new()).await.is_err());
+    assert_eq!(job_state(&v, b), crate::queue::JobState::Queued);
+}
+
+/// Regression: the same for a member the RAM budget had no room for.
+#[tokio::test]
+async fn a_failed_requeue_of_a_member_without_room_is_tried_again() {
+    let budget = crate::cache::RamBudget::new(64);
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.ram_budget = Some(budget.clone());
+    let (v, b) = two_jobs_and_a_failing_requeue(&fx).await;
+    // room for one file of four bytes
+    let _taken = budget.try_reserve_owned(60).unwrap();
+
+    assert!(v.process_batch(&CancellationToken::new()).await.is_err());
+    assert_eq!(job_state(&v, b), crate::queue::JobState::Queued);
+}
