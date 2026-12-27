@@ -140,6 +140,25 @@ impl<T: Transport> Registry<T> {
         self.save(drives).map_err(|e| CoreError::Io(e).into())
     }
 
+    /// Make a new, unencrypted drive: a private channel of the account, added to this phone.
+    pub fn create(&self, name: &str, cancel: &Cancellation) -> Result<DriveRecord> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ErrorCode::InvalidName.into());
+        }
+        let manager = ChannelManager::new(self.transport.clone());
+        let (channel, marker) = wait(cancellable(&cancel.token(), manager.create(name)))??;
+        let record = DriveRecord {
+            id: marker.volume_id,
+            name: name.to_owned(),
+            channel_id: channel.channel.id,
+            access_hash: channel.channel.access_hash,
+            encrypted: false,
+        };
+        self.add(record.clone())?;
+        Ok(record)
+    }
+
     /// The drive channels of the signed-in account. Read-only.
     pub fn discover(&self, cancel: &Cancellation) -> Result<Vec<FoundDrive>> {
         let listed = self.drives()?;

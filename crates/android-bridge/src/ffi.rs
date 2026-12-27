@@ -714,6 +714,7 @@ impl KeyStore for DriveKeyStoreAdapter {
 trait DriveRegistryOps: Send + Sync {
     fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
     fn add(&self, record: drives::DriveRecord) -> Result<()>;
+    fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
     fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation)
     -> Result<drives::DriveRecord>;
@@ -732,6 +733,10 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
 
     fn add(&self, record: drives::DriveRecord) -> Result<()> {
         Ok(drives::Registry::add(self, record)?)
+    }
+
+    fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord> {
+        Ok(drives::Registry::create(self, name, cancel)?)
     }
 
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>> {
@@ -776,6 +781,11 @@ impl DriveRegistry {
 
     pub fn add(&self, record: drives::DriveRecord) -> Result<()> {
         self.0.add(record)
+    }
+
+    /// A new, unencrypted drive, made in the account and added to this phone.
+    pub fn create(&self, name: String, cancel: Arc<Cancellation>) -> Result<drives::DriveRecord> {
+        self.0.create(&name, &cancel.0)
     }
 
     /// The drive channels of the signed-in account.
