@@ -110,15 +110,7 @@ impl<S: RemoteStorage> Drive<S> {
         Ok(files
             .into_iter()
             .map(|file| Upload {
-                state: match file.state {
-                    _ if unverified.contains(&file.node) => UploadState::Unverified,
-                    UploadFileState::Queued => UploadState::Queued,
-                    UploadFileState::Sending => UploadState::Sending,
-                    UploadFileState::Paused => UploadState::Paused,
-                    UploadFileState::Pausing => UploadState::Pausing,
-                    UploadFileState::Confirmed => UploadState::Confirmed,
-                    UploadFileState::Failed => UploadState::Failed,
-                },
+                state: state_shown(file.state, unverified.contains(&file.node)),
                 id: file.node,
                 publication_id: file.publication_id,
                 name: file.name,
@@ -182,5 +174,35 @@ impl<S: RemoteStorage> Drive<S> {
             .into_iter()
             .map(|node| node.id)
             .collect())
+    }
+}
+
+/// What the phone is told. Unverified data waits for the person's decision: never shown as sent.
+fn state_shown(state: UploadFileState, unverified: bool) -> UploadState {
+    match state {
+        _ if unverified => UploadState::Unverified,
+        UploadFileState::Queued => UploadState::Queued,
+        UploadFileState::Sending => UploadState::Sending,
+        UploadFileState::Paused => UploadState::Paused,
+        UploadFileState::Pausing => UploadState::Pausing,
+        UploadFileState::Confirmed => UploadState::Confirmed,
+        UploadFileState::Failed => UploadState::Failed,
+        UploadFileState::Unverified => UploadState::Unverified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_upload_the_queue_holds_as_unverified_waits_for_the_person() {
+        // Also when the drive's own list of unverified files was read a moment earlier.
+        for listed in [false, true] {
+            assert_eq!(
+                state_shown(UploadFileState::Unverified, listed),
+                UploadState::Unverified
+            );
+        }
     }
 }
