@@ -1131,6 +1131,16 @@ impl<S: RemoteStorage> Volume<S> {
             .any(|(&h, open)| open.node == id && open.wrote && but.is_none_or(|b| b.0 != h))
     }
 
+    /// A queued job whose file a handle is now rewriting is not to be sent: it goes back to
+    /// `staged`, and that writer's close or flush queues it again. Call with the node guard held.
+    fn held_for_writer(&self, id: NodeId) -> Result<bool> {
+        let busy = self.being_written(id, None);
+        if busy {
+            self.inner.queue.unclaim(id)?;
+        }
+        Ok(busy)
+    }
+
     fn queue_closed(&self, id: NodeId) -> Result<()> {
         // no write can begin between this check and the promotion
         let guard = self.guard(id);
@@ -2121,6 +2131,9 @@ impl<S: RemoteStorage> Volume<S> {
             let st = lock(&guard);
             if self.inner.cache.write_pending(id)? {
                 self.inner.queue.mark_unverified(id)?;
+                return Ok(UploadOutcome::Cancelled);
+            }
+            if self.held_for_writer(id)? {
                 return Ok(UploadOutcome::Cancelled);
             }
             match self.inner.catalog.get(id) {
