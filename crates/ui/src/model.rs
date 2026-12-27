@@ -180,7 +180,6 @@ pub enum Busy {
     ChatRemoval(i64),
     ChatDocuments(i64),
     FolderRoute(DriveId),
-    Mirroring(DriveId),
     Restore(DriveId),
     Unverified(DriveId),
     Logs,
@@ -204,7 +203,6 @@ impl Busy {
                 | Self::ChatImport(_)
                 | Self::ChatRemoval(_)
                 | Self::FolderRoute(_)
-                | Self::Mirroring(_)
                 | Self::Restore(_)
                 | Self::UpdateCheck
                 | Self::PrepareUpdate
@@ -432,10 +430,6 @@ pub enum Action {
         folder: String,
         chat_id: Option<i64>,
     },
-    SetFolderMirroring {
-        drive: DriveId,
-        enabled: bool,
-    },
     OpenFolderMapping {
         drive: DriveId,
         folder: Option<String>,
@@ -541,7 +535,6 @@ enum Pending {
     ForgetSyncDevice(DriveId),
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
-    FolderMirroring(DriveId),
     Restore(DriveId),
     Logs,
     Logout,
@@ -572,7 +565,6 @@ impl Pending {
                 | Self::RemoveImportedChat(_)
                 | Self::SetSnapshotInterval(_, _)
                 | Self::SetFolderChannel(_)
-                | Self::FolderMirroring(_)
                 | Self::Restore(_)
                 | Self::UpdateCheck
                 | Self::PrepareUpdate(_)
@@ -621,8 +613,6 @@ pub struct Model {
     /// Chats whose listing shows only the newest files.
     pub chat_documents_truncated: BTreeSet<i64>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
-    /// Whether each drive mirrors folders and private channels, once the agent has said.
-    pub folder_mirroring: BTreeMap<DriveId, bool>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
     pub logs: Vec<String>,
@@ -744,7 +734,6 @@ impl Model {
             chat_documents_error: BTreeMap::new(),
             chat_documents_truncated: BTreeSet::new(),
             folder_channels: BTreeMap::new(),
-            folder_mirroring: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
             logs: Vec::new(),
@@ -993,10 +982,7 @@ impl Model {
         let mapped: Vec<_> = self
             .folder_channels
             .iter()
-            // mirroring creates the first destination by itself
-            .filter(|(drive, routes)| {
-                !routes.is_empty() || self.folder_mirroring.get(*drive) == Some(&true)
-            })
+            .filter(|(_, routes)| !routes.is_empty())
             .map(|(drive, _)| drive.clone())
             .collect();
         for id in mapped {
@@ -1854,21 +1840,6 @@ impl Model {
                     self.request(request, Pending::SetFolderChannel(drive));
                 }
             }
-            Action::SetFolderMirroring { drive, enabled } => {
-                if self.logged_in()
-                    && self.drive(&drive).is_some()
-                    && self.busy.insert(Busy::Mirroring(drive.clone()))
-                {
-                    self.card_errors.remove(&drive);
-                    self.request(
-                        RequestBody::SetFolderMirroring {
-                            drive: drive.clone(),
-                            enabled,
-                        },
-                        Pending::FolderMirroring(drive),
-                    );
-                }
-            }
             Action::OpenFolderMapping { drive, folder } => {
                 if self.drive(&drive).is_some() {
                     let folder = folder.unwrap_or_else(|| {
@@ -2273,17 +2244,6 @@ impl Model {
                     Pending::FolderChannels(id.clone()),
                 );
             }
-            // the first answer was lost or failed: without it the card has no switch
-            if refresh
-                && self.folder_channels.contains_key(&id)
-                && !self.folder_mirroring.contains_key(&id)
-                && self.busy.insert(Busy::Mirroring(id.clone()))
-            {
-                self.request(
-                    RequestBody::GetFolderMirroring { drive: id.clone() },
-                    Pending::FolderMirroring(id),
-                );
-            }
         }
     }
 
@@ -2415,7 +2375,6 @@ impl Model {
                 self.busy
                     .retain(|busy| !matches!(busy, Busy::ChatDocuments(_)));
                 self.folder_channels.clear();
-                self.folder_mirroring.clear();
                 self.sync.clear();
                 self.sync_unchecked.clear();
                 self.conversation_filter.clear();
@@ -2740,17 +2699,7 @@ impl Model {
                 self.busy.remove(&Busy::FolderChannels(id.clone()));
                 match r {
                     Ok(ResponseBody::FolderChannels { mappings, .. }) => {
-                        let first = self.folder_channels.insert(id.clone(), mappings).is_none();
-                        // asked once the card first has its routes, not on every poll
-                        if first
-                            && !self.folder_mirroring.contains_key(&id)
-                            && self.busy.insert(Busy::Mirroring(id.clone()))
-                        {
-                            self.request(
-                                RequestBody::GetFolderMirroring { drive: id.clone() },
-                                Pending::FolderMirroring(id),
-                            );
-                        }
+                        self.folder_channels.insert(id, mappings);
                     }
                     Err(e) => self.fail(&id, &e),
                     Ok(_) => {}
@@ -2866,23 +2815,6 @@ impl Model {
                         );
                     }
                     Err(e) => self.fail(&id, &e),
-                    Ok(_) => {}
-                }
-            }
-            (Pending::FolderMirroring(id), r) => {
-                self.busy.remove(&Busy::Mirroring(id.clone()));
-                match r {
-                    Ok(ResponseBody::FolderMirroring { enabled, .. }) => {
-                        self.folder_mirroring.insert(id, enabled);
-                    }
-                    Err(e) => {
-                        // The agent has a state it cannot read: keep the switch, because
-                        // switching off removes it. A lost answer is asked again instead.
-                        if !matches!(e, ReplyError::Transport(_)) {
-                            self.folder_mirroring.entry(id.clone()).or_insert(true);
-                        }
-                        self.fail(&id, &e);
-                    }
                     Ok(_) => {}
                 }
             }

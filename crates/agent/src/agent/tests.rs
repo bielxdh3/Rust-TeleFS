@@ -625,6 +625,21 @@ impl Routed {
     }
 }
 
+/// A route change that only lets the drive read from one more channel, saved and installed
+/// like any other.
+async fn keep_channel(
+    agent: &FakeAgent,
+    drive: &Arc<Drive<FakeTransport>>,
+    channel: ChannelRef,
+) -> Result<(), ErrorBody> {
+    agent.change_routes(drive, |rec| {
+        rec.known_channels.push(channel);
+        Some(())
+    })?;
+    apply_routes(drive).await;
+    Ok(())
+}
+
 /// Run a future up to its next wait.
 async fn step<F: Future>(future: &mut std::pin::Pin<Box<F>>) {
     let waiting =
@@ -644,7 +659,7 @@ async fn keeping_a_channel_does_not_reinstall_routes_older_than_a_manual_choice(
     );
     let mut run = fx.drive.run.lock().await;
     run.storage = Some(storage.clone());
-    let mut keep = Box::pin(fx.agent.keep_channel(&fx.drive, fx.spare));
+    let mut keep = Box::pin(keep_channel(&fx.agent, &fx.drive, fx.spare));
     step(&mut keep).await;
     let mut choice = Box::pin(fx.choose());
     step(&mut choice).await;
@@ -746,7 +761,7 @@ async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
             // nothing holds the drive, so keeping completes without waiting
             assert!(lock(&drive.rec).folder_channels.is_empty());
             for channel in [spare, chosen] {
-                let keep = std::pin::pin!(agent.keep_channel(&drive, channel));
+                let keep = std::pin::pin!(keep_channel(&agent, &drive, channel));
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 assert!(matches!(keep.poll(&mut cx), std::task::Poll::Ready(Ok(()))));
             }
@@ -789,7 +804,7 @@ async fn a_failed_catalog_restore_does_not_let_anyone_else_save_its_routes() {
         *step.borrow_mut() = Some(Box::new(move || {
             assert!(lock(&drive.rec).folder_channels.is_empty());
             // saves at once; installing waits for the restore
-            let keep = std::pin::pin!(agent.keep_channel(&drive, spare));
+            let keep = std::pin::pin!(keep_channel(&agent, &drive, spare));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(keep.poll(&mut cx).is_pending());
             err(ErrorCode::Internal, "save failed")
@@ -1043,7 +1058,7 @@ async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloadi
         _ = &mut restore => panic!("the download was expected to wait"),
         () = reached.notified() => {}
     }
-    fx.agent.keep_channel(&fx.drive, fx.spare).await.unwrap();
+    keep_channel(&fx.agent, &fx.drive, fx.spare).await.unwrap();
     release.notify_one();
     restore.await.unwrap();
 
@@ -1326,28 +1341,4 @@ fn an_unreadable_ledger_is_not_saved_back_as_unknown() {
         Ok(Ledger::unknown())
     );
     assert!(Ledger::try_load(dir.path()).is_err());
-}
-
-/// Regression: a mirroring state that could not be read was answered as mirroring being on.
-#[tokio::test(flavor = "current_thread")]
-async fn an_unreadable_mirroring_state_is_not_reported_as_on() {
-    let fx = Routed::new().await;
-    std::fs::create_dir_all(fx.agent.mirror_file("d1")).unwrap();
-    assert!(fx.agent.set_folder_mirroring("d1", true).await.is_err());
-}
-
-/// Regression: a damaged mirroring state was reported as mirroring being on while the passes,
-/// taking it for off, did nothing.
-#[tokio::test(flavor = "current_thread")]
-async fn a_damaged_mirroring_state_is_an_error_not_on() {
-    let fx = Routed::new().await;
-    let file = fx.agent.mirror_file("d1");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, b"{").unwrap();
-
-    assert!(fx.agent.folder_mirroring("d1").is_err());
-    assert!(fx.agent.set_folder_mirroring("d1", true).await.is_err());
-    assert_eq!(std::fs::read(&file).unwrap(), b"{");
-    // switching it off is the way out
-    assert!(fx.agent.set_folder_mirroring("d1", false).await.is_ok());
 }

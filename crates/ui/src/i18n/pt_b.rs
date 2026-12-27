@@ -921,8 +921,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "Tudo foi enviado. Desmonte este drive novamente para concluir.",
     ),
     (
-        "Syncing, backups and folder mirroring are stopped. Unmount this drive again to finish, then mount it.",
-        "Sincronização, backups e espelhamento de pastas estão parados. Desmonte este drive novamente para concluir e depois monte-o.",
+        "Syncing and backups are stopped. Unmount this drive again to finish, then mount it.",
+        "Sincronização e backups estão parados. Desmonte este drive novamente para concluir e depois monte-o.",
     ),
     (
         "a drive is still unmounting; retry shutdown after it finishes",

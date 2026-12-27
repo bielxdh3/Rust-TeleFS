@@ -453,15 +453,6 @@ pub enum RequestBody {
     ListFolderChannels {
         drive: DriveId,
     },
-    /// Whether new top-level folders and new private channels mirror each other on a drive.
-    GetFolderMirroring {
-        drive: DriveId,
-    },
-    /// Turn that mirroring on or off; it is off until asked for.
-    SetFolderMirroring {
-        drive: DriveId,
-        enabled: bool,
-    },
     /// Explicitly list dialogs the user may choose to import as read-only drives.
     ListAvailableChats,
     /// Explicitly import one selected dialog as a local read-only drive listing.
@@ -588,9 +579,7 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            ListFolderChannels { drive }
-            | GetFolderMirroring { drive }
-            | SetFolderMirroring { drive, .. } => d(drive),
+            ListFolderChannels { drive } => d(drive),
             SetFolderChannel { drive, folder, .. } => {
                 d(drive)?;
                 s("folder", folder, MAX_STRING)?;
@@ -862,8 +851,8 @@ pub struct DriveInfo {
     /// Mount point actually in use while mounted (`*:` resolves to a letter).
     pub mounted_at: Option<String>,
     pub last_error: Option<String>,
-    /// An unmount was refused or is unfinished: the drive's background work (sync, backups,
-    /// folder mirroring) has stopped, and unmounting again is what finishes it.
+    /// An unmount was refused or is unfinished: the drive's background work (sync and
+    /// backups) has stopped, and unmounting again is what finishes it.
     #[serde(default)]
     pub partly_unmounted: bool,
     /// The saved sync setting holds no setting: the drive does not mount and sync does not run.
@@ -1102,10 +1091,6 @@ pub enum ResponseBody {
     FolderChannels {
         drive: DriveId,
         mappings: Vec<FolderChannelInfo>,
-    },
-    FolderMirroring {
-        drive: DriveId,
-        enabled: bool,
     },
     Logs {
         lines: Vec<String>,

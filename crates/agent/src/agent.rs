@@ -47,8 +47,6 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-mod mirror;
-
 type Vol<T> = Volume<TelegramStorage<T>>;
 
 #[derive(Serialize, Deserialize)]
@@ -1501,8 +1499,6 @@ fn export_catalog<S: telefs_core::storage::RemoteStorage>(
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
-    /// Held while folder mirroring is changed or acted on.
-    mirroring: AsyncMutex<()>,
     transport: Arc<T>,
     auth: Arc<Auth<T>>,
     mounter: Arc<M>,
@@ -1923,8 +1919,8 @@ impl<T: Transport> Running<T> {
         self.mount.is_some() || self.unmounting.is_some()
     }
 
-    /// A stop was refused or is unfinished after it ended the background work: nothing syncs,
-    /// backs up or mirrors until another unmount finishes it.
+    /// A stop was refused or is unfinished after it ended the background work: nothing syncs
+    /// or backs up until another unmount finishes it.
     fn partly_unmounted(&self) -> bool {
         self.volume.is_some() && self.cancel.is_none()
     }
@@ -2015,7 +2011,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             next_import: std::sync::atomic::AtomicU64::new(1),
             upload_rates: Mutex::new(BTreeMap::new()),
             cancelled_uploads: Mutex::new(BTreeMap::new()),
-            mirroring: AsyncMutex::new(()),
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
@@ -2035,7 +2030,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         });
         Self::spawn_upload_diagnostics(&agent);
-        Self::spawn_folder_mirroring(&agent);
         Ok(agent)
     }
 
@@ -3064,34 +3058,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         name: &str,
         selected: Option<ChannelRoute>,
     ) -> Result<(), ErrorBody> {
-        self.change_folder_route(drive, node, name, None, selected)
-            .await
-            .map(drop)
-    }
-
-    /// Route a folder only if its route is still `expected` (`None`: it has none). For routes
-    /// decided before an await, which must not undo what the person did meanwhile.
-    async fn replace_folder_route(
-        &self,
-        drive: &Arc<Drive<T>>,
-        node: &telefs_core::catalog::Node,
-        name: &str,
-        expected: Option<ChannelRoute>,
-        route: ChannelRoute,
-    ) -> Result<bool, ErrorBody> {
-        self.change_folder_route(drive, node, name, Some(expected), Some(route))
-            .await
-    }
-
-    /// `false` if `expected` was given and the folder's route is no longer that one.
-    async fn change_folder_route(
-        &self,
-        drive: &Arc<Drive<T>>,
-        node: &telefs_core::catalog::Node,
-        name: &str,
-        expected: Option<Option<ChannelRoute>>,
-        selected: Option<ChannelRoute>,
-    ) -> Result<bool, ErrorBody> {
         // Older routing data has no node_id: the folder name identifies those routes.
         let key = telefs_core::path::name_key(name);
         let of_folder = |existing: &str, route: &ChannelRoute| {
@@ -3100,18 +3066,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Saved with the route change: stopped before the folder is removed, the next mount
         // still removes it. It names the folder by node, which a rename does not change.
         let view = format!("{FOLDER_VIEW}{}", node.id);
-        let changed = self.change_routes(drive, |rec| {
-            // checked under the same lock as the change
-            if let Some(expected) = expected {
-                let current = rec
-                    .folder_channels
-                    .iter()
-                    .filter(|(existing, route)| of_folder(existing, route))
-                    .map(|(_, route)| (route.dialog_id, route.channel));
-                if !current.eq(expected.map(|route| (route.dialog_id, route.channel))) {
-                    return None;
-                }
-            }
+        let (previous, route_changed) = self.change_routes(drive, |rec| {
             let previous = rec.folder_channels.clone();
             let route_changed = rec.folder_channels.iter().any(|(existing, old)| {
                 of_folder(existing, old)
@@ -3132,9 +3087,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             Some((previous, route_changed))
         })?;
-        let Some((previous, route_changed)) = changed else {
-            return Ok(false);
-        };
         let cleanup = route_changed.then(|| view.clone());
         let old_routes: Vec<_> = previous
             .iter()
@@ -3169,7 +3121,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.save()?;
         }
         self.notify_remote_views_changed();
-        Ok(true)
+        Ok(())
     }
 
     fn emit(&self, e: Event) {
@@ -3819,7 +3771,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             })
         };
         let imported_views = {
-            let mirror_file = self.mirror_file(id);
             let (transport, chats, mut changes, sync_lock, routing, statuses) = (
                 self.transport.clone(),
                 self.imported_chats.clone(),
@@ -3992,19 +3943,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         drop(drive_sync);
                         if let Some(node_id) = route.node_id {
                             let key = (node_id, route.dialog_id);
-                            // a channel mirrored into a folder keeps its own title until the
-                            // folder is renamed here
-                            match mirror::keeps_title(&mirror_file, node_id, &current_name) {
-                                Ok(true) => {
-                                    synced_titles.insert(key, current_name.clone());
-                                }
-                                Ok(false) => {}
-                                // unknown: rename nothing until it can be read
-                                Err(error) => {
-                                    tracing::warn!("folder mirroring on {id_s}: {error}");
-                                    continue;
-                                }
-                            }
                             if synced_titles.get(&key) != Some(&current_name) {
                                 drop(_sync_guard);
                                 let renamed = tokio::select! {
@@ -5879,10 +5817,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 chat_id,
             } => self.set_folder_channel(&drive, &folder, chat_id).await,
             ListFolderChannels { drive } => self.list_folder_channels(&drive).await,
-            GetFolderMirroring { drive } => self.folder_mirroring(&drive),
-            SetFolderMirroring { drive, enabled } => {
-                self.set_folder_mirroring(&drive, enabled).await
-            }
             Diagnostics { max_lines } => Ok(ResponseBody::Logs {
                 lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
             }),
