@@ -119,7 +119,8 @@ fn drives_get_the_phone_limits_and_share_one_ram_budget_with_telegram() {
         first.max_remote_concurrency,
         expected.max_remote_concurrency
     );
-    assert!(first.memory_staging);
+    // The upload buffer is on the disk, never only in RAM.
+    assert!(!first.memory_staging);
     assert!(first.boot_id.is_some());
     let budget = first.ram_budget.as_ref().unwrap();
     assert!(Arc::ptr_eq(budget, second.ram_budget.as_ref().unwrap()));
@@ -143,7 +144,7 @@ async fn an_open_drive_has_one_volume_in_the_process() {
         .await
         .unwrap();
 
-    // Not closed or uploaded: the bytes are only in the RAM of the writer's volume.
+    // Not closed or uploaded: the bytes are only in the writer's volume.
     let reader = registry
         .open("aa", None, &Cancellation::new())
         .unwrap()
