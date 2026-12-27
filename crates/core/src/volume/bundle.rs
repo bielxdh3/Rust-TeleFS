@@ -610,7 +610,9 @@ impl<S: RemoteStorage> Volume<S> {
         let current = unchanged_since == Some(st.epoch)
             && !self.inner.queue.is_paused(m.node)?
             && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
-            && self.is_version_read(m.node, m.target, m.len).unwrap_or(false);
+            && self
+                .is_version_read(m.node, m.target, m.len)
+                .unwrap_or(false);
         self.inner.db.tx(|c| {
             let (state, at) = if current {
                 ("staged", 0)
