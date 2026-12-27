@@ -1997,7 +1997,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 },
             );
             ui.add_space(theme::space::M);
-            if let Some(status) = model.sync.get(&id) {
+            if drive.sync_setting_damaged {
+                damaged_sync_section(ui, &id, actions);
+                ui.add_space(theme::space::M);
+            } else if let Some(status) = model.sync.get(&id) {
                 let checking = model.sync_unchecked.contains(&status.drive);
                 sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
@@ -2203,6 +2206,27 @@ fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec
 }
 
 /// Keeping a mounted drive in step with other PCs: the switch, then where it stands in words.
+/// The saved setting holds neither on nor off; the switch stays, because turning it off is what
+/// removes the file.
+fn damaged_sync_section(ui: &mut egui::Ui, drive: &str, actions: &mut Vec<Action>) {
+    let mut on = true;
+    if ui
+        .checkbox(&mut on, tr("Keep this drive in step with my other PCs"))
+        .changed()
+    {
+        actions.push(Action::SetDriveSync {
+            drive: drive.to_owned(),
+            enabled: false,
+        });
+    }
+    widgets::muted(
+        ui,
+        tr(
+            "The sync setting of this drive is damaged. Turn sync off here, then you can turn it on again.",
+        ),
+    );
+}
+
 fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions: &mut Vec<Action>) {
     let mut on = status.on;
     if ui
@@ -4312,6 +4336,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         });
         state.model.available_chats = vec![
             ChatInfo {
@@ -4936,6 +4961,61 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_sync_setting_keeps_a_switch_that_turns_sync_off() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.drives.push(DriveInfo {
+            id: "d1".into(),
+            name: "Archive".into(),
+            state: DriveState::Stopped,
+            options: DriveOptions {
+                mount_point: "X:".into(),
+                label: "TeleFS".into(),
+                cache_limit: 1_000_000_000,
+                read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
+                cache_dir: None,
+                auto_mount: false,
+                size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            },
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
+            last_snapshot_at_ms: None,
+            mounted_at: None,
+            last_error: None,
+            partly_unmounted: false,
+            sync_setting_damaged: true,
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 1_600.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    state.actions.extend(actions);
+                },
+                state,
+            );
+        harness.run_steps(4);
+        harness
+            .get_by_label("Keep this drive in step with my other PCs")
+            .click();
+        harness.run_steps(4);
+        assert!(
+            harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| { matches!(action, Action::SetDriveSync { enabled: false, .. }) })
+        );
+    }
+
+    #[test]
     fn the_snapshot_interval_choice_sends_one_friendly_value() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
@@ -4962,6 +5042,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5332,6 +5413,7 @@ mod tests {
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         }
     }
 

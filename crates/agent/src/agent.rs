@@ -2795,8 +2795,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let file = sync_file(&dir);
         let sync_change = d.sync_config.lock().await;
         let deadline = Instant::now() + self.timings.shutdown_timeout;
-        let saved = saved_sync_setting(&file)
-            .map_err(|e| err(ErrorCode::Internal, unreadable(&file, &e)))?;
+        // Turning sync off is the way out of a file that holds no setting: it is removed. A
+        // failed read is still an error.
+        let (saved, damaged) = match saved_sync_setting(&file) {
+            Ok(saved) => (saved, false),
+            Err(e) if !enabled && e.kind() == std::io::ErrorKind::InvalidData => (None, true),
+            Err(e) => return Err(err(ErrorCode::Internal, unreadable(&file, &e))),
+        };
         let was_on = saved.as_ref().is_some_and(|(on, _)| *on);
         // The setting is saved under `run`, with no send admitted, so no mount or stop can fall
         // between the two. The wait itself leaves `run` free.
@@ -2842,10 +2847,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         let text = format!("{}\n{device}", if enabled { "on" } else { "off" });
         let tmp = file.with_extension("tmp");
-        if let Err(e) = std::fs::create_dir_all(&dir)
-            .and_then(|()| telefs_core::write_synced(&tmp, text.as_bytes()))
-            .and_then(|()| std::fs::rename(&tmp, &file))
-        {
+        let saving = if damaged {
+            std::fs::remove_file(&file)
+        } else {
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| telefs_core::write_synced(&tmp, text.as_bytes()))
+                .and_then(|()| std::fs::rename(&tmp, &file))
+        };
+        if let Err(e) = saving {
             if was_on && let Some(gate) = &gate {
                 gate.open();
             }
@@ -3186,6 +3195,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         {
             last_error = Some(EDITS_UPLOADED.to_owned());
         }
+        let sync_setting_damaged = saved_sync_setting(&sync_file(&self.paths.drive_dir(&rec.id)))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData);
         DriveInfo {
             id: rec.id,
             name: rec.name,
@@ -3198,6 +3209,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             mounted_at: run.mount_point(),
             last_error,
             partly_unmounted: run.partly_unmounted(),
+            sync_setting_damaged,
         }
     }
 

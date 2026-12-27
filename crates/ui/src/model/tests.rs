@@ -56,6 +56,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
         partly_unmounted: false,
+        sync_setting_damaged: false,
     }
 }
 
@@ -2916,4 +2917,24 @@ fn mirroring_the_agent_cannot_read_can_still_be_switched_off() {
     );
     assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
     assert!(!r.m().card_errors.contains_key("d1"));
+}
+
+#[test]
+fn turning_off_a_damaged_sync_setting_updates_the_drive() {
+    let off = RequestBody::SetDriveSync {
+        drive: "d1".into(),
+        enabled: false,
+    };
+    let mut damaged = drive("d1", DriveState::Stopped);
+    damaged.sync_setting_damaged = true;
+    let mut r = Rig::logged_in(vec![damaged]);
+    r.act(Action::SetDriveSync {
+        drive: "d1".into(),
+        enabled: false,
+    });
+    r.reply(
+        |body| *body == off,
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
+    );
+    assert!(!r.m().drives[0].sync_setting_damaged);
 }

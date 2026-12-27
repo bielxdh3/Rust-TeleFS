@@ -2828,7 +2828,11 @@ impl Model {
                 }
             }
             (Pending::SetDriveSync(id, enabled), r) => match r {
-                Ok(_) => {
+                Ok(body) => {
+                    // the reply is the drive as it is now: a damaged setting is gone
+                    if let ResponseBody::Drive(drive) = body {
+                        self.upsert(drive);
+                    }
                     if let Some(status) = self.sync.get_mut(&id) {
                         // what was checked while it was off says nothing about the other PCs
                         if enabled && !status.on {

@@ -866,6 +866,10 @@ pub struct DriveInfo {
     /// folder mirroring) has stopped, and unmounting again is what finishes it.
     #[serde(default)]
     pub partly_unmounted: bool,
+    /// The saved sync setting holds no setting: the drive does not mount and sync does not run.
+    /// Turning sync off removes the file.
+    #[serde(default)]
+    pub sync_setting_damaged: bool,
 }
 
 /// Login state. The QR url carries a login token: it is a `Secret`.
@@ -1540,6 +1544,7 @@ mod wire_tests {
             mounted_at: Some("X:".into()),
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         }
     }
 
