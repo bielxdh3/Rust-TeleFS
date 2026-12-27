@@ -103,6 +103,9 @@ impl Default for QueueConfig {
 pub struct Queue {
     db: Db,
     cfg: QueueConfig,
+    /// Test-only: the next `requeue` fails.
+    #[cfg(test)]
+    pub(crate) requeue_fails: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn add_meta(c: &Connection, key: &str, delta: u64) -> Result<()> {
@@ -139,7 +142,12 @@ const CLAIM_ABOVE: &str = "UPDATE upload_jobs SET state = 'uploading', updated_a
 
 impl Queue {
     pub fn new(db: Db, cfg: QueueConfig) -> Self {
-        Self { db, cfg }
+        Self {
+            db,
+            cfg,
+            #[cfg(test)]
+            requeue_fails: Default::default(),
+        }
     }
 
     /// The node has dirty data: make sure a job exists. Active jobs are left alone; finished
@@ -455,6 +463,13 @@ impl Queue {
 
     /// Give a claimed job back without penalty (its data changed while uploading).
     pub fn requeue(&self, node: NodeId) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .requeue_fails
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("injected").into());
+        }
         self.db.tx(|c| {
             // only the user takes a job out of `unverified`
             let held: bool = c.query_row(
