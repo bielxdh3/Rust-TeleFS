@@ -9577,3 +9577,27 @@ async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
         }
     }
 }
+
+#[tokio::test]
+async fn files_past_the_trash_retention_are_purged_while_the_drive_is_mounted() {
+    let timings = Timings {
+        purge_every: Duration::from_millis(50),
+        // the trash keeps files for 30 days: this PC's clock is 31 days ahead
+        clock: telefs_agent::schedule::Clock::new(|| {
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+            (now + 31 * 86_400, 0)
+        }),
+        ..fast()
+    };
+    let fx = fixture(timings, true).await;
+    let id = add(&fx.agent, "d", "T:").await.id;
+    mount(&fx.agent, &id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/old.txt", b"deleted long ago").await;
+    settled(&fx.agent, &id).await;
+    vol.delete("/old.txt").unwrap();
+    eventually("the expired file to leave the trash", || async {
+        vol.trash().unwrap().is_empty()
+    })
+    .await;
+}
