@@ -917,6 +917,22 @@ async fn upload_progress_tells_an_unverified_job_from_a_queued_one() {
 }
 
 #[tokio::test]
+async fn cancel_upload_refuses_an_unverified_job_and_keeps_the_file() {
+    let fx = Fx::new(64 * MIB);
+    let v = fx.open("A");
+    let h = v.create("/a.bin").unwrap();
+    v.write(h, 0, b"payload").await.unwrap();
+    v.close(h).unwrap();
+    let node = v.resolve("/a.bin").unwrap().id;
+    let publication = *v.inner.queue.upload_id(node).unwrap().as_bytes();
+    v.inner.queue.mark_unverified(node).unwrap();
+
+    assert!(!v.cancel_upload("/a.bin", node, publication).unwrap());
+    assert_eq!(v.resolve("/a.bin").unwrap().id, node);
+    assert_eq!(v.unverified().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn upload_progress_reports_the_current_publication_identity() {
     let fx = Fx::new(64 * MIB);
     let v = fx.open("A");

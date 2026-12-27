@@ -803,6 +803,24 @@ fn installer_lets_the_user_choose_a_buffer_above_20_percent_and_only_warns() {
 }
 
 #[test]
+fn installer_skips_the_buffer_page_when_the_memory_cannot_be_read() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let create = installer_function(installer, "BufferPageCreate");
+    let (read, after) = create
+        .split_once("GetPhysicallyInstalledSystemMemory(*l .r0) i .r1'")
+        .expect("the return value of the memory call is read");
+    assert!(read.contains("save_ssd"));
+    let check = after
+        .split_once("nsDialogs::Create")
+        .expect("the page is built after the check")
+        .0;
+    // Abort in a page's create function skips it, so the value already read is kept
+    assert!(check.contains("${If} $1 = 0"));
+    assert!(check.contains("Abort"));
+    assert!(!check.contains("StrCpy $WriteBufferMb"));
+}
+
+#[test]
 fn installer_reads_the_ui_language_before_showing_the_language_picker() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let on_init = installer
