@@ -2026,15 +2026,14 @@ impl<S: RemoteStorage> Volume<S> {
                     // the whole guard: capturing only its fields would copy `settled`
                     let mut claim = claim;
                     let reports = if is_bundle {
+                        // the grouper guards the job from here, on every exit
+                        claim.settled = true;
                         claim.vol.upload_bundle(node, &token).await
                     } else {
-                        claim
-                            .vol
-                            .upload_claimed(node, &token)
-                            .await
-                            .map(|r| vec![r])
+                        let report = claim.vol.upload_claimed(node, &token).await;
+                        claim.settled = report.is_ok();
+                        report.map(|r| vec![r])
                     };
-                    claim.settled = reports.is_ok();
                     (is_large, is_bundle, reports)
                 });
             }
