@@ -2875,3 +2875,45 @@ fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
     assert_eq!(r.m().drive_counts(), (0, 1));
     assert!(!r.m().sync.contains_key("d1"));
 }
+
+/// Regression: a mirroring state the agent cannot read left the card without the switch, and
+/// switching off is what removes the damaged file.
+#[test]
+fn mirroring_the_agent_cannot_read_can_still_be_switched_off() {
+    let get = RequestBody::GetFolderMirroring { drive: "d1".into() };
+    let off = RequestBody::SetFolderMirroring {
+        drive: "d1".into(),
+        enabled: false,
+    };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::Navigate(Page::Backup));
+    r.reply(
+        |body| matches!(body, RequestBody::ListFolderChannels { .. }),
+        Ok(ResponseBody::FolderChannels {
+            drive: "d1".into(),
+            mappings: vec![],
+        }),
+    );
+    r.reply(
+        |body| *body == get,
+        server(ErrorCode::Internal, "cannot read the state"),
+    );
+    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&true));
+    assert!(r.m().card_errors.contains_key("d1"));
+
+    r.take_sent();
+    r.act(Action::SetFolderMirroring {
+        drive: "d1".into(),
+        enabled: false,
+    });
+    assert_eq!(r.take_sent(), vec![off.clone()]);
+    r.reply(
+        |body| *body == off,
+        Ok(ResponseBody::FolderMirroring {
+            drive: "d1".into(),
+            enabled: false,
+        }),
+    );
+    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
+    assert!(!r.m().card_errors.contains_key("d1"));
+}
