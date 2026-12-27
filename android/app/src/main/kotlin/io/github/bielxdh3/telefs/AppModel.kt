@@ -12,6 +12,7 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -134,6 +135,8 @@ data class AppState(
     val searching: Boolean = false,
     val askPassword: Boolean = true,
     val resumeOnAdd: Boolean = false,
+    /** The folders of the phone backed up to the open drive. */
+    val backupFolders: List<BackupFolder> = emptyList(),
     /** The PC publishes this drive without sync: nothing can be changed from here. */
     val readOnly: Boolean = false,
     /** The channel of the drive being added. */
@@ -286,6 +289,16 @@ class AppModel(
         }
     }
 
+    private val main get() = scope.coroutineContext[ContinuationInterceptor] ?: Dispatchers.Unconfined
+
+    /** The list of sends and the screen belong to the main dispatcher; files are copied off it. */
+    private suspend fun sendInParts(saved: SavedSend, into: Destination, open: () -> Int) = withContext(main) {
+        val id = nextSend--
+        sending[id] = Sending(saved)
+        keepSends()
+        send(id, into, open)
+    }
+
     private fun toggleSend(id: Int) {
         val send = sending[id] ?: return
         if (send.saved.paused) {
@@ -341,6 +354,29 @@ class AppModel(
     private var backingUp = false
 
     /** Sends what is new in the folders chosen for the open drive. Nothing chosen, nothing read. */
+    private fun showBackups() {
+        val folders = backups.folders.filter { it.drive == repository.openDrive }
+        set(state.copy(backupFolders = folders))
+    }
+
+    /** Backs [tree] up to the open drive, under a folder name no other one has there. */
+    fun addBackupFolder(tree: String, name: String) {
+        val drive = repository.openDrive ?: return
+        val there = backups.folders.filter { it.drive == drive }
+        if (there.any { it.tree == tree }) return
+        val free = freeName(name, there.map { it.name.lowercase() }.toSet())
+        backups.folders = backups.folders + BackupFolder(drive, tree, free)
+        showBackups()
+        backUp()
+    }
+
+    /** Only stops looking at it: nothing on the drive or the phone is touched. */
+    fun removeBackupFolder(tree: String) {
+        val drive = repository.openDrive ?: return
+        backups.folders = backups.folders.filterNot { it.drive == drive && it.tree == tree }
+        showBackups()
+    }
+
     fun backUp() {
         if (state.screen != Screen.Main || state.readOnly || login == null || backingUp) return
         val drive = repository.openDrive ?: return
@@ -354,6 +390,8 @@ class AppModel(
                 for (folder in folders) {
                     // Signed out or on another drive: what is listed now is not this folder's.
                     if (session0 !== mine || repository.openDrive != drive) break
+                    // Removed while an earlier one was being read.
+                    if (folder !in backups.folders) continue
                     val done = attempt { Backup(phone, backups).run(folder, backupDrive(drive)) }
                     queued += done.getOrDefault(0)
                 }
@@ -379,10 +417,7 @@ class AppModel(
             // As for picked files: whole while that leaves as much room again, otherwise in parts.
             if (file.size <= room() / 2) return phone.open(file.source).use { into.add(parent, name, it) }
             if (!maySend()) throw java.io.IOException("Held until the phone may send")
-            val id = nextSend--
-            sending[id] = Sending(SavedSend(drive, parent, name, file.size, file.source))
-            keepSends()
-            send(id, into) { sends.open(file.source) }
+            sendInParts(SavedSend(drive, parent, name, file.size, file.source), into) { sends.open(file.source) }
         }
     }
 
@@ -671,6 +706,7 @@ class AppModel(
                 {
                     show(drive, it)
                     showSends()
+                    showBackups()
                     change()
                     backUp()
                 },
@@ -1001,10 +1037,7 @@ class AppModel(
                     val descriptor = file.descriptor
                     val drive = repository.openDrive
                     if (descriptor != null && drive != null && file.size > room() / 2) {
-                        val id = nextSend--
-                        sending[id] = Sending(SavedSend(drive, folder, name, file.size, file.source))
-                        keepSends()
-                        send(id, into, descriptor)
+                        sendInParts(SavedSend(drive, folder, name, file.size, file.source), into, descriptor)
                     } else {
                         content().use { into.add(folder, name, it) }
                     }
