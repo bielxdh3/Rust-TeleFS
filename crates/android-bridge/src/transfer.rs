@@ -144,10 +144,8 @@ fn sweep(dest: &Path) {
         if !is_copy_name(name) || name.starts_with(&*SESSION) {
             continue;
         }
-        // Removed only if nobody holds it, and locked while it is removed.
-        if let Ok(file) = File::open(entry.path())
-            && lock(&file)
-        {
+        // Removed only if nobody is writing it, and held while it is removed.
+        if let Some(_held) = idle(&entry.path()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -178,9 +176,28 @@ fn lock(file: &File) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
-#[cfg(not(unix))]
-fn lock(file: &File) -> bool {
-    file.try_lock().is_ok()
+/// Windows needs none: the writer's open handle is what [`idle`] sees.
+#[cfg(windows)]
+fn lock(_file: &File) -> bool {
+    true
+}
+
+/// `path`, held, if nobody is writing it.
+#[cfg(unix)]
+fn idle(path: &Path) -> Option<File> {
+    File::open(path).ok().filter(lock)
+}
+
+#[cfg(windows)]
+fn idle(path: &Path) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_DELETE: u32 = 4;
+    // Refused while another handle reads or writes the file.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(path)
+        .ok()
 }
 
 /// Move the finished copy to `dest`, unless something is there by now. A rename alone would

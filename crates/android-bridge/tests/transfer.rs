@@ -559,11 +559,18 @@ async fn an_export_removes_only_the_dead_copies_it_can_prove_are_its_own() {
     std::fs::write(out.join(".telefs-notes.part"), b"keep").unwrap();
     std::fs::write(out.join(".telefs-999-4.part"), b"half").unwrap();
     let writer = std::fs::File::open(out.join(".telefs-999-4.part")).unwrap();
-    writer.lock().unwrap();
+    // The mark of a live writer: a lock on unix, the open handle itself on Windows.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `flock` only acts on a descriptor `writer` keeps open.
+        assert_eq!(unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
     fx.drive
         .export_path(id, &out.join("copy"), quiet(), &Cancellation::new())
         .await
         .unwrap();
+    drop(writer);
     let mut left = files_in(&out);
     left.sort();
     assert_eq!(left, [".telefs-999-4.part", ".telefs-notes.part", "copy"]);
