@@ -18,6 +18,11 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// [`Volume::set_trash_days`] only while nothing was chosen yet.
+    pub fn default_trash_days(&self, _days: u32) -> Result<()> {
+        Ok(())
+    }
+
     pub fn trash(&self) -> Result<Vec<TrashEntry>> {
         Ok(Vec::new())
     }

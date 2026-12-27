@@ -124,3 +124,36 @@ async fn without_the_trash_a_delete_is_final() {
     assert!(fx.vol.stat("/.Trash").is_err());
     assert_eq!(fx.vol.purge_tombstones().unwrap(), 1);
 }
+
+#[tokio::test]
+async fn the_apps_default_does_not_override_the_persons_choice() {
+    let fx = Fx::new(1024, 1 << 20);
+    fx.vol.default_trash_days(30).unwrap();
+    let h = fx.put_file("/a", &pattern(10)).await;
+    fx.vol.close(h).unwrap();
+    fx.vol.delete("/a").unwrap();
+    assert_eq!(fx.vol.trash().unwrap().len(), 1);
+    fx.vol.set_trash_days(0).unwrap();
+    fx.vol.default_trash_days(30).unwrap();
+    let h = fx.put_file("/b", &pattern(10)).await;
+    fx.vol.close(h).unwrap();
+    fx.vol.delete("/b").unwrap();
+    assert_eq!(fx.vol.trash().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn identical_content_is_not_uploaded_again_and_purging_one_copy_spares_the_other() {
+    let fx = fx().await;
+    let puts = fx.storage.calls(Op::Put);
+    let h = fx.put_file("/copy", &pattern(700)).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(fx.storage.calls(Op::Put), puts);
+
+    fx.vol.delete("/docs/a.txt").unwrap();
+    assert_eq!(fx.vol.empty_trash().unwrap(), 1);
+    fx.vol.purge_tombstones().unwrap();
+    fx.vol.process_deletions().await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+    assert_eq!(content(&fx, "/copy").await, pattern(700));
+}
