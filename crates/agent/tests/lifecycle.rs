@@ -9533,3 +9533,47 @@ async fn a_password_that_cannot_be_deleted_keeps_being_remembered() {
     assert_eq!(secrets.get(&format!("drive-password-{id}")).unwrap(), None);
     agent.shutdown().await;
 }
+
+/// Regression: an ordinary folder of the other language's name, made after the chats were
+/// imported, took their refreshes away from the folder that holds them.
+#[tokio::test]
+async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
+    for (language, folder, other) in [
+        ("en-US", "Channels", "Canais"),
+        ("pt-BR", "Canais", "Channels"),
+    ] {
+        // the folder is the drive's own, or one the user had made before the first import
+        for made_before in [false, true] {
+            let settings = format!(r#"{{"language":"{language}"}}"#);
+            let fx = fixture_with_write_settings(fast(), &settings).await;
+            let drive = add(&fx.agent, "imports", "X:").await;
+            mount(&fx.agent, &drive.id).await;
+            let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+            if made_before {
+                volume.mkdir(&format!("/{folder}")).unwrap();
+            }
+            let first = fx.transport.seed_group("Reference group");
+            ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+            let root = format!("/{folder}/Reference group ({})", first.id);
+            eventually("the imported folder", || async {
+                volume.stat(&root).is_ok()
+            })
+            .await;
+
+            volume.mkdir(&format!("/{other}")).unwrap();
+            let second = fx.transport.seed_group("Second group");
+            ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+            let name = format!("Second group ({})", second.id);
+            eventually("the second imported folder", || async {
+                volume.stat(&format!("/{folder}/{name}")).is_ok()
+                    || volume.stat(&format!("/{other}/{name}")).is_ok()
+            })
+            .await;
+            assert!(
+                volume.stat(&format!("/{folder}/{name}")).is_ok(),
+                "{language}, {made_before}: the other folder took over"
+            );
+            fx.agent.shutdown().await;
+        }
+    }
+}
