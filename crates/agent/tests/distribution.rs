@@ -760,8 +760,9 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
     }
 
     let english_ram_copy =
-        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.";
-    let portuguese_ram_copy = "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.";
+        "Uses up to {} MB of memory per drive for the copy buffer, plus 1 MB per active upload.";
+    let portuguese_ram_copy =
+        "Usa até {} MB de memória por drive para a cópia, mais 1 MB por envio ativo.";
     let ram_copy_pair = compact_rust_formatting(&format!(
         "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\")"
     ));
@@ -773,11 +774,32 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
             || compact_settings.contains(&ram_copy_pair_with_comma)
     );
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory at most (never more than 20% of this PC memory; change it in the app), plus 1 MB per upload.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory per drive (change it on the next page or in the app), plus 1 MB per upload.\""
     ));
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória no máximo (nunca mais de 20% da memória do PC; muda no app), mais 1 MB por envio.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória por drive (muda na próxima página ou no app), mais 1 MB por envio.\""
     ));
+}
+
+#[test]
+fn installer_lets_the_user_choose_a_buffer_above_20_percent_and_only_warns() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(installer.contains("Page custom BufferPageCreate BufferPageLeave"));
+    let leave = installer
+        .split_once("Function BufferPageLeave")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(leave.contains("StrCpy $WriteBufferMb $1"));
+    assert!(
+        leave.contains("$1 > $PcMemoryMb"),
+        "only the memory bounds it"
+    );
+    let warning = leave.split_once("IntOp $2 $PcMemoryMb / 5").unwrap().1;
+    assert!(warning.contains("$(BUF_WARNING)"));
+    assert!(!warning.contains("Abort"), "the warning must not block");
 }
 
 #[test]

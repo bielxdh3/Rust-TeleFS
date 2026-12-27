@@ -257,6 +257,8 @@ pub enum Dialog {
         cache_dir: String,
         unlimited: bool,
         retention: telefs_ipc::protocol::CacheRetention,
+        /// The drive's own RAM buffer; `None` is automatic.
+        write_buffer_mb: Option<u16>,
         remember_password: bool,
         error: Option<String>,
     },
@@ -520,6 +522,7 @@ enum Pending {
     ClearCache(DriveId),
     SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16, u16),
+    DriveWriteBuffer(DriveId, Option<u16>),
     RememberPassword(DriveId, bool),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
@@ -558,6 +561,7 @@ impl Pending {
                 | Self::ClearCache(_)
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
+                | Self::DriveWriteBuffer(..)
                 | Self::RememberPassword(..)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
@@ -1441,6 +1445,7 @@ impl Model {
                         cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
                         unlimited: d.options.cache_unlimited,
                         retention: d.options.cache_retention,
+                        write_buffer_mb: d.options.write_buffer_mb,
                         remember_password: d.options.remember_password,
                         error: None,
                     });
@@ -1456,6 +1461,7 @@ impl Model {
                     cache_dir,
                     unlimited,
                     retention,
+                    write_buffer_mb,
                     remember_password,
                     error,
                 }) = &mut self.dialog
@@ -1487,6 +1493,7 @@ impl Model {
                         u64::from((*preview_gb).min(forms::MAX_PREVIEW_GB)) * forms::GB;
                     let (id, unlimited, retention) = (drive.clone(), *unlimited, *retention);
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
+                    let write_buffer_mb = *write_buffer_mb;
                     let remember = *remember_password;
                     let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
                         return;
@@ -1498,6 +1505,17 @@ impl Model {
                     options.cache_retention = retention;
                     options.size_bytes = size_bytes;
                     options.preview_limit = preview_limit;
+                    if write_buffer_mb != options.write_buffer_mb
+                        && !self.is_busy(&Busy::Drive(id.clone()))
+                    {
+                        self.request(
+                            RequestBody::SetDriveWriteBuffer {
+                                drive: id.clone(),
+                                write_buffer_mb,
+                            },
+                            Pending::DriveWriteBuffer(id.clone(), write_buffer_mb),
+                        );
+                    }
                     if remember != options.remember_password
                         && !self.is_busy(&Busy::Drive(id.clone()))
                     {
@@ -2196,9 +2214,31 @@ impl Model {
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
     }
 
-    /// The most the RAM write buffer may be on this PC: 20% of its memory, at most 4 GiB.
-    fn write_buffer_cap_mb(&self) -> u16 {
+    /// The most a RAM write buffer may be on this PC: its physical memory.
+    pub(crate) fn write_buffer_cap_mb(&self) -> u16 {
         telefs_ipc::write_buffer::ram_cap_mb(self.env.pc_memory_bytes)
+    }
+
+    /// The RAM buffer of a drive with `own` as its value, or of one drive when there are none.
+    pub(crate) fn drive_buffer_mb(&self, own: Option<u16>) -> u16 {
+        telefs_ipc::write_buffer::drive_buffer_mb(
+            own,
+            self.prefs.write_buffer_mb,
+            self.write_buffer_cap_mb(),
+            self.drives.len(),
+        )
+    }
+
+    /// What all drives' buffers add up to, leaving out the drive `except`.
+    pub(crate) fn write_buffers_mb(&self, except: Option<&str>) -> u32 {
+        if self.drives.is_empty() {
+            return u32::from(self.drive_buffer_mb(None));
+        }
+        self.drives
+            .iter()
+            .filter(|d| except != Some(d.id.as_str()))
+            .map(|d| u32::from(self.drive_buffer_mb(d.options.write_buffer_mb)))
+            .sum()
     }
 
     fn set_write_settings(
@@ -2661,6 +2701,14 @@ impl Model {
                 | Pending::ChangePassword(_)),
                 r,
             ) => self.on_drive_reply(p, r),
+            (Pending::DriveWriteBuffer(id, mb), r) => match r {
+                Ok(_) => {
+                    if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                        d.options.write_buffer_mb = mb;
+                    }
+                }
+                Err(e) => self.fail(&id, &e),
+            },
             (Pending::RememberPassword(id, on), r) => match r {
                 Ok(_) => {
                     if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
@@ -3015,8 +3063,10 @@ impl Model {
                     Pending::SetStorage(_, options) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
                             // saved by its own request, which may have been refused
+                            let write_buffer_mb = d.options.write_buffer_mb;
                             let remember = d.options.remember_password;
                             d.options = *options;
+                            d.options.write_buffer_mb = write_buffer_mb;
                             d.options.remember_password = remember;
                         }
                         tr("The drive settings apply the next time the drive is mounted.")

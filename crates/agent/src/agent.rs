@@ -524,6 +524,9 @@ struct Drive<T: Transport> {
     snap: Arc<tokio::sync::Mutex<()>>,
     remote_views: Arc<RemoteViewSync>,
     schedule: watch::Sender<Schedule>,
+    /// This drive's own RAM write buffer, for its volume and its uploads: what another drive
+    /// holds never takes from it. Sized by [`SizeBuffers`].
+    ram_budget: Arc<RamBudget>,
 }
 
 /// The marker names its daily time because it and the drive records cannot be written in one
@@ -675,6 +678,8 @@ impl<T: Transport> Drive<T> {
             known_channels: rec.known_channels.clone(),
         };
         Self {
+            // One maximum chunk's two payload copies must fit while write staging is full.
+            ram_budget: RamBudget::with_upload_headroom(0, 2 * telefs_telegram::ranges::PART_SIZE),
             rec: Mutex::new(rec),
             routing: Arc::new(Mutex::new(routing)),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -1532,9 +1537,6 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     write_settings: Mutex<WriteSettings>,
     /// Where the passwords of drives that remember theirs are kept.
     secrets: Arc<dyn SecretStore>,
-    /// The RAM write buffer that all mounted volumes share: together they hold no more than the
-    /// buffer size, not that much each.
-    ram_budget: Arc<RamBudget>,
     events: broadcast::Sender<Event>,
     /// The saved login could not be checked yet (offline); see [`Agent::start`].
     session_pending: std::sync::atomic::AtomicBool,
@@ -1625,15 +1627,40 @@ fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Save a write mode request and size the RAM budget that the mounted volumes share to match it.
+/// What follows the saved write settings with a size: the RAM budgets of the drives.
+trait SizeBuffers {
+    fn size(&self, settings: WriteSettings);
+}
+
+impl<T: Transport> SizeBuffers for Mutex<BTreeMap<String, Arc<Drive<T>>>> {
+    fn size(&self, settings: WriteSettings) {
+        let drives = lock(self);
+        for drive in drives.values() {
+            let mb = drive_buffer(drive, settings, drives.len());
+            drive.ram_budget.set_limit(u64::from(mb) << 20);
+        }
+    }
+}
+
+/// The RAM write buffer of one of `count` drives, in MiB.
+fn drive_buffer<T: Transport>(drive: &Drive<T>, settings: WriteSettings, count: usize) -> u16 {
+    telefs_ipc::write_buffer::drive_buffer_mb(
+        lock(&drive.rec).options.write_buffer_mb,
+        settings.buffer_limit_mb,
+        telefs_ipc::write_buffer::machine_cap_mb(),
+        count,
+    )
+}
+
+/// Save a write mode request and size the drives' RAM budgets to match it.
 fn store_write_mode(
     settings: &Mutex<WriteSettings>,
-    budget: &RamBudget,
+    budgets: &impl SizeBuffers,
     mode: WriteMode,
     buffer_limit_mb: u16,
     upload_part_size_mb: u16,
 ) {
-    // held until the budget is sized, so a concurrent request cannot leave the two disagreeing
+    // held until the budgets are sized, so a concurrent request cannot leave the two disagreeing
     let mut saved = lock(settings);
     *saved = WriteSettings {
         mode,
@@ -1642,8 +1669,8 @@ fn store_write_mode(
     };
     #[cfg(test)]
     write_mode_gap();
-    // the volumes already mounted share this budget, so they follow the new size now
-    budget.set_limit(u64::from(buffer_limit_mb) << 20);
+    // the volumes already mounted hold these budgets, so they follow the new size now
+    budgets.size(*saved);
 }
 
 #[cfg(test)]
@@ -1996,10 +2023,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             telefs_telegram::auth::system_clock(),
         ));
         let write_settings = load_write_settings(&paths.ui_settings_file())?;
-        let write_buffer_limit = u64::from(write_settings.buffer_limit_mb) << 20;
-        // One maximum chunk's two payload copies must fit while write staging is full.
-        let upload_headroom = 2 * telefs_telegram::ranges::PART_SIZE;
-        let ram_budget = RamBudget::with_upload_headroom(write_buffer_limit, upload_headroom);
         let mut records = load_drives(&paths.drives_file())?;
         let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();
@@ -2012,6 +2035,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             map.insert(id, Arc::new(Drive::new(rec, restore_error)));
         }
+        let drives = Mutex::new(map);
+        drives.size(write_settings);
         let imported_chats = load_imported_chats(&paths.imported_chats_file())?;
         let (remote_view_changes, _) = watch::channel(0u64);
         let agent = Arc::new(Self {
@@ -2022,9 +2047,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             timings,
             write_settings: Mutex::new(write_settings),
             secrets,
-            ram_budget,
             events,
-            drives: Mutex::new(map),
+            drives,
             imported_chats: Arc::new(Mutex::new(imported_chats)),
             remote_view_changes,
             persist: Mutex::new(()),
@@ -2156,6 +2180,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     )
                 };
                 let permit_wait_max = work.permit_wait_max.max(stats.chunk_permit_wait_max);
+                let (ram_used, ram_limit) = lock(&agent.drives)
+                    .values()
+                    .fold((0, 0), |(used, limit), d| {
+                        (used + d.ram_budget.used(), limit + d.ram_budget.limit())
+                    });
                 tracing::info!(
                     confirmed_mb_s,
                     chunks_in_flight = stats.chunks_in_flight,
@@ -2165,8 +2194,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     p95_chunk_rtt_ms = stats.p95_chunk_rtt.as_secs_f64() * 1000.0,
                     queued_parts,
                     in_flight_parts,
-                    ram_buffer_used_mb = agent.ram_budget.used() as f64 / 1_000_000.0,
-                    ram_buffer_limit_mb = agent.ram_budget.limit() as f64 / 1_000_000.0,
+                    ram_buffer_used_mb = ram_used as f64 / 1_000_000.0,
+                    ram_buffer_limit_mb = ram_limit as f64 / 1_000_000.0,
                     upload_buffers_mb = upload_buffers as f64 / 1_000_000.0,
                     source_read_ms = work.source_read.as_secs_f64() * 1000.0,
                     source_wait_ms = work.source_wait.as_secs_f64() * 1000.0,
@@ -3296,16 +3325,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
     }
 
-    async fn update_mounted_staging_limits(&self, settings: WriteSettings) {
+    /// Size every drive's own buffer again (the settings or the number of drives changed), and
+    /// the staging cap of those that are mounted.
+    async fn resize_buffers(&self) {
+        let settings = {
+            let saved = lock(&self.write_settings);
+            self.drives.size(*saved);
+            *saved
+        };
         if settings.mode != WriteMode::SaveSsd {
             return;
         }
         let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
-        let limit = u64::from(settings.buffer_limit_mb) << 20;
-        for drive in drives {
+        for drive in &drives {
             let volume = drive.run.lock().await.volume.clone();
             if let Some(volume) = volume {
-                volume.set_staging_limit(limit);
+                let mb = drive_buffer(drive, settings, drives.len());
+                volume.set_staging_limit(u64::from(mb) << 20);
             }
         }
     }
@@ -3446,7 +3482,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             Self::channel_of(&rec),
             StorageConfig {
                 upload_parallelism: 32,
-                upload_ram_budget: Some(Arc::clone(&self.ram_budget)),
+                upload_ram_budget: Some(Arc::clone(&d.ram_budget)),
                 ..StorageConfig::default()
             },
             storage_cancel.clone(),
@@ -3526,8 +3562,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let _ = std::fs::remove_file(staged);
         }
         let mut cfg = volume_config(&rec.options, &root, &rec.id);
-        apply_write_settings(&mut cfg, *lock(&self.write_settings));
-        cfg.ram_budget = Some(Arc::clone(&self.ram_budget));
+        let mut settings = *lock(&self.write_settings);
+        let count = lock(&self.drives).len();
+        settings.buffer_limit_mb = drive_buffer(d, settings, count);
+        apply_write_settings(&mut cfg, settings);
+        cfg.ram_budget = Some(Arc::clone(&d.ram_budget));
         let key = run.key.clone();
         let st = storage.clone();
         let ram_buffer = cfg.memory_staging;
@@ -4547,6 +4586,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if fresh_channel {
             lock(&self.reserved_channels).remove(&channel.id);
         }
+        self.resize_buffers().await;
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))
@@ -4634,6 +4674,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Err(error) = self.forget_password(id) {
             tracing::warn!("drive {id} removed, its saved password was not: {error:?}");
         }
+        // the other drives' automatic buffers get this one's part
+        drop(run);
+        self.resize_buffers().await;
         // Telegram is never touched: only this PC's own copy of the drive goes away.
         let failures = tokio::task::spawn_blocking(move || {
             let mut failures = Vec::new();
@@ -5827,6 +5870,32 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
                 Ok(ResponseBody::Ack)
             }
+            SetDriveWriteBuffer {
+                drive,
+                write_buffer_mb,
+            } => {
+                let cap = telefs_ipc::write_buffer::machine_cap_mb();
+                if write_buffer_mb.is_some_and(|mb| mb > cap) {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        format!("RAM write buffer cannot be above {cap} MB: this PC's memory."),
+                    ));
+                }
+                let d = self.need_drive(&drive)?;
+                {
+                    let _run = d.run.lock().await;
+                    let old = std::mem::replace(
+                        &mut lock(&d.rec).options.write_buffer_mb,
+                        write_buffer_mb,
+                    );
+                    if let Err(error) = self.save() {
+                        lock(&d.rec).options.write_buffer_mb = old;
+                        return Err(error);
+                    }
+                }
+                self.resize_buffers().await;
+                Ok(ResponseBody::Ack)
+            }
             SetWriteMode {
                 mode,
                 buffer_limit_mb,
@@ -5844,9 +5913,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 if buffer_limit_mb > cap {
                     return Err(err(
                         ErrorCode::BadRequest,
-                        format!(
-                            "RAM write buffer cannot be above {cap} MB: 20% of this PC's memory."
-                        ),
+                        format!("RAM write buffer cannot be above {cap} MB: this PC's memory."),
                     ));
                 }
                 if !UPLOAD_PART_SIZE_MB_OPTIONS.contains(&upload_part_size_mb) {
@@ -5857,17 +5924,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
                 store_write_mode(
                     &self.write_settings,
-                    &self.ram_budget,
+                    &self.drives,
                     mode,
                     buffer_limit_mb,
                     upload_part_size_mb,
                 );
-                self.update_mounted_staging_limits(WriteSettings {
-                    mode,
-                    buffer_limit_mb,
-                    upload_part_size_mb,
-                })
-                .await;
+                self.resize_buffers().await;
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {

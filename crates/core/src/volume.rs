@@ -32,8 +32,9 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
 /// The most a pause may make be sent again: a larger part on the wire is finished instead.
 const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
-/// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
-pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
+/// Ceiling of RAM staging when an internal caller supplies a larger limit: the largest buffer a
+/// person can choose.
+pub const MAX_MEMORY_STAGING_BYTES: u64 = 65_535 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
 
 pub use crate::cache::FreeSpace;
