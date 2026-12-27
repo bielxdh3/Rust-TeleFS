@@ -585,6 +585,16 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Is the file still the version and size that a member sent as version `target` was read
+    /// from?
+    pub(super) fn is_version_read(&self, node: NodeId, target: u64, len: u64) -> Result<bool> {
+        Ok(self
+            .inner
+            .catalog
+            .get(node)
+            .is_ok_and(|n| n.version + 1 == target && n.size == len))
+    }
+
     /// Record the part of a member of a document that is on the remote, and drop its journal row.
     /// It becomes the file's published version only if the file is still as it was read
     /// (`unchanged_since`); otherwise the part is garbage and `None` is returned.
@@ -600,11 +610,7 @@ impl<S: RemoteStorage> Volume<S> {
         let current = unchanged_since == Some(st.epoch)
             && !self.inner.queue.is_paused(m.node)?
             && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
-            && self
-                .inner
-                .catalog
-                .get(m.node)
-                .is_ok_and(|n| n.version + 1 == m.target && n.size == m.len);
+            && self.is_version_read(m.node, m.target, m.len)?;
         self.inner.db.tx(|c| {
             let (state, at) = if current {
                 ("staged", 0)
