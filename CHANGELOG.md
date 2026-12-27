@@ -2,6 +2,7 @@
 
 ## 1.2.0
 
+- An encrypted drive can remember its password on this PC, so it opens after a restart without asking. It is off by default and anyone using that Windows account can then open the drive; turning it off, removing the drive or signing out deletes it.
 - A file still being created, copied or discarded is no longer synced to other PCs as empty, and another program closing it mid-copy no longer starts its upload.
 - Cancelling an upload now asks first, because it removes the file from the drive.
 - More screens and error messages are translated into Portuguese, with decimal commas, and the window holds up better at its smallest size.

@@ -48,6 +48,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             auto_mount: true,
             size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            remember_password: false,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,

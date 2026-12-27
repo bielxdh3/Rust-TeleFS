@@ -230,6 +230,10 @@ pub struct DriveOptions {
     /// Thumbnail and icon cache limit in bytes; 0 is off.
     #[serde(default = "default_preview_limit")]
     pub preview_limit: u64,
+    /// Keep this encrypted drive's password in the PC's secret store, so it opens after a
+    /// restart without asking. Off by default.
+    #[serde(default)]
+    pub remember_password: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +398,10 @@ pub enum RequestBody {
         #[serde(default)]
         preview_limit: Option<u64>,
     },
+    SetRememberPassword {
+        drive: DriveId,
+        remember: bool,
+    },
     SetWriteMode {
         mode: WriteMode,
         buffer_limit_mb: u16,
@@ -548,6 +556,7 @@ impl RequestBody {
                 Ok(())
             }
             RemoveDrive { drive }
+            | SetRememberPassword { drive, .. }
             | Mount { drive }
             | Unmount { drive }
             | ListUnverified { drive }
@@ -1300,6 +1309,7 @@ mod tests {
                     auto_mount: false,
                     size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
                     preview_limit: DEFAULT_PREVIEW_BYTES,
+                    remember_password: false,
                 },
             })
         };
@@ -1536,6 +1546,7 @@ mod wire_tests {
                 auto_mount: true,
                 size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: DEFAULT_PREVIEW_BYTES,
+                remember_password: false,
             },
             encrypted: true,
             snapshot_interval_secs: 900,
