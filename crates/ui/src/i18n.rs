@@ -261,7 +261,6 @@ mod tests {
         let known: HashSet<&str> = pt_entries().map(|(en, _)| en).collect();
         let missing: Vec<String> = [
             include_str!("../../agent/src/agent.rs"),
-            include_str!("../../agent/src/agent/mirror.rs"),
             include_str!("../../agent/src/drive.rs"),
             include_str!("../../agent/src/mounter.rs"),
         ]

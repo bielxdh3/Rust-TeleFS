@@ -383,73 +383,6 @@ fn folder_sync_status_is_polled_while_its_page_is_open() {
     );
 }
 
-#[test]
-fn folder_mirroring_is_read_with_the_page_and_changed_on_request() {
-    let get = RequestBody::GetFolderMirroring { drive: "d1".into() };
-    let set = RequestBody::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: true,
-    };
-    let answer = |enabled| {
-        Ok(ResponseBody::FolderMirroring {
-            drive: "d1".into(),
-            enabled,
-        })
-    };
-    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
-    r.act(Action::Navigate(Page::Backup));
-    r.reply(
-        |body| matches!(body, RequestBody::ListFolderChannels { .. }),
-        Ok(ResponseBody::FolderChannels {
-            drive: "d1".into(),
-            mappings: vec![],
-        }),
-    );
-    r.reply(|body| *body == get, answer(false));
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
-
-    r.take_sent();
-    r.act(Action::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: true,
-    });
-    assert_eq!(r.take_sent(), vec![set.clone()]);
-    // not turned on until the agent says so, and not asked twice
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
-    r.act(Action::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: true,
-    });
-    assert!(r.sent().is_empty());
-    r.reply(|body| *body == set, answer(true));
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&true));
-}
-
-#[test]
-fn folder_mirroring_whose_answer_was_lost_is_asked_again_on_refresh() {
-    let list = |body: &RequestBody| matches!(body, RequestBody::ListFolderChannels { .. });
-    let get = RequestBody::GetFolderMirroring { drive: "d1".into() };
-    let routes = || {
-        Ok(ResponseBody::FolderChannels {
-            drive: "d1".into(),
-            mappings: vec![],
-        })
-    };
-    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
-    r.act(Action::Navigate(Page::Backup));
-    r.reply(list, routes());
-    r.reply(
-        |body| *body == get,
-        Err(ReplyError::Transport("the connection was lost".into())),
-    );
-
-    r.take_sent();
-    r.act(Action::RefreshSyncData);
-    r.reply(list, routes());
-    // without an answer the card has no mirroring switch at all
-    assert!(r.sent().contains(&get));
-}
-
 // --- login ------------------------------------------------------------------------------------
 
 #[test]
@@ -2783,19 +2716,6 @@ fn a_drive_that_stops_being_mounted_forgets_where_its_sync_stood() {
 }
 
 #[test]
-fn a_mirrored_drive_without_routes_is_polled_for_its_first_destination() {
-    let list = RequestBody::ListFolderChannels { drive: "d1".into() };
-    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
-    r.act(Action::Navigate(Page::Backup));
-    r.c.model.folder_channels.insert("d1".into(), Vec::new());
-    r.c.model.folder_mirroring.insert("d1".into(), true);
-    r.c.model.busy.clear();
-    r.take_sent();
-    r.advance(6.0);
-    assert_eq!(r.take_sent(), vec![list]);
-}
-
-#[test]
 fn the_unmounted_for_restore_toast_is_translated() {
     crate::i18n::set_lang(crate::i18n::Lang::PtBr);
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
@@ -2876,48 +2796,6 @@ fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
     assert_eq!(r.m().drive("d1").unwrap().state, DriveState::Error);
     assert_eq!(r.m().drive_counts(), (0, 1));
     assert!(!r.m().sync.contains_key("d1"));
-}
-
-/// Regression: a mirroring state the agent cannot read left the card without the switch, and
-/// switching off is what removes the damaged file.
-#[test]
-fn mirroring_the_agent_cannot_read_can_still_be_switched_off() {
-    let get = RequestBody::GetFolderMirroring { drive: "d1".into() };
-    let off = RequestBody::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: false,
-    };
-    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
-    r.act(Action::Navigate(Page::Backup));
-    r.reply(
-        |body| matches!(body, RequestBody::ListFolderChannels { .. }),
-        Ok(ResponseBody::FolderChannels {
-            drive: "d1".into(),
-            mappings: vec![],
-        }),
-    );
-    r.reply(
-        |body| *body == get,
-        server(ErrorCode::Internal, "cannot read the state"),
-    );
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&true));
-    assert!(r.m().card_errors.contains_key("d1"));
-
-    r.take_sent();
-    r.act(Action::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: false,
-    });
-    assert_eq!(r.take_sent(), vec![off.clone()]);
-    r.reply(
-        |body| *body == off,
-        Ok(ResponseBody::FolderMirroring {
-            drive: "d1".into(),
-            enabled: false,
-        }),
-    );
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
-    assert!(!r.m().card_errors.contains_key("d1"));
 }
 
 #[test]
