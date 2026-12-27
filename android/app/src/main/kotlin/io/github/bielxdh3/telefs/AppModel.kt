@@ -525,6 +525,32 @@ class AppModel(
         cancelJobs { folderOf(it.id.toInt()) in gone && driveOf(it.id.toInt()).let { of -> of == null || of == drive } }
     }
 
+    /** [wanted] in the open folder, numbered if the name is taken there. */
+    private fun nameIn(parent: Int?, wanted: String, but: Int? = null) = freeName(
+        wanted.trim(),
+        state.entries.filter { it.parent == parent && it.id != but }.map { it.name.lowercase() }.toSet(),
+    )
+
+    private fun valid(name: String) = name.isNotBlank() && '/' !in name
+
+    fun createFolder(name: String) {
+        if (!valid(name)) return
+        val folder = Entry(nextId++, nameIn(state.folderId, name), state.folderId, true, 0, LocalDate.now(), true)
+        set(state.copy(entries = state.entries + folder, query = ""))
+    }
+
+    fun rename(id: Int, name: String) {
+        val entry = state.entries.find { it.id == id } ?: return
+        if (!valid(name)) return
+        val free = nameIn(entry.parent, name, id)
+        set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(name = free) else it }))
+    }
+
+    fun deleteFile(id: Int) {
+        if (state.entries.none { it.id == id && !it.isFolder }) return
+        set(state.copy(entries = state.entries.filterNot { it.id == id }, fileId = null))
+    }
+
     fun askSignOut() = set(state.copy(askingSignOut = true))
 
     fun staySignedIn() = set(state.copy(askingSignOut = false))
