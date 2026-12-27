@@ -118,6 +118,7 @@ class TransferTest {
     @After
     fun restore() {
         ExportHost.exporter = exporter
+        ExportHost.openDrive = { null }
         UploadHost.io = Dispatchers.IO
     }
 
@@ -199,6 +200,19 @@ class TransferTest {
         assertFalse(documents.file.exists())
         assertNull(state.fileNote)
         assertFalse(state.file!!.onPhone)
+    }
+
+    @Test
+    fun aDownloadIsNotFilledFromTheDriveOpenedSince() {
+        ExportHost.openDrive = { "the one picked from" }
+        val request = askToSave()
+        // Another drive is opened while the picker is up; the same id means another file there.
+        ExportHost.openDrive = { "another" }
+
+        answer(request, Activity.RESULT_OK)
+
+        assertTrue(documents.deleted)
+        assertFalse(documents.file.exists())
     }
 
     @Test

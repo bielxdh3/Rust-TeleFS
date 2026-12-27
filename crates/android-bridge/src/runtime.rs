@@ -43,7 +43,7 @@ pub(crate) fn wait<T: Send>(operation: impl Future<Output = T> + Send) -> T {
 
 /// Cancels the calls it was given to, and only those. Once cancelled it stays cancelled.
 #[derive(Clone, Default)]
-pub struct Cancellation(CancellationToken);
+pub struct Cancellation(CancellationToken, CancellationToken);
 
 impl Cancellation {
     pub fn new() -> Self {
@@ -52,6 +52,15 @@ impl Cancellation {
 
     pub fn cancel(&self) {
         self.0.cancel();
+    }
+
+    pub fn pause(&self) {
+        self.1.cancel();
+        self.0.cancel();
+    }
+
+    pub(crate) fn pause_token(&self) -> CancellationToken {
+        self.1.clone()
     }
 
     pub(crate) fn token(&self) -> CancellationToken {

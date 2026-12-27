@@ -1,10 +1,23 @@
 package io.github.bielxdh3.telefs
 
 /** A file being sent in parts from the original: enough to start it again after a restart. */
-data class SavedSend(val drive: String, val parent: Int?, val name: String, val size: Long, val source: String)
+data class SavedSend(
+    val drive: String,
+    val parent: Int?,
+    val name: String,
+    val size: Long,
+    val source: String,
+    /** Paused by the person: only they resume it. */
+    val paused: Boolean = false,
+)
 
 /** The sends that have not finished, kept across restarts. */
 interface SendStore {
+    /** Whether adding files also resumes the paused uploads. */
+    var resumeOnAdd: Boolean
+        get() = false
+        set(_) = Unit
+
     fun load(): List<SavedSend>
 
     fun save(all: List<SavedSend>)

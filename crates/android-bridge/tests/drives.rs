@@ -309,6 +309,30 @@ async fn read_the_pcs_file(registry: &Registry<FakeTransport>) {
 }
 
 #[tokio::test]
+async fn a_copy_of_the_pcs_drive_is_kept_until_its_replacement_has_arrived() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let first = registry(dir.path(), &fake);
+    first.add(drive).unwrap();
+    read_the_pcs_file(&first).await;
+    drop(first);
+    let backup = dir.path().join("drives/aa/vol/catalog.db.before-restore");
+    std::fs::write(&backup, b"kept by an earlier recovery").unwrap();
+
+    // The head is found, but its snapshot does not arrive.
+    fake.fail_next("get_file", 100, TgError::Io("offline".into()));
+    let failed = registry(dir.path(), &fake).open("aa", None, &Cancellation::new());
+    assert!(failed.is_err());
+
+    // With nothing to reach, the drive still opens as it was left.
+    fake.fail_next("pinned_messages", 1, TgError::Io("offline".into()));
+    read_the_pcs_file(&registry(dir.path(), &fake)).await;
+    assert!(backup.exists());
+}
+
+#[tokio::test]
 async fn a_drive_with_no_local_catalog_opens_with_what_the_pc_saved() {
     let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let fake = Arc::new(FakeTransport::new());

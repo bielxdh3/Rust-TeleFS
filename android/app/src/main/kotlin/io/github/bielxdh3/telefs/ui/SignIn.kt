@@ -297,7 +297,11 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
         number = value
         model.editing()
     }
-    Field(number, type, R.string.phone_label, state.error, KeyboardType.Phone, send, prefix = COUNTRIES[country].second)
+    // A number with its own country code does not take the chosen one too.
+    val own = number.trimStart().let { it.startsWith("+") || it.startsWith("00") }
+    val prefix = COUNTRIES[country].second.takeUnless { own }
+    Field(number, type, R.string.phone_label, state.error, KeyboardType.Phone, send, prefix = prefix)
+    Fine(stringResource(R.string.other_country))
     // shortcut: QR sign-in draws no real code yet, so only the demonstration offers it.
     if (state.demo) LinkButton(stringResource(R.string.use_qr), model::useQr)
     Spacer(Modifier.weight(1f))
