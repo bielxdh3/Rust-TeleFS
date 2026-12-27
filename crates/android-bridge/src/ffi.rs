@@ -581,6 +581,7 @@ trait LoginOps: Send + Sync {
         cancel: &'a runtime::Cancellation,
     ) -> Pending<'a, ()>;
     fn run_qr<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, ()>;
+    fn log_out<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, ()>;
 }
 
 impl<T: Transport> LoginOps for login::Login<T> {
@@ -618,6 +619,10 @@ impl<T: Transport> LoginOps for login::Login<T> {
 
     fn run_qr<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, ()> {
         Box::pin(async move { Ok(self.run_qr(cancel).await?) })
+    }
+
+    fn log_out<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(self.log_out(cancel).await?) })
     }
 }
 
@@ -661,6 +666,11 @@ impl Login {
 
     pub async fn submit_password(&self, password: String, cancel: Arc<Cancellation>) -> Result<()> {
         self.0.submit_password(password, &cancel.0).await
+    }
+
+    /// Sign out of Telegram and forget the stored session.
+    pub async fn log_out(&self, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.log_out(&cancel.0).await
     }
 
     /// Returns when the code was scanned: signed in, or the state asks for the 2FA password.

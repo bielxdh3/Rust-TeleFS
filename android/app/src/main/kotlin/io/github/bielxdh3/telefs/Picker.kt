@@ -3,9 +3,14 @@ package io.github.bielxdh3.telefs
 import android.content.ContentResolver
 import android.net.Uri
 import android.provider.OpenableColumns
+import java.io.IOException
+import java.io.InputStream
 
 /** A file chosen in the system picker. Only its name and size: the fake drive never reads it. */
-data class PickedFile(val name: String, val size: Long)
+data class PickedFile(val name: String, val size: Long) {
+    /** The file's content, for a real drive. */
+    var content: (() -> InputStream)? = null
+}
 
 /** Asks each file's provider for its name and size. The provider may be slow: not for the main thread. */
 fun pickedFiles(resolver: ContentResolver, uris: List<Uri>): List<PickedFile> = uris.map { uri ->
@@ -23,7 +28,9 @@ fun pickedFiles(resolver: ContentResolver, uris: List<Uri>): List<PickedFile> = 
     }
     // Another app names the file: a slash would read as a folder.
     val given = (name?.takeIf(String::isNotBlank) ?: uri.lastPathSegment).orEmpty()
-    PickedFile(given.replace('/', '_').ifBlank { "file" }, size)
+    PickedFile(given.replace('/', '_').ifBlank { "file" }, size).also {
+        it.content = { resolver.openInputStream(uri) ?: throw IOException("The file did not open") }
+    }
 }
 
 /** [name], or what the PC would call a second one: "name (2).ext". Names differing only in case clash. */

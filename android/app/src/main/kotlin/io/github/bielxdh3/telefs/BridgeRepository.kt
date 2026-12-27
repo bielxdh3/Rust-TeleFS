@@ -1,0 +1,170 @@
+package io.github.bielxdh3.telefs
+
+import android.os.ParcelFileDescriptor
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.time.Instant
+import java.time.ZoneId
+import uniffi.telefs_android_bridge.BridgeException
+import uniffi.telefs_android_bridge.Cancellation
+import uniffi.telefs_android_bridge.Drive as RemoteDrive
+import uniffi.telefs_android_bridge.DriveKeyStore
+import uniffi.telefs_android_bridge.DriveRecord
+import uniffi.telefs_android_bridge.DriveRegistry
+import uniffi.telefs_android_bridge.Node
+import uniffi.telefs_android_bridge.NodeKind
+
+/** The id of a drive's top folder. */
+private const val ROOT = 1uL
+private const val PAGE = 500u
+/** The most one read or write of the bridge takes. */
+private const val CHUNK = 1 shl 20
+
+/** The name a drive made on the phone gets. */
+const val NEW_DRIVE_NAME = "TeleFS"
+
+/**
+ * The drives of the signed-in account, over the bridge. Every call blocks, and most reach Telegram:
+ * not for the main thread. [onOpen] gets each drive as it becomes the open one.
+ */
+class BridgeRepository(
+    private val registry: DriveRegistry,
+    private val keys: DriveKeyStore,
+    private val onOpen: (RemoteDrive?) -> Unit = {},
+) : Repository {
+    private var open: RemoteDrive? = null
+
+    /** The list only grows, so a drive's place in it names it. */
+    private fun listed(index: Int, record: DriveRecord) = Drive(index + 1, record.name, record.encrypted)
+
+    override val drives: List<Drive> get() = registry.drives().mapIndexed(::listed)
+
+    private fun added(record: DriveRecord) = drives[registry.drives().indexOfFirst { it.id == record.id }]
+
+    override fun discover() = Cancellation().use { registry.discover(it) }
+
+    override fun adopt(channelId: Long): Drive = try {
+        added(Cancellation().use { registry.adopt(channelId, it) })
+    } catch (failure: BridgeException.Failed) {
+        if (failure.code == "not_found") throw DriveNotReady()
+        throw failure
+    }
+
+    override fun create(): Drive = added(Cancellation().use { registry.create(NEW_DRIVE_NAME, it) })
+
+    override fun open(drive: Drive, password: String?) {
+        val id = registry.drives()[drive.id - 1].id
+        val opened = Cancellation().use {
+            if (password == null) registry.open(id, it) else registry.openEncrypted(id, password, keys, it)
+        }
+        open = opened
+        onOpen(opened)
+    }
+
+    private fun drive() = open ?: throw IOException("No drive is open")
+
+    private fun children(id: ULong): List<Node> {
+        val all = mutableListOf<Node>()
+        do {
+            val page = drive().listChildren(id, all.size.toUInt(), PAGE)
+            all += page
+        } while (page.size.toUInt() == PAGE)
+        return all
+    }
+
+    /** The whole tree of the open drive. */
+    override val entries: List<Entry>
+        get() {
+            val all = mutableListOf<Entry>()
+            val folders = ArrayDeque(listOf(ROOT))
+            while (folders.isNotEmpty()) {
+                for (node in children(folders.removeFirst())) {
+                    val folder = node.kind == NodeKind.FOLDER
+                    if (folder) folders += node.id
+                    val changed = Instant.ofEpochMilli(node.mtimeMs).atZone(ZoneId.systemDefault()).toLocalDate()
+                    val parent = node.parent?.takeIf { it != ROOT }?.toInt()
+                    all += Entry(node.id.toInt(), node.name, parent, folder, node.size.toLong(), changed, false)
+                }
+            }
+            return all
+        }
+
+    private fun node(folder: Int?) = folder?.toULong() ?: ROOT
+
+    override fun createFolder(parent: Int?, name: String) {
+        drive().mkdir(node(parent), name)
+    }
+
+    override fun rename(id: Int, name: String) {
+        val node = drive().stat(id.toULong())
+        drive().rename(node.id, node.parent ?: ROOT, name)
+    }
+
+    override fun delete(id: Int) = drive().delete(id.toULong())
+
+    override fun deleteFolder(id: Int) = Cancellation().use { drive().deleteTree(id.toULong(), it) }
+
+    /** Copies [source] onto the drive, which keeps it on the phone and queues it for upload. */
+    override suspend fun add(parent: Int?, name: String, source: InputStream) {
+        val file = drive().createFile(node(parent), name)
+        var complete = false
+        try {
+            Cancellation().use { cancel ->
+                val buffer = ByteArray(CHUNK)
+                var offset = 0uL
+                while (true) {
+                    val read = source.read(buffer)
+                    if (read < 0) break
+                    file.writeAt(offset, buffer.copyOf(read), cancel)
+                    offset += read.toULong()
+                }
+            }
+            file.closeFile()
+            complete = true
+        } finally {
+            // Half a copy is not the file the user picked.
+            if (!complete) {
+                runCatching { file.closeFile() }
+                runCatching { drive().delete(file.stat().id) }
+            }
+            file.close()
+        }
+    }
+
+    /** Writes the drive file [id] into [dest]. */
+    suspend fun export(id: Int, dest: ParcelFileDescriptor) {
+        val file = drive().open(id.toULong())
+        try {
+            val out = FileOutputStream(dest.fileDescriptor)
+            Cancellation().use { cancel ->
+                var offset = 0uL
+                while (true) {
+                    val bytes = file.readAt(offset, CHUNK.toUInt(), cancel)
+                    if (bytes.isEmpty()) break
+                    out.write(bytes)
+                    offset += bytes.size.toULong()
+                }
+            }
+            file.closeFile()
+        } finally {
+            file.close()
+        }
+    }
+
+    override fun close() {
+        open = null
+        onOpen(null)
+    }
+}
+
+/** The wrapped keys of encrypted drives: already locked with the drive's password. */
+class DriveKeys(private val dir: File) : DriveKeyStore {
+    override fun load(driveId: String): ByteArray? = File(dir, driveId).takeIf(File::exists)?.readBytes()
+
+    override fun save(driveId: String, blob: ByteArray) {
+        dir.mkdirs()
+        File(dir, driveId).writeBytes(blob)
+    }
+}

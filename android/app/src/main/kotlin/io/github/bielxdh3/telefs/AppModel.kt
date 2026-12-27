@@ -16,7 +16,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.telefs_android_bridge.BridgeException
+import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.FoundDrive
+import uniffi.telefs_android_bridge.Login
+import uniffi.telefs_android_bridge.LoginState
 import uniffi.telefs_android_bridge.Upload as Queued
 import uniffi.telefs_android_bridge.UploadState
 
@@ -24,7 +28,10 @@ enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
 
 enum class Tab { Files, Uploads, Settings }
 
-enum class SignInError { PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, DrivePasswordWrong }
+enum class SignInError {
+    PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, DrivePasswordWrong,
+    PasswordWrong, CodeExpired, TooMany, Failed,
+}
 
 enum class UploadStatus { Queued, Uploading, Paused, Failed, Done }
 
@@ -185,6 +192,8 @@ class AppModel(
     private val io: CoroutineDispatcher = Dispatchers.Unconfined,
     /** Copying a file takes long: not on [io], where the queue would wait for it. */
     private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
+    /** The Telegram sign-in; null in the demonstration. */
+    private val login: Login? = null,
 ) {
     var state = signedOut()
         private set
@@ -265,23 +274,73 @@ class AppModel(
     fun newQr() = set(state.copy(qrAge = 0))
 
     fun retryConnection() {
-        if (!state.offline) set(state.copy(connectionFailed = false))
+        if (state.offline) return
+        set(state.copy(connectionFailed = false))
+        if (state.screen == Screen.Phone) start()
     }
 
-    fun sendCode(phone: String) {
+    /** A sign-in step is out: a second tap must not send another. */
+    private var asking = false
+
+    private fun <T> telegram(call: suspend (Login, Cancellation) -> T, then: (T) -> Unit) {
+        val login = login ?: return
+        if (asking || state.offline) return
+        asking = true
+        val mine = session0
+        scope.launch {
+            val result = attempt { Cancellation().use { call(login, it) } }
+            asking = false
+            if (session0 !== mine) return@launch
+            result.fold(then) { failure ->
+                when ((failure as? BridgeException.Failed)?.code) {
+                    "network_timeout", "network_transient" -> set(state.copy(connectionFailed = true))
+                    "invalid_phone" -> fail(SignInError.PhoneInvalid)
+                    "code_invalid" -> fail(SignInError.CodeWrong)
+                    "code_expired" -> fail(SignInError.CodeExpired)
+                    "password_invalid" -> fail(SignInError.PasswordWrong)
+                    "flood_wait", "too_many_requests" -> fail(SignInError.TooMany)
+                    else -> fail(SignInError.Failed)
+                }
+            }
+        }
+    }
+
+    private fun reached(answer: LoginState) {
+        when (answer) {
+            LoginState.LoggedIn -> signedIn()
+            is LoginState.PasswordRequired ->
+                set(state.copy(screen = Screen.Password, error = null, passwordHint = answer.hint))
+            else -> Unit
+        }
+    }
+
+    /** A new process: the stored session may still sign in. */
+    fun start() = telegram({ login, cancel -> login.check(cancel) }, ::reached)
+
+    /** [phone] is what was typed, after the country's [prefix]. */
+    fun sendCode(phone: String, prefix: String = "") {
         val digits = phone.count { it.isDigit() }
         when {
             phone.isBlank() -> fail(SignInError.PhoneEmpty)
             digits !in 8..15 -> fail(SignInError.PhoneInvalid)
-            else -> show(Screen.Code)
+            login == null -> show(Screen.Code)
+            else -> telegram({ login, cancel -> login.requestCode(prefix + phone.filter(Char::isDigit), cancel) }) {
+                show(Screen.Code)
+            }
         }
     }
 
-    fun submitCode(code: String) =
-        if (code == FakeRepository.CODE) show(Screen.Password) else fail(SignInError.CodeWrong)
+    fun submitCode(code: String) = when {
+        login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, ::reached)
+        code == FakeRepository.CODE -> show(Screen.Password)
+        else -> fail(SignInError.CodeWrong)
+    }
 
-    fun submitPassword(password: String) =
-        if (password.isEmpty()) fail(SignInError.PasswordEmpty) else signedIn()
+    fun submitPassword(password: String) = when {
+        password.isEmpty() -> fail(SignInError.PasswordEmpty)
+        login == null -> signedIn()
+        else -> telegram({ login, cancel -> login.submitPassword(password, cancel) }) { signedIn() }
+    }
 
     private fun signedIn() {
         set(
@@ -348,7 +407,27 @@ class AppModel(
         }
     }
 
-    fun createDrive() = set(state.copy(drives = state.drives + Drive(nextId++, "TeleFS")))
+    fun createDrive() {
+        if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, "TeleFS")))
+        if (state.screen != Screen.Drives || state.offline || state.adding != null) return
+        // The button stays while the channel is made; a second tap must not make a second drive.
+        if (asking) return
+        asking = true
+        val mine = session0
+        set(state.copy(addNote = null))
+        scope.launch {
+            val result = attempt { repository.create() }
+            asking = false
+            if (session0 !== mine) return@launch
+            result.fold(
+                { drive ->
+                    set(state.copy(drives = state.drives + drive))
+                    if (state.screen == Screen.Drives) openDrive(drive.id)
+                },
+                { set(state.copy(addNote = DriveNote.AddFailed)) },
+            )
+        }
+    }
 
     fun openDrive(id: Int) {
         val drive = state.drives.find { it.id == id } ?: return
@@ -364,13 +443,55 @@ class AppModel(
         val drive = state.drive ?: return
         when {
             password.isEmpty() -> fail(SignInError.PasswordEmpty)
+            login != null -> open(drive, password)
             password != FakeRepository.DRIVE_PASSWORD -> fail(SignInError.DrivePasswordWrong)
-            else -> enter(drive)
+            else -> show(drive, catalogs[drive.id] ?: repository.entries)
         }
     }
 
     private fun enter(drive: Drive) {
-        val entries = catalogs[drive.id] ?: repository.entries
+        if (login == null) show(drive, catalogs[drive.id] ?: repository.entries) else open(drive, null)
+    }
+
+    /** A real drive: restoring its file list can take a while. */
+    private fun open(drive: Drive, password: String?) {
+        if (asking) return
+        asking = true
+        val mine = session0
+        scope.launch {
+            val result = attempt {
+                repository.open(drive, password)
+                repository.entries
+            }
+            asking = false
+            if (session0 !== mine) return@launch
+            result.fold(
+                { show(drive, it) },
+                {
+                    if ((it as? BridgeException.Failed)?.code == "bad_password") {
+                        fail(SignInError.DrivePasswordWrong)
+                    } else {
+                        set(state.copy(screen = Screen.Drives, addNote = DriveNote.AddFailed))
+                    }
+                },
+            )
+        }
+    }
+
+    /** Changes a real drive, then reads it again: what it holds is what is shown. */
+    private fun change(act: suspend () -> Unit = {}) {
+        val mine = session0
+        val drive = state.drive
+        scope.launch {
+            val done = attempt { act() }
+            val read = attempt { repository.entries }
+            if (session0 !== mine || state.drive != drive) return@launch
+            val entries = read.getOrDefault(state.entries)
+            set(state.copy(entries = entries, catalogError = done.isFailure || read.isFailure))
+        }
+    }
+
+    private fun show(drive: Drive, entries: List<Entry>) {
         // A catalog read anew has none of the finished uploads yet; a kept one has them.
         if (!repository.demo) listed.clear()
         // Only for the drive it was taken on, and only if it got past the drive.
@@ -500,7 +621,10 @@ class AppModel(
 
     fun setCatalogError(failing: Boolean) = set(state.copy(catalogError = failing))
 
-    fun retryCatalog() = setCatalogError(false)
+    fun retryCatalog() {
+        setCatalogError(false)
+        if (login != null) change()
+    }
 
     fun askDeleteFolder() {
         if (state.folder != null) set(state.copy(deletingFolder = true))
@@ -511,6 +635,10 @@ class AppModel(
     /** Removes the open folder, what is inside it and the uploads heading there. */
     fun deleteFolder() {
         val folder = state.folder ?: return
+        if (login != null) {
+            set(state.copy(folderId = folder.parent, query = "", deletingFolder = false))
+            return change { repository.deleteFolder(folder.id) }
+        }
         val gone = mutableSetOf(folder.id)
         do {
             val inside = state.entries.filter { it.parent in gone && it.id !in gone }.map { it.id }
@@ -541,6 +669,12 @@ class AppModel(
 
     fun createFolder(name: String) {
         if (!valid(name)) return
+        if (login != null) {
+            val parent = state.folderId
+            val free = nameIn(parent, name)
+            set(state.copy(query = ""))
+            return change { repository.createFolder(parent, free) }
+        }
         val folder = Entry(nextId++, nameIn(state.folderId, name), state.folderId, true, 0, LocalDate.now(), true)
         set(state.copy(entries = state.entries + folder, query = ""))
     }
@@ -549,11 +683,16 @@ class AppModel(
         val entry = state.entries.find { it.id == id } ?: return
         if (!valid(name)) return
         val free = nameIn(entry.parent, name, id)
+        if (login != null) return change { repository.rename(id, free) }
         set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(name = free) else it }))
     }
 
     fun deleteFile(id: Int) {
         if (state.entries.none { it.id == id && !it.isFolder }) return
+        if (login != null) {
+            set(state.copy(fileId = null))
+            return change { repository.delete(id) }
+        }
         set(state.copy(entries = state.entries.filterNot { it.id == id }, fileId = null))
     }
 
@@ -570,7 +709,11 @@ class AppModel(
         listed.clear()
         set(signedOut().copy(offline = state.offline))
         onSignOut()
-        cancelJobs { true }
+        if (login == null) return cancelJobs { true }
+        // What is queued stays on the phone for the next sign-in: cancelling would delete the files.
+        repository.close()
+        onUploadAction(false)
+        scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
     fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false))
@@ -619,8 +762,9 @@ class AppModel(
 
     /** Queues the files chosen in the picker into the current folder. [read] asks their providers. */
     fun addFiles(read: () -> List<PickedFile>) {
-        // The real bridge queues by writing a file; only the fake is told to.
-        val fake = executor as? FakeUploadExecutor ?: return
+        // A real drive queues by writing the file; only the fake is told to.
+        val fake = executor as? FakeUploadExecutor
+        if (fake == null && login == null) return
         val drive = state.drive
         val folder = state.folderId
         val mine = session0
@@ -629,7 +773,21 @@ class AppModel(
             // Signed out, on another drive or the folder deleted while the providers were answering.
             if (files.isEmpty() || session0 !== mine || state.screen != Screen.Main || state.drive != drive) return@launch
             if (folder != null && state.entries.none { it.id == folder }) return@launch
-            add(fake, folder, files.map { it.name to it.size })
+            if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
+            val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
+            val copied = attempt {
+                for (file in files) {
+                    val content = file.content ?: continue
+                    val name = freeName(file.name, taken)
+                    taken += name.lowercase()
+                    content().use { repository.add(folder, name, it) }
+                }
+            }
+            if (session0 !== mine) return@launch
+            // One that did not copy, as when the phone is full, is said by the list's own error.
+            change { copied.getOrThrow() }
+            queue()
+            onUploadAction(true)
         }
     }
 
@@ -701,7 +859,11 @@ class AppModel(
             Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id))
         }
         var entries = state.entries
-        if (state.screen == Screen.Main) {
+        if (login != null) {
+            // The drive's own list has the finished file already; read it for what changed.
+            val new = uploads.filter { it.status == UploadStatus.Done && listed.add(it.id) }
+            if (new.isNotEmpty() && state.screen == Screen.Main) change()
+        } else if (state.screen == Screen.Main) {
             for (done in uploads.filter { it.status == UploadStatus.Done && onOpenDrive(it.drive) && listed.add(it.id) }) {
                 // It may have finished into a folder deleted since.
                 if (done.folder != null && entries.none { it.id == done.folder }) continue
@@ -742,6 +904,8 @@ class AppModel(
         val drive = state.drive
         val mine = session0
         cancel(listOf(upload)) {
+            // On a real drive the cancelled file is deleted with it.
+            if (login != null) change()
             // Signed out, on another drive or its folder deleted while the executor was at work.
             val there = session0 === mine && state.screen == Screen.Main && state.drive == drive &&
                 (upload.folder == null || state.entries.any { it.id == upload.folder })

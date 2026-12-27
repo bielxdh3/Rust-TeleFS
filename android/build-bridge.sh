@@ -20,8 +20,9 @@ for pair in aarch64-linux-android:arm64-v8a armv7-linux-androideabi:armeabi-v7a;
 done
 
 # From an unstripped host build, which the unit tests also load.
-cargo build --locked -p telefs-android-bridge --features "$features"
+# Without the Telegram keys: a unit test must never be able to reach Telegram.
+env -u TELEFS_API_ID -u TELEFS_API_HASH cargo build --locked -p telefs-android-bridge --features "$features"
 rm -rf android/app/build/generated/uniffi
-cargo run --locked -p telefs-android-bridge --features "bindgen,$features" --bin uniffi-bindgen -- \
+env -u TELEFS_API_ID -u TELEFS_API_HASH cargo run --locked -p telefs-android-bridge --features "bindgen,$features" --bin uniffi-bindgen -- \
   generate target/debug/libtelefs_android_bridge.so --language kotlin --no-format \
   --out-dir android/app/build/generated/uniffi

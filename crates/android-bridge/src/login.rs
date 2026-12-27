@@ -79,6 +79,12 @@ impl<T: Transport> Login<T> {
             .await
     }
 
+    /// Sign out of Telegram and forget the stored session, even with the server out of reach.
+    pub async fn log_out(&self, cancel: &Cancellation) -> Result<()> {
+        let auth = self.auth.clone();
+        self.step(cancel, async move { auth.logout().await }).await
+    }
+
     /// Show QR codes until one is scanned: signed in, or the state asks for the 2FA password.
     pub async fn run_qr(&self, cancel: &Cancellation) -> Result<()> {
         let token = cancel.token().child_token();

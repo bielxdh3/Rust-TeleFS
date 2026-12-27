@@ -316,3 +316,14 @@ async fn the_qr_link_is_handed_out_apart_from_the_state() {
     cancel.cancel();
     assert!(task.await.unwrap().is_err());
 }
+
+#[tokio::test]
+async fn signing_out_forgets_the_stored_session() {
+    let (_, secrets, login) = login();
+    let cancel = Cancellation::new();
+    login.request_code(PHONE.into(), &cancel).await.unwrap();
+    login.submit_code(CODE.into(), &cancel).await.unwrap();
+    login.log_out(&cancel).await.unwrap();
+    assert_eq!(login.state(), AuthState::LoggedOut);
+    assert!(secrets.get(KEY_SESSION).unwrap().is_none());
+}
