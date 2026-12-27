@@ -1965,6 +1965,7 @@ fn a_catalog_that_cannot_be_looked_up_is_not_absent() {
     assert!(try_holds_a_catalog(Path::new("a\0b")).is_err());
 }
 
+/// Regression: a failed catalog read was taken for a changed file, so a part just sent with a
 /// bundle was recorded as garbage. A row that cannot be decoded stands for a failed read.
 #[tokio::test]
 async fn a_failed_catalog_read_is_not_a_changed_file() {
