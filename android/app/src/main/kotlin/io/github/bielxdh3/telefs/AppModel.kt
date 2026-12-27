@@ -130,6 +130,7 @@ data class AppState(
     /** Drives found in the account that this phone does not have. */
     val found: List<FoundDrive> = emptyList(),
     val searching: Boolean = false,
+    val askPassword: Boolean = true,
     /** The PC publishes this drive without sync: nothing can be changed from here. */
     val readOnly: Boolean = false,
     /** The channel of the drive being added. */
@@ -206,7 +207,12 @@ class AppModel(
         private set
 
     private fun signedOut() =
-        AppState(demo = repository.demo, account = repository.account, passwordHint = repository.passwordHint)
+        AppState(
+            demo = repository.demo,
+            account = repository.account,
+            passwordHint = repository.passwordHint,
+            askPassword = repository.asksDrivePassword,
+        )
 
     var onChange: (AppState) -> Unit = {}
 
@@ -441,11 +447,16 @@ class AppModel(
     fun openDrive(id: Int) {
         val drive = state.drives.find { it.id == id } ?: return
         opening = null
-        if (drive.encrypted) {
+        if (drive.encrypted && !repository.opensAlone(drive)) {
             set(state.copy(screen = Screen.DrivePassword, drive = drive, error = null))
         } else {
             enter(drive)
         }
+    }
+
+    fun setAskPassword(ask: Boolean) {
+        repository.asksDrivePassword = ask
+        set(state.copy(askPassword = ask))
     }
 
     fun unlockDrive(password: String) {
@@ -482,7 +493,7 @@ class AppModel(
                 },
                 {
                     if ((it as? BridgeException.Failed)?.code == "bad_password") {
-                        fail(SignInError.DrivePasswordWrong)
+                        set(state.copy(screen = Screen.DrivePassword, drive = drive, error = SignInError.DrivePasswordWrong))
                     } else {
                         set(state.copy(screen = Screen.Drives, addNote = DriveNote.AddFailed))
                     }

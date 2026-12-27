@@ -191,4 +191,5 @@
     <string name="upload_discard">Descartar</string>
     <string name="upload_discard_title">Descartar este arquivo?</string>
     <string name="upload_discard_text">O que foi gravado de %1$s será perdido.</string>
+    <string name="ask_drive_password">Pedir a senha do drive após reiniciar</string>
 </resources>

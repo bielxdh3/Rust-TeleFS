@@ -94,6 +94,18 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
+        if (!state.demo) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .toggleable(state.askPassword, role = Role.Switch, onValueChange = model::setAskPassword)
+                    .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(stringResource(R.string.ask_drive_password), Modifier.weight(1f))
+                Switch(state.askPassword, null)
+            }
+        }
         // Testers' switches: not in a release, nor in the minified build made like one.
         if (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             Section(stringResource(R.string.demo))

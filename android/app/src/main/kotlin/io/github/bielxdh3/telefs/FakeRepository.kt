@@ -53,6 +53,14 @@ interface Repository {
      */
     fun sync(): Boolean = false
 
+    /** Whether an encrypted drive's password is asked again after the app restarts. */
+    var asksDrivePassword: Boolean
+        get() = true
+        set(_) = Unit
+
+    /** True when the drive can be opened without asking for its password. */
+    fun opensAlone(drive: Drive): Boolean = false
+
     /** Another account may be signing in: the drives listed on the phone are not its own. */
     fun forget() = Unit
 

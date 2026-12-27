@@ -232,6 +232,7 @@ class MainActivity : ComponentActivity() {
         const val PREFS = "ui"
         const val LANGUAGE = "language"
         const val THEME = "theme"
+        const val ASK_PASSWORD = "ask_drive_password"
         const val APP_LOCK = "app_lock"
         const val HIDE_NAME = "hide_name"
         private const val BATTERY_ASKED = "battery_asked"

@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import uniffi.telefs_android_bridge.AndroidSecretStore
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
@@ -122,6 +123,28 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     var current: RemoteDrive = drive
 
     override fun open(id: String, cancel: Cancellation): RemoteDrive = current
+
+    val passwords = mutableListOf<String>()
+
+    override fun openEncrypted(id: String, password: String, keys: DriveKeyStore, cancel: Cancellation): RemoteDrive {
+        if (password != "segredo") throw BridgeException.Failed("bad_password", null)
+        passwords += password
+        return current
+    }
+}
+
+private class FakeSecrets : AndroidSecretStore {
+    val entries = mutableMapOf<String, ByteArray>()
+
+    override fun get(key: String) = entries[key]
+
+    override fun put(key: String, value: ByteArray) {
+        entries[key] = value
+    }
+
+    override fun remove(key: String) {
+        entries.remove(key)
+    }
 }
 
 private object NoKeys : DriveKeyStore {
@@ -134,7 +157,10 @@ class RealAccountTest {
     private val login = FakeLogin()
     private val drive = FakeDrive()
     private val registry = FakeRegistry(drive)
-    private val repository = BridgeRepository(registry, NoKeys)
+    private val secrets = FakeSecrets()
+    private var ask = true
+    private val passwords = RememberedPasswords(secrets, { ask }, { ask = it })
+    private val repository = BridgeRepository(registry, NoKeys, passwords)
 
     private val model by lazy {
         AppModel(repository = repository, executor = OpenDriveExecutor(), login = login)
@@ -214,6 +240,59 @@ class RealAccountTest {
         onTheDrive()
 
         assertEquals(true, state.readOnly)
+    }
+
+    /** An encrypted drive, and the app as a new process finds it. */
+    private fun restarted(): AppModel {
+        login.stored = LoginState.LoggedIn
+        val again = AppModel(repository = BridgeRepository(registry, NoKeys, passwords), login = login)
+        again.start()
+        again.openDrive(again.state.drives.single().id)
+        return again
+    }
+
+    private fun unlockedOnce() {
+        registry.records += DriveRecord("secret", "Cofre", 1L, 2L, true)
+        restarted().unlockDrive("segredo")
+    }
+
+    @Test
+    fun theDrivePasswordIsAskedAgainAfterARestart() {
+        unlockedOnce()
+
+        assertEquals(Screen.DrivePassword, restarted().state.screen)
+        assertEquals(emptyMap<String, ByteArray>(), secrets.entries)
+    }
+
+    @Test
+    fun withTheQuestionOffADriveOpensAloneAfterARestart() {
+        model.setAskPassword(false)
+        unlockedOnce()
+
+        assertEquals(Screen.Main, restarted().state.screen)
+        assertEquals(listOf("segredo", "segredo"), registry.passwords)
+    }
+
+    @Test
+    fun turningTheQuestionOnOrSigningOutForgetsThePassword() {
+        model.setAskPassword(false)
+        unlockedOnce()
+        model.setAskPassword(true)
+        assertEquals(emptyMap<String, ByteArray>(), secrets.entries)
+
+        model.setAskPassword(false)
+        restarted().apply { unlockDrive("segredo") }.signOut()
+        assertEquals(emptyMap<String, ByteArray>(), secrets.entries)
+    }
+
+    @Test
+    fun aRememberedPasswordThatNoLongerOpensIsAskedAgain() {
+        model.setAskPassword(false)
+        unlockedOnce()
+        secrets.entries.keys.single().let { secrets.entries[it] = "old".toByteArray() }
+
+        assertEquals(Screen.DrivePassword, restarted().state.screen)
+        assertEquals(emptyMap<String, ByteArray>(), secrets.entries)
     }
 
     @Test

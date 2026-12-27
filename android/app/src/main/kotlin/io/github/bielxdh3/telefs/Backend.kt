@@ -46,7 +46,13 @@ object Backend {
         val executor = OpenDriveExecutor()
         UploadHost.executor = executor
         lateinit var drives: BridgeRepository
-        drives = BridgeRepository(backend.drives(), DriveKeys(File(private, "keys"))) { drive ->
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        val passwords = RememberedPasswords(
+            SessionStore(File(private, "passwords")),
+            { prefs.getBoolean(MainActivity.ASK_PASSWORD, true) },
+            { prefs.edit().putBoolean(MainActivity.ASK_PASSWORD, it).apply() },
+        )
+        drives = BridgeRepository(backend.drives(), DriveKeys(File(private, "keys")), passwords) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
         }
         ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
