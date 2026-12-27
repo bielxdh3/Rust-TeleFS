@@ -1130,8 +1130,14 @@ impl RemoteStorage for DamagesTheCatalog {
     ) -> Result<RemoteRef, telefs_core::error::StorageError> {
         let sent = self.0.put_part(len, data).await;
         let db = rusqlite::Connection::open(self.1.join("catalog.db")).unwrap();
-        db.execute("UPDATE nodes SET atime = 'x' WHERE kind != 0", [])
-            .unwrap();
+        // the trigger keeps what was recorded even if the same pass collects it again
+        db.execute_batch(
+            "UPDATE nodes SET atime = 'x' WHERE kind != 0;
+             CREATE TABLE recorded(state TEXT);
+             CREATE TRIGGER record_parts AFTER INSERT ON parts
+             BEGIN INSERT INTO recorded VALUES (new.state); END;",
+        )
+        .unwrap();
         sent
     }
 
@@ -1158,17 +1164,18 @@ async fn a_failed_catalog_read_records_no_bundled_part_as_obsolete() {
         MemoryStorage::new(),
         dir.path().to_path_buf(),
     ));
-    let vol = Volume::open(dir.path(), storage, config(32 * MIB, 1 << 30)).unwrap();
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
     vol.set_bundle_limit(MIB);
     put_three(&vol).await;
 
     // whether the pass reports the failure or returns it
     let _ = vol.run_uploads(1).await;
+    assert_eq!(storage.0.calls(Op::Put), 1, "one document for the three");
 
     let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
     let obsolete: i64 = db
         .query_row(
-            "SELECT COUNT(*) FROM parts WHERE state = 'obsolete'",
+            "SELECT COUNT(*) FROM recorded WHERE state = 'obsolete'",
             [],
             |r| r.get(0),
         )
