@@ -83,6 +83,10 @@ impl<S: RemoteStorage> Drive<S> {
             sweep(&dest);
             let aside = aside(&dest);
             let file = File::create_new(&aside).map_err(CoreError::from)?;
+            // Held until the copy is in place: it tells other processes that this one is alive.
+            // Without locks the sweep leaves it alone too.
+            let held = file.try_clone().map_err(CoreError::from)?;
+            lock(&held);
             let mut result = copy_out(&volume, id, file, &progress, &token).await;
             if result.is_ok() {
                 result = publish(&aside, &dest);
@@ -90,6 +94,7 @@ impl<S: RemoteStorage> Drive<S> {
             if result.is_err() {
                 let _ = std::fs::remove_file(&aside);
             }
+            drop(held);
             result.map_err(BridgeError::from)
         })
         .await
@@ -136,10 +141,63 @@ fn sweep(dest: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(".telefs-") && name.ends_with(".part") && !name.starts_with(&*SESSION) {
+        if !is_copy_name(name) || name.starts_with(&*SESSION) {
+            continue;
+        }
+        // Removed only if nobody is writing it, and held while it is removed.
+        if let Some(_held) = idle(&entry.path()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Whether [`aside`] could have made `name`: `.telefs-<hex>.<n>.part`, or `-<n>` before that.
+fn is_copy_name(name: &str) -> bool {
+    let Some(middle) = name
+        .strip_prefix(".telefs-")
+        .and_then(|rest| rest.strip_suffix(".part"))
+    else {
+        return false;
+    };
+    middle.split_once(['.', '-']).is_some_and(|(session, n)| {
+        !session.is_empty()
+            && session.bytes().all(|b| b.is_ascii_hexdigit())
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// An exclusive lock that does not wait; it goes when the file is closed. False: somebody else
+/// holds one, or there are no locks here.
+#[cfg(unix)]
+fn lock(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `flock` only acts on a descriptor `file` keeps open.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Windows needs none: the writer's open handle is what [`idle`] sees.
+#[cfg(windows)]
+fn lock(_file: &File) -> bool {
+    true
+}
+
+/// `path`, held, if nobody is writing it.
+#[cfg(unix)]
+fn idle(path: &Path) -> Option<File> {
+    File::open(path).ok().filter(lock)
+}
+
+#[cfg(windows)]
+fn idle(path: &Path) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_DELETE: u32 = 4;
+    // Refused while another handle reads or writes the file.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(path)
+        .ok()
 }
 
 /// Move the finished copy to `dest`, unless something is there by now. A rename alone would

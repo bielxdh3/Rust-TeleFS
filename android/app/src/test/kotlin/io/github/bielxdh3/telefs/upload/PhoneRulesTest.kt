@@ -156,4 +156,16 @@ class PhoneRulesTest {
 
         assertEquals("a.mp4", title())
     }
+
+    @Test
+    fun cancellingTheLastUploadWhileHeldStopsTheService() {
+        network(metered = true)
+        val service = start()
+
+        executor.cancel(executor.uploads().single())
+        service.onStartCommand(Intent(app, UploadService::class.java), 0, 2)
+        idle(5)
+
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
 }

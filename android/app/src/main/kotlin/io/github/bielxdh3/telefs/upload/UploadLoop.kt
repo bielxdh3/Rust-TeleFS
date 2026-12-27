@@ -110,8 +110,10 @@ class UploadLoop(
                 if (end.phase == Phase.Sending) end = end.copy(phase = Phase.Waiting)
                 // Edits held only in memory need the process: stay until they are sent. Stopping
                 // cuts off what a writer has on the wire, so it waits until there are none.
-                // Nor does it leave while the phone holds the sending back: it goes on by itself.
-                if (!policy.holds() && executor.ramOnlyUploads() == 0L && executor.stopUploads() == 0L) return end
+                // Nor does it leave while the phone holds back what can still be sent: that goes on
+                // by itself. With nothing left to send there is nothing to wait for.
+                val held = end.phase == Phase.Waiting && policy.holds()
+                if (!held && executor.ramOnlyUploads() == 0L && executor.stopUploads() == 0L) return end
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

@@ -199,6 +199,9 @@ class AppModel(
 
     private var nextId = 1000
 
+    /** The demo's drives as they were left, for as long as this account is signed in. */
+    private val catalogs = mutableMapOf<Int, List<Entry>>()
+
     /** The finished uploads already put in [AppState.entries]. */
     private val listed = mutableSetOf<Int>()
 
@@ -238,6 +241,7 @@ class AppModel(
 
     private fun set(new: AppState) {
         state = new
+        if (repository.demo && new.screen == Screen.Main) new.drive?.let { catalogs[it.id] = new.entries }
         onChange(new)
     }
 
@@ -366,17 +370,19 @@ class AppModel(
     }
 
     private fun enter(drive: Drive) {
-        listed.clear()
+        val entries = catalogs[drive.id] ?: repository.entries
+        // A catalog read anew has none of the finished uploads yet; a kept one has them.
+        if (!repository.demo) listed.clear()
         // Only for the drive it was taken on, and only if it got past the drive.
         val kept = place?.takeIf { it.size > 2 && it[1] == "${drive.id}" }
         place = null
         // What is no longer there is left out.
-        val folder = repository.entries.find { it.isFolder && "${it.id}" == kept?.get(2) }?.id
-        val file = repository.entries.find { !it.isFolder && it.parent == folder && "${it.id}" == kept?.get(3) }?.id
+        val folder = entries.find { it.isFolder && "${it.id}" == kept?.get(2) }?.id
+        val file = entries.find { !it.isFolder && it.parent == folder && "${it.id}" == kept?.get(3) }?.id
         set(
             state.copy(
                 cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
-                screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = repository.entries,
+                screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = entries,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
@@ -560,6 +566,8 @@ class AppModel(
         preparing = null
         search = null
         session0 = Any()
+        catalogs.clear()
+        listed.clear()
         set(signedOut().copy(offline = state.offline))
         onSignOut()
         cancelJobs { true }
