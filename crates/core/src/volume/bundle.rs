@@ -641,7 +641,16 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<Option<UploadOutcome>> {
         let guard = self.guard(m.node);
         let mut st = lock(&guard);
+        // the job must still be the journaled generation, and not one held for the user: a
+        // rewrite of equal bytes rotates its identity while size and version stay the same
+        let same_job = self
+            .inner
+            .queue
+            .job(m.node)?
+            .is_some_and(|j| j.state != JobState::Unverified)
+            && self.inner.queue.upload_id(m.node)? == m.publication_id;
         let current = unchanged_since == Some(st.epoch)
+            && same_job
             && !self.inner.queue.is_paused(m.node)?
             && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
             && self.is_version_read(m.node, m.target, m.len)?;

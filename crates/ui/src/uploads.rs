@@ -285,6 +285,7 @@ impl UploadsState {
                         | UploadFileState::Sending
                         | UploadFileState::Pausing
                         | UploadFileState::Paused
+                        | UploadFileState::Unverified
                 ) {
                     self.session.insert(key.clone());
                 }
@@ -312,6 +313,7 @@ impl UploadsState {
                     | UploadFileState::Sending
                     | UploadFileState::Pausing
                     | UploadFileState::Paused
+                    | UploadFileState::Unverified
             );
             let finished_recently = file
                 .finished_at_ms
@@ -328,6 +330,7 @@ impl UploadsState {
                         | UploadFileState::Sending
                         | UploadFileState::Pausing
                         | UploadFileState::Paused
+                        | UploadFileState::Unverified
                 )
             })
         });
@@ -414,7 +417,7 @@ const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
 fn state_order(state: UploadFileState) -> u8 {
     match state {
         UploadFileState::Sending | UploadFileState::Pausing => 0,
-        UploadFileState::Queued => 1,
+        UploadFileState::Queued | UploadFileState::Unverified => 1,
         UploadFileState::Paused => 2,
         UploadFileState::Failed => 3,
         UploadFileState::Confirmed => 4,
@@ -431,6 +434,7 @@ pub fn state_label(state: UploadFileState) -> String {
         UploadFileState::Confirmed => "Confirmed",
         UploadFileState::Failed => "Failed",
         UploadFileState::Cancelled => "Cancelled by you",
+        UploadFileState::Unverified => "Needs your decision",
     })
     .into_owned()
 }
@@ -442,7 +446,7 @@ pub fn state_icon(state: UploadFileState) -> &'static str {
         UploadFileState::Pausing => widgets::icon::STOP,
         UploadFileState::Paused => widgets::icon::STOP,
         UploadFileState::Confirmed => widgets::icon::DONE,
-        UploadFileState::Failed => widgets::icon::WARNING,
+        UploadFileState::Failed | UploadFileState::Unverified => widgets::icon::WARNING,
         UploadFileState::Cancelled => widgets::icon::CLOSE,
     }
 }
@@ -559,6 +563,7 @@ fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
         UploadFileState::Confirmed => finished_line(file, now_ms),
         UploadFileState::Failed => tr("Failed").into_owned(),
         UploadFileState::Cancelled => tr("Cancelled by you").into_owned(),
+        UploadFileState::Unverified => tr("Waiting for your decision").into_owned(),
     }
 }
 
@@ -586,7 +591,7 @@ fn state_timer(file: &UploadFileProgress, now_ms: i64) -> Option<String> {
                     )
                 })
         }
-        UploadFileState::Failed | UploadFileState::Cancelled => None,
+        UploadFileState::Failed | UploadFileState::Cancelled | UploadFileState::Unverified => None,
     }
 }
 
@@ -717,6 +722,9 @@ pub fn step_states(file: &UploadFileProgress) -> [StepState; 4] {
     use StepState::{Current, Done, Waiting};
     if file.state == UploadFileState::Confirmed {
         return [Done; 4];
+    }
+    if file.state == UploadFileState::Unverified {
+        return [Done, Waiting, Waiting, Waiting];
     }
     if file.total_parts == 0 {
         return [Done, Current, Waiting, Waiting];
@@ -1187,7 +1195,8 @@ pub fn current_batch<'a>(
             UploadFileState::Queued
             | UploadFileState::Sending
             | UploadFileState::Pausing
-            | UploadFileState::Paused => {
+            | UploadFileState::Paused
+            | UploadFileState::Unverified => {
                 batch.active += 1;
                 batch.total_bytes = batch.total_bytes.saturating_add(file.size);
                 batch.sent_bytes = batch
@@ -1864,9 +1873,10 @@ fn file_row(
         UploadFileState::Sending | UploadFileState::Pausing => tones.accent,
         UploadFileState::Confirmed => tones.success,
         UploadFileState::Failed => tones.danger,
-        UploadFileState::Queued | UploadFileState::Paused | UploadFileState::Cancelled => {
-            tones.muted
-        }
+        UploadFileState::Queued
+        | UploadFileState::Paused
+        | UploadFileState::Cancelled
+        | UploadFileState::Unverified => tones.muted,
     };
     let content = ui.scope(|ui| {
         ui.set_width(ui.available_width());
@@ -1989,7 +1999,10 @@ fn detail_header(
             | UploadFileState::Sending
             | UploadFileState::Pausing
             | UploadFileState::Paused
+            | UploadFileState::Unverified
     );
+    // nothing to pause: it is not sent until the user decides
+    let undecided = state == UploadFileState::Unverified;
     let is_paused = state == UploadFileState::Paused;
     let pausing = detail.pausing || state == UploadFileState::Pausing;
     let action_label = match (is_paused, pausing) {
@@ -2021,8 +2034,11 @@ fn detail_header(
     ui.horizontal(|ui| {
         let reserve = if can_control {
             cancel_width(ui, cancel_label)
-                + ui.spacing().item_spacing.x
-                + action_button_width(ui, action_icon, action_label)
+                + if undecided {
+                    0.0
+                } else {
+                    ui.spacing().item_spacing.x + action_button_width(ui, action_icon, action_label)
+                }
                 + theme::space::L
         } else {
             0.0
@@ -2048,7 +2064,14 @@ fn detail_header(
                         publication_id: file.publication_id,
                     });
                 }
-                if upload_action_button(ui, Kind::Secondary, action_icon, action_label, !pausing)
+                if !undecided
+                    && upload_action_button(
+                        ui,
+                        Kind::Secondary,
+                        action_icon,
+                        action_label,
+                        !pausing,
+                    )
                     .clicked()
                     && let Some((drive, node)) = detail.key.clone()
                 {
@@ -2063,6 +2086,12 @@ fn detail_header(
             });
         }
     });
+    if undecided {
+        widgets::muted(
+            ui,
+            "Open Drives and choose Check recovered files to queue or discard them.",
+        );
+    }
 }
 
 fn action_button_width(ui: &Ui, icon: &str, label: &str) -> f32 {
