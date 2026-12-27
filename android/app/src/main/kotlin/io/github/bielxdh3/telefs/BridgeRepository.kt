@@ -15,6 +15,7 @@ import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NodeKind
+import uniffi.telefs_android_bridge.SyncState
 
 /** The id of a drive's top folder. */
 private const val ROOT = 1uL
@@ -35,6 +36,7 @@ class BridgeRepository(
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
+    private var openId: String? = null
 
     /** The list only grows, so a drive's place in it names it. */
     private fun listed(index: Int, record: DriveRecord) = Drive(index + 1, record.name, record.encrypted)
@@ -60,6 +62,7 @@ class BridgeRepository(
             if (password == null) registry.open(id, it) else registry.openEncrypted(id, password, keys, it)
         }
         open = opened
+        openId = id
         onOpen(opened)
     }
 
@@ -153,7 +156,13 @@ class BridgeRepository(
         }
     }
 
+    override fun sync(): Boolean {
+        val id = openId ?: return false
+        return Cancellation().use { registry.sync(id, it) } == SyncState.READ_ONLY
+    }
+
     override fun close() {
+        openId = null
         open = null
         onOpen(null)
     }

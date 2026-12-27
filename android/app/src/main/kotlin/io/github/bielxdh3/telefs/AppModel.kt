@@ -128,6 +128,8 @@ data class AppState(
     /** Drives found in the account that this phone does not have. */
     val found: List<FoundDrive> = emptyList(),
     val searching: Boolean = false,
+    /** The PC publishes this drive without sync: nothing can be changed from here. */
+    val readOnly: Boolean = false,
     /** The channel of the drive being added. */
     val adding: Long? = null,
     // So do looking for drives and adding one.
@@ -466,10 +468,14 @@ class AppModel(
                 repository.open(drive, password)
                 repository.entries
             }
+            // Read after the list is up: asking Telegram must not hold it back.
             asking = false
             if (session0 !== mine) return@launch
             result.fold(
-                { show(drive, it) },
+                {
+                    show(drive, it)
+                    change()
+                },
                 {
                     if ((it as? BridgeException.Failed)?.code == "bad_password") {
                         fail(SignInError.DrivePasswordWrong)
@@ -487,10 +493,13 @@ class AppModel(
         val drive = state.drive
         scope.launch {
             val done = attempt { act() }
+            // Out of reach, it is tried again after the next change.
+            val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
             val read = attempt { repository.entries }
             if (session0 !== mine || state.drive != drive) return@launch
             val entries = read.getOrDefault(state.entries)
-            set(state.copy(entries = entries, catalogError = done.isFailure || read.isFailure))
+            val failed = done.isFailure || read.isFailure
+            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed))
         }
     }
 
@@ -507,6 +516,7 @@ class AppModel(
             state.copy(
                 cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
                 screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = entries,
+                readOnly = false,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
@@ -638,6 +648,7 @@ class AppModel(
     /** Removes the open folder, what is inside it and the uploads heading there. */
     fun deleteFolder() {
         val folder = state.folder ?: return
+        if (state.readOnly) return set(state.copy(deletingFolder = false))
         if (login != null) {
             set(state.copy(folderId = folder.parent, query = "", deletingFolder = false))
             return change { repository.deleteFolder(folder.id) }
@@ -671,7 +682,7 @@ class AppModel(
     private fun valid(name: String) = name.isNotBlank() && '/' !in name
 
     fun createFolder(name: String) {
-        if (!valid(name)) return
+        if (!valid(name) || state.readOnly) return
         if (login != null) {
             val parent = state.folderId
             val free = nameIn(parent, name)
@@ -684,14 +695,14 @@ class AppModel(
 
     fun rename(id: Int, name: String) {
         val entry = state.entries.find { it.id == id } ?: return
-        if (!valid(name)) return
+        if (!valid(name) || state.readOnly) return
         val free = nameIn(entry.parent, name, id)
         if (login != null) return change { repository.rename(id, free) }
         set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(name = free) else it }))
     }
 
     fun deleteFile(id: Int) {
-        if (state.entries.none { it.id == id && !it.isFolder }) return
+        if (state.readOnly || state.entries.none { it.id == id && !it.isFolder }) return
         if (login != null) {
             set(state.copy(fileId = null))
             return change { repository.delete(id) }
@@ -767,7 +778,7 @@ class AppModel(
     fun addFiles(read: () -> List<PickedFile>) {
         // A real drive queues by writing the file; only the fake is told to.
         val fake = executor as? FakeUploadExecutor
-        if (fake == null && login == null) return
+        if (state.readOnly || (fake == null && login == null)) return
         val drive = state.drive
         val folder = state.folderId
         val mine = session0

@@ -19,6 +19,7 @@ import uniffi.telefs_android_bridge.NoHandle
 import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.OpenFile
+import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.Upload as Queued
 
 /** Telegram's side of a sign-in: no network, no account. */
@@ -98,6 +99,11 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
 
     override fun discover(cancel: Cancellation) = emptyList<FoundDrive>()
 
+    var synced = SyncState.UP_TO_DATE
+    var syncs = 0
+
+    override fun sync(id: String, cancel: Cancellation) = synced.also { syncs++ }
+
     override fun create(name: String, cancel: Cancellation) =
         DriveRecord("new", name, 1L, 2L, false).also { records += it }
 
@@ -175,6 +181,25 @@ class RealAccountTest {
 
         model.open(first)
         model.deleteFolder()
+    }
+
+    @Test
+    fun theDriveIsSyncedWhenOpenedAndAfterEachChange() {
+        onTheDrive()
+        assertEquals(1, registry.syncs)
+
+        model.createFolder("Fotos")
+
+        assertEquals(2, registry.syncs)
+        assertEquals(false, state.readOnly)
+    }
+
+    @Test
+    fun aDriveThePcPublishesWithoutSyncIsShownAsReadOnly() {
+        registry.synced = SyncState.READ_ONLY
+        onTheDrive()
+
+        assertEquals(true, state.readOnly)
     }
 
     @Test

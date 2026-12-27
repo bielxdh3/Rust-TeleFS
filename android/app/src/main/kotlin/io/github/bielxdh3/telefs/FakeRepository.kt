@@ -40,6 +40,12 @@ interface Repository {
 
     suspend fun add(parent: Int?, name: String, source: InputStream) = Unit
 
+    /**
+     * Brings the open drive and its channel in step. True when the phone may only read it, as the
+     * PC publishes it without sync.
+     */
+    fun sync(): Boolean = false
+
     /** Signing out: forget the open drive. */
     fun close() = Unit
 }
