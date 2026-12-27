@@ -27,4 +27,5 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

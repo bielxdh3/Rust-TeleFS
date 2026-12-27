@@ -171,6 +171,27 @@ fn upload_details_show_pause_or_resume_and_pause_all_controls() {
 }
 
 #[test]
+fn an_unverified_upload_asks_for_a_decision_instead_of_offering_pause() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Unverified;
+    let harness = harness_with(1_280.0, state);
+    for label in ["Pause upload", "Resume upload", "Pause all"] {
+        assert!(
+            harness.query_by_label(label).is_none(),
+            "{label} must not be offered"
+        );
+    }
+    assert!(
+        harness
+            .query_by_label(
+                "Open Drives and choose Check recovered files to queue or discard them."
+            )
+            .is_some()
+    );
+    harness.get_by_role_and_label(Role::Button, "Cancel upload");
+}
+
+#[test]
 fn pending_pause_and_resume_buttons_show_the_pending_action_and_disable_input() {
     let mut pausing_state = sample_state();
     pausing_state.pausing.insert(("d1".into(), 7));
