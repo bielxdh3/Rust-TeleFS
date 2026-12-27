@@ -171,11 +171,11 @@ fn upload_details_show_pause_or_resume_and_pause_all_controls() {
 }
 
 #[test]
-fn an_unverified_upload_asks_for_a_decision_instead_of_offering_pause() {
+fn an_unverified_upload_asks_for_a_decision_instead_of_offering_controls() {
     let mut state = sample_state();
     state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Unverified;
     let harness = harness_with(1_280.0, state);
-    for label in ["Pause upload", "Resume upload", "Pause all"] {
+    for label in ["Pause upload", "Resume upload", "Pause all", "Cancel upload"] {
         assert!(
             harness.query_by_label(label).is_none(),
             "{label} must not be offered"
@@ -188,7 +188,32 @@ fn an_unverified_upload_asks_for_a_decision_instead_of_offering_pause() {
             )
             .is_some()
     );
-    harness.get_by_role_and_label(Role::Button, "Cancel upload");
+}
+
+#[test]
+fn an_unverified_upload_sends_no_cancel_request() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model
+        .uploads
+        .files
+        .insert(("d1".into(), 7), file(UploadFileState::Unverified));
+
+    model.act(Action::CancelUpload {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+    });
+    model.act(Action::CancelUploadExact {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: file(UploadFileState::Unverified).publication_id,
+    });
+
+    assert!(model.take_requests().is_empty());
 }
 
 #[test]
