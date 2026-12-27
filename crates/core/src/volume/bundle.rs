@@ -310,8 +310,8 @@ impl<S: RemoteStorage> Volume<S> {
                     // no room to copy it: the ordinary path streams it
                     _ if id == first => return Ok(Gathered::Alone(id)),
                     _ => {
-                        claims.end(id);
                         self.inner.queue.requeue(id)?;
+                        claims.end(id);
                         break;
                     }
                 }
@@ -327,8 +327,8 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 Ok(Prepared::Alone) if id == first => return Ok(Gathered::Alone(id)),
                 Ok(Prepared::Alone) => {
-                    claims.end(id);
                     self.inner.queue.requeue(id)?;
+                    claims.end(id);
                 }
                 Err(e) => {
                     reports.push(self.finish_attempt(id, Err(e))?);
