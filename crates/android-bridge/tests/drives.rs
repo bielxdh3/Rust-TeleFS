@@ -1026,3 +1026,36 @@ async fn once_a_pc_publishes_a_phone_drive_the_phone_stops() {
     assert_eq!(pc.head().await, head);
     assert_eq!(names(&drive), ["mine.jpg"]);
 }
+
+#[test]
+fn forgetting_the_list_keeps_what_is_on_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    let made = registry.create("Phone", &Cancellation::new()).unwrap();
+    registry.forget().unwrap();
+    registry.forget().unwrap();
+    assert!(registry.drives().unwrap().is_empty());
+    assert!(dir.path().join("drives").join(&made.id).exists());
+    registry
+        .adopt(made.channel_id, &Cancellation::new())
+        .unwrap();
+    assert_eq!(registry.drives().unwrap()[0].id, made.id);
+}
+
+#[test]
+fn a_drive_left_open_is_not_reachable_once_the_list_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let first = registry(dir.path(), &fake);
+    let made = first.create("Theirs", &Cancellation::new()).unwrap();
+    first.open(&made.id, None, &Cancellation::new()).unwrap();
+    first.forget().unwrap();
+
+    let same = first.open(&made.id, None, &Cancellation::new());
+    assert_eq!(code(same), ErrorCode::NotFound);
+    // Nor in the next process.
+    let next = registry(dir.path(), &fake);
+    let restarted = next.open(&made.id, None, &Cancellation::new());
+    assert_eq!(code(restarted), ErrorCode::NotFound);
+}

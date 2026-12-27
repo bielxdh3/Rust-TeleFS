@@ -26,6 +26,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -79,7 +83,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         if (state.cancelled != null) Cancelled(model)
         if (state.uploads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
         if (current != null) Current(model, state, current)
-        for (upload in failed) Failed(model, upload)
+        for (upload in failed) if (upload.unverified) Unverified(model, upload) else Failed(model, upload)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
             val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}"
@@ -190,6 +194,47 @@ private fun Cancelled(model: AppModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         LinkButton(stringResource(R.string.send_again), model::sendAgain)
+    }
+}
+
+/** A file whose writing was interrupted: it may be incomplete. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Unverified(model: AppModel, upload: Upload) {
+    var discarding by remember(upload.id) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Text(upload.name, style = MaterialTheme.typography.titleMedium)
+        Text(
+            stringResource(R.string.upload_unverified),
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(Icons.upload, stringResource(R.string.upload_keep), Modifier) { model.resolveUpload(upload.id, true) }
+            Action(Icons.close, stringResource(R.string.upload_discard), Modifier) { discarding = true }
+        }
+    }
+    if (discarding) {
+        AlertDialog(
+            onDismissRequest = { discarding = false },
+            shape = RoundedCornerShape(16.dp),
+            title = { Text(stringResource(R.string.upload_discard_title)) },
+            text = { Text(stringResource(R.string.upload_discard_text, upload.name)) },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MainButton(stringResource(R.string.cancel_keep), { discarding = false })
+                    OutlineButton(
+                        stringResource(R.string.upload_discard),
+                        {
+                            discarding = false
+                            model.resolveUpload(upload.id, false)
+                        },
+                        MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+        )
     }
 }
 

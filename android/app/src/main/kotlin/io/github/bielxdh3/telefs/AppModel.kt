@@ -88,6 +88,8 @@ data class Upload(
     val seconds: Int = 0,
     /** The drive it was queued on; null when the queue is the open drive's own. */
     val drive: Int? = null,
+    /** Interrupted while being written: only the person can say whether it is sent. */
+    val unverified: Boolean = false,
 ) {
     val parts get() = ((size + PART - 1) / PART).toInt()
     val partsSent get() = if (sent >= size) parts else (sent / PART).toInt()
@@ -329,9 +331,11 @@ class AppModel(
             phone.isBlank() -> fail(SignInError.PhoneEmpty)
             digits !in 8..15 -> fail(SignInError.PhoneInvalid)
             login == null -> show(Screen.Code)
-            else -> telegram({ login, cancel -> login.requestCode(prefix + phone.filter(Char::isDigit), cancel) }) {
-                show(Screen.Code)
-            }
+            else -> telegram({ login, cancel ->
+                // A sign-in from nothing, also after Telegram ended the old session by itself.
+                repository.forget()
+                login.requestCode(prefix + phone.filter(Char::isDigit), cancel)
+            }) { show(Screen.Code) }
         }
     }
 
@@ -726,6 +730,8 @@ class AppModel(
         if (login == null) return cancelJobs { true }
         // What is queued stays on the phone for the next sign-in: cancelling would delete the files.
         repository.close()
+        // A list that cannot be removed now is removed before the next sign-in.
+        runCatching { repository.forget() }
         onUploadAction(false)
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
@@ -790,11 +796,13 @@ class AppModel(
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
             val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
             val copied = attempt {
+                // Asked once: the whole batch goes where it was picked for.
+                val into = repository.destination()
                 for (file in files) {
                     val content = file.content ?: continue
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
-                    content().use { repository.add(folder, name, it) }
+                    content().use { into.add(folder, name, it) }
                 }
             }
             if (session0 !== mine) return@launch
@@ -865,12 +873,12 @@ class AppModel(
                 UploadState.SENDING -> UploadStatus.Uploading
                 UploadState.PAUSED, UploadState.PAUSING -> UploadStatus.Paused
                 UploadState.CONFIRMED -> UploadStatus.Done
-                // The fake never leaves one unverified; the real bridge will need its own question.
                 UploadState.FAILED, UploadState.UNVERIFIED -> UploadStatus.Failed
             }
             // shortcut: the bridge's record has no time sent, so a real queue shows no time left.
             val seconds = (executor as? FakeUploadExecutor)?.secondsOf(id) ?: 0
-            Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id))
+            val unverified = it.state == UploadState.UNVERIFIED
+            Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id), unverified)
         }
         var entries = state.entries
         if (login != null) {
@@ -962,7 +970,22 @@ class AppModel(
         queue({ true }) { onUploadAction(false) }
     }
 
-    private fun failed(id: Int) = state.uploads.find { it.id == id && it.status == UploadStatus.Failed }
+    private fun failed(id: Int) =
+        state.uploads.find { it.id == id && it.status == UploadStatus.Failed && !it.unverified }
+
+    /** Sends what an interrupted write left, or throws it away. */
+    fun resolveUpload(id: Int, keep: Boolean) {
+        if (state.uploads.none { it.id == id && it.unverified }) return
+        queue(
+            act@{
+                executor.resolve(job(id) ?: return@act false, keep)
+                true
+            },
+        ) {
+            if (login != null) change()
+            onUploadAction(false)
+        }
+    }
 
     fun retryUpload(id: Int) {
         if (failed(id) == null) return

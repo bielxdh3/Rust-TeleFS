@@ -186,4 +186,9 @@
     <string name="error_too_many">Too many tries. Wait a while and try again.</string>
     <string name="error_sign_in">Telegram did not accept that. Try again.</string>
     <string name="drive_read_only">Read only here. Turn on sync for this drive on the PC to change it from the phone.</string>
+    <string name="upload_unverified">Writing this file was interrupted, so it may be incomplete.</string>
+    <string name="upload_keep">Send anyway</string>
+    <string name="upload_discard">Discard</string>
+    <string name="upload_discard_title">Discard this file?</string>
+    <string name="upload_discard_text">What was written of %1$s is lost.</string>
 </resources>

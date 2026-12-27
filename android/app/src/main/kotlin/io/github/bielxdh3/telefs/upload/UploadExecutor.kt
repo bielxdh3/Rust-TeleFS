@@ -38,6 +38,9 @@ interface UploadExecutor {
     /** `Drive.resume_upload`: a paused or failed one. */
     fun resume(upload: Upload)
 
+    /** `Drive.resolve_unverified`. */
+    fun resolve(upload: Upload, keep: Boolean) = Unit
+
     /** `Drive.cancel_upload`. */
     fun cancel(upload: Upload)
 }
