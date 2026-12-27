@@ -1078,12 +1078,14 @@ async fn an_encrypted_drive_with_no_head_gets_one_encrypted_as_the_pc_does() {
     let envelope = published_by_an_encrypted_pc(dir.path(), &fake, &drive).await;
     let phone = registry(&dir.path().join("phone"), &fake);
     phone.add(drive.clone()).unwrap();
-    let keys = MemoryKeyStore::new();
-    let unlock = Some((&keys as &dyn KeyStore, "made-up-password"));
-    let opened = phone.open("aa", unlock, &none).unwrap();
+    // The phone has unlocked this drive before, and the channel has lost its head since.
     for id in fake.message_ids(drive.channel_id) {
         fake.unpin_for_test(drive.channel_id, id);
     }
+    let keys = MemoryKeyStore::new();
+    keys.save(&envelope).unwrap();
+    let unlock = Some((&keys as &dyn KeyStore, "made-up-password"));
+    let opened = phone.open("aa", unlock, &none).unwrap();
 
     put(&opened, "phone.txt").await;
     assert_eq!(phone.sync("aa", &none).unwrap(), SyncState::UpToDate);
@@ -1108,5 +1110,5 @@ async fn an_encrypted_drive_with_no_head_gets_one_encrypted_as_the_pc_does() {
     let keys = MemoryKeyStore::new();
     let unlock = Some((&keys as &dyn KeyStore, "made-up-password"));
     let again = next.open("aa", unlock, &none).unwrap();
-    assert_eq!(names(&again), ["phone.txt", "secret.bin"]);
+    assert_eq!(names(&again), ["phone.txt"]);
 }
