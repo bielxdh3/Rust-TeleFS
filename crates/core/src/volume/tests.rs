@@ -2083,3 +2083,38 @@ async fn a_failed_bundle_upload_releases_its_job_once() {
     assert!(v.run_uploads(1).await.is_err());
     assert_eq!(job_state(&v, a), crate::queue::JobState::Uploading);
 }
+
+/// Regression: a member already settled after a failed bundle send stayed on the grouper's list,
+/// so a later error released it again, from whoever had claimed it in between.
+#[tokio::test]
+async fn a_settled_bundle_member_is_not_released_again() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    v.set_bundle_limit(1000);
+    for path in ["/a", "/b"] {
+        let h = put(&v, path, b"data").await;
+        v.close(h).unwrap();
+    }
+    let (a, b) = (v.stat("/a").unwrap().id, v.stat("/b").unwrap().id);
+    let db = rusqlite::Connection::open(fx.dir.path().join("vol").join("catalog.db")).unwrap();
+    // `a` is claimed again as soon as it is settled, and `b` cannot be settled at all
+    db.execute_batch(&format!(
+        "CREATE TABLE taken(node INTEGER);
+         CREATE TRIGGER claim_again AFTER UPDATE OF state ON upload_jobs
+         WHEN new.node = {a} AND old.state = 'uploading' AND new.state = 'queued'
+              AND NOT EXISTS (SELECT 1 FROM taken)
+         BEGIN
+             INSERT INTO taken VALUES (new.node);
+             UPDATE upload_jobs SET state = 'uploading' WHERE node = new.node;
+         END;
+         CREATE TRIGGER unsettled BEFORE UPDATE ON upload_jobs
+         WHEN new.node = {b} AND old.state = 'uploading'
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+    ))
+    .unwrap();
+    fx.storage.fail_next(Op::Put, 1, Fault::Transient);
+
+    assert!(v.process_batch(&CancellationToken::new()).await.is_err());
+    assert_eq!(fx.storage.calls(Op::Put), 1, "one document for both");
+    assert_eq!(job_state(&v, a), crate::queue::JobState::Uploading);
+}

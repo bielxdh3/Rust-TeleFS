@@ -228,9 +228,8 @@ impl<S: RemoteStorage> Volume<S> {
                 _charged,
                 _lock,
             } => {
-                self.send_bundle(namespace, members, data, token, &mut reports)
+                self.send_bundle(namespace, members, data, token, &mut claims, &mut reports)
                     .await?;
-                claims.open.clear();
             }
         }
         let _ = self.inner.cache.flush_counters();
@@ -474,6 +473,7 @@ impl<S: RemoteStorage> Volume<S> {
         members: Vec<Member>,
         data: Vec<u8>,
         token: &CancellationToken,
+        claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
     ) -> Result<()> {
         let permit = upload_permits(
@@ -486,6 +486,7 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(_permit) = permit else {
             for m in &members {
                 self.inner.queue.requeue(m.node)?;
+                claims.end(m.node);
                 reports.push(UploadReport {
                     node: m.node,
                     outcome: UploadOutcome::Cancelled,
@@ -545,6 +546,7 @@ impl<S: RemoteStorage> Volume<S> {
             // give them all back: the others go again without the paused one
             for m in &members {
                 self.inner.queue.requeue(m.node)?;
+                claims.end(m.node);
                 reports.push(UploadReport {
                     node: m.node,
                     outcome: UploadOutcome::Cancelled,
@@ -563,6 +565,8 @@ impl<S: RemoteStorage> Volume<S> {
                         // changed or deleted while the bundle was on its way
                         None => self.superseded(m.node)?,
                     };
+                    // settled: from here the job may be claimed by someone else
+                    claims.end(m.node);
                     if outcome == UploadOutcome::Confirmed {
                         committed.push((m.node, m.epoch));
                     }
@@ -577,6 +581,7 @@ impl<S: RemoteStorage> Volume<S> {
             Err(e) => {
                 for m in &members {
                     reports.push(self.finish_attempt(m.node, Err(e.clone().into()))?);
+                    claims.end(m.node);
                 }
             }
         }
