@@ -2210,3 +2210,56 @@ async fn a_failed_requeue_of_a_member_without_room_is_tried_again() {
     assert!(v.process_batch(&CancellationToken::new()).await.is_err());
     assert_eq!(job_state(&v, b), crate::queue::JobState::Queued);
 }
+
+// ---------- a queued job and a writer ----------
+
+/// The job was queued by the last close; a handle opened since has changed part of the file
+/// and is not done. What is on disk then is half old, half new, and is not to be published.
+#[tokio::test]
+async fn a_queued_file_being_rewritten_is_not_sent() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = put(&v, "/f", b"first version").await;
+    let node = v.stat("/f").unwrap().id;
+    v.close(h).unwrap();
+    let b = v.open_file("/f").unwrap();
+    v.write(b, 0, b"half").await.unwrap();
+
+    v.process_next().await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Put), 0);
+    assert_eq!(job_state(&v, node), crate::queue::JobState::Staged);
+
+    v.close(b).unwrap();
+    upload_all(&v).await;
+    assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
+}
+
+/// The same for a small file that would travel in a bundle, first of the round or not.
+#[tokio::test]
+async fn a_queued_small_file_being_rewritten_is_left_out_of_the_bundle() {
+    for busy in 0..2 {
+        let fx = Fx::new(1 << 20);
+        let v = fx.open("boot");
+        v.set_bundle_limit(1000);
+        let paths = ["/a", "/b"];
+        for path in paths {
+            let h = put(&v, path, b"first version").await;
+            v.close(h).unwrap();
+        }
+        let node = v.stat(paths[busy]).unwrap().id;
+        let h = v.open_file(paths[busy]).unwrap();
+        v.write(h, 0, b"half").await.unwrap();
+
+        v.process_batch(&CancellationToken::new()).await.unwrap();
+        v.process_batch(&CancellationToken::new()).await.unwrap();
+        assert_eq!(job_state(&v, node), crate::queue::JobState::Staged, "{busy}");
+
+        v.close(h).unwrap();
+        upload_all(&v).await;
+        assert_eq!(
+            job_state(&v, node),
+            crate::queue::JobState::RemoteConfirmed,
+            "{busy}"
+        );
+    }
+}
