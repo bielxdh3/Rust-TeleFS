@@ -37,6 +37,7 @@ import java.util.Locale
 private const val SESSION = "session"
 
 private const val SAVING = "saving"
+private const val SAVING_FROM = "savingFrom"
 
 class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
     /** The file the system picker is choosing a place for. */
@@ -44,6 +45,13 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         get() = saved[SAVING]
         set(value) {
             saved[SAVING] = value
+        }
+
+    /** The drive [saving] is a file of. */
+    var savingFrom: String?
+        get() = saved[SAVING_FROM]
+        set(value) {
+            saved[SAVING_FROM] = value
         }
 
     /** A finished copy waiting for the app to be on screen, where Android lets it open the share sheet. */
@@ -104,7 +112,8 @@ class MainActivity : ComponentActivity() {
             return@registerForActivityResult
         }
         val app = applicationContext
-        viewModel.model.saving(id) { saveDocument(app, id, document) }
+        val from = viewModel.savingFrom
+        viewModel.model.saving(id) { saveDocument(app, id, document, from) }
     }
 
     // Android 10's way to ask for the screen lock. With no one waiting, the activity that asked was
@@ -134,6 +143,7 @@ class MainActivity : ComponentActivity() {
         val lock = viewModel.lock(this)
         viewModel.model.onSave = { file ->
             viewModel.saving = file.id
+            viewModel.savingFrom = ExportHost.openDrive()
             try {
                 picker.launch(createDocument(viewModel.model.offeredName(file.name)))
             } catch (_: ActivityNotFoundException) {

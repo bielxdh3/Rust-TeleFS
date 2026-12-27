@@ -72,6 +72,7 @@ object Backend {
             TeleFsDocumentsProvider.changed(app)
         }
         ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
+        ExportHost.openDrive = { drives.openDrive }
         login = backend.login()
         repository = drives
     }
