@@ -1304,4 +1304,9 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("The file was restored.", "O arquivo foi restaurado."),
     ("The recycle bin was emptied.", "A lixeira foi esvaziada."),
+    ("Accent colour", "Cor de destaque"),
+    ("Blue", "Azul"),
+    ("Green", "Verde"),
+    ("Purple", "Roxo"),
+    ("Orange", "Laranja"),
 ];

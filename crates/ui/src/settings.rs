@@ -38,10 +38,22 @@ pub fn write_buffer_choices(cap_mb: u16) -> Vec<u16> {
     choices
 }
 
+/// The colour of buttons, links and highlights; the same choices as on the phone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentChoice {
+    #[default]
+    Blue,
+    Green,
+    Purple,
+    Orange,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     pub theme: ThemeChoice,
+    pub accent: AccentChoice,
     pub zoom: f32,
     /// Closing the window keeps TeleFS in the notification area.
     pub close_to_tray: bool,
@@ -74,6 +86,7 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::System,
+            accent: AccentChoice::Blue,
             zoom: 1.0,
             close_to_tray: true,
             tray_hint_shown: false,
@@ -350,6 +363,7 @@ mod tests {
         assert_eq!(f.load(), UiPrefs::first_run());
         assert!(!f.load().setup_done);
         let p = UiPrefs {
+            accent: AccentChoice::Green,
             theme: ThemeChoice::Dark,
             zoom: 1.25,
             close_to_tray: false,

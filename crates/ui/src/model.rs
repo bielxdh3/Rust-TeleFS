@@ -7,7 +7,7 @@
 use crate::backend::{Backend, Incoming, ReplyError, Tag};
 use crate::forms::{self, AddDriveForm};
 use crate::i18n::{Lang, tr};
-use crate::settings::{ThemeChoice, UiPrefs};
+use crate::settings::{AccentChoice, ThemeChoice, UiPrefs};
 use crate::tf;
 use crate::{format, phone, uploads::UploadsState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -456,6 +456,7 @@ pub enum Action {
     ConfirmRestore,
     // settings
     SetTheme(ThemeChoice),
+    SetAccent(AccentChoice),
     SetZoom(f32),
     SetCloseToTray(bool),
     SetStartAgent(bool),
@@ -2029,6 +2030,10 @@ impl Model {
             }
             Action::SetTheme(t) => {
                 self.prefs.theme = t;
+                self.save_prefs();
+            }
+            Action::SetAccent(accent) => {
+                self.prefs.accent = accent;
                 self.save_prefs();
             }
             Action::SetZoom(z) => {
