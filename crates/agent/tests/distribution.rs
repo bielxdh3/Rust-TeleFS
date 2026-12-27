@@ -674,7 +674,11 @@ fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
     assert!(on_init.contains("File /oname=telefs-preferences.exe"));
     assert!(!installer.contains("Function ReadWriteBufferPreference"));
     assert!(ui_main.contains("--get-effective-write-buffer-mb"));
-    assert!(ui_main.contains("prefs.load().write_buffer_mb.to_string()"));
+    // one read: the size written is the one the checked read returned
+    let main = compact_rust_formatting(ui_main);
+    assert!(main.contains("letprefs=prefs.try_load()?;"));
+    assert!(main.contains("std::fs::write(&args[1],prefs.write_buffer_mb.to_string())"));
+    assert!(!main.contains("prefs.load()"));
     assert!(ui_settings.contains("default_mb("));
     assert!(ui_settings.contains("effective_mb(prefs.write_buffer_mb, migrated, cap_mb)"));
 }
