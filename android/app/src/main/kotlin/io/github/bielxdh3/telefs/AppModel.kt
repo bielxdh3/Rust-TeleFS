@@ -133,6 +133,7 @@ data class AppState(
     val found: List<FoundDrive> = emptyList(),
     val searching: Boolean = false,
     val askPassword: Boolean = true,
+    val resumeOnAdd: Boolean = false,
     /** The PC publishes this drive without sync: nothing can be changed from here. */
     val readOnly: Boolean = false,
     /** The channel of the drive being added. */
@@ -217,9 +218,10 @@ class AppModel(
             account = repository.account,
             passwordHint = repository.passwordHint,
             askPassword = repository.asksDrivePassword,
+            resumeOnAdd = sends.resumeOnAdd,
         )
 
-    private class Sending(val saved: SavedSend) {
+    private class Sending(var saved: SavedSend) {
         var sent = 0L
 
         /** Null while it is stopped. */
@@ -230,9 +232,16 @@ class AppModel(
     private val sending = sends.load().withIndex().associateTo(LinkedHashMap()) { -1 - it.index to Sending(it.value) }
     private var nextSend = -1 - sending.size
 
+    /** The signal each paused send is stopping on. */
+    private val paused = mutableMapOf<Int, Cancellation>()
+
     private fun sendRows() = sending.filterValues { it.saved.drive == repository.openDrive }.map { (id, send) ->
-        val status = if (send.cancel != null) UploadStatus.Uploading else UploadStatus.Failed
         val saved = send.saved
+        val status = when {
+            saved.paused -> UploadStatus.Paused
+            send.cancel != null -> UploadStatus.Uploading
+            else -> UploadStatus.Failed
+        }
         Upload(id, saved.name, saved.parent, saved.size, send.sent, status, inParts = true)
     }
 
@@ -265,8 +274,51 @@ class AppModel(
                 keepSends()
                 change()
             }
+            // Resumed while it was still stopping.
+            if (done.isFailure && cancel === paused.remove(id) && sending[id]?.saved?.paused == false) {
+                resumeSend(id)
+            }
             showSends()
         }
+    }
+
+    private fun toggleSend(id: Int) {
+        val send = sending[id] ?: return
+        if (send.saved.paused) {
+            resumeSend(id)
+        } else {
+            send.saved = send.saved.copy(paused = true)
+            keepSends()
+            send.cancel?.let {
+                paused[id] = it
+                it.pause()
+            }
+            showSends()
+        }
+    }
+
+    private fun resumeSend(id: Int) {
+        val send = sending[id] ?: return
+        send.saved = send.saved.copy(paused = false)
+        keepSends()
+        val source = send.saved.source
+        // Still stopping: it starts again once it has.
+        if (send.cancel == null) send(id, repository.destination()) { sends.open(source) } else showSends()
+    }
+
+    /** The person asked for adding files to resume what they had paused. */
+    private fun resumePaused() {
+        if (!sends.resumeOnAdd) return
+        sending.filterValues { it.saved.paused && it.saved.drive == repository.openDrive }.keys.toList()
+            .forEach(::resumeSend)
+        queue(
+            {
+                val paused = executor.uploads()
+                    .filter { it.state == UploadState.PAUSED || it.state == UploadState.PAUSING }
+                paused.forEach(executor::resume)
+                paused.isNotEmpty()
+            },
+        ) { onUploadAction(false) }
     }
 
     /** Cancelled while running, the bridge removes what was sent; stopped, it is asked to. */
@@ -520,6 +572,11 @@ class AppModel(
         } else {
             enter(drive)
         }
+    }
+
+    fun setResumeOnAdd(resume: Boolean) {
+        sends.resumeOnAdd = resume
+        set(state.copy(resumeOnAdd = resume))
     }
 
     fun setAskPassword(ask: Boolean) {
@@ -873,6 +930,7 @@ class AppModel(
             // Signed out, on another drive or the folder deleted while the providers were answering.
             if (files.isEmpty() || session0 !== mine || state.screen != Screen.Main || state.drive != drive) return@launch
             if (folder != null && state.entries.none { it.id == folder }) return@launch
+            resumePaused()
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
             val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
             val copied = attempt {
@@ -990,7 +1048,11 @@ class AppModel(
     }
 
     /** Pauses a running upload or resumes a paused one; a failed one has its own retry. */
-    fun togglePause(id: Int) = queue(
+    fun togglePause(id: Int) {
+        if (id < 0) toggleSend(id) else toggleJob(id)
+    }
+
+    private fun toggleJob(id: Int) = queue(
         act@{
             val job = job(id) ?: return@act false
             when (job.state) {

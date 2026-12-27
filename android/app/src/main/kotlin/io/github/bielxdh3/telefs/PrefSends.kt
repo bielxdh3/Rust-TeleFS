@@ -12,12 +12,23 @@ private const val KEY = "sends"
 class PrefSends(private val app: Context) : SendStore {
     private val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
 
+    override var resumeOnAdd: Boolean
+        get() = prefs.getBoolean("resumeOnAdd", false)
+        set(value) = prefs.edit().putBoolean("resumeOnAdd", value).apply()
+
     override fun load() = runCatching {
         val all = JSONArray(prefs.getString(KEY, "[]"))
         List(all.length()) {
             val one = all.getJSONObject(it)
             val parent = if (one.has("parent")) one.getInt("parent") else null
-            SavedSend(one.getString("drive"), parent, one.getString("name"), one.getLong("size"), one.getString("source"))
+            SavedSend(
+                one.getString("drive"),
+                parent,
+                one.getString("name"),
+                one.getLong("size"),
+                one.getString("source"),
+                one.optBoolean("paused"),
+            )
         }
     }.getOrDefault(emptyList())
 
@@ -25,7 +36,7 @@ class PrefSends(private val app: Context) : SendStore {
         val list = JSONArray()
         for (send in all) {
             val one = JSONObject().put("drive", send.drive).put("name", send.name)
-            list.put(one.put("parent", send.parent).put("size", send.size).put("source", send.source))
+            list.put(one.put("parent", send.parent).put("size", send.size).put("source", send.source).put("paused", send.paused))
         }
         prefs.edit().putString(KEY, list.toString()).apply()
     }

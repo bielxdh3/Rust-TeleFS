@@ -585,6 +585,35 @@ async fn an_interrupted_import_sends_only_what_is_missing_when_tried_again() {
 }
 
 #[tokio::test]
+async fn pausing_an_import_keeps_what_it_sent() {
+    let fx = one_part_at_a_time();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "movie.bin", &pattern(5500));
+    let (cancel, pause) = (CancellationToken::new(), CancellationToken::new());
+    let (stop, keep) = (cancel.clone(), pause.clone());
+    let options = ImportOptions {
+        cancel,
+        pause,
+        progress: Some(Arc::new(move |sent, _| {
+            if sent >= 2000 {
+                keep.cancel();
+                stop.cancel();
+            }
+        })),
+        ..resuming()
+    };
+    let result = fx.vol.import_file(&src, "/movie.bin", &options).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+    assert!(fx.storage.part_count() >= 2);
+
+    fx.vol
+        .import_file(&src, "/movie.bin", &resuming())
+        .await
+        .unwrap();
+    assert_eq!(fx.storage.part_count(), 6, "no part is sent twice");
+}
+
+#[tokio::test]
 async fn cancelling_an_import_removes_what_it_sent() {
     let fx = one_part_at_a_time();
     let src_dir = tempfile::tempdir().unwrap();

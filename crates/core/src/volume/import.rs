@@ -49,6 +49,8 @@ pub struct ImportOptions {
     /// Keep what a failed or killed import sent, and skip it when the same content is imported
     /// again. Cancelling still removes it.
     pub resume: bool,
+    /// Cancelled before `cancel` to pause: what was sent is then kept.
+    pub pause: CancellationToken,
     /// Replace an existing file of the same name that has no unconfirmed changes.
     pub replace: bool,
     /// Called after every confirmed part with `(bytes of this file sent, size of the file)`.
@@ -220,7 +222,8 @@ impl<S: RemoteStorage> Volume<S> {
             result = result.and_then(|report| self.content_complete(id).map(|()| report));
         }
         if result.is_err() {
-            let cancelled = opts.resume && opts.cancel.is_cancelled();
+            let cancelled =
+                opts.resume && opts.cancel.is_cancelled() && !opts.pause.is_cancelled();
             let placed = cancelled.then(|| self.inner.catalog.get(id)).transpose();
             self.abandon_import(id);
             if created {

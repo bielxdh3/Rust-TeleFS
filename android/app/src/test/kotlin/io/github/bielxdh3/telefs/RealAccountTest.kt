@@ -178,6 +178,8 @@ private class FakeSends : SendStore {
     var kept = emptyList<SavedSend>()
     val opened = mutableListOf<String>()
 
+    override var resumeOnAdd = false
+
     override fun load() = kept
 
     override fun save(all: List<SavedSend>) {
@@ -430,6 +432,33 @@ class RealAccountTest {
 
         assertEquals(emptyList<Upload>(), model.state.uploads)
         assertEquals(emptyList<SavedSend>(), sends.kept)
+    }
+
+    @Test
+    fun aPausedSendStaysPausedUntilItIsResumed() {
+        val held = CompletableDeferred<Unit>()
+        drive.importing = { held.await() }
+        val model = withSends()
+        model.sendsTheLargeFile()
+
+        model.togglePause(model.state.uploads.single().id)
+        held.completeExceptionally(BridgeException.Failed("cancelled", null))
+        assertEquals(UploadStatus.Paused, model.state.uploads.single().status)
+
+        // The app starts again: nothing resumes by itself.
+        drive.importing = {}
+        val again = withSends()
+        again.start()
+        again.openDrive(again.state.drives.single().id)
+        val upload = again.state.uploads.single()
+        assertEquals(UploadStatus.Paused, upload.status)
+        assertEquals(emptyList<String>(), sends.opened)
+
+        again.togglePause(upload.id)
+
+        assertEquals(listOf("content://big"), sends.opened)
+        assertEquals(emptyList<Upload>(), again.state.uploads)
+        assertEquals(emptyList<String>(), drive.discarded)
     }
 
     @Test
