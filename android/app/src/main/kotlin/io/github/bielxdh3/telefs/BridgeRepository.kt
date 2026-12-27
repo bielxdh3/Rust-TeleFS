@@ -15,8 +15,10 @@ import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.AndroidSecretStore
+import uniffi.telefs_android_bridge.LocalFile
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.SyncState
+import uniffi.telefs_android_bridge.TransferProgress
 
 /** The id of a drive's top folder. */
 private const val ROOT = 1uL
@@ -120,7 +122,16 @@ class BridgeRepository(
 
     override fun destination(): Destination {
         val drive = drive()
-        return Destination { parent, name, source -> copy(drive, parent, name, source) }
+        return object : Destination {
+            override suspend fun add(parent: Int?, name: String, source: InputStream) =
+                copy(drive, parent, name, source)
+
+            override suspend fun send(parent: Int?, name: String, descriptor: Int) {
+                Cancellation().use {
+                    drive.importFile(LocalFile.Descriptor(descriptor), node(parent), name, NoProgress, it)
+                }
+            }
+        }
     }
 
     /** Copies [source] onto [drive], which keeps it on the phone and queues it for upload. */
@@ -198,6 +209,10 @@ class BridgeRepository(
         open = null
         onOpen(null)
     }
+}
+
+private object NoProgress : TransferProgress {
+    override fun onProgress(done: ULong, total: ULong) = Unit
 }
 
 /**

@@ -202,6 +202,8 @@ class AppModel(
     private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
     /** The Telegram sign-in; null in the demonstration. */
     private val login: Login? = null,
+    /** The free bytes where a picked file is copied to. */
+    private val room: () -> Long = { Long.MAX_VALUE },
 ) {
     var state = signedOut()
         private set
@@ -813,7 +815,13 @@ class AppModel(
                     val content = file.content ?: continue
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
-                    content().use { into.add(folder, name, it) }
+                    // Copied whole while that leaves as much room again, so the original can go at once.
+                    val descriptor = file.descriptor
+                    if (descriptor != null && file.size > room() / 2) {
+                        into.send(folder, name, withContext(copies) { descriptor() })
+                    } else {
+                        content().use { into.add(folder, name, it) }
+                    }
                 }
             }
             if (session0 !== mine) return@launch

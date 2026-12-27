@@ -1028,6 +1028,15 @@ async fn once_a_pc_publishes_a_phone_drive_the_phone_stops() {
 }
 
 #[test]
+fn a_file_that_fits_in_half_the_free_space_fits_in_the_upload_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry(dir.path(), &Arc::new(FakeTransport::new()));
+    // The test's device has 32 GiB free.
+    let limit = registry.volume_config().staging_limit.unwrap();
+    assert!(limit >= (32 << 30) / 2, "{limit}");
+}
+
+#[test]
 fn forgetting_the_list_keeps_what_is_on_the_phone() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeTransport::new());

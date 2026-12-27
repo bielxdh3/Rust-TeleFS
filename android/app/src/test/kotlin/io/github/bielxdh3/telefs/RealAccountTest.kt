@@ -16,6 +16,7 @@ import uniffi.telefs_android_bridge.DriveKeyStore
 import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.FoundDrive
+import uniffi.telefs_android_bridge.LocalFile
 import uniffi.telefs_android_bridge.Login
 import uniffi.telefs_android_bridge.LoginState
 import uniffi.telefs_android_bridge.NoHandle
@@ -23,6 +24,7 @@ import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.OpenFile
 import uniffi.telefs_android_bridge.SyncState
+import uniffi.telefs_android_bridge.TransferProgress
 import uniffi.telefs_android_bridge.UploadState
 import uniffi.telefs_android_bridge.Upload as Queued
 
@@ -94,6 +96,19 @@ private class FakeDrive : RemoteDrive(NoHandle) {
         FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
 
     override fun open(id: ULong): OpenFile = FakeFile(nodes.getValue(id))
+
+    val sent = mutableListOf<Pair<LocalFile, String>>()
+
+    override suspend fun importFile(
+        source: LocalFile,
+        parent: ULong,
+        name: String,
+        progress: TransferProgress,
+        cancel: Cancellation,
+    ): Node {
+        sent += source to name
+        return mkdir(parent, name)
+    }
 
     var queued = emptyList<Queued>()
     val resolved = mutableListOf<Pair<ULong, Boolean>>()
@@ -332,6 +347,23 @@ class RealAccountTest {
         hidden = false
         model.signOut()
         assertThrows(java.io.FileNotFoundException::class.java) { documents.open(id) }
+    }
+
+    @Test
+    fun onlyAFileThatDoesNotFitComfortablyIsSentInParts() {
+        val model = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, room = { 100 })
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        fun picked(name: String, size: Long) = PickedFile(name, size).also {
+            it.content = { ByteArrayInputStream(ByteArray(1)) }
+            it.descriptor = { 7 }
+        }
+
+        model.addFiles { listOf(picked("small", 50), picked("large", 51)) }
+
+        assertEquals(listOf("small"), drive.files.map { it.stat().name })
+        assertEquals(listOf(LocalFile.Descriptor(7) to "large"), drive.sent)
     }
 
     @Test

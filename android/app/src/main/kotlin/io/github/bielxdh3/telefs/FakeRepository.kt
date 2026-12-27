@@ -1,11 +1,16 @@
 package io.github.bielxdh3.telefs
 
+import java.io.IOException
 import java.io.InputStream
 import java.time.LocalDate
 import uniffi.telefs_android_bridge.FoundDrive
 
 fun interface Destination {
+    /** Copies [source] onto the phone, where it waits to be uploaded. */
     suspend fun add(parent: Int?, name: String, source: InputStream)
+
+    /** Sends the file behind [descriptor] in parts, with no copy. Done when the drive has it all. */
+    suspend fun send(parent: Int?, name: String, descriptor: Int): Unit = throw IOException("Cannot send")
 }
 
 /** What the screens read their drives from. */

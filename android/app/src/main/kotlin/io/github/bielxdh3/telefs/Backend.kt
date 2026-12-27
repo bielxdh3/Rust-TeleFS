@@ -20,6 +20,9 @@ object Backend {
         private set
     var documents: DriveDocuments? = null
         private set
+    /** The free bytes where the drives keep their copies. */
+    var room: () -> Long = { Long.MAX_VALUE }
+        private set
     private var tried = false
 
     /**
@@ -32,6 +35,7 @@ object Backend {
         tried = true
         val app = context.applicationContext
         val private = app.noBackupFilesDir
+        room = { private.usableSpace }
         val memory = ActivityManager.MemoryInfo()
         app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
         val boots = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1)

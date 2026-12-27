@@ -127,6 +127,7 @@ pub struct Registry<T: Transport> {
     transport: Arc<T>,
     /// One for all drives, so they share one RAM budget.
     profile: DeviceResourceProfile,
+    free_bytes: u64,
     boot_id: Option<String>,
     /// Held only to look a volume up or to add one, never across a restore.
     open: Mutex<OpenVolumes<T>>,
@@ -148,6 +149,7 @@ impl<T: Transport> Registry<T> {
                 device.total_memory_bytes,
                 device.free_storage_bytes,
             ),
+            free_bytes: device.free_storage_bytes,
             boot_id: telefs_boot::android_boot_id(
                 telefs_boot::current_boot_id().as_deref(),
                 device.boot_count,
@@ -328,6 +330,8 @@ impl<T: Transport> Registry<T> {
         // The upload buffer is on the disk, within the same limit: Android can kill the process
         // at any time, and what was only in RAM would be lost.
         config.memory_staging = false;
+        // A file is copied whole when it takes at most half of what is free.
+        config.staging_limit = config.staging_limit.max(Some(self.free_bytes / 2));
         config
     }
 
