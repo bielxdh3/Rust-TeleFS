@@ -105,7 +105,7 @@ pub struct Queue {
     cfg: QueueConfig,
     /// Test-only: the next `requeue` fails.
     #[cfg(test)]
-    pub(crate) requeue_fails: std::sync::atomic::AtomicBool,
+    pub(crate) requeue_fails: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn add_meta(c: &Connection, key: &str, delta: u64) -> Result<()> {
