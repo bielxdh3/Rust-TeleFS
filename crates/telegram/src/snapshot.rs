@@ -542,7 +542,16 @@ impl<T: Transport> SnapshotStore<T> {
         &self,
         dest: &Path,
     ) -> Result<(u32, RemoteRouting, i32), SnapshotError> {
-        let (head_id, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
+        let latest = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
+        self.restore_head_to_with_routing(dest, latest).await
+    }
+
+    /// [`SnapshotStore::restore_to_with_routing`] for a head the caller has just read.
+    pub async fn restore_head_to_with_routing(
+        &self,
+        dest: &Path,
+        (head_id, head): (i32, Head),
+    ) -> Result<(u32, RemoteRouting, i32), SnapshotError> {
         let latest_error = match self.fetch(&head.snapshot).await {
             Ok((bytes, embedded, document_encrypted)) => {
                 let routing = self.restored_routing(embedded, &head.routing, document_encrypted)?;

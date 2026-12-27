@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
-use telefs_android_bridge::drives::{Device, DriveRecord, Registry, storage_config};
+use telefs_android_bridge::drives::{Device, DriveRecord, Registry, SyncState, storage_config};
 use telefs_android_bridge::error::{BridgeError, ErrorCode};
 use telefs_android_bridge::ffi;
 use telefs_android_bridge::runtime::Cancellation;
@@ -14,7 +14,8 @@ use telefs_core::crypto::{KdfParams, KeyStore, MemoryKeyStore, create_key};
 use telefs_core::volume::{DeviceResourceProfile, UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::error::TgError;
 use telefs_telegram::snapshot::{RemoteRouting, SnapshotStore, catalog_bytes};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage, encode_dialog_ref};
+use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
+use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 use tokio_util::sync::CancellationToken;
@@ -816,4 +817,212 @@ fn a_drive_without_a_name_is_not_made() {
     let refused = registry.create("   ", &Cancellation::new());
     assert_eq!(code(refused), ErrorCode::InvalidName);
     assert!(registry.discover(&Cancellation::new()).unwrap().is_empty());
+}
+
+/// A PC on the same channel: the desktop's own volume, change log and snapshots.
+struct Pc {
+    drive: telefs_android_bridge::facade::Drive<TelegramStorage<FakeTransport>>,
+    volume: Volume<TelegramStorage<FakeTransport>>,
+    storage: TelegramStorage<FakeTransport>,
+    dir: tempfile::TempDir,
+}
+
+impl Pc {
+    fn new(fake: &Arc<FakeTransport>, record: &DriveRecord) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        };
+        let storage = TelegramStorage::new(
+            fake.clone(),
+            channel,
+            StorageConfig::default(),
+            CancellationToken::new(),
+        );
+        let volume = Volume::open(
+            &dir.path().join("vol"),
+            Arc::new(storage.clone()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        Self {
+            drive: telefs_android_bridge::facade::Drive::new(volume.clone()),
+            volume,
+            storage,
+            dir,
+        }
+    }
+
+    async fn write(&self, name: &str) {
+        let file = self.drive.create_file(ROOT_ID, name).unwrap();
+        file.write_at(0, b"from the PC".to_vec(), &Cancellation::new())
+            .await
+            .unwrap();
+        file.close().unwrap();
+        self.drive
+            .run_uploads(|| true, &Cancellation::new())
+            .await
+            .unwrap();
+    }
+
+    async fn sync(&self) {
+        SyncLog::new(self.storage.clone(), None, SyncSendGate::new(true))
+            .sync_once(
+                &self.volume,
+                || Some("PC".to_owned()),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn publish(&self, synced: bool) {
+        let (bytes, taken) = catalog_bytes(&self.volume, self.dir.path()).unwrap();
+        let position = synced.then(|| self.volume.sync_seen_position().unwrap());
+        SnapshotStore::new(self.storage.clone(), None)
+            .with_sync_position(position)
+            .publish(&bytes, taken)
+            .await
+            .unwrap();
+    }
+
+    async fn head(&self) -> i32 {
+        let store = SnapshotStore::new(self.storage.clone(), None);
+        store.latest().await.unwrap().unwrap().0
+    }
+
+    fn names(&self) -> Vec<String> {
+        names(&self.drive)
+    }
+}
+
+fn names(
+    drive: &telefs_android_bridge::facade::Drive<TelegramStorage<FakeTransport>>,
+) -> Vec<String> {
+    let children = drive.list_children(ROOT_ID, 0, 100).unwrap();
+    children.into_iter().map(|node| node.name).collect()
+}
+
+async fn put(
+    drive: &telefs_android_bridge::facade::Drive<TelegramStorage<FakeTransport>>,
+    name: &str,
+) {
+    let file = drive.create_file(ROOT_ID, name).unwrap();
+    file.write_at(0, b"from the phone".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+    drive
+        .run_uploads(|| true, &Cancellation::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_phone_uploads_is_found_after_a_reinstall() {
+    let fake = Arc::new(FakeTransport::new());
+    let none = Cancellation::new();
+    let first = tempfile::tempdir().unwrap();
+    let phone = registry(first.path(), &fake);
+    let made = phone.create("Phone", &none).unwrap();
+    let drive = phone.open(&made.id, None, &none).unwrap();
+    put(&drive, "a.jpg").await;
+    assert_eq!(phone.sync(&made.id, &none).unwrap(), SyncState::UpToDate);
+    put(&drive, "b.jpg").await;
+    assert_eq!(phone.sync(&made.id, &none).unwrap(), SyncState::UpToDate);
+
+    let second = tempfile::tempdir().unwrap();
+    let again = registry(second.path(), &fake);
+    again.adopt(made.channel_id, &none).unwrap();
+    let drive = again.open(&made.id, None, &none).unwrap();
+    assert_eq!(names(&drive), ["a.jpg", "b.jpg"]);
+
+    // The reinstalled phone has not posted the head, and still gets its files to the next one.
+    put(&drive, "c.jpg").await;
+    assert_eq!(again.sync(&made.id, &none).unwrap(), SyncState::UpToDate);
+    let third = tempfile::tempdir().unwrap();
+    let last = registry(third.path(), &fake);
+    last.adopt(made.channel_id, &none).unwrap();
+    let drive = last.open(&made.id, None, &none).unwrap();
+    last.sync(&made.id, &none).unwrap();
+    assert_eq!(names(&drive), ["a.jpg", "b.jpg", "c.jpg"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pc_drive_without_sync_is_only_read_and_its_head_is_left_alone() {
+    let fake = Arc::new(FakeTransport::new());
+    let none = Cancellation::new();
+    let dir = tempfile::tempdir().unwrap();
+    let phone = registry(dir.path(), &fake);
+    let shared = record(&fake, "aa", false);
+    let pc = Pc::new(&fake, &shared);
+    pc.write("pc.txt").await;
+    pc.publish(false).await;
+    phone.add(shared.clone()).unwrap();
+    let head = pc.head().await;
+
+    let drive = phone.open("aa", None, &none).unwrap();
+    assert_eq!(names(&drive), ["pc.txt"]);
+    assert_eq!(code(drive.create_file(ROOT_ID, "x")), ErrorCode::ReadOnly);
+    assert_eq!(code(drive.mkdir(ROOT_ID, "x")), ErrorCode::ReadOnly);
+    let id = drive.list_children(ROOT_ID, 0, 1).unwrap()[0].id;
+    assert_eq!(code(drive.delete(id)), ErrorCode::ReadOnly);
+    assert_eq!(phone.sync("aa", &none).unwrap(), SyncState::ReadOnly);
+    assert_eq!(pc.head().await, head);
+
+    // The next start reads what the PC published since.
+    pc.write("later.txt").await;
+    pc.publish(false).await;
+    // The first process has ended: nothing holds its catalog.
+    drop(drive);
+    drop(phone);
+    let restarted = registry(dir.path(), &fake);
+    let drive = restarted.open("aa", None, &none).unwrap();
+    assert_eq!(names(&drive), ["later.txt", "pc.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pc_in_sync_gets_the_phones_files_and_keeps_its_head() {
+    let fake = Arc::new(FakeTransport::new());
+    let none = Cancellation::new();
+    let dir = tempfile::tempdir().unwrap();
+    let phone = registry(dir.path(), &fake);
+    let shared = record(&fake, "aa", false);
+    let pc = Pc::new(&fake, &shared);
+    pc.write("pc.txt").await;
+    pc.sync().await;
+    pc.publish(true).await;
+    phone.add(shared.clone()).unwrap();
+    let head = pc.head().await;
+
+    let drive = phone.open("aa", None, &none).unwrap();
+    put(&drive, "phone.jpg").await;
+    pc.write("second.txt").await;
+    pc.sync().await;
+    assert_eq!(phone.sync("aa", &none).unwrap(), SyncState::UpToDate);
+    pc.sync().await;
+
+    assert_eq!(names(&drive), ["pc.txt", "phone.jpg", "second.txt"]);
+    assert_eq!(pc.names(), ["pc.txt", "phone.jpg", "second.txt"]);
+    assert_eq!(pc.head().await, head);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn once_a_pc_publishes_a_phone_drive_the_phone_stops() {
+    let fake = Arc::new(FakeTransport::new());
+    let none = Cancellation::new();
+    let dir = tempfile::tempdir().unwrap();
+    let phone = registry(dir.path(), &fake);
+    let made = phone.create("Phone", &none).unwrap();
+    let drive = phone.open(&made.id, None, &none).unwrap();
+    let pc = Pc::new(&fake, &made);
+    pc.write("pc.txt").await;
+    pc.publish(false).await;
+    let head = pc.head().await;
+
+    put(&drive, "mine.jpg").await;
+    assert_eq!(phone.sync(&made.id, &none).unwrap(), SyncState::ReadOnly);
+    assert_eq!(pc.head().await, head);
+    assert_eq!(names(&drive), ["mine.jpg"]);
 }

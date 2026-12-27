@@ -17,11 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telefs_core::crypto::{KeyStore, MasterKey, MemoryKeyStore, unlock_key};
 use telefs_core::error::CoreError;
 use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, holds_a_catalog};
-use telefs_telegram::channel::{ChannelManager, DiscoveredVolume};
+use telefs_telegram::channel::{ChannelManager, DiscoveredVolume, VolumeMarker};
 use telefs_telegram::snapshot::{
     Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
 };
-use telefs_telegram::storage::{StorageConfig, TelegramStorage, decode_dialog_ref};
+use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, decode_dialog_ref};
+use telefs_telegram::sync_log::{SyncError, SyncLog};
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio_util::sync::CancellationToken;
 
@@ -74,7 +75,52 @@ pub fn storage_config(config: &VolumeConfig) -> StorageConfig {
     }
 }
 
-type OpenVolumes<T> = HashMap<String, Volume<TelegramStorage<T>>>;
+struct Opened<T: Transport> {
+    volume: Volume<TelegramStorage<T>>,
+    storage: TelegramStorage<T>,
+    key: Option<MasterKey>,
+    read_only: bool,
+}
+
+impl<T: Transport> Opened<T> {
+    fn drive(&self) -> Drive<TelegramStorage<T>> {
+        Drive::new(self.volume.clone()).read_only(self.read_only)
+    }
+}
+
+type OpenVolumes<T> = HashMap<String, Opened<T>>;
+
+/// Where a drive's file list stands after [`Registry::sync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncState {
+    /// Everything changed here is in the drive's channel, and what the PC changed is here.
+    UpToDate,
+    /// Something is still uploading, or the channel changed meanwhile: sync again later.
+    Waiting,
+    /// The PC publishes this drive without sync, so the phone only reads it.
+    ReadOnly,
+}
+
+/// The head message this phone last posted, so that it never replaces anyone else's.
+const PUBLISHED_FILE: &str = "published";
+/// What that head's catalog held.
+const FINGERPRINT_FILE: &str = "fingerprint";
+/// This installation's name in the sync log.
+const DEVICE_FILE: &str = "device";
+/// The catalog is an untouched copy of the PC's: it may be thrown away and restored anew.
+const MIRROR_FILE: &str = "mirror";
+
+fn head_is_ours(folder: &Path, latest: Option<&(i32, Head)>) -> bool {
+    let ours = std::fs::read_to_string(folder.join(PUBLISHED_FILE))
+        .ok()
+        .and_then(|id| id.parse::<i32>().ok());
+    latest.is_none_or(|(id, _)| Some(*id) == ours)
+}
+
+/// The phone may change a drive whose head is its own, or one the PC keeps in sync.
+fn may_change(folder: &Path, latest: Option<&(i32, Head)>) -> bool {
+    head_is_ours(folder, latest) || latest.is_some_and(|(_, head)| head.sync_position.is_some())
+}
 
 pub struct Registry<T: Transport> {
     dir: PathBuf,
@@ -156,6 +202,11 @@ impl<T: Transport> Registry<T> {
             encrypted: false,
         };
         self.add(record.clone())?;
+        // Its first file list, so that the PC or a new install can find it. Without the
+        // network now, the next sync posts it.
+        let _ = self
+            .open(&record.id, None, cancel)
+            .and_then(|_| self.sync(&record.id, cancel));
         Ok(record)
     }
 
@@ -194,7 +245,8 @@ impl<T: Transport> Registry<T> {
         let channel = volume.channel.channel;
         let head = self
             .head(channel, &cancel.token())?
-            .ok_or(ErrorCode::NotFound)?;
+            .ok_or(ErrorCode::NotFound)?
+            .1;
         let record = DriveRecord {
             id: volume.marker.volume_id,
             name: volume.channel.title,
@@ -220,10 +272,10 @@ impl<T: Transport> Registry<T> {
         )
     }
 
-    fn head(&self, channel: ChannelRef, cancel: &CancellationToken) -> Result<Option<Head>> {
+    fn head(&self, channel: ChannelRef, cancel: &CancellationToken) -> Result<Option<(i32, Head)>> {
         let store = SnapshotStore::new(self.storage(channel, &self.volume_config()), None);
         let latest = wait(cancellable(cancel, store.latest()))?.map_err(restore_error)?;
-        Ok(latest.map(|(_, head)| head))
+        Ok(latest)
     }
 
     /// A new phone has no wrapped key yet: the PC publishes it with each encrypted snapshot.
@@ -241,7 +293,7 @@ impl<T: Transport> Registry<T> {
             Some(blob) => blob,
             None => self
                 .head(channel, cancel)?
-                .and_then(|head| head.key_envelope)
+                .and_then(|(_, head)| head.key_envelope)
                 .ok_or(ErrorCode::KeyUnavailable)?,
         };
         let held = MemoryKeyStore::new();
@@ -280,8 +332,8 @@ impl<T: Transport> Registry<T> {
         unlock: Option<(&dyn KeyStore, &str)>,
         cancel: &Cancellation,
     ) -> Result<Drive<TelegramStorage<T>>> {
-        if let Some(volume) = lock(&self.open).get(id) {
-            return Ok(Drive::new(volume.clone()));
+        if let Some(opened) = lock(&self.open).get(id) {
+            return Ok(opened.drive());
         }
         let record = self
             .drives()?
@@ -295,8 +347,8 @@ impl<T: Transport> Registry<T> {
         let token = cancel.token();
         let _turn = wait(cancellable(&token, gate.lock()))?;
         // Whoever held the lock may have opened it.
-        if let Some(volume) = lock(&self.open).get(id) {
-            return Ok(Drive::new(volume.clone()));
+        if let Some(opened) = lock(&self.open).get(id) {
+            return Ok(opened.drive());
         }
         let channel = ChannelRef {
             id: record.channel_id,
@@ -312,7 +364,28 @@ impl<T: Transport> Registry<T> {
         let storage = self.storage(channel, &config);
         let folder = self.dir.join("drives").join(&record.id);
         let root = folder.join("vol");
-        recover_catalog(&folder, &root, &storage, key.as_ref(), &token)?;
+        let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
+        let mirror = folder.join(MIRROR_FILE);
+        // Out of reach, the drive opens as it was left.
+        let latest = match self.head(channel, &token) {
+            Ok(latest) => Some(latest),
+            Err(_) if holds_a_catalog(&root) => None,
+            Err(error) => return Err(error),
+        };
+        let read_only = match &latest {
+            Some(latest) => !may_change(&folder, latest.as_ref()),
+            None => mirror.exists(),
+        };
+        // An untouched copy is restored anew, which is how the PC's changes reach it.
+        if latest.is_some() && mirror.exists() {
+            std::fs::remove_dir_all(&root).map_err(io)?;
+            std::fs::remove_file(&mirror).map_err(io)?;
+        }
+        let fresh = !holds_a_catalog(&root);
+        recover_catalog(&folder, &root, &storage, key.as_ref(), latest, &token)?;
+        if fresh && read_only {
+            std::fs::write(&mirror, b"").map_err(io)?;
+        }
         let routing = load_routing(&folder)?;
         storage.configure_routes(&routing.folder_channels, &routing.known_channels);
         let drive = Drive::open_drive(&root, Arc::new(storage.clone()), config, key.as_ref())?;
@@ -327,8 +400,108 @@ impl<T: Transport> Registry<T> {
         // This phone publishes no snapshot, so it cannot tell which remote parts the ones in the
         // channel still refer to: none may be deleted.
         drive.volume.set_snapshot_floor(Some(0))?;
-        lock(&self.open).insert(record.id, drive.volume.clone());
+        if !read_only {
+            // Before anything is changed here: what a restored list holds is not this phone's.
+            drive.volume.sync_enroll(&device_name(&folder)?)?;
+        }
+        let opened = Opened {
+            volume: drive.volume,
+            storage,
+            key,
+            read_only,
+        };
+        let drive = opened.drive();
+        lock(&self.open).insert(record.id, opened);
         Ok(drive)
+    }
+
+    /// Bring an open drive's file list and the channel's in step: the PC's changes are applied
+    /// here and this phone's are posted to the drive's change log. A drive whose head is this
+    /// phone's also gets a new one, so that the files are found after a reinstall. A head
+    /// somebody else posted is never replaced.
+    pub fn sync(&self, id: &str, cancel: &Cancellation) -> Result<SyncState> {
+        let (volume, storage, key, read_only) = {
+            let open = lock(&self.open);
+            let opened = open.get(id).ok_or(ErrorCode::NotFound)?;
+            (
+                opened.volume.clone(),
+                opened.storage.clone(),
+                opened.key.clone(),
+                opened.read_only,
+            )
+        };
+        if read_only {
+            return Ok(SyncState::ReadOnly);
+        }
+        let token = cancel.token();
+        let gate = lock(&self.opening)
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        let _turn = wait(cancellable(&token, gate.lock()))?;
+        let folder = self.dir.join("drives").join(id);
+        let store = SnapshotStore::new(storage.clone(), key.clone());
+        let latest = wait(cancellable(&token, store.latest()))?.map_err(restore_error)?;
+        if !may_change(&folder, latest.as_ref()) {
+            return Ok(SyncState::ReadOnly);
+        }
+        let device = device_name(&folder)?;
+        let log = SyncLog::new(storage.clone(), key.clone(), SyncSendGate::new(true));
+        wait(log.sync_once(&volume, || Some(device.clone()), &token)).map_err(
+            |error| match error {
+                SyncError::Log(error) => restore_error(error),
+                SyncError::Drive(error) => error.into(),
+            },
+        )?;
+        if token.is_cancelled() {
+            return Err(ErrorCode::Cancelled.into());
+        }
+        let stats = volume.stats()?;
+        let (records, waiting) = volume.sync_unsent()?;
+        if !records.is_empty()
+            || waiting != 0
+            || stats.queue.pending_bytes != 0
+            || stats.queue.failed_bytes != 0
+            || stats.queue.unverified != 0
+        {
+            return Ok(SyncState::Waiting);
+        }
+        // shortcut: the phone posts no head for an encrypted drive, which it cannot make anyway.
+        if key.is_some() || !head_is_ours(&folder, latest.as_ref()) {
+            return Ok(SyncState::UpToDate);
+        }
+        let position = volume.sync_seen_position()?;
+        let export = folder.join("publish.db");
+        let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
+        let _ = std::fs::remove_file(&export);
+        let (taken_ms, fingerprint) = volume.export_catalog_with_fingerprint(&export)?;
+        let bytes = std::fs::read(&export).map_err(io)?;
+        std::fs::remove_file(&export).map_err(io)?;
+        let fingerprint: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
+        let last = std::fs::read_to_string(folder.join(FINGERPRINT_FILE)).ok();
+        if latest.is_some() && last.as_deref() == Some(&fingerprint) {
+            return Ok(SyncState::UpToDate);
+        }
+        let routing = RemoteRouting {
+            known_channels: storage.synced_channels(),
+            ..load_routing(&folder)?
+        };
+        let store = store.with_sync_position(Some(position));
+        let expected = latest.map(|(id, _)| id);
+        let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);
+        let head = match wait(cancellable(&token, publishing))? {
+            Ok(head) => head,
+            Err(SnapshotError::HeadChanged) => return Ok(SyncState::Waiting),
+            Err(error) => return Err(restore_error(error)),
+        };
+        match wait(cancellable(&token, store.latest()))?.map_err(restore_error)? {
+            Some((id, posted)) if posted.snapshot.msg == head.snapshot.msg => {
+                write_atomic(&folder, PUBLISHED_FILE, id.to_string().as_bytes()).map_err(io)?;
+                write_atomic(&folder, FINGERPRINT_FILE, fingerprint.as_bytes()).map_err(io)?;
+                Ok(SyncState::UpToDate)
+            }
+            _ => Ok(SyncState::Waiting),
+        }
     }
 
     fn list_file(&self) -> PathBuf {
@@ -343,6 +516,20 @@ impl<T: Transport> Registry<T> {
         };
         write_atomic(&self.dir, "drives.json", &serde_json::to_vec(&list)?)
     }
+}
+
+/// Made once per installation: a reinstalled phone reads its old records as another's.
+fn device_name(folder: &Path) -> Result<String> {
+    let file = folder.join(DEVICE_FILE);
+    if let Ok(name) = std::fs::read_to_string(&file) {
+        return Ok(name);
+    }
+    let random = VolumeMarker::new_random()
+        .map_err(|_| ErrorCode::Io)?
+        .volume_id;
+    let name = format!("phone-{}", &random[..8]);
+    write_atomic(folder, DEVICE_FILE, name.as_bytes()).map_err(CoreError::Io)?;
+    Ok(name)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -367,6 +554,7 @@ fn recover_catalog<T: Transport>(
     root: &Path,
     storage: &TelegramStorage<T>,
     key: Option<&MasterKey>,
+    head: Option<Option<(i32, Head)>>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
@@ -420,7 +608,14 @@ fn recover_catalog<T: Transport>(
         }
     }
     let store = SnapshotStore::new(storage.clone(), key.cloned());
-    let routing = match wait(cancellable(cancel, store.restore_to_with_routing(&staged)))? {
+    // The head was already asked for; `None` only when it could not be and a catalog is here.
+    let restoring = async {
+        match head.flatten() {
+            Some(head) => store.restore_head_to_with_routing(&staged, head).await,
+            None => Err(SnapshotError::NoSnapshot),
+        }
+    };
+    let routing = match wait(cancellable(cancel, restoring))? {
         Ok((_, routing, _)) => routing,
         Err(SnapshotError::NoSnapshot) => {
             if has_recovery_data {

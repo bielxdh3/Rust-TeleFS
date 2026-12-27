@@ -18,13 +18,34 @@ pub const MAX_READ: u32 = 1 << 20;
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
+fn writable(read_only: bool) -> Result<()> {
+    if read_only {
+        return Err(ErrorCode::ReadOnly.into());
+    }
+    Ok(())
+}
+
 pub struct Drive<S> {
     pub(crate) volume: Volume<S>,
+    /// A drive the PC publishes without sync: what changed here would never reach it.
+    read_only: bool,
 }
 
 impl<S: RemoteStorage> Drive<S> {
     pub fn new(volume: Volume<S>) -> Self {
-        Self { volume }
+        Self {
+            volume,
+            read_only: false,
+        }
+    }
+
+    pub(crate) fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    fn writable(&self) -> Result<()> {
+        writable(self.read_only)
     }
 
     /// Open (or create) the drive kept in `root`; `key` is the master key of an encrypted one.
@@ -64,16 +85,19 @@ impl<S: RemoteStorage> Drive<S> {
     }
 
     pub fn mkdir(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.writable()?;
         Ok(self.volume.mkdir_in(parent, name)?)
     }
 
     /// Rename or move. Never replaces what is already at the destination.
     pub fn rename(&self, id: NodeId, new_parent: NodeId, new_name: &str) -> Result<Node> {
+        self.writable()?;
         Ok(self.volume.rename_id(id, new_parent, new_name, false)?)
     }
 
     /// Delete a file or an empty folder.
     pub fn delete(&self, id: NodeId) -> Result<()> {
+        self.writable()?;
         Ok(self.volume.delete_id(id)?)
     }
 
@@ -83,6 +107,7 @@ impl<S: RemoteStorage> Drive<S> {
     /// first failure or a cancellation stops the walk:
     /// what was already deleted stays deleted, and the rest stays where it was.
     pub fn delete_tree(&self, id: NodeId, cancel: &Cancellation) -> Result<()> {
+        self.writable()?;
         // The catalog refuses the root itself, but only after its contents were gone.
         if id == ROOT_ID {
             return Err(ErrorCode::InvalidMove.into());
@@ -120,6 +145,7 @@ impl<S: RemoteStorage> Drive<S> {
 
     /// Create a new empty file and open it.
     pub fn create_file(&self, parent: NodeId, name: &str) -> Result<OpenFile<S>> {
+        self.writable()?;
         Ok(self.file(self.volume.create_in(parent, name)?))
     }
 
@@ -127,6 +153,7 @@ impl<S: RemoteStorage> Drive<S> {
         OpenFile {
             volume: self.volume.clone(),
             handle,
+            read_only: self.read_only,
             closed: AtomicBool::new(false),
             ahead: Arc::default(),
         }
@@ -138,6 +165,7 @@ impl<S: RemoteStorage> Drive<S> {
 pub struct OpenFile<S: RemoteStorage> {
     volume: Volume<S>,
     handle: Handle,
+    read_only: bool,
     closed: AtomicBool,
     ahead: Arc<ReadAhead>,
 }
@@ -167,6 +195,7 @@ impl<S: RemoteStorage> OpenFile<S> {
     /// A write cancelled after part of it was taken leaves the file unverified (see
     /// [`Volume::write_cancellable`]).
     pub async fn write_at(&self, offset: u64, data: Vec<u8>, cancel: &Cancellation) -> Result<()> {
+        writable(self.read_only)?;
         let (volume, handle, token) = self.parts(cancel);
         run(async move {
             volume
@@ -178,6 +207,7 @@ impl<S: RemoteStorage> OpenFile<S> {
 
     /// Set the file length, extending with zeros or discarding the tail.
     pub async fn truncate(&self, len: u64, cancel: &Cancellation) -> Result<()> {
+        writable(self.read_only)?;
         let (volume, handle, token) = self.parts(cancel);
         run(async move { volume.truncate_cancellable(handle, len, &token).await }).await
     }
