@@ -298,8 +298,8 @@ pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
 pub use import::{ImportOptions, ImportReport};
-pub use upload_progress::{UploadFileProgress, UploadFileState};
 pub use trash::TrashEntry;
+pub use upload_progress::{UploadFileProgress, UploadFileState};
 
 struct PartRec {
     idx: u32,
