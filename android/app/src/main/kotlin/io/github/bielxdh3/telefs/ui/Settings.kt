@@ -95,6 +95,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
+        LockDelayChoice(lock)
         // With the lock on the drives stay in the system's picker unless hidden here.
         if (!state.demo && lock.enabled) {
             PrefRow(prefs, MainActivity.HIDE_DRIVE, false, R.string.hide_drive) {
@@ -203,6 +204,22 @@ private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, lab
         Text(stringResource(label), Modifier.weight(1f))
         Switch(on, null)
     }
+}
+
+private val LOCK_DELAYS = listOf(
+    "30" to R.string.delay_30_seconds,
+    "60" to R.string.delay_1_minute,
+    "300" to R.string.delay_5_minutes,
+    "900" to R.string.delay_15_minutes,
+    "1800" to R.string.delay_30_minutes,
+)
+
+/** How long away before the lock asks again; nothing to choose while it is off. */
+@Composable
+fun LockDelayChoice(lock: AppLock) {
+    if (!lock.enabled) return
+    Section(stringResource(R.string.lock_after))
+    Choices(LOCK_DELAYS, (lock.delay / 1000).toString()) { lock.chooseDelay(it.toLong() * 1000) }
 }
 
 /** The switch moves only once the owner is confirmed, which also shows that the prompt works here. */

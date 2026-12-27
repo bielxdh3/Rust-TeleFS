@@ -85,6 +85,8 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
             prefs.getBoolean(MainActivity.APP_LOCK, false),
             { app.getSystemService(KeyguardManager::class.java).isDeviceSecure },
             SystemClock::elapsedRealtime,
+            prefs.getLong("lockDelay", LOCK_AFTER_MS),
+            { prefs.edit().putLong("lockDelay", it).apply() },
         ) { prefs.edit().putBoolean(MainActivity.APP_LOCK, it).apply() }.also { appLock = it }
     }
 
