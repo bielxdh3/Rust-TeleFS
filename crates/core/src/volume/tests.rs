@@ -2252,7 +2252,11 @@ async fn a_queued_small_file_being_rewritten_is_left_out_of_the_bundle() {
 
         v.process_batch(&CancellationToken::new()).await.unwrap();
         v.process_batch(&CancellationToken::new()).await.unwrap();
-        assert_eq!(job_state(&v, node), crate::queue::JobState::Staged, "{busy}");
+        assert_eq!(
+            job_state(&v, node),
+            crate::queue::JobState::Staged,
+            "{busy}"
+        );
 
         v.close(h).unwrap();
         upload_all(&v).await;
