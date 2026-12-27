@@ -1999,9 +1999,8 @@ fn detail_header(
             | UploadFileState::Sending
             | UploadFileState::Pausing
             | UploadFileState::Paused
-            | UploadFileState::Unverified
     );
-    // nothing to pause: it is not sent until the user decides
+    // nothing to pause or cancel: it is not sent until the user decides
     let undecided = state == UploadFileState::Unverified;
     let is_paused = state == UploadFileState::Paused;
     let pausing = detail.pausing || state == UploadFileState::Pausing;
@@ -2034,11 +2033,8 @@ fn detail_header(
     ui.horizontal(|ui| {
         let reserve = if can_control {
             cancel_width(ui, cancel_label)
-                + if undecided {
-                    0.0
-                } else {
-                    ui.spacing().item_spacing.x + action_button_width(ui, action_icon, action_label)
-                }
+                + ui.spacing().item_spacing.x
+                + action_button_width(ui, action_icon, action_label)
                 + theme::space::L
         } else {
             0.0
@@ -2064,14 +2060,7 @@ fn detail_header(
                         publication_id: file.publication_id,
                     });
                 }
-                if !undecided
-                    && upload_action_button(
-                        ui,
-                        Kind::Secondary,
-                        action_icon,
-                        action_label,
-                        !pausing,
-                    )
+                if upload_action_button(ui, Kind::Secondary, action_icon, action_label, !pausing)
                     .clicked()
                     && let Some((drive, node)) = detail.key.clone()
                 {
