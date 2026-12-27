@@ -5951,14 +5951,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 {
                     // held so that no unlock saves a password while it is being forgotten
                     let _run = d.run.lock().await;
+                    // deleted first: a failure leaves the preference on, to be turned off again
+                    if !remember {
+                        self.forget_password(&drive)?;
+                    }
                     let old =
                         std::mem::replace(&mut lock(&d.rec).options.remember_password, remember);
                     if let Err(error) = self.save() {
                         lock(&d.rec).options.remember_password = old;
                         return Err(error);
-                    }
-                    if !remember {
-                        self.forget_password(&drive)?;
                     }
                 }
                 self.emit_drive(&d).await;
