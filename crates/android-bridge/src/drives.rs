@@ -404,12 +404,12 @@ impl<T: Transport> Registry<T> {
             None => mirror.exists(),
         };
         // An untouched copy is restored anew, which is how the PC's changes reach it.
-        if latest.is_some() && mirror.exists() {
-            std::fs::remove_dir_all(&root).map_err(io)?;
+        let refresh = latest.is_some() && mirror.exists();
+        let fresh = !holds_a_catalog(&root);
+        recover_catalog(&folder, &root, &storage, key.as_ref(), latest, refresh, &token)?;
+        if refresh && !read_only {
             std::fs::remove_file(&mirror).map_err(io)?;
         }
-        let fresh = !holds_a_catalog(&root);
-        recover_catalog(&folder, &root, &storage, key.as_ref(), latest, &token)?;
         if fresh && read_only {
             std::fs::write(&mirror, b"").map_err(io)?;
         }
@@ -583,19 +583,22 @@ const ROUTING_FILE: &str = "routes.json";
 
 /// A missing catalog is restored from the channel before a volume may be created over it: an
 /// empty one would hide what another device saved. A channel without a snapshot starts empty.
+/// With `refresh`, the catalog here is an untouched copy, replaced only once the new one is whole.
+#[allow(clippy::too_many_arguments)]
 fn recover_catalog<T: Transport>(
     folder: &Path,
     root: &Path,
     storage: &TelegramStorage<T>,
     key: Option<&MasterKey>,
     head: Option<Option<(i32, Head)>>,
+    refresh: bool,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
     // A power loss can keep the name of a catalog and lose its contents.
     let catalog = root.join("catalog.db");
     let catalog_exists = catalog.try_exists().map_err(io)?;
-    if catalog_exists && (!catalog.is_file() || holds_a_catalog(root)) {
+    if !refresh && catalog_exists && (!catalog.is_file() || holds_a_catalog(root)) {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(io)?;
@@ -604,7 +607,9 @@ fn recover_catalog<T: Transport>(
     // is all that remains locally.
     let mut cache_exists = false;
     let mut has_recovery_data = false;
-    for entry in std::fs::read_dir(root).map_err(io)? {
+    // A copy to be replaced holds nothing of this phone's to look after.
+    let looked_at = if refresh { 0 } else { usize::MAX };
+    for entry in std::fs::read_dir(root).map_err(io)?.take(looked_at) {
         let entry = entry.map_err(io)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -651,6 +656,7 @@ fn recover_catalog<T: Transport>(
     };
     let routing = match wait(cancellable(cancel, restoring))? {
         Ok((_, routing, _)) => routing,
+        Err(SnapshotError::NoSnapshot) if refresh => return Ok(()),
         Err(SnapshotError::NoSnapshot) => {
             if has_recovery_data {
                 return Err(ErrorCode::Integrity.into());
@@ -665,18 +671,40 @@ fn recover_catalog<T: Transport>(
     // The routes first: once the catalog is in place nothing restores them again.
     let json = serde_json::to_vec(&routing).map_err(|_| ErrorCode::Integrity)?;
     write_atomic(folder, ROUTING_FILE, &json).map_err(io)?;
-    if cache_exists {
-        move_before_restore(root, "cache").map_err(io)?;
-    }
-    for name in [
-        "catalog.db",
-        "catalog.db-wal",
-        "catalog.db-shm",
-        "catalog.db-journal",
-    ] {
-        move_before_restore(root, name).map_err(io)?;
+    if refresh {
+        remove_copy(root).map_err(io)?;
+    } else {
+        if cache_exists {
+            move_before_restore(root, "cache").map_err(io)?;
+        }
+        for name in [
+            "catalog.db",
+            "catalog.db-wal",
+            "catalog.db-shm",
+            "catalog.db-journal",
+        ] {
+            move_before_restore(root, name).map_err(io)?;
+        }
     }
     install_catalog(root, &staged).map_err(io)
+}
+
+/// Everything of an untouched copy, but not what an earlier recovery set aside.
+fn remove_copy(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_catalog_backup(&name) || is_before_restore(&name, "cache") {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn is_before_restore(name: &str, original: &str) -> bool {
