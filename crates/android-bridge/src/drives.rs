@@ -342,14 +342,15 @@ impl<T: Transport> Registry<T> {
         unlock: Option<(&dyn KeyStore, &str)>,
         cancel: &Cancellation,
     ) -> Result<Drive<TelegramStorage<T>>> {
-        if let Some(opened) = lock(&self.open).get(id) {
-            return Ok(opened.drive());
-        }
+        // The list first: a drive left open by whoever was signed in before is not to be reached.
         let record = self
             .drives()?
             .into_iter()
             .find(|drive| drive.id == id)
             .ok_or(ErrorCode::NotFound)?;
+        if let Some(opened) = lock(&self.open).get(id) {
+            return Ok(opened.drive());
+        }
         let gate = lock(&self.opening)
             .entry(record.id.clone())
             .or_default()

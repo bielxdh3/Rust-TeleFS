@@ -1042,3 +1042,20 @@ fn forgetting_the_list_keeps_what_is_on_the_phone() {
         .unwrap();
     assert_eq!(registry.drives().unwrap()[0].id, made.id);
 }
+
+#[test]
+fn a_drive_left_open_is_not_reachable_once_the_list_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let first = registry(dir.path(), &fake);
+    let made = first.create("Theirs", &Cancellation::new()).unwrap();
+    first.open(&made.id, None, &Cancellation::new()).unwrap();
+    first.forget().unwrap();
+
+    let same = first.open(&made.id, None, &Cancellation::new());
+    assert_eq!(code(same), ErrorCode::NotFound);
+    // Nor in the next process.
+    let next = registry(dir.path(), &fake);
+    let restarted = next.open(&made.id, None, &Cancellation::new());
+    assert_eq!(code(restarted), ErrorCode::NotFound);
+}
