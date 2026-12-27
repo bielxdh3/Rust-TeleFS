@@ -5652,6 +5652,31 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             Transfers { drive } => self.transfers(drive).await,
             UploadProgress { drive } => self.upload_progress(drive).await,
             ListUnverified { drive } => self.list_unverified(&drive).await,
+            ListTrash { drive } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                let entries = vol
+                    .trash()
+                    .map_err(core_err)?
+                    .into_iter()
+                    .map(|e| TrashItem {
+                        id: e.id,
+                        path: e.path,
+                        size: e.size,
+                        deleted_ms: e.deleted_ms,
+                    })
+                    .collect();
+                Ok(ResponseBody::Trash { entries })
+            }
+            RestoreTrash { drive, id } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                vol.restore(id).map_err(core_err)?;
+                Ok(ResponseBody::Ack)
+            }
+            EmptyTrash { drive } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                vol.empty_trash().map_err(core_err)?;
+                Ok(ResponseBody::Ack)
+            }
             ResolveUnverified { drive, path, keep } => {
                 let (_, vol) = self.volume_of(&drive).await?;
                 vol.resolve_unverified(&path, keep).map_err(core_err)?;

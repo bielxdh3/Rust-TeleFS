@@ -9601,3 +9601,35 @@ async fn files_past_the_trash_retention_are_purged_while_the_drive_is_mounted() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_trash_is_listed_restored_and_emptied_on_request() {
+    let fx = fixture(fast(), true).await;
+    let id = add(&fx.agent, "d", "T:").await.id;
+    mount(&fx.agent, &id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/a.txt", b"kept in the trash").await;
+    settled(&fx.agent, &id).await;
+    let list = || async {
+        match ok(&fx.agent, RequestBody::ListTrash { drive: id.clone() }).await {
+            ResponseBody::Trash { entries } => entries,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    vol.delete("/a.txt").unwrap();
+    let entries = list().await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].path.as_str(), entries[0].size), ("/a.txt", 17));
+    let restore = RequestBody::RestoreTrash {
+        drive: id.clone(),
+        id: entries[0].id,
+    };
+    assert!(matches!(ok(&fx.agent, restore).await, ResponseBody::Ack));
+    assert_eq!(vol.stat("/a.txt").unwrap().size, 17);
+
+    vol.delete("/a.txt").unwrap();
+    let empty = RequestBody::EmptyTrash { drive: id.clone() };
+    assert!(matches!(ok(&fx.agent, empty).await, ResponseBody::Ack));
+    assert!(list().await.is_empty());
+}

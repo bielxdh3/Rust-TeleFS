@@ -442,6 +442,10 @@ impl FakeAgent {
                 }
                 Ok(ResponseBody::Ack)
             }
+            ListTrash { .. } => Ok(ResponseBody::Trash {
+                entries: Vec::new(),
+            }),
+            RestoreTrash { .. } | EmptyTrash { .. } => Ok(ResponseBody::Ack),
             GetCacheOptions { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 let t = s.transfers.get(&drive).copied().unwrap_or_default();

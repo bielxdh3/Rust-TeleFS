@@ -182,6 +182,7 @@ pub enum Busy {
     FolderRoute(DriveId),
     Restore(DriveId),
     Unverified(DriveId),
+    Trash(DriveId),
     Logs,
     WriteMode,
     UpdateCheck,
@@ -247,6 +248,11 @@ pub enum Dialog {
     ClearCache {
         drive: DriveId,
         name: String,
+    },
+    Trash {
+        drive: DriveId,
+        name: String,
+        confirm_empty: bool,
     },
     DriveSettings {
         drive: DriveId,
@@ -384,6 +390,13 @@ pub enum Action {
     ConfirmRemove,
     AskClearCache(DriveId),
     ConfirmClearCache,
+    OpenTrash(DriveId),
+    RestoreTrash {
+        drive: DriveId,
+        id: u64,
+    },
+    AskEmptyTrash,
+    ConfirmEmptyTrash,
     OpenDriveSettings(DriveId),
     SubmitDriveSettings,
     AskUnlock(DriveId),
@@ -529,6 +542,9 @@ enum Pending {
     ChangePassword(DriveId),
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
+    ListTrash(DriveId),
+    RestoreTrash(DriveId, u64),
+    EmptyTrash(DriveId),
     Snapshot(DriveId),
     AvailableChats,
     ImportedChats,
@@ -610,6 +626,7 @@ pub struct Model {
     /// The card error that came from a backup, so a published one clears it and nothing else.
     backup_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
+    pub trash: BTreeMap<DriveId, Vec<TrashItem>>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
     pub available_chats_error: Option<String>,
@@ -733,6 +750,7 @@ impl Model {
             card_errors: BTreeMap::new(),
             backup_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
+            trash: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
             available_chats_error: None,
@@ -1695,6 +1713,58 @@ impl Model {
                     self.dialog = None;
                 }
             }
+            Action::OpenTrash(id) => {
+                if let Some(name) = self.drive(&id).map(|d| d.name.clone()) {
+                    // an earlier listing may be out of date
+                    self.trash.remove(&id);
+                    self.dialog = Some(Dialog::Trash {
+                        drive: id.clone(),
+                        name,
+                        confirm_empty: false,
+                    });
+                    self.busy.insert(Busy::Trash(id.clone()));
+                    self.request(
+                        RequestBody::ListTrash { drive: id.clone() },
+                        Pending::ListTrash(id),
+                    );
+                }
+            }
+            Action::RestoreTrash { drive, id } => {
+                if self.busy.insert(Busy::Trash(drive.clone())) {
+                    self.request(
+                        RequestBody::RestoreTrash {
+                            drive: drive.clone(),
+                            id,
+                        },
+                        Pending::RestoreTrash(drive, id),
+                    );
+                }
+            }
+            Action::AskEmptyTrash => {
+                if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
+                    *confirm_empty = true;
+                }
+            }
+            Action::ConfirmEmptyTrash => {
+                if let Some(Dialog::Trash {
+                    drive,
+                    confirm_empty,
+                    ..
+                }) = &mut self.dialog
+                    && *confirm_empty
+                {
+                    *confirm_empty = false;
+                    let drive = drive.clone();
+                    if self.busy.insert(Busy::Trash(drive.clone())) {
+                        self.request(
+                            RequestBody::EmptyTrash {
+                                drive: drive.clone(),
+                            },
+                            Pending::EmptyTrash(drive),
+                        );
+                    }
+                }
+            }
             Action::LoadUnverified(id) => {
                 if self.busy.insert(Busy::Unverified(id.clone())) {
                     self.request(
@@ -2368,6 +2438,7 @@ impl Model {
                 | Dialog::DisableEncryption { drive }
                 | Dialog::ChangePassword { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
+            Some(Dialog::Trash { drive, .. }) => self.is_busy(&Busy::Trash(drive.clone())),
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
             Some(Dialog::UnmountBeforeRestore { drive, .. }) => {
                 self.is_busy(&Busy::Drive(drive.clone()))
@@ -2719,6 +2790,44 @@ impl Model {
                 }
                 Err(e) => self.fail(&id, &e),
             },
+            (Pending::ListTrash(id), r) => {
+                self.busy.remove(&Busy::Trash(id.clone()));
+                match r {
+                    Ok(ResponseBody::Trash { entries }) => {
+                        self.trash.insert(id, entries);
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.fail(&id, &e),
+                }
+            }
+            (Pending::RestoreTrash(drive, id), r) => {
+                self.busy.remove(&Busy::Trash(drive.clone()));
+                match r {
+                    Ok(_) => {
+                        if let Some(list) = self.trash.get_mut(&drive) {
+                            list.retain(|e| e.id != id);
+                        }
+                        self.toast(
+                            ToastKind::Success,
+                            tr("The file was restored.").into_owned(),
+                        );
+                    }
+                    Err(e) => self.fail(&drive, &e),
+                }
+            }
+            (Pending::EmptyTrash(id), r) => {
+                self.busy.remove(&Busy::Trash(id.clone()));
+                match r {
+                    Ok(_) => {
+                        self.trash.insert(id, Vec::new());
+                        self.toast(
+                            ToastKind::Success,
+                            tr("The recycle bin was emptied.").into_owned(),
+                        );
+                    }
+                    Err(e) => self.fail(&id, &e),
+                }
+            }
             (Pending::ListUnverified(id), r) => {
                 self.busy.remove(&Busy::Unverified(id.clone()));
                 match r {
@@ -3060,6 +3169,7 @@ impl Model {
                         self.drives.retain(|d| d.id != id);
                         self.transfers.remove(&id);
                         self.unverified.remove(&id);
+                        self.trash.remove(&id);
                         tf!("{} was removed from this PC.", name)
                     }
                     Pending::SetStorage(_, options) => {
@@ -3136,6 +3246,7 @@ impl Model {
             Some(
                 Dialog::RemoveDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
+                | Dialog::Trash { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }

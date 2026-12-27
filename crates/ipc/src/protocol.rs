@@ -375,6 +375,19 @@ pub enum RequestBody {
         path: String,
         keep: bool,
     },
+    /// The files in a mounted drive's recycle bin.
+    ListTrash {
+        drive: DriveId,
+    },
+    /// Put one of them back where it was; nothing there is replaced.
+    RestoreTrash {
+        drive: DriveId,
+        id: u64,
+    },
+    /// Delete everything in the recycle bin for good.
+    EmptyTrash {
+        drive: DriveId,
+    },
     GetCacheOptions {
         drive: DriveId,
     },
@@ -560,6 +573,9 @@ impl RequestBody {
             | Mount { drive }
             | Unmount { drive }
             | ListUnverified { drive }
+            | ListTrash { drive }
+            | RestoreTrash { drive, .. }
+            | EmptyTrash { drive }
             | GetCacheOptions { drive }
             | ClearCache { drive }
             | SnapshotNow { drive }
@@ -1073,6 +1089,17 @@ pub struct UpdateInfo {
     pub available: Option<AvailableUpdate>,
 }
 
+/// One file in a drive's recycle bin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashItem {
+    pub id: u64,
+    /// Where it was deleted from, relative to the drive.
+    pub path: String,
+    pub size: u64,
+    /// Milliseconds since the Unix epoch.
+    pub deleted_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
@@ -1095,6 +1122,9 @@ pub enum ResponseBody {
     },
     Unverified {
         paths: Vec<String>,
+    },
+    Trash {
+        entries: Vec<TrashItem>,
     },
     Cache(CacheInfo),
     CacheCleared {

@@ -2843,3 +2843,56 @@ fn drive_settings_set_the_drives_own_ram_buffer_above_4_gib() {
     );
     assert_eq!(r.m().drives[0].options.write_buffer_mb, Some(8192));
 }
+
+#[test]
+fn the_recycle_bin_lists_restores_and_empties_only_after_asking() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenTrash("d1".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListTrash { drive: "d1".into() }]
+    );
+    let item = |id: u64| telefs_ipc::protocol::TrashItem {
+        id,
+        path: format!("/{id}.txt"),
+        size: 1,
+        deleted_ms: 0,
+    };
+    r.reply(
+        |b| matches!(b, RequestBody::ListTrash { .. }),
+        Ok(ResponseBody::Trash {
+            entries: vec![item(7), item(8)],
+        }),
+    );
+    assert_eq!(r.m().trash["d1"].len(), 2);
+    r.act(Action::RestoreTrash {
+        drive: "d1".into(),
+        id: 7,
+    });
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::RestoreTrash {
+            drive: "d1".into(),
+            id: 7
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::RestoreTrash { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().trash["d1"], vec![item(8)]);
+    // nothing is deleted before the person confirms
+    r.take_sent();
+    r.act(Action::AskEmptyTrash);
+    assert_eq!(r.take_sent(), vec![]);
+    r.act(Action::ConfirmEmptyTrash);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::EmptyTrash { drive: "d1".into() }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::EmptyTrash { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert!(r.m().trash["d1"].is_empty());
+}

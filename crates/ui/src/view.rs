@@ -1430,6 +1430,18 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             {
                 actions.push(Action::AskEnableEncryption(id.clone()));
             }
+            if drive.state == DriveState::Mounted
+                && widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::HISTORY),
+                    "Recycle bin",
+                    !busy,
+                )
+                .clicked()
+            {
+                actions.push(Action::OpenTrash(id.clone()));
+            }
             if widgets::button(
                 ui,
                 widgets::Kind::Danger,
@@ -3017,6 +3029,38 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
                         dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
                     }
+                    Dialog::Trash { drive, confirm_empty, .. } => {
+                        let entries = model.trash.get(drive.as_str());
+                        match entries {
+                            None => {
+                                widgets::muted(ui, "Loading…");
+                            }
+                            Some(entries) if entries.is_empty() => {
+                                widgets::muted(ui, "The recycle bin is empty.");
+                            }
+                            Some(entries) => {
+                                for entry in entries {
+                                    let days = (model.unix_now - entry.deleted_ms / 1000).max(0) / 86_400;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(&entry.path).monospace());
+                                        widgets::small_muted(ui, tf!("{} · deleted {} days ago", format::bytes(entry.size), days));
+                                        if widgets::button(ui, widgets::Kind::Secondary, Some(widgets::icon::HISTORY), "Restore", !busy).clicked() {
+                                            actions.push(Action::RestoreTrash { drive: drive.clone(), id: entry.id });
+                                        }
+                                    });
+                                }
+                                ui.add_space(theme::space::L);
+                                if *confirm_empty {
+                                    widgets::small_muted(ui, "Everything in the recycle bin is deleted for good. This cannot be undone.");
+                                    if widgets::button(ui, widgets::Kind::Danger, Some(widgets::icon::DELETE), "Delete for good", !busy).clicked() {
+                                        actions.push(Action::ConfirmEmptyTrash);
+                                    }
+                                } else if widgets::button(ui, widgets::Kind::Danger, Some(widgets::icon::DELETE), "Empty recycle bin", !busy).clicked() {
+                                    actions.push(Action::AskEmptyTrash);
+                                }
+                            }
+                        }
+                    }
                     Dialog::DriveSettings {
                         drive,
                         cache_gb,
@@ -3456,6 +3500,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::AddDrive(_) => "Add a drive",
         Dialog::RemoveDrive { .. } => "Remove drive",
         Dialog::ClearCache { .. } => "Clear cache",
+        Dialog::Trash { .. } => "Recycle bin",
         Dialog::DriveSettings { .. } => "Drive settings",
         Dialog::Unlock { .. } => "Unlock drive",
         Dialog::EnableEncryption { .. } => "Enable encryption",
@@ -3482,6 +3527,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
+        Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,

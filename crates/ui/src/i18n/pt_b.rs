@@ -1292,4 +1292,13 @@ pub static PT_B: &[(&str, &str)] = &[
         "could not delete the local files of the removed drive: {}",
         "Não foi possível apagar os arquivos locais do drive removido: {}",
     ),
+    ("Recycle bin", "Lixeira"),
+    ("The recycle bin is empty.", "A lixeira está vazia."),
+    ("Restore", "Restaurar"),
+    ("{} · deleted {} days ago", "{} · excluído há {} dias"),
+    ("Empty recycle bin", "Esvaziar a lixeira"),
+    ("Delete for good", "Apagar de vez"),
+    ("Everything in the recycle bin is deleted for good. This cannot be undone.", "Tudo o que está na lixeira será apagado de vez. Não dá para desfazer."),
+    ("The file was restored.", "O arquivo foi restaurado."),
+    ("The recycle bin was emptied.", "A lixeira foi esvaziada."),
 ];
