@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
@@ -180,7 +181,9 @@ fun NameDialog(title: String, initial: String, action: String, onDone: (String) 
             TextField(
                 name,
                 { name = it },
-                Modifier.fillMaxWidth(),
+                // A fixed width that fits the narrowest dialog: the field's own minimum does not, and
+                // the dialog then never settles on a size.
+                Modifier.width(232.dp),
                 label = { Text(stringResource(R.string.name_label)) },
                 singleLine = true,
             )

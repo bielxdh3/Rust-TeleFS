@@ -14,5 +14,5 @@
     <string name="upload_stopped_unsent">Há alterações só na memória que não foram enviadas. Elas se perdem se o Android fechar o TeleFS.</string>
     <string name="demo_nothing_sent">Demonstração: nada foi enviado</string>
     <string name="upload_battery">Bateria fraca</string>
-    <string name="upload_battery_text">Os envios pausam em 1% até você ligar o carregador.</string>
+    <string name="upload_battery_text">Os envios pausam em 1%% até você ligar o carregador.</string>
 </resources>
