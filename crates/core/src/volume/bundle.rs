@@ -275,7 +275,20 @@ impl<S: RemoteStorage> Volume<S> {
             .min(budget.map_or(u64::MAX, |b| b.bundle_share()));
         let mut charged = Vec::new();
         let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
-        let namespace = upload_namespace(&self.inner.catalog, &self.inner.catalog.get(first)?)?;
+        let first_node = match self.inner.catalog.get(first) {
+            Ok(node) => node,
+            // deleted while this worker waited: nothing is left to send
+            Err(CoreError::NotFound) => {
+                claims.end(first);
+                reports.push(UploadReport {
+                    node: first,
+                    outcome: self.drop_job(first)?,
+                });
+                return Ok(Gathered::Nothing);
+            }
+            Err(e) => return Err(e),
+        };
+        let namespace = upload_namespace(&self.inner.catalog, &first_node)?;
         self.await_more_files(limit).await?;
         let mut members: Vec<Member> = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
