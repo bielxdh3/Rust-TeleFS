@@ -1482,7 +1482,6 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             None
         };
-        self.mark_handle_wrote(h);
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
         let mut waiting_logged = false;
         let part_size = self.part_geometry().2.max(1);
