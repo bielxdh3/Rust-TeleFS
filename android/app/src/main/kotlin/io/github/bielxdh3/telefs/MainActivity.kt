@@ -1,12 +1,17 @@
 package io.github.bielxdh3.telefs
 
+import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -112,7 +117,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         viewModel.model.onUploadAction = { added ->
             // Only a new upload asks for notifications; the answer starts the service below.
-            if (!added || !askForUploadNotifications(0)) UploadService.start(this)
+            if (!added || !askForUploadNotifications(0)) {
+                UploadService.start(this)
+                if (added) askBatteryExemption()
+            }
         }
         viewModel.model.onEmptyQueue = { UploadService.clearProgress(this) }
         viewModel.model.reconcile()
@@ -196,6 +204,23 @@ class MainActivity : ComponentActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         UploadService.start(this)
+        askBatteryExemption()
+    }
+
+    /** Asked on the first upload only: a refusal is final. */
+    @SuppressLint("BatteryLife")
+    private fun askBatteryExemption() {
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(BATTERY_ASKED, false)) return
+        prefs.edit().putBoolean(BATTERY_ASKED, true).apply()
+        if (getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) return
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")),
+            )
+        } catch (_: ActivityNotFoundException) {
+            // A phone without that screen keeps its battery rules.
+        }
     }
 
     companion object {
@@ -203,6 +228,7 @@ class MainActivity : ComponentActivity() {
         const val LANGUAGE = "language"
         const val THEME = "theme"
         const val APP_LOCK = "app_lock"
+        private const val BATTERY_ASKED = "battery_asked"
         const val MOBILE_DATA = "mobile_data"
 
         /** [base] in the language picked in Settings; empty follows the phone. */
