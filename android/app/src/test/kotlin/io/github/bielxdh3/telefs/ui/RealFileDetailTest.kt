@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs.ui
 
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
@@ -20,6 +21,15 @@ import org.robolectric.annotation.Config
 class RealFileDetailTest {
     @get:Rule
     val rule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun noThumbnailIsInventedForARealPhotoInTheList() {
+        val photo = Entry(5, "a.jpg", null, false, 10, LocalDate.of(2026, 1, 2), false)
+        val state = AppState(screen = Screen.Main, entries = listOf(photo))
+        rule.setContent { TeleFsTheme(false) { FilesScreen(AppModel(), state) } }
+
+        rule.onNodeWithTag("sample picture", useUnmergedTree = true).assertDoesNotExist()
+    }
 
     @Test
     fun noDimensionsAreInventedForARealPhoto() {

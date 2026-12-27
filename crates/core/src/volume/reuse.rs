@@ -69,8 +69,17 @@ impl<S: RemoteStorage> Volume<S> {
 
 // Index, offset, block size and overhead must match too: the index is part of what an encrypted
 // block authenticates, and reads rely on the rest.
-const SAME_PLACE: &str = "state = 'live' AND len = ?1 AND idx = ?2 AND offset = ?3
+const SAME_PLACE: &str = "len = ?1 AND idx = ?2 AND offset = ?3
     AND block_size = ?4 AND overhead = ?5";
+
+/// A part a file uses, or also one left by an import that did not finish.
+fn states(abandoned: bool) -> &'static str {
+    if abandoned {
+        "state IN ('live', 'obsolete')"
+    } else {
+        "state = 'live'"
+    }
+}
 
 impl<S: RemoteStorage> Volume<S> {
     /// Cheap check before the part is read to hash it.
@@ -81,10 +90,14 @@ impl<S: RemoteStorage> Volume<S> {
         len: u64,
         block_size: u64,
         overhead: u64,
+        abandoned: bool,
     ) -> Result<bool> {
         self.inner.db.with(|c| {
             Ok(c.query_row(
-                &format!("SELECT EXISTS (SELECT 1 FROM parts WHERE {SAME_PLACE})"),
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM parts WHERE {} AND {SAME_PLACE})",
+                    states(abandoned)
+                ),
                 (
                     len as i64,
                     idx,
@@ -97,6 +110,7 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn identical_part(
         &self,
         idx: u32,
@@ -105,6 +119,7 @@ impl<S: RemoteStorage> Volume<S> {
         block_size: u64,
         overhead: u64,
         content: [u8; 32],
+        abandoned: bool,
     ) -> Result<Option<SourcePart>> {
         self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -113,9 +128,10 @@ impl<S: RemoteStorage> Volume<S> {
                             CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
                             CASE WHEN seal_version < 0 THEN version ELSE seal_version END,
                             ref_offset
-                     FROM parts WHERE {SAME_PLACE}
+                     FROM parts WHERE {} AND {SAME_PLACE}
                        AND COALESCE(content_hash, CASE WHEN overhead = 0 THEN hash END) = ?6
-                     ORDER BY id DESC LIMIT 1"
+                     ORDER BY id DESC LIMIT 1",
+                    states(abandoned)
                 ),
                 (
                     len as i64,

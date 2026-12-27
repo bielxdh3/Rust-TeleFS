@@ -1,0 +1,22 @@
+package io.github.bielxdh3.telefs
+
+/** A file being sent in parts from the original: enough to start it again after a restart. */
+data class SavedSend(val drive: String, val parent: Int?, val name: String, val size: Long, val source: String)
+
+/** The sends that have not finished, kept across restarts. */
+interface SendStore {
+    fun load(): List<SavedSend>
+
+    fun save(all: List<SavedSend>)
+
+    /** The source again, as a detached descriptor: whoever takes it closes it. */
+    fun open(source: String): Int
+}
+
+object NoSends : SendStore {
+    override fun load() = emptyList<SavedSend>()
+
+    override fun save(all: List<SavedSend>) = Unit
+
+    override fun open(source: String): Int = throw java.io.IOException("Nothing was kept")
+}

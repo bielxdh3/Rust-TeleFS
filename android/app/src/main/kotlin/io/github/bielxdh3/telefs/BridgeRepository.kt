@@ -126,10 +126,17 @@ class BridgeRepository(
             override suspend fun add(parent: Int?, name: String, source: InputStream) =
                 copy(drive, parent, name, source)
 
-            override suspend fun send(parent: Int?, name: String, descriptor: Int) {
-                Cancellation().use {
-                    drive.importFile(LocalFile.Descriptor(descriptor), node(parent), name, NoProgress, it)
+            override suspend fun send(
+                parent: Int?,
+                name: String,
+                descriptor: Int,
+                cancel: Cancellation,
+                progress: (Long) -> Unit,
+            ) {
+                val report = object : TransferProgress {
+                    override fun onProgress(done: ULong, total: ULong) = progress(done.toLong())
                 }
+                drive.importFile(LocalFile.Descriptor(descriptor), node(parent), name, report, cancel)
             }
         }
     }
@@ -199,6 +206,10 @@ class BridgeRepository(
         for (record in registry.drives()) passwords?.remove(record.id)
     }
 
+    override val openDrive get() = openId
+
+    override suspend fun discard(parent: Int?, name: String) = drive().discardImport(node(parent), name)
+
     override fun forget() {
         forgetPasswords()
         registry.forget()
@@ -209,10 +220,6 @@ class BridgeRepository(
         open = null
         onOpen(null)
     }
-}
-
-private object NoProgress : TransferProgress {
-    override fun onProgress(done: ULong, total: ULong) = Unit
 }
 
 /**

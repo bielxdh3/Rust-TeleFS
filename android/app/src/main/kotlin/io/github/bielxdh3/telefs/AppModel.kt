@@ -90,6 +90,8 @@ data class Upload(
     val drive: Int? = null,
     /** Interrupted while being written: only the person can say whether it is sent. */
     val unverified: Boolean = false,
+    /** Sent from the original, with no copy on the phone. */
+    val inParts: Boolean = false,
 ) {
     val parts get() = ((size + PART - 1) / PART).toInt()
     val partsSent get() = if (sent >= size) parts else (sent / PART).toInt()
@@ -204,6 +206,7 @@ class AppModel(
     private val login: Login? = null,
     /** The free bytes where a picked file is copied to. */
     private val room: () -> Long = { Long.MAX_VALUE },
+    private val sends: SendStore = NoSends,
 ) {
     var state = signedOut()
         private set
@@ -215,6 +218,69 @@ class AppModel(
             passwordHint = repository.passwordHint,
             askPassword = repository.asksDrivePassword,
         )
+
+    private class Sending(val saved: SavedSend) {
+        var sent = 0L
+
+        /** Null while it is stopped. */
+        var cancel: Cancellation? = null
+    }
+
+    /** The sends in parts, by their place in the queue: negative, apart from the executor's. */
+    private val sending = sends.load().withIndex().associateTo(LinkedHashMap()) { -1 - it.index to Sending(it.value) }
+    private var nextSend = -1 - sending.size
+
+    private fun sendRows() = sending.filterValues { it.saved.drive == repository.openDrive }.map { (id, send) ->
+        val status = if (send.cancel != null) UploadStatus.Uploading else UploadStatus.Failed
+        val saved = send.saved
+        Upload(id, saved.name, saved.parent, saved.size, send.sent, status, inParts = true)
+    }
+
+    private fun showSends() {
+        if (state.screen != Screen.Main) return
+        val uploads = state.uploads.filter { it.id >= 0 } + sendRows()
+        set(state.copy(uploads = uploads, cancelId = state.cancelId?.takeIf { id -> uploads.any { it.id == id } }))
+    }
+
+    private fun keepSends() = sends.save(sending.values.map { it.saved })
+
+    private fun send(id: Int, into: Destination, open: () -> Int) {
+        val send = sending[id] ?: return
+        if (send.cancel != null) return
+        val cancel = Cancellation()
+        send.cancel = cancel
+        showSends()
+        scope.launch {
+            val done = attempt {
+                into.send(send.saved.parent, send.saved.name, open(), cancel) { sent ->
+                    scope.launch {
+                        send.sent = sent
+                        showSends()
+                    }
+                }
+            }
+            send.cancel = null
+            cancel.close()
+            if (done.isSuccess && sending.remove(id) != null) {
+                keepSends()
+                change()
+            }
+            showSends()
+        }
+    }
+
+    /** Cancelled while running, the bridge removes what was sent; stopped, it is asked to. */
+    private fun cancelSend(id: Int) {
+        val send = sending.remove(id) ?: return
+        keepSends()
+        val running = send.cancel
+        if (running != null) {
+            running.cancel()
+        } else {
+            scope.launch { attempt { repository.discard(send.saved.parent, send.saved.name) } }
+        }
+        showSends()
+    }
 
     var onChange: (AppState) -> Unit = {}
 
@@ -491,6 +557,7 @@ class AppModel(
             result.fold(
                 {
                     show(drive, it)
+                    showSends()
                     change()
                 },
                 {
@@ -817,8 +884,12 @@ class AppModel(
                     taken += name.lowercase()
                     // Copied whole while that leaves as much room again, so the original can go at once.
                     val descriptor = file.descriptor
-                    if (descriptor != null && file.size > room() / 2) {
-                        into.send(folder, name, withContext(copies) { descriptor() })
+                    val drive = repository.openDrive
+                    if (descriptor != null && drive != null && file.size > room() / 2) {
+                        val id = nextSend--
+                        sending[id] = Sending(SavedSend(drive, folder, name, file.size, file.source))
+                        keepSends()
+                        send(id, into, descriptor)
                     } else {
                         content().use { into.add(folder, name, it) }
                     }
@@ -913,7 +984,8 @@ class AppModel(
             }
         }
         val cancelId = state.cancelId?.takeIf { id -> uploads.any { it.id == id && it.status != UploadStatus.Done } }
-        val new = state.copy(uploads = uploads, entries = entries, cancelId = cancelId)
+        val all = uploads + sendRows()
+        val new = state.copy(uploads = all, entries = entries, cancelId = cancelId?.takeIf { it >= 0 } ?: state.cancelId?.takeIf { it < 0 })
         if (new != state) set(new)
     }
 
@@ -942,6 +1014,7 @@ class AppModel(
         // once it can reopen the source.
         set(state.copy(cancelId = null, cancelled = null))
         if (upload == null) return
+        if (upload.inParts) return cancelSend(upload.id)
         val drive = state.drive
         val mine = session0
         cancel(listOf(upload)) {
@@ -1007,7 +1080,11 @@ class AppModel(
     }
 
     fun retryUpload(id: Int) {
-        if (failed(id) == null) return
+        val upload = failed(id) ?: return
+        if (upload.inParts) {
+            val source = sending[id]?.saved?.source ?: return
+            return send(id, repository.destination()) { sends.open(source) }
+        }
         queue(
             act@{
                 executor.resume(job(id) ?: return@act false)
@@ -1017,7 +1094,10 @@ class AppModel(
     }
 
     /** Nothing of a failed upload is on the drive, so it goes without asking. */
-    fun removeUpload(id: Int) = cancel(listOfNotNull(failed(id)))
+    fun removeUpload(id: Int) {
+        val upload = failed(id) ?: return
+        if (upload.inParts) cancelSend(id) else cancel(listOf(upload))
+    }
 
     /** The queue has nothing left: a notification that says otherwise is from before. */
     var onEmptyQueue: () -> Unit = {}

@@ -41,8 +41,15 @@ impl<S: RemoteStorage> Drive<S> {
             cancel: cancel.token(),
             progress: Some(guarded(progress)),
             replace: false,
+            resume: true,
         };
         run(async move { volume.import_open(source, parent, &name, &options).await }).await
+    }
+
+    /// Delete what unfinished sends of `name` into the folder `parent` left on the remote.
+    pub async fn discard_import(&self, parent: NodeId, name: &str) -> Result<()> {
+        let (volume, name) = (self.volume.clone(), name.to_owned());
+        run(async move { volume.discard_import(parent, &name).await }).await
     }
 
     /// Write the file `id` into `dest`, an open and writable file such as the document the

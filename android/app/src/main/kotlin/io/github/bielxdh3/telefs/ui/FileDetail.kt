@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -65,7 +66,7 @@ fun Picture(id: Int, modifier: Modifier) {
         1 -> Triple(Color(0xFFCDD3D2), Color(0xFF8F998D), Color(0xFF56624F))
         else -> Triple(Color(0xFFC7B79F), Color(0xFF9A6A47), Color(0xFF77806A))
     }
-    Canvas(modifier) {
+    Canvas(modifier.testTag("sample picture")) {
         val w = size.width
         val h = size.height
         drawRect(sky)
@@ -87,8 +88,9 @@ fun Picture(id: Int, modifier: Modifier) {
 
 /** A picture for images, a page with the extension for the rest; the name beside it says the same. */
 @Composable
-fun Thumbnail(id: Int, name: String) {
-    if (fileKind(name) == FileKind.Image) {
+fun Thumbnail(id: Int, name: String, sample: Boolean) {
+    // Only the demonstration has a picture to show: a real image gets the page, like other files.
+    if (sample && fileKind(name) == FileKind.Image) {
         Picture(id, Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)))
         return
     }

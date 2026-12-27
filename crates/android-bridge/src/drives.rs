@@ -79,6 +79,8 @@ struct Opened<T: Transport> {
     volume: Volume<TelegramStorage<T>>,
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
+    /// The password-wrapped key, published with every encrypted snapshot.
+    envelope: Option<Vec<u8>>,
     read_only: bool,
 }
 
@@ -381,6 +383,10 @@ impl<T: Transport> Registry<T> {
         } else {
             None
         };
+        let envelope = match unlock {
+            Some((store, _)) if record.encrypted => store.load()?,
+            _ => None,
+        };
         let config = self.drive_config();
         let storage = self.storage(channel, &config);
         let folder = self.dir.join("drives").join(&record.id);
@@ -429,6 +435,7 @@ impl<T: Transport> Registry<T> {
             volume: drive.volume,
             storage,
             key,
+            envelope,
             read_only,
         };
         let drive = opened.drive();
@@ -441,13 +448,14 @@ impl<T: Transport> Registry<T> {
     /// phone's also gets a new one, so that the files are found after a reinstall. A head
     /// somebody else posted is never replaced.
     pub fn sync(&self, id: &str, cancel: &Cancellation) -> Result<SyncState> {
-        let (volume, storage, key, read_only) = {
+        let (volume, storage, key, envelope, read_only) = {
             let open = lock(&self.open);
             let opened = open.get(id).ok_or(ErrorCode::NotFound)?;
             (
                 opened.volume.clone(),
                 opened.storage.clone(),
                 opened.key.clone(),
+                opened.envelope.clone(),
                 opened.read_only,
             )
         };
@@ -487,8 +495,7 @@ impl<T: Transport> Registry<T> {
         {
             return Ok(SyncState::Waiting);
         }
-        // shortcut: the phone posts no head for an encrypted drive, which it cannot make anyway.
-        if key.is_some() || !head_is_ours(&folder, latest.as_ref()) {
+        if !head_is_ours(&folder, latest.as_ref()) {
             return Ok(SyncState::UpToDate);
         }
         let position = volume.sync_seen_position()?;
@@ -507,7 +514,13 @@ impl<T: Transport> Registry<T> {
             known_channels: storage.synced_channels(),
             ..load_routing(&folder)?
         };
-        let store = store.with_sync_position(Some(position));
+        // An encrypted head carries the wrapped key, as the PC's does, for a new device to open.
+        let held = latest
+            .as_ref()
+            .and_then(|(_, head)| head.key_envelope.clone());
+        let store = store
+            .with_key_envelope(held.or(envelope))
+            .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
         let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);
         let head = match wait(cancellable(&token, publishing))? {

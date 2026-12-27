@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import android.content.ContentResolver
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.IOException
@@ -13,6 +14,9 @@ data class PickedFile(val name: String, val size: Long) {
 
     /** Its descriptor, detached: whoever takes it closes it. */
     var descriptor: (() -> Int)? = null
+
+    /** Where it came from, to open it again after a restart. */
+    var source: String = ""
 }
 
 /** Asks each file's provider for its name and size. The provider may be slow: not for the main thread. */
@@ -33,6 +37,9 @@ fun pickedFiles(resolver: ContentResolver, uris: List<Uri>): List<PickedFile> = 
     val given = (name?.takeIf(String::isNotBlank) ?: uri.lastPathSegment).orEmpty()
     PickedFile(given.replace('/', '_').ifBlank { "file" }, size).also {
         it.content = { resolver.openInputStream(uri) ?: throw IOException("The file did not open") }
+        it.source = uri.toString()
+        // So that it can be opened again after a restart. Not every provider allows it.
+        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         it.descriptor = {
             resolver.openFileDescriptor(uri, "r")?.detachFd() ?: throw IOException("The file did not open")
         }

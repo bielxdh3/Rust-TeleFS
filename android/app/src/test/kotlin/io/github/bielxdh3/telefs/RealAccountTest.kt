@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs
 import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
 import java.io.ByteArrayInputStream
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -107,7 +108,15 @@ private class FakeDrive : RemoteDrive(NoHandle) {
         cancel: Cancellation,
     ): Node {
         sent += source to name
+        importing(progress)
         return mkdir(parent, name)
+    }
+
+    var importing: suspend (TransferProgress) -> Unit = {}
+    val discarded = mutableListOf<String>()
+
+    override suspend fun discardImport(parent: ULong, name: String) {
+        discarded += name
     }
 
     var queued = emptyList<Queued>()
@@ -162,6 +171,22 @@ private class FakeSecrets : AndroidSecretStore {
 
     override fun remove(key: String) {
         entries.remove(key)
+    }
+}
+
+private class FakeSends : SendStore {
+    var kept = emptyList<SavedSend>()
+    val opened = mutableListOf<String>()
+
+    override fun load() = kept
+
+    override fun save(all: List<SavedSend>) {
+        kept = all.toList()
+    }
+
+    override fun open(source: String): Int {
+        opened += source
+        return 9
     }
 }
 
@@ -364,6 +389,79 @@ class RealAccountTest {
 
         assertEquals(listOf("small"), drive.files.map { it.stat().name })
         assertEquals(listOf(LocalFile.Descriptor(7) to "large"), drive.sent)
+    }
+
+    private val sends = FakeSends()
+
+    private fun withSends() =
+        AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, room = { 0 }, sends = sends)
+
+    private fun AppModel.sendsTheLargeFile() {
+        login.stored = LoginState.LoggedIn
+        start()
+        createDrive()
+        addFiles {
+            listOf(
+                PickedFile("big", 100).also {
+                    it.content = { ByteArrayInputStream(ByteArray(1)) }
+                    it.descriptor = { 7 }
+                    it.source = "content://big"
+                },
+            )
+        }
+    }
+
+    @Test
+    fun aSendInPartsShowsItsProgressAndCanBeCancelled() {
+        val held = CompletableDeferred<Unit>()
+        drive.importing = { progress ->
+            progress.onProgress(40uL, 100uL)
+            held.await()
+        }
+        val model = withSends()
+        model.sendsTheLargeFile()
+
+        val upload = model.state.uploads.single()
+        assertEquals(40L to UploadStatus.Uploading, upload.sent to upload.status)
+
+        model.askCancel(upload.id)
+        model.confirmCancel()
+        held.completeExceptionally(BridgeException.Failed("cancelled", null))
+
+        assertEquals(emptyList<Upload>(), model.state.uploads)
+        assertEquals(emptyList<SavedSend>(), sends.kept)
+    }
+
+    @Test
+    fun aSendThatStoppedIsKeptToBeTriedAgain() {
+        drive.importing = { throw BridgeException.Failed("offline", null) }
+        withSends().sendsTheLargeFile()
+
+        // The app starts again.
+        val again = withSends()
+        again.start()
+        again.openDrive(again.state.drives.single().id)
+        val upload = again.state.uploads.single()
+        assertEquals(UploadStatus.Failed, upload.status)
+
+        drive.importing = {}
+        again.retryUpload(upload.id)
+
+        assertEquals(listOf("content://big"), sends.opened)
+        assertEquals(emptyList<Upload>(), again.state.uploads)
+        assertEquals(emptyList<SavedSend>(), sends.kept)
+    }
+
+    @Test
+    fun removingAStoppedSendRemovesWhatItSent() {
+        drive.importing = { throw BridgeException.Failed("offline", null) }
+        val model = withSends()
+        model.sendsTheLargeFile()
+
+        model.removeUpload(model.state.uploads.single().id)
+
+        assertEquals(listOf("big"), drive.discarded)
+        assertEquals(emptyList<SavedSend>(), sends.kept)
     }
 
     @Test

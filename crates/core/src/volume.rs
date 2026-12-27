@@ -2809,15 +2809,18 @@ impl<S: RemoteStorage> Volume<S> {
                     .resident_in(id, offset / r, (offset + len - 1) / r)?
                     .len() as u64
                     == (offset + len - 1) / r - offset / r + 1;
-            let reused = if resident && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
-                match reader().and_then(|(r, _)| Ok(r.drain()?)) {
-                    Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
-                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
-                    Err(e) => return Err(e),
-                }
-            } else {
-                None
-            };
+            let reused =
+                if resident && self.has_reuse_candidate(idx, offset, len, bs, overhead, false)? {
+                    match reader().and_then(|(r, _)| Ok(r.drain()?)) {
+                        Ok(h) => {
+                            self.identical_part(idx, offset, len, bs, overhead, h.content, false)?
+                        }
+                        Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
             let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
             let (remote, h, place) = if let Some(source) = reused {
                 (source.remote, source.hashes, source.place)

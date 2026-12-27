@@ -55,9 +55,14 @@ pub(super) trait TransferOps: Send + Sync {
         progress: Progress,
         cancel: &'a runtime::Cancellation,
     ) -> Pending<'a, ()>;
+    fn discard<'a>(&'a self, parent: u64, name: String) -> Pending<'a, ()>;
 }
 
 impl<S: RemoteStorage> TransferOps for facade::Drive<S> {
+    fn discard<'a>(&'a self, parent: u64, name: String) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(self.discard_import(parent, &name).await?) })
+    }
+
     fn import<'a>(
         &'a self,
         source: LocalFile,
@@ -107,6 +112,11 @@ impl<S: RemoteStorage> TransferOps for facade::Drive<S> {
 
 #[uniffi::export]
 impl Drive {
+    /// Delete what unfinished sends of `name` into `parent` left on the remote.
+    pub async fn discard_import(&self, parent: u64, name: String) -> Result<()> {
+        self.0.discard(parent, name).await
+    }
+
     /// Send a file of the phone to the drive as the new file `name` in the folder `parent`,
     /// without a local copy. It needs the network. A descriptor that is not a regular file (a
     /// cloud provider's pipe) fails with `needs_staging`: copy it to a file and pass its path.

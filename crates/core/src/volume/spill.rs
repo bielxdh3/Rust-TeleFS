@@ -858,7 +858,9 @@ impl<S: RemoteStorage> Volume<S> {
             )?)
         })?;
         // A copy of a file already on the drive: point at its part instead of sending it.
-        let reused = if !earlier_try && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+        let reused = if !earlier_try
+            && self.has_reuse_candidate(idx, offset, len, bs, overhead, false)?
+        {
             let (source, _) = self.part_reader(
                 id,
                 &node,
@@ -876,7 +878,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }),
             )?;
             match source.drain() {
-                Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content, false)?,
                 Err(_) if lock(&guard).changed(epoch, offset, end) => {
                     return Ok(Spilled::Superseded);
                 }
