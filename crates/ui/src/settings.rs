@@ -103,6 +103,15 @@ impl UiPrefs {
         }
     }
 
+    /// [`Self::first_run`] on a PC whose RAM buffer may be at most `cap_mb`.
+    fn first_run_for(cap_mb: u16) -> Self {
+        Self {
+            write_buffer_mb: telefs_ipc::write_buffer::default_mb(cap_mb, 1),
+            ..Self::first_run()
+        }
+        .sanitized_with_cap(cap_mb)
+    }
+
     /// On a first run, what the installer stored (its language page, an unchecked start-with-
     /// Windows box) counts as the person's choice. Later runs ignore it: the settings file wins.
     pub fn seeded_from_installer(mut self, language: Option<&str>, opted_out: bool) -> Self {
@@ -225,7 +234,7 @@ impl PrefsFile {
     /// [`PrefsFile::load`] for a PC whose RAM buffer may be at most `cap_mb`.
     pub fn load_for(&self, cap_mb: u16) -> UiPrefs {
         self.try_load_for(cap_mb)
-            .unwrap_or_else(|_| UiPrefs::first_run().sanitized_with_cap(cap_mb))
+            .unwrap_or_else(|_| UiPrefs::first_run_for(cap_mb))
     }
 
     /// [`PrefsFile::load`] for a caller that saves what it read back, or acts on the write mode.
@@ -251,7 +260,7 @@ impl PrefsFile {
             None => read(&self.backup())?,
         };
         let Some(mut prefs) = found else {
-            return Ok(UiPrefs::first_run().sanitized_with_cap(cap_mb));
+            return Ok(UiPrefs::first_run_for(cap_mb));
         };
         let migrated = match self.path.parent() {
             Some(dir) => {

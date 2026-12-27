@@ -6369,7 +6369,7 @@ mod tests {
 
         harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
         harness.run_steps(4);
-        harness.get_by_label("Usa até 96 MB de memória para a cópia, mais 1 MB por envio ativo.");
+        harness.get_by_label("Usa até 96 MB de memória por drive para a cópia, mais 1 MB por envio ativo.");
     }
 
     #[test]
