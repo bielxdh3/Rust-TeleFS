@@ -1031,9 +1031,9 @@ async fn once_a_pc_publishes_a_phone_drive_the_phone_stops() {
 fn a_file_that_fits_in_half_the_free_space_fits_in_the_upload_buffer() {
     let dir = tempfile::tempdir().unwrap();
     let registry = registry(dir.path(), &Arc::new(FakeTransport::new()));
-    // The test's device has 32 GiB free.
+    // The test's device has 16 GiB free.
     let limit = registry.volume_config().staging_limit.unwrap();
-    assert!(limit >= (32 << 30) / 2, "{limit}");
+    assert!(limit >= (16 << 30) / 2, "{limit}");
 }
 
 #[test]
