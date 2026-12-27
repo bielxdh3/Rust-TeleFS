@@ -135,4 +135,24 @@ class PhoneRulesTest {
         assertNotNull(title(3))
         assertTrue(sent > 0uL)
     }
+
+    @Test
+    fun aLockedPhoneShowsTheProgressWithoutTheFileName() {
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+
+        start()
+
+        assertEquals("Uploading", title())
+        assertTrue(shadowOf(manager).getNotification(1).extras.getInt(Notification.EXTRA_PROGRESS_MAX) > 0)
+    }
+
+    @Test
+    fun theFileNameOnTheLockScreenCanBeAllowed() {
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(true)
+        prefs.edit().putBoolean("hide_name", false).commit()
+
+        start()
+
+        assertEquals("a.mp4", title())
+    }
 }
