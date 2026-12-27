@@ -37,6 +37,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
@@ -79,6 +80,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             theme,
             onTheme,
         )
+        AccentChoice()
         Section(stringResource(R.string.language))
         // Each language is named in itself.
         Choices(
@@ -220,6 +222,17 @@ fun LockDelayChoice(lock: AppLock) {
     if (!lock.enabled) return
     Section(stringResource(R.string.lock_after))
     Choices(LOCK_DELAYS, (lock.delay / 1000).toString()) { lock.chooseDelay(it.toLong() * 1000) }
+}
+
+@Composable
+fun AccentChoice() {
+    val accent = LocalAccent.current
+    val context = LocalContext.current
+    Section(stringResource(R.string.accent))
+    Choices(ACCENTS, accent.value) {
+        accent.value = it
+        context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit().putString("accent", it).apply()
+    }
 }
 
 /** The switch moves only once the owner is confirmed, which also shows that the prompt works here. */
