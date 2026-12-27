@@ -59,6 +59,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         io = UploadHost.io.limitedParallelism(1),
         copies = UploadHost.io,
         room = Backend.room,
+        sends = Backend.sends,
     )
     var state by mutableStateOf(model.state)
         private set

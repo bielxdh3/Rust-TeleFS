@@ -171,12 +171,15 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
         // They share the width, and wrap so no word breaks at large text sizes.
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val paused = upload.status == UploadStatus.Paused
-            Action(
-                if (paused) Icons.play else Icons.pause,
-                stringResource(if (paused) R.string.resume else R.string.pause),
-                Modifier.weight(1f),
-            ) {
-                model.togglePause(upload.id)
+            // A send in parts has no pause: cancel it, or let it stop and try again.
+            if (!upload.inParts) {
+                Action(
+                    if (paused) Icons.play else Icons.pause,
+                    stringResource(if (paused) R.string.resume else R.string.pause),
+                    Modifier.weight(1f),
+                ) {
+                    model.togglePause(upload.id)
+                }
             }
             Action(Icons.close, stringResource(R.string.cancel), Modifier.weight(1f)) { model.askCancel(upload.id) }
         }
@@ -255,7 +258,7 @@ private fun Failed(model: AppModel, upload: Upload, demo: Boolean) {
             Column(Modifier.weight(1f)) {
                 Text(upload.name, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    stringResource(R.string.failed_access),
+                    stringResource(if (upload.inParts) R.string.send_stopped else R.string.failed_access),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )

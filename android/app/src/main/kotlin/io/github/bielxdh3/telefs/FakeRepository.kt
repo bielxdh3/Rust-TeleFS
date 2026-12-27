@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import java.io.IOException
 import java.io.InputStream
+import uniffi.telefs_android_bridge.Cancellation
 import java.time.LocalDate
 import uniffi.telefs_android_bridge.FoundDrive
 
@@ -9,8 +10,12 @@ fun interface Destination {
     /** Copies [source] onto the phone, where it waits to be uploaded. */
     suspend fun add(parent: Int?, name: String, source: InputStream)
 
-    /** Sends the file behind [descriptor] in parts, with no copy. Done when the drive has it all. */
-    suspend fun send(parent: Int?, name: String, descriptor: Int): Unit = throw IOException("Cannot send")
+    /**
+     * Sends the file behind [descriptor] in parts, with no copy. Done when the drive has it all.
+     * What a try that failed had sent is not sent again.
+     */
+    suspend fun send(parent: Int?, name: String, descriptor: Int, cancel: Cancellation, progress: (Long) -> Unit): Unit =
+        throw IOException("Cannot send")
 }
 
 /** What the screens read their drives from. */
@@ -65,6 +70,12 @@ interface Repository {
 
     /** True when the drive can be opened without asking for its password. */
     fun opensAlone(drive: Drive): Boolean = false
+
+    /** The open drive, as a send that outlives the process knows it. */
+    val openDrive: String? get() = null
+
+    /** Removes what an unfinished send of [name] into [parent] left behind. */
+    suspend fun discard(parent: Int?, name: String) = Unit
 
     /** Another account may be signing in: the drives listed on the phone are not its own. */
     fun forget() = Unit
