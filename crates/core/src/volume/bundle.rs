@@ -588,11 +588,11 @@ impl<S: RemoteStorage> Volume<S> {
     /// Is the file still the version and size that a member sent as version `target` was read
     /// from? A deleted file is not; a failed read is neither answer.
     pub(super) fn is_version_read(&self, node: NodeId, target: u64, len: u64) -> Result<bool> {
-        match self.inner.catalog.get(node) {
-            Ok(n) => Ok(n.version + 1 == target && n.size == len),
-            Err(CoreError::NotFound) => Ok(false),
-            Err(e) => Err(e),
-        }
+        Ok(self
+            .inner
+            .catalog
+            .get(node)
+            .is_ok_and(|n| n.version + 1 == target && n.size == len))
     }
 
     /// Record the part of a member of a document that is on the remote, and drop its journal row.
