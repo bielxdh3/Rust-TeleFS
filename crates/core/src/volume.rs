@@ -291,6 +291,7 @@ mod spill;
 mod sync;
 mod sync_gate;
 mod sync_merge;
+mod trash;
 mod upload_progress;
 pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 
@@ -298,6 +299,7 @@ use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
 pub use import::{ImportOptions, ImportReport};
 pub use upload_progress::{UploadFileProgress, UploadFileState};
+pub use trash::TrashEntry;
 
 struct PartRec {
     idx: u32,

@@ -1,0 +1,126 @@
+//! Recycle bin: a deleted file is kept in `/.Trash`, under its old path, until it expires.
+
+mod common;
+
+use common::*;
+use std::time::Duration;
+use telefs_core::storage::Op;
+
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn fx() -> Fx {
+    let mut cfg = config(1024, 1 << 20);
+    cfg.purge_grace = Duration::ZERO;
+    let fx = Fx::with_config(cfg);
+    fx.vol.set_trash_days(30).unwrap();
+    fx.vol.mkdir("/docs").unwrap();
+    let h = fx.put_file("/docs/a.txt", &pattern(700)).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    fx
+}
+
+async fn content(fx: &Fx, path: &str) -> Vec<u8> {
+    let h = fx.vol.open_file(path).unwrap();
+    let data = fx.vol.read(h, 0, 4096).await.unwrap();
+    fx.vol.close(h).unwrap();
+    data.to_vec()
+}
+
+#[tokio::test]
+async fn a_deleted_file_waits_in_the_trash_and_returns_without_an_upload() {
+    let fx = fx().await;
+    let puts = fx.storage.calls(Op::Put);
+    fx.vol.delete("/docs/a.txt").unwrap();
+    fx.vol.delete("/docs").unwrap();
+    assert_eq!(fx.vol.purge_tombstones().unwrap(), 0);
+    let trash = fx.vol.trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].path, "/docs/a.txt");
+    assert_eq!(content(&fx, "/.Trash/docs/a.txt").await, pattern(700));
+
+    fx.vol.restore(trash[0].id).unwrap();
+    assert_eq!(content(&fx, "/docs/a.txt").await, pattern(700));
+    assert!(fx.vol.trash().unwrap().is_empty());
+    assert!(fx.vol.stat("/.Trash/docs").is_err());
+    assert_eq!(fx.storage.calls(Op::Put), puts);
+}
+
+#[tokio::test]
+async fn restoring_never_overwrites_and_the_trash_keeps_both_namesakes() {
+    let fx = fx().await;
+    fx.vol.delete("/docs/a.txt").unwrap();
+    let h = fx.put_file("/docs/a.txt", &pattern(10)).await;
+    fx.vol.close(h).unwrap();
+    fx.vol.delete("/docs/a.txt").unwrap();
+    let h = fx.put_file("/docs/a.txt", &pattern(20)).await;
+    fx.vol.close(h).unwrap();
+
+    let trash = fx.vol.trash().unwrap();
+    let mut paths: Vec<_> = trash.iter().map(|e| e.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, ["/docs/a (1).txt", "/docs/a.txt"]);
+    let first = trash.iter().find(|e| e.size == 700).unwrap();
+    fx.vol.restore(first.id).unwrap();
+    assert_eq!(content(&fx, "/docs/a.txt").await, pattern(20));
+    assert_eq!(content(&fx, "/docs/a (1).txt").await, pattern(700));
+}
+
+#[tokio::test]
+async fn deleting_inside_the_trash_is_for_good() {
+    let fx = fx().await;
+    fx.vol.delete("/docs/a.txt").unwrap();
+    fx.vol.delete("/.Trash/docs/a.txt").unwrap();
+    assert!(fx.vol.trash().unwrap().is_empty());
+    assert_eq!(fx.vol.purge_tombstones().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn emptying_the_trash_releases_its_parts() {
+    let fx = fx().await;
+    fx.vol.delete("/docs/a.txt").unwrap();
+    assert_eq!(fx.vol.empty_trash().unwrap(), 1);
+    assert!(fx.vol.trash().unwrap().is_empty());
+    assert_eq!(fx.vol.purge_tombstones().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn the_trash_expires_after_the_retention() {
+    let fx = fx().await;
+    fx.vol.delete("/docs/a.txt").unwrap();
+    assert_eq!(fx.vol.expire_trash(now_ms() + 29 * DAY_MS).unwrap(), 0);
+    assert_eq!(fx.vol.trash().unwrap().len(), 1);
+    assert_eq!(fx.vol.expire_trash(now_ms() + 31 * DAY_MS).unwrap(), 1);
+    assert!(fx.vol.trash().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_file_deleted_before_its_upload_is_not_lost() {
+    let fx = fx().await;
+    let h = fx.put_file("/new", &pattern(300)).await;
+    fx.vol.close(h).unwrap();
+    fx.vol.delete("/new").unwrap();
+    // unconfirmed data does not expire, however old
+    assert_eq!(fx.vol.expire_trash(now_ms() + 31 * DAY_MS).unwrap(), 0);
+    fx.upload_all().await;
+    let id = fx.vol.trash().unwrap()[0].id;
+    fx.vol.restore(id).unwrap();
+    assert_eq!(content(&fx, "/new").await, pattern(300));
+}
+
+#[tokio::test]
+async fn without_the_trash_a_delete_is_final() {
+    let fx = fx().await;
+    fx.vol.set_trash_days(0).unwrap();
+    fx.vol.delete("/docs/a.txt").unwrap();
+    assert!(fx.vol.trash().unwrap().is_empty());
+    assert!(fx.vol.stat("/.Trash").is_err());
+    assert_eq!(fx.vol.purge_tombstones().unwrap(), 1);
+}
