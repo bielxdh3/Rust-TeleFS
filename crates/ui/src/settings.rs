@@ -25,11 +25,12 @@ pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=2.0;
 pub const WRITE_BUFFER_MB_RANGE: std::ops::RangeInclusive<u16> =
     telefs_ipc::protocol::MIN_WRITE_BUFFER_MB..=telefs_ipc::protocol::MAX_WRITE_BUFFER_MB;
 
-/// The RAM buffer sizes offered in settings: the usual steps up to the PC's cap, which is always
-/// the last choice (20% of the memory, at most 4 GiB).
+/// The RAM buffer sizes offered in settings: the usual steps up to the PC's memory, which is
+/// always the last choice.
 pub fn write_buffer_choices(cap_mb: u16) -> Vec<u16> {
-    const STEPS: [u16; 16] = [
-        8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
+    const STEPS: [u16; 23] = [
+        8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+        12288, 16384, 24576, 32768, 49152,
     ];
     let mut choices: Vec<u16> = STEPS.into_iter().filter(|mb| *mb < cap_mb).collect();
     choices.push(cap_mb.max(*WRITE_BUFFER_MB_RANGE.start()));
@@ -63,7 +64,7 @@ pub struct UiPrefs {
     pub first_drive_created: bool,
     /// How Explorer writes stay local until the agent confirms their upload.
     pub write_mode: WriteMode,
-    /// RAM limit for `SaveSsd`; clamped to 20% of the PC's memory and to 4096 MiB.
+    /// RAM buffer for `SaveSsd` of each drive without its own value; at most the PC's memory.
     pub write_buffer_mb: u16,
     /// Part size for uploads started after the next drive mount.
     pub upload_part_size_mb: u16,
@@ -85,6 +86,7 @@ impl Default for UiPrefs {
             write_mode: WriteMode::SaveSsd,
             write_buffer_mb: telefs_ipc::write_buffer::default_mb(
                 telefs_ipc::write_buffer::machine_cap_mb(),
+                1,
             ),
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
         }
@@ -117,7 +119,7 @@ impl UiPrefs {
     }
 
     /// Values a hand-edited file could put out of range are brought back into it. The RAM buffer
-    /// never exceeds 20% of this PC's memory.
+    /// never exceeds this PC's memory.
     pub fn sanitized(self) -> Self {
         self.sanitized_with_cap(telefs_ipc::write_buffer::machine_cap_mb())
     }

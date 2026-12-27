@@ -1015,9 +1015,15 @@ pub static PT_B: &[(&str, &str)] = &[
         "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
     ),
     (
-        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
-        "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.",
+        "Uses up to {} MB of memory per drive for the copy buffer, plus 1 MB per active upload.",
+        "Usa até {} MB de memória por drive para a cópia, mais 1 MB por envio ativo.",
     ),
+    (
+        "Above 20% of this PC's memory: the computer may get slow or freeze.",
+        "Acima de 20% da memória deste PC: o computador pode ficar lento ou travar.",
+    ),
+    ("RAM buffer for this drive", "Memória de cópia deste drive"),
+    ("Automatic ({} MB)", "Automático ({} MB)"),
     ("Safer if power fails", "Mais seguro contra queda de luz"),
     (
         "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",

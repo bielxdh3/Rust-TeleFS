@@ -28,13 +28,13 @@ fn dir(name: &str) -> std::path::PathBuf {
 fn a_new_drive_gets_one_gib_or_the_pc_cap() {
     let missing = dir("missing").join("ui-settings.json");
     assert_eq!(
-        load_write_settings_for(&missing, 3276)
+        load_write_settings_for(&missing, 16384)
             .unwrap()
             .buffer_limit_mb,
         1024
     );
     assert_eq!(
-        load_write_settings_for(&missing, 819)
+        load_write_settings_for(&missing, 4096)
             .unwrap()
             .buffer_limit_mb,
         819
@@ -49,7 +49,9 @@ fn the_old_256_default_moves_up_once_but_a_marked_value_stays() {
         false,
     );
     assert_eq!(
-        load_write_settings_for(&old, 3276).unwrap().buffer_limit_mb,
+        load_write_settings_for(&old, 16384)
+            .unwrap()
+            .buffer_limit_mb,
         1024
     );
     let kept = settings_file(
@@ -58,14 +60,14 @@ fn the_old_256_default_moves_up_once_but_a_marked_value_stays() {
         true,
     );
     assert_eq!(
-        load_write_settings_for(&kept, 3276)
+        load_write_settings_for(&kept, 16384)
             .unwrap()
             .buffer_limit_mb,
         256
     );
     let chosen = settings_file(&dir("chosen"), r#"{"write_buffer_mb":512}"#, false);
     assert_eq!(
-        load_write_settings_for(&chosen, 3276)
+        load_write_settings_for(&chosen, 16384)
             .unwrap()
             .buffer_limit_mb,
         512
@@ -73,10 +75,10 @@ fn the_old_256_default_moves_up_once_but_a_marked_value_stays() {
 }
 
 #[test]
-fn a_saved_value_above_the_pc_cap_is_brought_down_to_it() {
-    let big = settings_file(&dir("big"), r#"{"write_buffer_mb":4096}"#, true);
-    let got: WriteSettings = load_write_settings_for(&big, 819).unwrap();
-    assert_eq!(got.buffer_limit_mb, 819);
+fn a_saved_value_above_the_pc_memory_is_brought_down_to_it() {
+    let big = settings_file(&dir("big"), r#"{"write_buffer_mb":8192}"#, true);
+    let got: WriteSettings = load_write_settings_for(&big, 4096).unwrap();
+    assert_eq!(got.buffer_limit_mb, 4096);
     assert_eq!(got.mode, WriteMode::SaveSsd);
 }
 
@@ -97,6 +99,7 @@ fn the_disk_queue_may_use_the_whole_cache_and_leaves_ten_percent_of_the_disk_fre
         auto_mount: false,
         size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+        write_buffer_mb: None,
     };
     let cfg = volume_config(&options, &root, "d1");
     assert_eq!(cfg.disk_free_reserve_percent, 10);

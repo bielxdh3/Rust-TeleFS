@@ -2,6 +2,7 @@
 
 ## 1.2.0
 
+- Each drive now has its own RAM write buffer (1 GB by default, scaled down so the defaults together stay within 20% of the PC's memory). You can set it per drive, above 4 GB if you want, up to the physical memory; above 20% TeleFS and the installer warn but do not block.
 - A file still being created, copied or discarded is no longer synced to other PCs as empty, and another program closing it mid-copy no longer starts its upload.
 - Cancelling an upload now asks first, because it removes the file from the drive.
 - More screens and error messages are translated into Portuguese, with decimal commas, and the window holds up better at its smallest size.

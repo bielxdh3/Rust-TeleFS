@@ -191,6 +191,13 @@ fn a_real_qr_failure_is_still_reported() {
     );
 }
 
+/// One drive's budget standing for the drives: it takes the saved size as it is.
+impl SizeBuffers for Arc<RamBudget> {
+    fn size(&self, settings: WriteSettings) {
+        self.set_limit(u64::from(settings.buffer_limit_mb) << 20);
+    }
+}
+
 #[test]
 fn write_mode_requests_that_race_leave_the_saved_preference_and_the_budget_agreeing() {
     let settings = Mutex::new(WriteSettings {

@@ -178,7 +178,7 @@ impl Default for WriteSettings {
     fn default() -> Self {
         Self {
             mode: WriteMode::SaveSsd,
-            buffer_limit_mb: default_mb(machine_cap_mb()),
+            buffer_limit_mb: default_mb(machine_cap_mb(), 1),
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
         }
     }
@@ -215,7 +215,7 @@ pub fn load_write_settings(path: &Path) -> Result<WriteSettings, String> {
 /// before the last save. Only two missing files mean the defaults.
 pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> Result<WriteSettings, String> {
     let fresh = WriteSettings {
-        buffer_limit_mb: default_mb(cap_mb),
+        buffer_limit_mb: default_mb(cap_mb, 1),
         ..WriteSettings::default()
     };
     let unreadable = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());

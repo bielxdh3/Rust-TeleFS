@@ -48,6 +48,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             auto_mount: true,
             size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            write_buffer_mb: None,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -2148,7 +2149,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
-            buffer_limit_mb: telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
+            buffer_limit_mb: 9999,
             upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
@@ -2156,13 +2157,10 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         Ok(ResponseBody::Ack),
     );
-    assert_eq!(
-        r.m().prefs.write_buffer_mb,
-        telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
-    );
+    assert_eq!(r.m().prefs.write_buffer_mb, 9999);
     assert!(matches!(
         r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
+        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == 9999
     ));
 }
 
@@ -2468,7 +2466,7 @@ fn tray_menu_follows_the_drive_states() {
 
 #[test]
 fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
-    // 20% of 16 GiB is 3276 MB. The expected value comes from the environment the model is given,
+    // All of 16 GiB is 16384 MB. The expected value comes from the environment the model is given,
     // so it holds on any machine that runs the test.
     let mut r = Rig::logged_in(vec![]);
     r.c.model.set_environment(Environment {
@@ -2482,7 +2480,7 @@ fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
-            buffer_limit_mb: 3276,
+            buffer_limit_mb: 16384,
             upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
@@ -2937,4 +2935,32 @@ fn turning_off_a_damaged_sync_setting_updates_the_drive() {
         Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
     );
     assert!(!r.m().drives[0].sync_setting_damaged);
+}
+
+#[test]
+fn drive_settings_set_the_drives_own_ram_buffer_above_4_gib() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings {
+        write_buffer_mb, ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    assert_eq!(*write_buffer_mb, None);
+    *write_buffer_mb = Some(8192);
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().contains(&RequestBody::SetDriveWriteBuffer {
+        drive: "d1".into(),
+        write_buffer_mb: Some(8192),
+    }));
+    r.reply(
+        |b| matches!(b, RequestBody::SetDriveWriteBuffer { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetStorageOptions { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().drives[0].options.write_buffer_mb, Some(8192));
 }

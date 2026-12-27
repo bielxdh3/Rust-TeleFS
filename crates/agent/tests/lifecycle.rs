@@ -198,6 +198,7 @@ fn opts(mp: &str) -> DriveOptions {
         auto_mount: false,
         size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+        write_buffer_mb: None,
     }
 }
 
@@ -373,11 +374,11 @@ async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
     assert_eq!(used, 9 * MIB as u64);
 }
 
-/// Two drives mounted by one agent share its RAM write buffer. While one drive holds 6 MiB of the
-/// 8 MiB buffer with its uploads held back, the other takes only what is left and waits for those
-/// uploads: the drives never hold more than the buffer together, and both come out whole.
+/// Each drive has its own RAM write buffer. While one drive holds 6 MiB of its 8 MiB with its
+/// uploads held back, the other still takes all of its own and finishes: a stalled drive never
+/// takes another drive's share. A drive's own value then replaces the value for all drives.
 #[tokio::test]
-async fn mounted_drives_share_one_ram_write_buffer() {
+async fn a_stalled_drive_takes_nothing_from_another_drives_ram_buffer() {
     const MIB: usize = 1 << 20;
     let fx = fixture(fast(), true).await;
     ok(
@@ -409,29 +410,33 @@ async fn mounted_drives_share_one_ram_write_buffer() {
     write_file(&one, "/one.bin", &vec![1u8; 6 * MIB]).await;
     assert_eq!(one.memory_staging_stats().0, 6 * MIB as u64);
 
-    let writing = {
-        let h = two.create("/two.bin").unwrap();
-        let two = two.clone();
-        tokio::spawn(async move {
-            two.write(h, 0, &vec![2u8; 6 * MIB]).await?;
-            two.close(h)
-        })
-    };
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let held = one.memory_staging_stats().0 + two.memory_staging_stats().0;
-        assert!(
-            held <= 8 * MIB as u64,
-            "the drives hold {held} bytes of RAM together, above the 8 MiB buffer"
-        );
-    }
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        write_file(&two, "/two.bin", &vec![2u8; 6 * MIB]),
+    )
+    .await
+    .expect("the second drive's write does not wait for the first drive's uploads");
+    assert_eq!(one.memory_staging_stats().0, 6 * MIB as u64);
+    assert_eq!(two.memory_staging_stats().0, 6 * MIB as u64);
+
+    // the second drive's own 16 MiB: a 6 MiB file more now fits beside the first
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveWriteBuffer {
+            drive: second.id.clone(),
+            write_buffer_mb: Some(16),
+        },
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        write_file(&two, "/more.bin", &vec![3u8; 6 * MIB]),
+    )
+    .await
+    .expect("the drive's own buffer applies to the mounted volume");
+    assert_eq!(two.memory_staging_stats().0, 12 * MIB as u64);
 
     release_uploads(&fx.transport);
-    tokio::time::timeout(Duration::from_secs(60), writing)
-        .await
-        .expect("the second drive's write ends once the first drive's uploads free RAM")
-        .unwrap()
-        .expect("the second drive's write succeeds");
     settled(&fx.agent, &first.id).await;
     settled(&fx.agent, &second.id).await;
     assert_eq!(
