@@ -153,7 +153,7 @@ async fn identical_content_is_not_uploaded_again_and_purging_one_copy_spares_the
     fx.vol.delete("/docs/a.txt").unwrap();
     assert_eq!(fx.vol.empty_trash().unwrap(), 1);
     fx.vol.purge_tombstones().unwrap();
-    fx.vol.process_deletions().await.unwrap();
+    fx.vol.process_deletions(100).await.unwrap();
     assert_eq!(fx.storage.calls(Op::Delete), 0);
     assert_eq!(content(&fx, "/copy").await, pattern(700));
 }
