@@ -2294,3 +2294,23 @@ async fn a_queued_small_file_being_rewritten_is_left_out_of_the_bundle() {
         );
     }
 }
+
+// ---------- a refused truncate ----------
+
+/// A truncate refused before it touched the file does not make its handle a writer: the job
+/// queued by the last close still goes out while that handle stays open.
+#[tokio::test]
+async fn a_refused_truncate_does_not_hold_back_the_queued_file() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = put(&v, "/f", b"first version").await;
+    v.close(h).unwrap();
+    let b = v.open_file("/f").unwrap();
+
+    let refused = v.truncate(b, MAX_FILE_SIZE + 1).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::TooLarge);
+
+    upload_all(&v).await;
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    v.close(b).unwrap();
+}

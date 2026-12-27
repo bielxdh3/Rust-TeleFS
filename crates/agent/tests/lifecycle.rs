@@ -9447,3 +9447,133 @@ async fn a_remembered_drive_password_opens_the_drive_after_a_restart_until_forgo
     assert_eq!(saved(), None, "removing the drive deletes it");
     agent.shutdown().await;
 }
+
+/// A secret store whose removals can be made to fail.
+#[derive(Default)]
+struct UnremovableSecrets {
+    kept: MemorySecretStore,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl SecretStore for UnremovableSecrets {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, telefs_telegram::secrets::SecretError> {
+        self.kept.get(key)
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), telefs_telegram::secrets::SecretError> {
+        self.kept.put(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), telefs_telegram::secrets::SecretError> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(telefs_telegram::secrets::SecretError::Io("injected".into()));
+        }
+        self.kept.remove(key)
+    }
+}
+
+/// A saved password that could not be deleted leaves the preference on, so that turning it off
+/// can be tried again: the window only asks when the value changes.
+#[tokio::test]
+async fn a_password_that_cannot_be_deleted_keeps_being_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let secrets = Arc::new(UnremovableSecrets::default());
+    let agent = Agent::new(AgentDeps {
+        transport: transport.clone(),
+        creds: ApiCreds {
+            api_id: 12345,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
+        },
+        secrets: secrets.clone(),
+        mounter: FakeMounter::default(),
+        paths: paths.clone(),
+        timings: fast(),
+    })
+    .unwrap();
+    agent.start().await;
+    let drive = add(&agent, "secret", "X:").await;
+    let id = drive.id.as_str();
+    let remember = |on: bool| -> RequestBody {
+        serde_json::from_value(serde_json::json!({
+            "type": "set_remember_password", "drive": id, "remember": on,
+        }))
+        .unwrap()
+    };
+    let remembered = || {
+        let drives = std::fs::read_to_string(paths.drives_file()).unwrap();
+        drives
+            .replace(char::is_whitespace, "")
+            .contains(r#""remember_password":true"#)
+    };
+    ok(&agent, remember(true)).await;
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: id.into(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+
+    secrets
+        .failing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    agent.handle(remember(false)).await.unwrap_err();
+    assert!(remembered(), "the removal could not be asked for again");
+
+    secrets
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    ok(&agent, remember(false)).await;
+    assert!(!remembered());
+    assert_eq!(secrets.get(&format!("drive-password-{id}")).unwrap(), None);
+    agent.shutdown().await;
+}
+
+/// Regression: an ordinary folder of the other language's name, made after the chats were
+/// imported, took their refreshes away from the folder that holds them.
+#[tokio::test]
+async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
+    for (language, folder, other) in [
+        ("en-US", "Channels", "Canais"),
+        ("pt-BR", "Canais", "Channels"),
+    ] {
+        // the folder is the drive's own, or one the user had made before the first import
+        for made_before in [false, true] {
+            let settings = format!(r#"{{"language":"{language}"}}"#);
+            let fx = fixture_with_write_settings(fast(), &settings).await;
+            let drive = add(&fx.agent, "imports", "X:").await;
+            mount(&fx.agent, &drive.id).await;
+            let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+            if made_before {
+                volume.mkdir(&format!("/{folder}")).unwrap();
+            }
+            let first = fx.transport.seed_group("Reference group");
+            ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+            let root = format!("/{folder}/Reference group ({})", first.id);
+            eventually("the imported folder", || async {
+                volume.stat(&root).is_ok()
+            })
+            .await;
+
+            volume.mkdir(&format!("/{other}")).unwrap();
+            let second = fx.transport.seed_group("Second group");
+            ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+            let name = format!("Second group ({})", second.id);
+            eventually("the second imported folder", || async {
+                volume.stat(&format!("/{folder}/{name}")).is_ok()
+                    || volume.stat(&format!("/{other}/{name}")).is_ok()
+            })
+            .await;
+            assert!(
+                volume.stat(&format!("/{folder}/{name}")).is_ok(),
+                "{language}, {made_before}: the other folder took over"
+            );
+            fx.agent.shutdown().await;
+        }
+    }
+}
