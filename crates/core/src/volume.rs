@@ -291,12 +291,14 @@ mod spill;
 mod sync;
 mod sync_gate;
 mod sync_merge;
+mod trash;
 mod upload_progress;
 pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 
 use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
 pub use import::{ImportOptions, ImportReport};
+pub use trash::TrashEntry;
 pub use upload_progress::{UploadFileProgress, UploadFileState};
 
 struct PartRec {
@@ -1183,14 +1185,14 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn delete(&self, path: &str) -> Result<()> {
         self.require_writable()?;
         let node = self.resolve(path)?;
-        self.delete_node(node.id, node, |catalog, id| catalog.delete(id))
+        self.delete_node(node.id, node, None)
     }
 
     /// [`Volume::delete`] by node id.
     pub fn delete_id(&self, id: NodeId) -> Result<()> {
         self.require_writable()?;
         let node = self.inner.catalog.get(id)?;
-        self.delete_node(id, node, |catalog, id| catalog.delete(id))
+        self.delete_node(id, node, None)
     }
 
     /// [`Volume::delete_id`] for a walk down the folder `top`: deletes `id` only while it is still
@@ -1198,21 +1200,25 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn delete_within(&self, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
         self.require_writable()?;
         let node = self.inner.catalog.get(id)?;
-        self.delete_node(id, node, |catalog, id| {
-            catalog.delete_within(id, parent, top)
-        })
+        self.delete_node(id, node, Some((parent, top)))
     }
 
     fn delete_node(
         &self,
         id: NodeId,
         node: Node,
-        delete: impl FnOnce(&Catalog, NodeId) -> Result<()>,
+        within: Option<(NodeId, NodeId)>,
     ) -> Result<()> {
         self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        delete(&self.inner.catalog, id)?;
+        if self.inner.catalog.trash(id, within)? {
+            return Ok(());
+        }
+        match within {
+            Some((parent, top)) => self.inner.catalog.delete_within(id, parent, top)?,
+            None => self.inner.catalog.delete(id)?,
+        }
         st.bump_all();
         let removed = self.inner.cache.remove(node.id);
         self.cancel_node(node.id);
@@ -3373,6 +3379,9 @@ impl<S: RemoteStorage> Volume<S> {
     /// marking them obsolete (see [`Volume::process_deletions`]). A part that another live
     /// or recently deleted file still references is kept. Returns the parts released.
     pub fn purge_tombstones(&self) -> Result<u64> {
+        if self.require_writable().is_ok() {
+            self.expire_trash(now_ms())?;
+        }
         let cutoff = now_ms()
             - self
                 .inner
