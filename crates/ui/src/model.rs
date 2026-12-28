@@ -582,6 +582,45 @@ impl Pending {
     }
 }
 
+/// `now` (since 1970) written the way the agent's log starts its lines, so the two compare as
+/// text.
+fn log_stamp(now: Duration) -> String {
+    let secs = now.as_secs() as i64;
+    let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // the civil date of a day number, with the year starting in March
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60,
+        now.subsec_micros()
+    )
+}
+
+/// The lines logged after `cleared`. A line without a time of its own goes with the one before.
+fn newer_lines(lines: Vec<String>, cleared: &str) -> Vec<String> {
+    let mut newer = false;
+    lines
+        .into_iter()
+        .filter(|line| {
+            let first = line.split_whitespace().next().unwrap_or_default();
+            if first.len() == cleared.len() && first.ends_with('Z') && first.contains('T') {
+                newer = first > cleared;
+            }
+            newer
+        })
+        .collect()
+}
+
 /// "From when" of an import.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ImportPeriod {
@@ -2162,7 +2201,14 @@ impl Model {
                 self.log_copy_until = None;
                 self.effects.push(Effect::CopyText(self.logs.join("\n")));
             }
-            Action::ClearLogs => {}
+            Action::ClearLogs => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                self.prefs.logs_cleared_at = Some(log_stamp(now));
+                self.logs.clear();
+                self.save_prefs();
+            }
             Action::CheckForUpdates => {
                 if self.busy.insert(Busy::UpdateCheck) {
                     self.update_info = None;
@@ -3071,7 +3117,12 @@ impl Model {
             (Pending::Logs, r) => {
                 self.busy.remove(&Busy::Logs);
                 match r {
-                    Ok(ResponseBody::Logs { lines }) => self.logs = lines,
+                    Ok(ResponseBody::Logs { lines }) => {
+                        self.logs = match &self.prefs.logs_cleared_at {
+                            Some(cleared) => newer_lines(lines, cleared),
+                            None => lines,
+                        };
+                    }
                     Ok(_) => {}
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
                 }
