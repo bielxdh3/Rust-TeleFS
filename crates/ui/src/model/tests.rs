@@ -891,6 +891,89 @@ fn drive_settings_change_the_cache_limit() {
 }
 
 #[test]
+fn a_code_can_be_asked_for_another_way_after_the_wait() {
+    use telefs_ipc::protocol::{CodeDelivery, CodeVia};
+    let delivery = |via, next, wait_secs| {
+        Ok(ResponseBody::CodeDelivery {
+            delivery: Some(CodeDelivery {
+                via,
+                next,
+                wait_secs,
+            }),
+        })
+    };
+    let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+    r.reply(
+        |b| *b == RequestBody::AuthCodeInfo,
+        delivery(CodeVia::App, Some(CodeVia::Sms), 60),
+    );
+    r.mark();
+    r.act(Action::ResendCode);
+    assert!(r.sent().is_empty(), "Telegram's wait is not over");
+    r.advance(61.0);
+    r.mark();
+    r.act(Action::ResendCode);
+    assert_eq!(r.sent(), vec![RequestBody::AuthResendCode]);
+    r.reply(
+        |b| *b == RequestBody::AuthResendCode,
+        delivery(CodeVia::Sms, None, 0),
+    );
+    assert_eq!(
+        r.m().login.code_delivery.map(|(d, _)| d.via),
+        Some(CodeVia::Sms)
+    );
+    r.mark();
+    r.act(Action::ResendCode);
+    assert!(r.sent().is_empty(), "there is no other way left");
+}
+
+#[test]
+fn a_required_login_email_is_asked_for_and_confirmed() {
+    use telefs_ipc::protocol::{CodeDelivery, CodeVia};
+    let delivery = |via| {
+        Ok(ResponseBody::CodeDelivery {
+            delivery: Some(CodeDelivery {
+                via,
+                next: None,
+                wait_secs: 0,
+            }),
+        })
+    };
+    let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+    r.reply(
+        |b| *b == RequestBody::AuthCodeInfo,
+        delivery(CodeVia::EmailSetup),
+    );
+    r.c.model.login.email = SecretText("not an address".into());
+    r.mark();
+    r.act(Action::SubmitLoginEmail);
+    assert!(r.sent().is_empty());
+    assert!(r.m().login.error.is_some());
+
+    r.c.model.login.email = SecretText(" a@b.example ".into());
+    r.act(Action::SubmitLoginEmail);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::AuthLoginEmail {
+            email: Secret::new("a@b.example")
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::AuthLoginEmail { .. }),
+        delivery(CodeVia::EmailSetupSent),
+    );
+    r.c.model.login.code = SecretText("123456".into());
+    r.mark();
+    r.act(Action::SubmitCode);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::AuthConfirmLoginEmail {
+            code: Secret::new("123456")
+        }]
+    );
+}
+
+#[test]
 fn drive_settings_rename_the_drive() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     let renames = |r: &Rig| -> Vec<RequestBody> {

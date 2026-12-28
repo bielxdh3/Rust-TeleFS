@@ -279,6 +279,27 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Hide window", "Esconder a janela"),
     ("Drive name", "Nome do drive"),
+    (
+        "Sent to your Telegram app.",
+        "Enviado para o seu app do Telegram.",
+    ),
+    ("Sent by SMS.", "Enviado por SMS."),
+    ("Told in a phone call.", "Informado em uma ligação."),
+    ("Call me", "Me ligar"),
+    ("Send by SMS", "Enviar por SMS"),
+    ("Send again", "Enviar de novo"),
+    (
+        "Sent to your login e-mail.",
+        "Enviado para o seu e-mail de login.",
+    ),
+    (
+        "Check your e-mail for the code.",
+        "Veja o código no seu e-mail.",
+    ),
+    ("Login e-mail", "E-mail de login"),
+    ("you@example.com", "voce@exemplo.com"),
+    ("Send code", "Enviar código"),
+    ("Enter a valid e-mail address.", "Digite um e-mail válido."),
     ("Same as the drive name", "Igual ao nome do drive"),
     (
         "Explorer shows the new name after the next mount.",

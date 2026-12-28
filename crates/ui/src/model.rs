@@ -15,10 +15,10 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, DriveId, DriveInfo,
-    DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
-    MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
-    TransferInfo, TrashItem, UploadFileState, WriteMode,
+    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
+    CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
+    MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret,
+    SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState, WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -119,10 +119,13 @@ pub struct LoginForm {
     pub method: LoginMethod,
     pub phone: SecretText,
     pub code: SecretText,
+    pub email: SecretText,
     pub password: SecretText,
     pub error: Option<String>,
     /// The normalised number the code was requested for (shown on the code step).
     pub code_sent_to: Option<SecretText>,
+    /// How the code was sent, and when that answer arrived.
+    pub code_delivery: Option<(CodeDelivery, Instant)>,
     qr_started: bool,
     qr_requested_at: Option<Instant>,
 }
@@ -376,6 +379,8 @@ pub enum Action {
     SetLoginMethod(LoginMethod),
     SubmitPhone,
     SubmitCode,
+    ResendCode,
+    SubmitLoginEmail,
     SubmitPassword,
     RestartLogin,
     RefreshQr,
@@ -534,6 +539,7 @@ enum Pending {
     PauseAllUploads(Option<DriveId>),
     AuthStatus,
     Login,
+    CodeDelivery,
     StartQr,
     AddDrive,
     Mount(DriveId),
@@ -1462,9 +1468,45 @@ impl Model {
                 }
                 self.login.error = None;
                 self.busy.insert(Busy::Login);
+                let code = Secret::new(code);
+                let confirming_email = self
+                    .login
+                    .code_delivery
+                    .is_some_and(|(d, _)| d.via == CodeVia::EmailSetupSent);
                 self.request(
-                    RequestBody::AuthSubmitCode {
-                        code: Secret::new(code),
+                    if confirming_email {
+                        RequestBody::AuthConfirmLoginEmail { code }
+                    } else {
+                        RequestBody::AuthSubmitCode { code }
+                    },
+                    Pending::Login,
+                );
+            }
+            Action::ResendCode => {
+                if self.is_busy(&Busy::Login) || self.resend_wait_secs() != Some(0) {
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                self.request(RequestBody::AuthResendCode, Pending::Login);
+            }
+            Action::SubmitLoginEmail => {
+                if self.is_busy(&Busy::Login) {
+                    return;
+                }
+                let email = self.login.email.0.trim().to_owned();
+                let valid = email
+                    .split_once('@')
+                    .is_some_and(|(name, host)| !name.is_empty() && host.contains('.'));
+                if !valid || email.len() > 254 {
+                    self.login.error = Some(tr("Enter a valid e-mail address.").into_owned());
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                self.request(
+                    RequestBody::AuthLoginEmail {
+                        email: Secret::new(email),
                     },
                     Pending::Login,
                 );
@@ -2722,7 +2764,10 @@ impl Model {
                 self.maybe_start_qr();
             }
             AuthInfo::QrPending { .. } => self.login.qr_requested_at = None,
-            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
+            AuthInfo::CodeSent => {
+                self.request(RequestBody::AuthCodeInfo, Pending::CodeDelivery);
+            }
+            AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
         }
         self.load_upload_progress();
     }
@@ -2736,6 +2781,18 @@ impl Model {
         {
             self.start_qr();
         }
+    }
+
+    fn set_code_delivery(&mut self, delivery: Option<CodeDelivery>) {
+        self.login.code_delivery = delivery.map(|d| (d, self.now));
+    }
+
+    /// Seconds until the code may be sent again; `None` when there is no way to.
+    pub fn resend_wait_secs(&self) -> Option<u64> {
+        let (delivery, at) = self.login.code_delivery?;
+        delivery.next?;
+        let waited = self.now.saturating_duration_since(at).as_secs();
+        Some(u64::from(delivery.wait_secs).saturating_sub(waited))
     }
 
     fn start_qr(&mut self) {
@@ -2753,6 +2810,7 @@ impl Model {
             Ok(n) => {
                 self.login.error = None;
                 self.login.code_sent_to = Some(SecretText(n.clone()));
+                self.login.code_delivery = None;
                 self.busy.insert(Busy::Login);
                 self.request(
                     RequestBody::AuthRequestCode {
@@ -2939,9 +2997,15 @@ impl Model {
                 self.login.error = Some(login_error(&e));
                 self.login.qr_started = false;
             }
+            (Pending::CodeDelivery, Ok(ResponseBody::CodeDelivery { delivery })) => {
+                self.set_code_delivery(delivery);
+            }
             (Pending::Login, r) => {
                 self.busy.remove(&Busy::Login);
                 match r {
+                    Ok(ResponseBody::CodeDelivery { delivery }) => {
+                        self.set_code_delivery(delivery);
+                    }
                     Ok(ResponseBody::Auth(a)) => {
                         self.login.error = None;
                         self.set_auth(a);

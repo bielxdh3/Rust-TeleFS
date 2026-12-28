@@ -378,6 +378,18 @@ pub enum RequestBody {
         password: Secret,
     },
     AuthLogout,
+    /// How the login code being waited for was sent.
+    AuthCodeInfo,
+    /// Send the login code again, the next way Telegram offers.
+    AuthResendCode,
+    /// The e-mail to set up when Telegram requires one to sign in.
+    AuthLoginEmail {
+        email: Secret,
+    },
+    /// The code Telegram sent to that e-mail.
+    AuthConfirmLoginEmail {
+        code: Secret,
+    },
     Transfers {
         drive: Option<DriveId>,
     },
@@ -819,6 +831,8 @@ impl RequestBody {
             AuthRequestCode { phone } => s("phone", phone.expose(), 32),
             AuthSubmitCode { code } => s("code", code.expose(), 16),
             AuthSubmitPassword { password } => s("password", password.expose(), MAX_SECRET),
+            AuthLoginEmail { email } => s("email", email.expose(), 254),
+            AuthConfirmLoginEmail { code } => s("code", code.expose(), 16),
             SetEncryption {
                 drive, password, ..
             }
@@ -864,6 +878,8 @@ impl RequestBody {
             | AuthStatus
             | AuthStartQr
             | AuthLogout
+            | AuthCodeInfo
+            | AuthResendCode
             | ListAvailableChats
             | ListImportedChats
             | Diagnostics { .. }
@@ -960,6 +976,28 @@ pub struct DriveInfo {
     /// Turning sync off removes the file.
     #[serde(default)]
     pub sync_setting_damaged: bool,
+}
+
+/// Where Telegram sends a login code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeVia {
+    App,
+    Sms,
+    Call,
+    Email,
+    EmailSetup,
+    EmailSetupSent,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeDelivery {
+    pub via: CodeVia,
+    /// What sending it again would use; `None` when it cannot be sent again.
+    pub next: Option<CodeVia>,
+    /// Seconds after sending before it may be sent again.
+    pub wait_secs: u32,
 }
 
 /// Login state. The QR url carries a login token: it is a `Secret`.
@@ -1165,6 +1203,9 @@ pub enum ResponseBody {
     },
     Drive(DriveInfo),
     Auth(AuthInfo),
+    CodeDelivery {
+        delivery: Option<CodeDelivery>,
+    },
     Transfers {
         transfers: Vec<DriveTransfers>,
     },

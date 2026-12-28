@@ -23,7 +23,7 @@ use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, RetentionUnit,
 };
-use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState, FolderSyncState};
+use telefs_ipc::protocol::{ChatKind, CodeVia, DriveInfo, DriveState, FolderSyncState};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
 /// rendered texture remain while the token is current. Clearing the login step drops the texture.
@@ -575,6 +575,60 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
     widgets::title(ui, "Enter the Telegram code", 18.0);
     if let Some(phone) = model.login.code_sent_to.as_ref() {
         widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
+    }
+    let delivery = model.login.code_delivery.map(|(d, _)| d);
+    let sent = delivery.and_then(|d| match d.via {
+        CodeVia::App => Some("Sent to your Telegram app."),
+        CodeVia::Sms => Some("Sent by SMS."),
+        CodeVia::Call => Some("Told in a phone call."),
+        CodeVia::Email => Some("Sent to your login e-mail."),
+        CodeVia::EmailSetupSent => Some("Check your e-mail for the code."),
+        CodeVia::EmailSetup | CodeVia::Other => None,
+    });
+    if let Some(sent) = sent {
+        widgets::small_muted(ui, sent);
+    }
+    // Telegram sends no code until the account has a login e-mail.
+    if delivery.is_some_and(|d| d.via == CodeVia::EmailSetup) {
+        ui.add_space(theme::space::M);
+        widgets::field(
+            ui,
+            "Login e-mail",
+            &mut model.login.email.0,
+            "you@example.com",
+            false,
+            254,
+        );
+        if let Some(error) = &model.login.error {
+            error_message(ui, error);
+        }
+        ui.add_space(theme::space::M);
+        let enabled = !model.is_busy(&Busy::Login);
+        if widgets::button(ui, widgets::Kind::Primary, None, "Send code", enabled).clicked() {
+            actions.push(Action::SubmitLoginEmail);
+        }
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Start over", true).clicked() {
+            actions.push(Action::RestartLogin);
+        }
+        return;
+    }
+    if let Some(wait) = model.resend_wait_secs() {
+        let label = tr(match delivery.and_then(|d| d.next) {
+            Some(CodeVia::Call) => "Call me",
+            Some(CodeVia::Sms) => "Send by SMS",
+            _ => "Send again",
+        });
+        let label = if wait > 0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+            format!("{label} ({wait} s)")
+        } else {
+            label.into_owned()
+        };
+        let enabled = wait == 0 && !model.is_busy(&Busy::Login);
+        if widgets::button(ui, widgets::Kind::Ghost, None, &label, enabled).clicked() {
+            actions.push(Action::ResendCode);
+        }
     }
     ui.add_space(theme::space::M);
     widgets::field(

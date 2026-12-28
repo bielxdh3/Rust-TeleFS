@@ -39,6 +39,31 @@ pub struct UploadTransportStats {
     pub resent_copies: u64,
 }
 
+/// Where Telegram sends a login code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeVia {
+    /// A message in a Telegram app already signed in.
+    App,
+    Sms,
+    Call,
+    /// The code went to the account's login e-mail.
+    Email,
+    /// Telegram wants a login e-mail before it sends the code.
+    EmailSetup,
+    /// A verification code went to the e-mail being set up.
+    EmailSetupSent,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeInfo {
+    pub via: CodeVia,
+    /// What sending it again would use; `None` when it cannot be sent again.
+    pub next: Option<CodeVia>,
+    /// Seconds after sending before it may be sent again.
+    pub wait_secs: u32,
+}
+
 /// Result of `auth.exportLoginToken` / `auth.importLoginToken`. `Debug` hides the tokens.
 #[derive(Clone, PartialEq, Eq)]
 pub enum LoginToken {
@@ -336,6 +361,22 @@ pub trait Transport: Send + Sync + 'static {
         api_hash: &str,
     ) -> impl Future<Output = TgResult<()>> + Send;
     fn sign_in(&self, code: &str) -> impl Future<Output = TgResult<SignIn>> + Send;
+    /// How the pending code was sent; `None` without a pending code.
+    fn code_info(&self) -> impl Future<Output = Option<CodeInfo>> + Send {
+        async { None }
+    }
+    /// `auth.resendCode`: send the pending code again, the way [`CodeInfo::next`] names.
+    fn resend_code(&self) -> impl Future<Output = TgResult<()>> + Send {
+        async { Err(TgError::Other("the code cannot be sent again".into())) }
+    }
+    /// `account.sendVerifyEmailCode` while [`CodeVia::EmailSetup`] is pending.
+    fn send_login_email(&self, _email: &str) -> impl Future<Output = TgResult<()>> + Send {
+        async { Err(TgError::Other("no login e-mail is being asked".into())) }
+    }
+    /// `account.verifyEmail`; Telegram then sends the login code.
+    fn confirm_login_email(&self, _code: &str) -> impl Future<Output = TgResult<()>> + Send {
+        async { Err(TgError::Other("no login e-mail is being asked".into())) }
+    }
     /// SRP check (`auth.checkPassword`).
     fn check_password(&self, password: &str) -> impl Future<Output = TgResult<()>> + Send;
     fn log_out(&self) -> impl Future<Output = TgResult<()>> + Send;

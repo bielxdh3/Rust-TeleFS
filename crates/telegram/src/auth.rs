@@ -4,7 +4,7 @@
 use crate::error::{Action, TgError, classify};
 use crate::secrets::ApiCreds;
 use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
-use crate::transport::{LoginToken, SignIn, Transport};
+use crate::transport::{CodeInfo, LoginToken, SignIn, Transport};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -273,6 +273,43 @@ impl<T: Transport> Auth<T> {
             .map_err(map_err)?;
         self.set(AuthState::CodeSent);
         Ok(())
+    }
+
+    /// How the code being waited for was sent.
+    pub async fn code_info(&self) -> Option<CodeInfo> {
+        if self.state() != AuthState::CodeSent {
+            return None;
+        }
+        self.transport.code_info().await
+    }
+
+    /// Send the pending code again, the next way Telegram offers (SMS, phone call).
+    pub async fn resend_code(&self) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport.resend_code().await.map_err(map_err)
+    }
+
+    /// Set up the login e-mail Telegram requires before it sends a code.
+    pub async fn send_login_email(&self, email: &str) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport
+            .send_login_email(email.trim())
+            .await
+            .map_err(map_err)
+    }
+
+    pub async fn confirm_login_email(&self, code: &str) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport
+            .confirm_login_email(code.trim())
+            .await
+            .map_err(map_err)
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<AuthState, AuthError> {

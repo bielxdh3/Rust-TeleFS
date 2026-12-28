@@ -2327,6 +2327,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         *lock(&self.auth_cancellation) = CancellationToken::new();
     }
 
+    async fn code_delivery(&self) -> ResponseBody {
+        use telefs_telegram::transport::CodeVia as Sent;
+        let via = |v| match v {
+            Sent::App => CodeVia::App,
+            Sent::Sms => CodeVia::Sms,
+            Sent::Call => CodeVia::Call,
+            Sent::Email => CodeVia::Email,
+            Sent::EmailSetup => CodeVia::EmailSetup,
+            Sent::EmailSetupSent => CodeVia::EmailSetupSent,
+            Sent::Other => CodeVia::Other,
+        };
+        ResponseBody::CodeDelivery {
+            delivery: self.auth.code_info().await.map(|info| CodeDelivery {
+                via: via(info.via),
+                next: info.next.map(via),
+                wait_secs: info.wait_secs,
+            }),
+        }
+    }
+
     async fn with_auth_transition<R>(
         &self,
         action: impl std::future::Future<Output = Result<R, ErrorBody>>,
@@ -5615,6 +5635,37 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                         .await
                         .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
                     Ok(ResponseBody::Auth(self.auth_info()))
+                })
+                .await
+            }
+            AuthCodeInfo => Ok(self.code_delivery().await),
+            AuthResendCode => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .resend_code()
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
+                })
+                .await
+            }
+            AuthLoginEmail { email } => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .send_login_email(email.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
+                })
+                .await
+            }
+            AuthConfirmLoginEmail { code } => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .confirm_login_email(code.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
                 })
                 .await
             }
