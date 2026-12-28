@@ -61,6 +61,31 @@ class BridgeRepository(
 
     override fun create(name: String): Drive = added(Cancellation().use { registry.create(name, it) })
 
+    override suspend fun thumbnail(id: Int): ByteArray? {
+        val file = drive().open(id.toULong())
+        return try {
+            // A small picture is read whole; of a large one only the start, where the camera puts its own thumbnail.
+            val size = file.stat().size
+            val wanted = if (size <= WHOLE_PICTURE) size.toInt() else PICTURE_START
+            val out = java.io.ByteArrayOutputStream(wanted)
+            Cancellation().use { cancel ->
+                while (out.size() < wanted) {
+                    val bytes = file.readAt(out.size().toULong(), (wanted - out.size()).toUInt(), cancel)
+                    if (bytes.isEmpty()) break
+                    out.write(bytes)
+                }
+            }
+            file.closeFile()
+            out.toByteArray()
+        } finally {
+            file.close()
+        }
+    }
+
+
+    override fun renameDrive(id: Int, name: String) =
+        Cancellation().use { registry.rename(registry.drives()[id - 1].id, name, it) }
+
     override fun open(drive: Drive, password: String?) {
         val id = registry.drives()[drive.id - 1].id
         val secret = password ?: passwords?.get(id)

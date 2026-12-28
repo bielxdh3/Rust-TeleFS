@@ -42,6 +42,11 @@ interface Repository {
 
     fun create(name: String): Drive = throw UnsupportedOperationException()
 
+    /** The start of the picture [id], or all of a small one; null when there is none. */
+    suspend fun thumbnail(id: Int): ByteArray? = null
+
+    fun renameDrive(id: Int, name: String): Unit = throw UnsupportedOperationException()
+
     fun open(drive: Drive, password: String?) = Unit
 
     fun createFolder(parent: Int?, name: String) = Unit

@@ -1,5 +1,8 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.Image
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -57,6 +60,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.pickedFiles
@@ -203,6 +207,7 @@ private fun Found(model: AppModel, state: AppState) {
 
 @Composable
 fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = rememberSaveableStateHolder()) {
+    val tiles = rememberTileSize()
     val locale = LocalConfiguration.current.locales[0]
     val entries = state.visible()
     val firstFile = entries.firstOrNull { !it.isFolder }?.id
@@ -337,7 +342,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         }
         // One saved scroll position for each folder.
         lists.SaveableStateProvider("${state.drive?.id}/${state.folderId}") {
-            LazyColumn(Modifier.weight(1f)) {
+            LazyColumn(Modifier.weight(1f).then(if (state.photoGrid) Modifier.pinchTiles(tiles) else Modifier)) {
                 if (short) {
                     item(key = "header") { header() }
                     item(key = "search") { search() }
@@ -353,7 +358,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                     }
                 }
                 if (state.photoGrid) {
-                    photos(model, state, locale)
+                    photos(model, state, locale, tiles.columns)
                 } else items(entries, key = Entry::id) { entry ->
                     // Folders come first, so the first file starts the files section.
                     if (entry.id == firstFile) {
@@ -412,20 +417,18 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     }
 }
 
-/** Month headings over rows of three square tiles. */
-private fun LazyListScope.photos(model: AppModel, state: AppState, locale: Locale) {
+/** Month headings over rows of square tiles. */
+private fun LazyListScope.photos(model: AppModel, state: AppState, locale: Locale, columns: Int) {
     for ((month, photos) in state.photoMonths()) {
         item(key = month.toString()) { Section(monthLabel(month, locale, LocalDate.now().year)) }
-        items(photos.chunked(COLUMNS), key = { it.first().id }) { row ->
+        items(photos.chunked(columns), key = { it.first().id }) { row ->
             Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 for (photo in row) PhotoTile(photo, state, Modifier.weight(1f)) { model.openFile(photo.id) }
-                repeat(COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
+                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
 }
-
-private const val COLUMNS = 3
 
 /** TalkBack reads the file's name, and offline whether it can be opened. */
 @Composable
@@ -441,8 +444,10 @@ fun PhotoTile(photo: Entry, state: AppState, modifier: Modifier, onClick: () -> 
         contentAlignment = Alignment.Center,
     ) {
         val kind = category(photo.name)
-        // A real file has no thumbnail yet: its page with the extension stands for it.
-        if (kind == Category.Photos && state.demo) {
+        val picture = thumbnail(photo.id, kind == Category.Photos && !state.demo)
+        if (picture != null) {
+            Image(picture, null, Modifier.fillMaxSize().testTag("thumbnail"), contentScale = ContentScale.Crop)
+        } else if (kind == Category.Photos && state.demo) {
             Picture(photo.id, Modifier.fillMaxSize())
         } else {
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant))
@@ -451,6 +456,16 @@ fun PhotoTile(photo: Entry, state: AppState, modifier: Modifier, onClick: () -> 
             } else {
                 Thumbnail(photo.id, photo.name, state.demo)
             }
+        }
+        // Without a picture of its own, a real file is told apart only by its name.
+        if (picture == null && !state.demo) {
+            Text(
+                photo.name,
+                Modifier.align(Alignment.BottomCenter).padding(4.dp),
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+            )
         }
     }
 }

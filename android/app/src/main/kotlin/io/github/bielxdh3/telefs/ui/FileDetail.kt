@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -88,8 +91,16 @@ fun Picture(id: Int, modifier: Modifier) {
 
 /** A picture for images, a page with the extension for the rest; the name beside it says the same. */
 @Composable
-fun Thumbnail(id: Int, name: String, sample: Boolean) {
-    // Only the demonstration has a picture to show: a real image gets the page, like other files.
+fun Thumbnail(id: Int, name: String, sample: Boolean, load: Boolean = true) {
+    val picture = thumbnail(id, load && !sample && fileKind(name) == FileKind.Image)
+    if (picture != null) {
+        Image(
+            picture, null, Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)).testTag("thumbnail"),
+            contentScale = ContentScale.Crop,
+        )
+        return
+    }
+    // The demonstration draws its own; a real image without a picture gets the page.
     if (sample && fileKind(name) == FileKind.Image) {
         Picture(id, Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)))
         return
@@ -188,12 +199,13 @@ fun FileScreen(model: AppModel, state: AppState) {
             if (scrolls) name(below)
             if (!state.demo) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    MainButton(stringResource(R.string.open_file), model::openWith)
+                    MainButton(stringResource(R.string.open_file), model::openWith, enabled = !state.opening)
+                    if (state.opening) LinearProgressIndicator(Modifier.fillMaxWidth().testTag("opening"))
                 }
             }
             // Both are samples: the app reads no picture or page from a real file yet.
             if (state.demo) Preview(file)
-            listOfNotNull(state.saveNote, FileNote.ShareFailed.takeIf { state.shareFailed }).forEach {
+            listOfNotNull(state.saveNote, state.handOutNote).forEach {
                 Text(
                     stringResource(
                         when (it) {
@@ -201,6 +213,7 @@ fun FileScreen(model: AppModel, state: AppState) {
                             FileNote.SaveFailed -> R.string.note_save_failed
                             FileNote.SaveOccupied -> R.string.note_save_occupied
                             FileNote.ShareFailed -> R.string.note_share_failed
+                            FileNote.OpenFailed -> R.string.note_open_failed
                         },
                     ),
                     Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },

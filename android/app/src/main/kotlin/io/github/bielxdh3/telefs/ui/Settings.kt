@@ -1,5 +1,9 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedButton
 import androidx.activity.result.contract.ActivityResultContracts
@@ -78,6 +82,31 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             ) {
                 Text(stringResource(R.string.switch_drive))
                 Text(it.name, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+            HorizontalDivider()
+        }
+        if (state.drive != null && !state.readOnly) {
+            var renaming by rememberSaveable { mutableStateOf(false) }
+            if (renaming) {
+                NameDialog(
+                    stringResource(R.string.rename_drive),
+                    state.drive.name,
+                    stringResource(R.string.save),
+                    model::renameDrive,
+                ) { renaming = false }
+            }
+            Text(
+                stringResource(R.string.rename_drive),
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { renaming = true }
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
+            if (state.renameFailed) {
+                Text(
+                    stringResource(R.string.rename_drive_failed),
+                    Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             HorizontalDivider()
         }

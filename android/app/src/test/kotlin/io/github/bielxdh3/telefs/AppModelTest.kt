@@ -97,6 +97,7 @@ class AppModelTest {
     @Test
     fun foldersOpenAndBackGoesUp() {
         signIn()
+        model.select(Tab.Files)
         val folder = state.visible().first()
         assertTrue(folder.isFolder)
         model.open(folder.id)

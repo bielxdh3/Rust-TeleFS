@@ -12,6 +12,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import uniffi.telefs_android_bridge.CodeDelivery
 import uniffi.telefs_android_bridge.AndroidSecretStore
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
@@ -39,11 +40,11 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
 
     override suspend fun check(cancel: Cancellation) = stored
 
-    var onPhone = true
+    var delivery = CodeDelivery.PHONE
 
-    override suspend fun requestCode(phone: String, cancel: Cancellation): Boolean {
+    override suspend fun requestCode(phone: String, cancel: Cancellation): CodeDelivery {
         calls += "code to $phone"
-        return onPhone
+        return delivery
     }
 
     override suspend fun submitCode(code: String, cancel: Cancellation): LoginState {
@@ -162,6 +163,10 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     override fun drives() = records.toList()
 
     override fun forget() = records.clear()
+
+    override fun rename(id: String, name: String, cancel: Cancellation) {
+        records.replaceAll { if (it.id == id) it.copy(name = name) else it }
+    }
 
     override fun discover(cancel: Cancellation) = emptyList<FoundDrive>()
 
@@ -328,16 +333,16 @@ class RealAccountTest {
 
     @Test
     fun aCodeSentByEmailIsNotSaidToBeOnThePhone() {
-        login.onPhone = false
+        login.delivery = CodeDelivery.EMAIL_SETUP
         model.start()
         model.sendCode("11 91234-5678", "+55")
         assertEquals(Screen.Code, state.screen)
-        assertEquals(false, state.codeOnPhone)
+        assertEquals(CodeDelivery.EMAIL_SETUP, state.codeDelivery)
 
-        login.onPhone = true
+        login.delivery = CodeDelivery.PHONE
         model.usePhone()
         model.sendCode("11 91234-5678", "+55")
-        assertEquals(true, state.codeOnPhone)
+        assertEquals(CodeDelivery.PHONE, state.codeDelivery)
     }
 
     @Test

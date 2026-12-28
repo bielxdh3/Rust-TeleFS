@@ -94,6 +94,7 @@ class AccessibilityTest {
     @Test
     fun theSelectedTabIsBoldSoItDoesNotRestOnColour() {
         signIn()
+        model.select(Tab.Files)
         show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
         assertEquals(FontWeight.Bold, tabWeight(R.string.tab_files))
         assertNotEquals(FontWeight.Bold, tabWeight(R.string.tab_uploads))
@@ -180,6 +181,7 @@ class AccessibilityTest {
     @Test
     fun whileTypingASearchTheFooterAndTheTabsGiveTheirSpaceToTheResults() {
         signIn()
+        model.select(Tab.Files)
         show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
         val upload = hasText(text(R.string.upload))
         val tabs = hasText(text(R.string.tab_settings))

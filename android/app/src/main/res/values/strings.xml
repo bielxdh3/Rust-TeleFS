@@ -256,6 +256,16 @@
     <string name="grid_size">Size: %1$s</string>
     <string name="gallery_empty">Nothing here</string>
     <string name="open_file">Open</string>
+    <string name="open_elsewhere">Open with another app</string>
+    <string name="cannot_show">This file cannot be shown here.</string>
+    <string name="page_number">Page %1$d</string>
+    <string name="play_media">Play</string>
+    <string name="pause_media">Pause</string>
+    <string name="rename_drive">Rename drive</string>
+    <string name="rename_drive_failed">The drive could not be renamed. Check the connection and try again.</string>
+    <string name="code_email">Telegram sent a code to your login e-mail.</string>
+    <string name="code_email_setup">Add a login e-mail to this account on another device or on the computer, then ask for a new code.</string>
+    <string name="note_open_failed">Couldn’t open the file. Try again.</string>
     <string name="new_version">New version %1$s</string>
     <string name="update">Update</string>
     <string name="update_failed">Couldn’t update. Try again.</string>

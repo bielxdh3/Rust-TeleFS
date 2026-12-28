@@ -78,6 +78,7 @@ class MainActivityTest {
         val model = ViewModelProvider(this)[AppViewModel::class.java].model
         model.qrScanned()
         model.openDrive(model.state.drives.first().id)
+        model.select(Tab.Files)
         rule.onNode(hasText(getString(R.string.upload))).performClick()
         rule.waitForIdle()
         val request = shadowOf(this).nextStartedActivityForResult

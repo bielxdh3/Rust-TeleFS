@@ -1,5 +1,8 @@
 package io.github.bielxdh3.telefs
 
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.sync.Semaphore
+import android.graphics.Bitmap
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.Phase
 import io.github.bielxdh3.telefs.upload.UploadExecutor
@@ -20,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
+import uniffi.telefs_android_bridge.CodeDelivery
 import uniffi.telefs_android_bridge.FoundDrive
 import uniffi.telefs_android_bridge.Login
 import uniffi.telefs_android_bridge.LoginState
@@ -47,7 +51,7 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
-enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed }
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed }
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -80,6 +84,10 @@ private const val PART = 8L * 1024 * 1024
 private const val MAX_MARKS = 40
 private const val SAMPLE_SECONDS = 5
 private const val MOST_OPENED = 100
+
+/** What the app shows without another app. */
+val PLAYABLE = setOf("mp4", "webm", "mkv", "3gp", "mp3", "m4a", "ogg", "wav", "flac")
+private val VIEWABLE = setOf("jpg", "jpeg", "png", "webp", "gif", "pdf", "zip") + PLAYABLE
 
 /** A file in the recycle bin; [path] is where it was. */
 data class Trashed(val id: Int, val path: String, val size: Long)
@@ -114,9 +122,11 @@ data class AppState(
     val error: SignInError? = null,
     val drives: List<Drive> = emptyList(),
     val drive: Drive? = null,
-    val tab: Tab = Tab.Files,
+    val tab: Tab = Tab.Home,
     val entries: List<Entry> = emptyList(),
     val folderId: Int? = null,
+    /** The copy of the open file the app is showing itself. */
+    val viewer: File? = null,
     val query: String = "",
     val byName: Boolean = false,
     val offline: Boolean = false,
@@ -124,13 +134,16 @@ data class AppState(
     val cancelId: Int? = null,
     val qrAge: Int = 0,
     /** False when the sign-in code went to an e-mail, or waits for one. */
-    val codeOnPhone: Boolean = true,
+    val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
     val connectionFailed: Boolean = false,
     val catalogError: Boolean = false,
     val fileId: Int? = null,
     // Saving and sharing run at once: each has its own note.
     val saveNote: FileNote? = null,
-    val shareFailed: Boolean = false,
+    /** Why the last share or open failed. */
+    val handOutNote: FileNote? = null,
+    /** A copy of the file to open is being made. */
+    val opening: Boolean = false,
     val deletingFolder: Boolean = false,
     val demo: Boolean = false,
     val account: Account? = null,
@@ -151,6 +164,7 @@ data class AppState(
     // So do looking for drives and adding one.
     val addNote: DriveNote? = null,
     val searchFailed: Boolean = false,
+    val renameFailed: Boolean = false,
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
@@ -167,7 +181,7 @@ data class AppState(
     val folder get() = entries.find { it.id == folderId }
 
     /** The first of what there is to say about the open file, and about the drive list. */
-    val fileNote get() = saveNote ?: FileNote.ShareFailed.takeIf { shareFailed }
+    val fileNote get() = saveNote ?: handOutNote
 
     val driveNote get() = addNote ?: DriveNote.SearchFailed.takeIf { searchFailed }
 
@@ -465,7 +479,7 @@ class AppModel(
     val session: ArrayList<String>?
         get() = when (state.screen) {
             Screen.Phone -> null
-            Screen.Code -> arrayListOf(state.screen.name, state.codeOnPhone.toString())
+            Screen.Code -> arrayListOf(state.screen.name, state.codeDelivery.name)
             Screen.Qr, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
             Screen.DrivePassword -> ArrayList(place ?: listOf(Screen.Main.name, "${state.drive?.id}"))
             Screen.Main -> arrayListOf(
@@ -483,7 +497,10 @@ class AppModel(
     /** Back where [session] was taken. An encrypted drive asks for its password first. */
     fun restore(session: List<String>?) {
         val screen = Screen.valueOf(session?.firstOrNull() ?: return)
-        if (screen == Screen.Code) set(state.copy(codeOnPhone = session.getOrNull(1) != "false"))
+        if (screen == Screen.Code) {
+            val delivery = CodeDelivery.entries.find { it.name == session.getOrNull(1) }
+            set(state.copy(codeDelivery = delivery ?: CodeDelivery.PHONE))
+        }
         if (screen != Screen.Drives && screen != Screen.DrivePassword && screen != Screen.Main) return show(screen)
         signedIn()
         if (screen != Screen.Main) return
@@ -577,8 +594,8 @@ class AppModel(
                 // A sign-in from nothing, also after Telegram ended the old session by itself.
                 repository.forget()
                 login.requestCode((if (own) "+" else prefix) + number, cancel)
-            }) { onPhone ->
-                set(state.copy(codeOnPhone = onPhone))
+            }) { delivery ->
+                set(state.copy(codeDelivery = delivery))
                 show(Screen.Code)
             }
         }
@@ -685,6 +702,47 @@ class AppModel(
         }
     }
 
+    /** Renames the open drive, on the phone and in its channel. */
+    fun renameDrive(name: String) {
+        val drive = state.drive ?: return
+        val wanted = name.trim()
+        if (wanted.isEmpty() || wanted == drive.name) return
+        fun Drive.renamed() = if (id == drive.id) copy(name = wanted) else this
+        fun done() = set(
+            state.copy(drive = state.drive?.renamed(), drives = state.drives.map { it.renamed() }, renameFailed = false),
+        )
+        if (login == null) return done()
+        val mine = session0
+        set(state.copy(renameFailed = false))
+        scope.launch {
+            val result = attempt { repository.renameDrive(drive.id, wanted) }
+            if (session0 !== mine) return@launch
+            result.fold({ done() }, { set(state.copy(renameFailed = true)) })
+        }
+    }
+
+    private val thumbnails = object : android.util.LruCache<Triple<Any, Int, Int>, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: Triple<Any, Int, Int>, value: Bitmap) = value.byteCount
+    }
+
+    /** Two at a time: each one may be a read from Telegram. */
+    private val reading = Semaphore(2)
+
+    /** The picture of the file [id] of the open drive; null when there is none to show. */
+    suspend fun thumbnail(id: Int): Bitmap? {
+        val drive = state.drive?.id ?: return null
+        val key = Triple<Any, Int, Int>(session0, drive, id)
+        thumbnails.get(key)?.let { return it }
+        // Offline, only what is on the phone can be read.
+        if (state.offline && state.entries.find { it.id == id }?.onPhone != true) return null
+        return reading.withPermit {
+            attempt { repository.thumbnail(id)?.let(::decodeThumbnail) }.getOrNull()
+                // Another drive opened meanwhile: the same number there is another file.
+                ?.takeIf { state.drive?.id == drive && key.first === session0 }
+                ?.also { thumbnails.put(key, it) }
+        }
+    }
+
     fun openDrive(id: Int) {
         val drive = state.drives.find { it.id == id } ?: return
         opening = null
@@ -787,7 +845,7 @@ class AppModel(
                 readOnly = false,
                 trash = null,
                 emptyingTrash = false,
-                tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
+                tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Home,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
             ),
@@ -817,7 +875,7 @@ class AppModel(
     fun switchDrive() {
         if (state.screen != Screen.Main) return
         preparing = null
-        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, cancelled = null, addNote = null, searchFailed = false))
+        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, opening = false, cancelled = null, addNote = null, searchFailed = false))
         discover()
     }
 
@@ -832,7 +890,7 @@ class AppModel(
         val prefix = markPrefix()
         val rest = marks.opened.filterNot { it.startsWith("$prefix$id/") }
         marks.opened = listOf("$prefix$id/${LocalDate.now().toEpochDay()}") + rest.take(MOST_OPENED)
-        set(marked(state.copy(fileId = id, saveNote = null, shareFailed = false)))
+        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null)))
     }
 
     /** A file is shown in its folder, so that back leads there. */
@@ -963,7 +1021,7 @@ class AppModel(
         val file = reachable() ?: return
         if (preparing != null) return
         viewing = view
-        set(state.copy(shareFailed = false))
+        set(state.copy(handOutNote = null))
         onShare(file)
     }
 
@@ -971,6 +1029,8 @@ class AppModel(
     fun sharing(file: Entry, copy: suspend () -> File) {
         val mine = Any()
         preparing = mine
+        val open = viewing
+        if (open) set(state.copy(opening = true))
         scope.launch {
             var made: File? = null
             var handedOut = false
@@ -980,14 +1040,18 @@ class AppModel(
                 result.fold(
                     {
                         handedOut = true
-                        onShareReady(it)
+                        // Kept until the next share, start or sign-out removes old copies.
+                        if (viewing && it.extension.lowercase() in VIEWABLE) set(state.copy(viewer = it)) else onShareReady(it)
                     },
-                    { set(state.copy(shareFailed = true)) },
+                    { set(state.copy(handOutNote = if (open) FileNote.OpenFailed else FileNote.ShareFailed)) },
                 )
             } finally {
                 // Also when the screens closed while the copy was being made.
                 if (!handedOut) made?.parentFile?.deleteRecursively()
-                if (preparing === mine) preparing = null
+                if (preparing === mine) {
+                    preparing = null
+                    if (state.opening) set(state.copy(opening = false))
+                }
             }
         }
     }
@@ -1102,7 +1166,7 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false, trash = null, emptyingTrash = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
 
@@ -1123,7 +1187,7 @@ class AppModel(
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
             Screen.Main ->
-                state.tab != Tab.Files || state.folderId != null || state.fileId != null || state.trash != null
+                state.tab != Tab.Home || state.trash != null
             else -> true
         }
 
@@ -1140,10 +1204,11 @@ class AppModel(
             state.screen == Screen.Drives ->
                 set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
             state.screen != Screen.Main -> show(Screen.Phone)
+            state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
-            state.tab != Tab.Files -> select(Tab.Files)
-            state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
-            else -> set(state.copy(folderId = state.folder?.parent, query = ""))
+            state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, handOutNote = null))
+            state.tab == Tab.Files && state.folderId != null -> set(state.copy(folderId = state.folder?.parent, query = ""))
+            else -> select(Tab.Home)
         }
         return true
     }

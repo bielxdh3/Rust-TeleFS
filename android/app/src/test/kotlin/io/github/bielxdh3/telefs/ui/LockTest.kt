@@ -54,7 +54,7 @@ class LockTest {
         return lock
     }
 
-    // Opening a drive lands on the files, so the tab is picked afterwards.
+    // Opening a drive lands on Home, so the tab is picked afterwards.
     private fun openSettings() = rule.runOnUiThread { model.select(Tab.Settings) }
 
     private fun text(id: Int) = rule.activity.getString(id)
@@ -87,6 +87,7 @@ class LockTest {
         Robolectric.buildContentProvider(PickedProvider::class.java).create("picked")
         val lock = show(true)
         rule.runOnUiThread { prompts.last()(true) }
+        rule.runOnUiThread { model.select(Tab.Files) }
         rule.waitForIdle()
         rule.onNode(hasText(text(R.string.upload))).performClick()
         rule.waitForIdle()

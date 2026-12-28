@@ -256,6 +256,16 @@
     <string name="grid_size">Tamanho: %1$s</string>
     <string name="gallery_empty">Nada aqui</string>
     <string name="open_file">Abrir</string>
+    <string name="open_elsewhere">Abrir com outro app</string>
+    <string name="cannot_show">Este arquivo não pode ser mostrado aqui.</string>
+    <string name="page_number">Página %1$d</string>
+    <string name="play_media">Reproduzir</string>
+    <string name="pause_media">Pausar</string>
+    <string name="rename_drive">Renomear drive</string>
+    <string name="rename_drive_failed">Não foi possível renomear o drive. Confira a conexão e tente de novo.</string>
+    <string name="code_email">O Telegram enviou um código para o seu e-mail de login.</string>
+    <string name="code_email_setup">Cadastre um e-mail de login nesta conta em outro aparelho ou no computador e peça um novo código.</string>
+    <string name="note_open_failed">Não foi possível abrir o arquivo. Tente de novo.</string>
     <string name="new_version">Nova versão %1$s</string>
     <string name="update">Atualizar</string>
     <string name="update_failed">Não foi possível atualizar. Tente de novo.</string>

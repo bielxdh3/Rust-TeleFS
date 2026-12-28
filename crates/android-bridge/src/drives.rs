@@ -214,6 +214,33 @@ impl<T: Transport> Registry<T> {
         Ok(record)
     }
 
+    /// Rename a drive of this phone's list, and its channel, as the PC does.
+    pub fn rename(&self, id: &str, name: &str, cancel: &Cancellation) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ErrorCode::InvalidName.into());
+        }
+        let record = self
+            .drives()?
+            .into_iter()
+            .find(|drive| drive.id == id)
+            .ok_or(ErrorCode::NotFound)?;
+        let channel = ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        };
+        wait(cancellable(
+            &cancel.token(),
+            self.transport.set_title(channel, name),
+        ))??;
+        let _turn = lock(&self.list);
+        let mut drives = self.drives()?;
+        for drive in drives.iter_mut().filter(|drive| drive.id == id) {
+            drive.name = name.to_owned();
+        }
+        self.save(drives).map_err(|e| CoreError::Io(e).into())
+    }
+
     /// Forget which drives this phone has, for whoever signs in next. Their folders stay: the
     /// same account finds each again, with what had not been uploaded yet.
     pub fn forget(&self) -> Result<()> {

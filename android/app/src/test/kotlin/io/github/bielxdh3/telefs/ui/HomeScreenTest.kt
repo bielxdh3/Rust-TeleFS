@@ -12,6 +12,7 @@ import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.favorites
+import io.github.bielxdh3.telefs.Tab
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -39,6 +40,7 @@ class HomeScreenTest {
         model.onChange = { state = it }
         rule.setContent { TeleFsTheme(false) { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } } }
         val folder = model.state.entries.first { it.name == "Documentos" }.id
+        model.select(Tab.Files)
         model.open(folder)
         rule.onNodeWithContentDescription(text(R.string.star_add)).performClick()
         assertEquals(listOf(folder), model.state.favorites().map { it.id })

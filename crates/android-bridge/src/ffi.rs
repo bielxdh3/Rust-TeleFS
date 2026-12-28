@@ -52,6 +52,17 @@ impl From<error::BridgeError> for BridgeError {
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
+/// Where Telegram sent the sign-in code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CodeDelivery {
+    /// Another signed-in app, an SMS or a call.
+    Phone,
+    Email,
+    EmailSetupSent,
+    /// No code yet: the account has to add a login e-mail first.
+    EmailSetup,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NodeKind {
     Folder,
@@ -631,7 +642,7 @@ trait LoginOps: Send + Sync {
         &'a self,
         phone: String,
         cancel: &'a runtime::Cancellation,
-    ) -> Pending<'a, bool>;
+    ) -> Pending<'a, CodeDelivery>;
     fn submit_code<'a>(
         &'a self,
         code: String,
@@ -659,7 +670,7 @@ impl<T: Transport> LoginOps for login::Login<T> {
         &'a self,
         phone: String,
         cancel: &'a runtime::Cancellation,
-    ) -> Pending<'a, bool> {
+    ) -> Pending<'a, CodeDelivery> {
         Box::pin(async move { Ok(self.request_code(phone, cancel).await?) })
     }
 
@@ -718,7 +729,11 @@ impl Login {
         self.0.check(&cancel.0).await
     }
 
-    pub async fn request_code(&self, phone: String, cancel: Arc<Cancellation>) -> Result<bool> {
+    pub async fn request_code(
+        &self,
+        phone: String,
+        cancel: Arc<Cancellation>,
+    ) -> Result<CodeDelivery> {
         self.0.request_code(phone, &cancel.0).await
     }
 
@@ -787,6 +802,7 @@ trait DriveRegistryOps: Send + Sync {
     fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
     fn add(&self, record: drives::DriveRecord) -> Result<()>;
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
+    fn rename(&self, id: &str, name: &str, cancel: &runtime::Cancellation) -> Result<()>;
     fn forget(&self) -> Result<()>;
     fn sync(&self, id: &str, cancel: &runtime::Cancellation) -> Result<drives::SyncState>;
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
@@ -811,6 +827,10 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
 
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord> {
         Ok(drives::Registry::create(self, name, cancel)?)
+    }
+
+    fn rename(&self, id: &str, name: &str, cancel: &runtime::Cancellation) -> Result<()> {
+        Ok(drives::Registry::rename(self, id, name, cancel)?)
     }
 
     fn forget(&self) -> Result<()> {
@@ -868,6 +888,11 @@ impl DriveRegistry {
     /// A new, unencrypted drive, made in the account and added to this phone.
     pub fn create(&self, name: String, cancel: Arc<Cancellation>) -> Result<drives::DriveRecord> {
         self.0.create(&name, &cancel.0)
+    }
+
+    /// Rename a drive and its channel; see `Registry::rename`.
+    pub fn rename(&self, id: String, name: String, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.rename(&id, &name, &cancel.0)
     }
 
     /// Forget which drives this phone has; see `Registry::forget`.

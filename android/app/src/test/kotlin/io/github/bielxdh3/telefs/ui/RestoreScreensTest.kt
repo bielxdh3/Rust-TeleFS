@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.Tab
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,6 +49,7 @@ class RestoreScreensTest {
     fun eachFolderKeepsItsOwnScrollPosition() {
         model.qrScanned()
         model.openDrive(model.state.drives.first().id)
+        model.select(Tab.Files)
         show { App(model, it) }
         rule.onNodeWithText("Fotos").performClick()
         list.performScrollToIndex(5)
