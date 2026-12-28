@@ -4123,6 +4123,7 @@ mod tests {
             id: -1002,
             title: "Imported notes".into(),
             kind: ChatKind::Group,
+            options: Default::default(),
         }];
         state.model.chat_documents.insert(
             -1002,
@@ -5088,6 +5089,7 @@ mod tests {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         }];
         state.model.chat_documents_error.insert(
             -1001,
@@ -5109,6 +5111,7 @@ mod tests {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         }];
         state.model.chat_documents.insert(
             -1001,

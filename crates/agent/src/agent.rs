@@ -2731,6 +2731,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telefs_telegram::transport::DialogKind::Group => ChatKind::Group,
                 telefs_telegram::transport::DialogKind::Channel => ChatKind::Channel,
             },
+            options: Default::default(),
         };
         {
             let _persist = lock(&self.persist);
@@ -6001,7 +6002,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             SnapshotNow { drive } => self.snapshot_now(&drive).await,
             RestoreCatalog { drive } => self.restore_catalog(&drive).await,
             ListAvailableChats => self.list_available_chats().await,
-            ImportChat { chat_id } => self.import_chat(chat_id).await,
+            ImportChat { chat_id, .. } => self.import_chat(chat_id).await,
             RemoveImportedChat { chat_id } => self.remove_imported_chat(chat_id).await,
             ListImportedChats => Ok(self.list_imported_chats()),
             ListImportedChatDocuments { chat_id } => {

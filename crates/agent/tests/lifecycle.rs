@@ -2167,6 +2167,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
             id: chat.channel.id,
             title: "Archive".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         })
     );
     assert_eq!(
@@ -2193,6 +2194,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
                 id: chat.channel.id,
                 title: "Archive".into(),
                 kind: ChatKind::Channel,
+                options: Default::default(),
             }],
         }
     );
@@ -2223,6 +2225,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
                 id: chat.channel.id,
                 title: "Archive".into(),
                 kind: ChatKind::Channel,
+                options: Default::default(),
             }],
         }
     );
@@ -2254,7 +2257,14 @@ async fn imported_dialog_files_stream_from_telegram_in_category_folders() {
     let mutations_before =
         ["save_file_part", "send_document", "delete_messages"].map(|op| fx.transport.calls(op));
 
-    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
     eventually("the imported file in the drive", || async {
         volume.stat(&path).is_ok()
     })
@@ -2291,7 +2301,14 @@ async fn imported_dialog_files_stream_from_telegram_in_category_folders() {
         )
         .await
         .unwrap();
-    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
     eventually("the Telegram deletion in the drive", || async {
         volume.stat(&path).is_err()
     })
@@ -2311,7 +2328,14 @@ async fn removing_an_import_cleans_a_stopped_drive_view_and_keeps_telegram_files
         .transport
         .seed_document(dialog.id, "reference.txt", bytes.clone());
     let root = format!("/Canais/Reference group ({})", dialog.id);
-    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
     eventually("the imported folder", || async {
         volume.stat(&root).is_ok()
     })
@@ -2758,7 +2782,14 @@ async fn a_failed_folder_cleanup_leaves_the_import_to_be_removed_again() {
     fx.transport
         .seed_document(dialog.id, "reference.txt", b"remote".to_vec());
     let root = format!("/Canais/Reference group ({})", dialog.id);
-    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
     eventually("the imported file", || async {
         volume
             .stat(&format!("{root}/Documents/reference.txt"))
@@ -7308,7 +7339,14 @@ async fn removing_an_import_leaves_a_colliding_user_folder_and_the_drive_mountab
 
     // removed while mounted, then removed while stopped and mounted again
     for stopped in [false, true] {
-        ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+        ok(
+            &fx.agent,
+            RequestBody::ImportChat {
+                chat_id: dialog.id,
+                options: Default::default(),
+            },
+        )
+        .await;
         if stopped {
             ok(
                 &fx.agent,
@@ -7341,7 +7379,14 @@ async fn removing_an_import_survives_a_failure_between_its_two_writes() {
     fx.transport
         .seed_document(dialog.id, "reference.txt", b"remote".to_vec());
     let root = format!("/Canais/Reference group ({})", dialog.id);
-    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
     eventually("the imported folder", || async {
         volume.stat(&root).is_ok()
     })
@@ -9312,7 +9357,14 @@ async fn the_imported_chats_folder_follows_the_language_it_was_created_in() {
             volume.mkdir(&format!("/{folder}")).unwrap();
         }
         let first = fx.transport.seed_group("Reference group");
-        ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+        ok(
+            &fx.agent,
+            RequestBody::ImportChat {
+                chat_id: first.id,
+                options: Default::default(),
+            },
+        )
+        .await;
         let root = format!("/{folder}/Reference group ({})", first.id);
         eventually("the imported folder", || async {
             volume.stat(&root).is_ok()
@@ -9321,7 +9373,14 @@ async fn the_imported_chats_folder_follows_the_language_it_was_created_in() {
 
         std::fs::write(fx.paths.ui_settings_file(), settings(other)).unwrap();
         let second = fx.transport.seed_group("Second group");
-        ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+        ok(
+            &fx.agent,
+            RequestBody::ImportChat {
+                chat_id: second.id,
+                options: Default::default(),
+            },
+        )
+        .await;
         let next = format!("/{folder}/Second group ({})", second.id);
         eventually("the second imported folder", || async {
             volume.stat(&next).is_ok()
@@ -9553,7 +9612,14 @@ async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
                 volume.mkdir(&format!("/{folder}")).unwrap();
             }
             let first = fx.transport.seed_group("Reference group");
-            ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+            ok(
+                &fx.agent,
+                RequestBody::ImportChat {
+                    chat_id: first.id,
+                    options: Default::default(),
+                },
+            )
+            .await;
             let root = format!("/{folder}/Reference group ({})", first.id);
             eventually("the imported folder", || async {
                 volume.stat(&root).is_ok()
@@ -9562,7 +9628,14 @@ async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
 
             volume.mkdir(&format!("/{other}")).unwrap();
             let second = fx.transport.seed_group("Second group");
-            ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+            ok(
+                &fx.agent,
+                RequestBody::ImportChat {
+                    chat_id: second.id,
+                    options: Default::default(),
+                },
+            )
+            .await;
             let name = format!("Second group ({})", second.id);
             eventually("the second imported folder", || async {
                 volume.stat(&format!("/{folder}/{name}")).is_ok()
@@ -9595,7 +9668,14 @@ async fn an_imported_chat_is_listed_in_full_only_once() {
     };
     seed("first.pdf");
     let path = |name: &str| format!("/Channels/Big chat ({})/Documents/{name}", dialog.id);
-    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
     eventually("the first file", || async {
         volume.stat(&path("first.pdf")).is_ok()
     })
@@ -9642,7 +9722,14 @@ async fn a_flood_wait_pauses_the_imported_chat_refresh() {
         100,
         TgError::rpc(420, "FLOOD_WAIT", Some(600)),
     );
-    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
     eventually("the listing", || async {
         fx.transport.calls("list_documents") >= 1
     })
@@ -9652,4 +9739,73 @@ async fn a_flood_wait_pauses_the_imported_chat_refresh() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(fx.transport.calls("list_documents"), asked);
     fx.agent.shutdown().await;
+}
+
+/// What was chosen at import time is what arrives: the kinds, and nothing older than the start
+/// date; a later restart and newer messages keep to the same choice.
+#[tokio::test]
+async fn an_imported_chat_brings_only_what_was_chosen() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Mixed chat");
+    let seed = |name: &str, mime: &str, date: i64| {
+        let (message, _) =
+            fx.transport
+                .seed_document_with_mime(dialog.id, name, mime, b"bytes".to_vec());
+        fx.transport.set_document_date(dialog.id, message, date);
+    };
+    seed("old.mp4", "video/mp4", 1_000);
+    seed("new.mp4", "video/mp4", 3_000);
+    seed("new.jpg", "image/jpeg", 3_000);
+    seed("new.pdf", "application/pdf", 3_000);
+    let root = format!("/Channels/Mixed chat ({})", dialog.id);
+    let options = ChatImportOptions {
+        photos: false,
+        videos: true,
+        other: false,
+        since: Some(2_000),
+    };
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options,
+        },
+    )
+    .await;
+    eventually("the wanted video", || async {
+        volume.stat(&format!("{root}/Videos/new.mp4")).is_ok()
+    })
+    .await;
+    let names = |volume: &telefs_core::volume::Volume<_>| {
+        let mut names: Vec<String> = Vec::new();
+        for folder in volume.list(&root).unwrap() {
+            for file in volume.list(&format!("{root}/{}", folder.name)).unwrap() {
+                names.push(file.name);
+            }
+        }
+        names.sort();
+        names
+    };
+    assert_eq!(names(&volume), ["new.mp4"]);
+
+    drop(volume);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+    seed("later.mp4", "video/mp4", 4_000);
+    seed("later.pdf", "application/pdf", 4_000);
+    let (restarted, mounter) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    eventually("the newer video", || async {
+        volume.stat(&format!("{root}/Videos/later.mp4")).is_ok()
+    })
+    .await;
+    assert_eq!(names(&volume), ["later.mp4", "new.mp4"]);
+    restarted.shutdown().await;
 }

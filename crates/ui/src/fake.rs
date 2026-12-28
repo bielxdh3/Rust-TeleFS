@@ -602,7 +602,10 @@ impl FakeAgent {
                     chats: s.available_chats.clone(),
                 })
             }
-            ImportChat { chat_id } => {
+            ImportChat {
+                chat_id,
+                options: _,
+            } => {
                 if !logged_in {
                     return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
                 }
@@ -618,6 +621,7 @@ impl FakeAgent {
                     id: chat.id,
                     title: chat.title.clone(),
                     kind: chat.kind,
+                    options: Default::default(),
                 };
                 s.imported_chats.insert(chat_id, imported.clone());
                 Ok(ResponseBody::ImportedChat(imported))

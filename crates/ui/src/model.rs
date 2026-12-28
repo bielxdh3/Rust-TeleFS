@@ -15,8 +15,8 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState,
-    ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
+    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, DriveId, DriveInfo,
+    DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
     MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
     TransferInfo, UploadFileState, WriteMode,
 };
@@ -412,6 +412,7 @@ pub enum Action {
     SelectAllFilteredChats,
     ClearSelectedChats,
     ImportSelectedChats,
+    SetImportChoice(ImportChoice),
     ImportChat(i64),
     RemoveImportedChat(i64),
     LoadChatDocuments(i64),
@@ -580,6 +581,47 @@ impl Pending {
     }
 }
 
+/// "From when" of an import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ImportPeriod {
+    #[default]
+    All,
+    LastMonth,
+    LastYear,
+    FromDate,
+}
+
+/// What the person picked for the next import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportChoice {
+    pub photos: bool,
+    pub videos: bool,
+    pub other: bool,
+    pub period: ImportPeriod,
+    /// Typed date, only for [`ImportPeriod::FromDate`].
+    pub date: String,
+}
+
+impl Default for ImportChoice {
+    fn default() -> Self {
+        Self {
+            photos: true,
+            videos: true,
+            other: true,
+            period: ImportPeriod::All,
+            date: String::new(),
+        }
+    }
+}
+
+impl ImportChoice {
+    /// What to ask the agent for at `now` (unix seconds); `None` while it asks for nothing or
+    /// the date cannot be read.
+    pub fn options(&self, _now: i64, _lang: Lang) -> Option<ChatImportOptions> {
+        Some(ChatImportOptions::default())
+    }
+}
+
 #[derive(Debug)]
 pub struct Model {
     /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
@@ -621,6 +663,8 @@ pub struct Model {
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
+    /// What the next import brings.
+    pub import_choice: ImportChoice,
     pub logs: Vec<String>,
     pub update_info: Option<telefs_ipc::protocol::UpdateInfo>,
     pub update_error: Option<String>,
@@ -742,6 +786,7 @@ impl Model {
             folder_channels: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
+            import_choice: ImportChoice::default(),
             logs: Vec::new(),
             update_info: None,
             update_error: None,
@@ -1733,6 +1778,7 @@ impl Model {
                 self.selected_import_chats.extend(ids);
             }
             Action::ClearSelectedChats => self.selected_import_chats.clear(),
+            Action::SetImportChoice(choice) => self.import_choice = choice,
             Action::ImportSelectedChats => {
                 if !self.logged_in() {
                     self.toast(
@@ -1748,7 +1794,10 @@ impl Model {
                             continue;
                         }
                         self.request(
-                            RequestBody::ImportChat { chat_id },
+                            RequestBody::ImportChat {
+                                chat_id,
+                                options: Default::default(),
+                            },
                             Pending::ImportChat(chat_id),
                         );
                     }
@@ -1762,7 +1811,10 @@ impl Model {
                     );
                 } else if self.busy.insert(Busy::ChatImport(chat_id)) {
                     self.request(
-                        RequestBody::ImportChat { chat_id },
+                        RequestBody::ImportChat {
+                            chat_id,
+                            options: Default::default(),
+                        },
                         Pending::ImportChat(chat_id),
                     );
                 }

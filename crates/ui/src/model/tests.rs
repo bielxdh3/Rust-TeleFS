@@ -2,7 +2,7 @@ use super::*;
 use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
-    AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind,
+    AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatImportOptions, ChatInfo, ChatKind,
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, DriveTransfers, ErrorBody, FolderChannelInfo,
     FolderSyncState, ImportedChatInfo, UpdateInfo, WriteMode,
 };
@@ -1531,6 +1531,7 @@ fn opening_sync_page_loads_chat_choices_and_folder_routes() {
                 id: -1002,
                 title: "Reference group".into(),
                 kind: ChatKind::Group,
+                options: Default::default(),
             }],
         }),
     );
@@ -1607,6 +1608,7 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
         id: -1005,
         title: "Saved messages".into(),
         kind: ChatKind::SavedMessages,
+        options: Default::default(),
     }];
     r.mark();
 
@@ -1638,8 +1640,14 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     assert_eq!(
         r.take_sent(),
         vec![
-            RequestBody::ImportChat { chat_id: -1003 },
-            RequestBody::ImportChat { chat_id: -1001 },
+            RequestBody::ImportChat {
+                chat_id: -1003,
+                options: Default::default()
+            },
+            RequestBody::ImportChat {
+                chat_id: -1001,
+                options: Default::default()
+            },
         ]
     );
     assert!(r.m().is_busy(&Busy::ChatImport(-1003)));
@@ -1649,21 +1657,23 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     assert!(r.sent().is_empty(), "in-flight imports are not duplicated");
 
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1003 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1003, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1003,
             title: "Project group".into(),
             kind: ChatKind::Group,
+            options: Default::default(),
         })),
     );
     assert!(!r.m().selected_import_chats.contains(&-1003));
     assert!(r.m().selected_import_chats.contains(&-1001));
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         })),
     );
     assert!(r.m().selected_import_chats.is_empty());
@@ -1709,15 +1719,19 @@ fn selected_chat_import_and_document_listing_use_agent_replies() {
 
     assert_eq!(
         r.take_sent(),
-        vec![RequestBody::ImportChat { chat_id: -1001 }]
+        vec![RequestBody::ImportChat {
+            chat_id: -1001,
+            options: Default::default()
+        }]
     );
     assert!(r.m().is_busy(&Busy::ChatImport(-1001)));
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         })),
     );
     assert_eq!(r.m().imported_chats[0].id, -1001);
@@ -1753,6 +1767,7 @@ fn rig_with_imported_chat() -> Rig {
         id: -1001,
         title: "Archive channel".into(),
         kind: ChatKind::Channel,
+        options: Default::default(),
     }];
     r
 }
@@ -2196,6 +2211,7 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
         id: -1001,
         title: "Old account source".into(),
         kind: ChatKind::Channel,
+        options: Default::default(),
     }];
     r.c.model.chat_documents.insert(-1001, vec![]);
     r.c.model
@@ -2842,4 +2858,66 @@ fn drive_settings_set_the_drives_own_ram_buffer_above_4_gib() {
         Ok(ResponseBody::Ack),
     );
     assert_eq!(r.m().drives[0].options.write_buffer_mb, Some(8192));
+}
+
+#[test]
+fn the_import_choice_goes_with_the_request() {
+    let choice = |period, date: &str| ImportChoice {
+        photos: false,
+        period,
+        date: date.into(),
+        ..ImportChoice::default()
+    };
+    let since = |period, date: &str, lang| {
+        choice(period, date)
+            .options(100_000_000, lang)
+            .map(|options| options.since)
+    };
+    assert_eq!(since(ImportPeriod::All, "", Lang::En), Some(None));
+    assert_eq!(
+        since(ImportPeriod::LastMonth, "", Lang::En),
+        Some(Some(100_000_000 - 30 * 86_400))
+    );
+    assert_eq!(
+        since(ImportPeriod::LastYear, "", Lang::En),
+        Some(Some(100_000_000 - 365 * 86_400))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "2024-03-01", Lang::En),
+        Some(Some(1_709_251_200))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "01/03/2024", Lang::PtBr),
+        Some(Some(1_709_251_200))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "31/02/2024", Lang::PtBr),
+        None
+    );
+    assert_eq!(since(ImportPeriod::FromDate, "", Lang::En), None);
+    let nothing = ImportChoice {
+        photos: false,
+        videos: false,
+        other: false,
+        ..ImportChoice::default()
+    };
+    assert_eq!(nothing.options(0, Lang::En), None);
+
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::SetImportChoice(nothing));
+    r.act(Action::ImportChat(-1001));
+    assert!(r.sent().is_empty(), "at least one kind is required");
+    r.act(Action::SetImportChoice(choice(ImportPeriod::All, "")));
+    r.act(Action::ImportChat(-1001));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ImportChat {
+            chat_id: -1001,
+            options: ChatImportOptions {
+                photos: false,
+                ..ChatImportOptions::default()
+            },
+        }]
+    );
 }

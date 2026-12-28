@@ -135,6 +135,33 @@ pub struct ChatListing {
     pub truncated: bool,
 }
 
+/// Which documents of a chat a listing is after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Wanted {
+    pub photos: bool,
+    pub videos: bool,
+    pub other: bool,
+    /// Unix seconds; older messages are not wanted. 0 is the whole history.
+    pub since: i64,
+}
+
+impl Default for Wanted {
+    fn default() -> Self {
+        Self {
+            photos: true,
+            videos: true,
+            other: true,
+            since: 0,
+        }
+    }
+}
+
+impl Wanted {
+    pub fn keeps(&self, _mime_type: Option<&str>) -> bool {
+        true
+    }
+}
+
 /// Everything needed to download a document. `Debug` hides the access hash and file reference.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DocRef {
@@ -264,6 +291,27 @@ pub trait Transport: Send + Sync + 'static {
         async move {
             let mut listing = self.list_documents(dialog, usize::MAX).await?;
             listing.documents.retain(|d| d.message_id > after);
+            Ok(listing)
+        }
+    }
+    /// The `wanted` documents of `dialog`: all newer than message `after`, or with `after` 0
+    /// the newest `limit`. The default cannot tell dates apart: real transports override it.
+    fn list_wanted_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+        limit: usize,
+        wanted: Wanted,
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send {
+        async move {
+            let mut listing = if after == 0 {
+                self.list_documents(dialog, limit).await?
+            } else {
+                self.list_new_documents(dialog, after).await?
+            };
+            listing
+                .documents
+                .retain(|d| wanted.keeps(d.mime_type.as_deref()));
             Ok(listing)
         }
     }

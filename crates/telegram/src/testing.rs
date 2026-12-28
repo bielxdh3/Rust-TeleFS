@@ -40,6 +40,8 @@ struct Inner {
     messages: BTreeMap<(i64, i32), Stored>,
     document_names: HashMap<(i64, i32), String>,
     document_mime_types: HashMap<(i64, i32), String>,
+    /// Unix seconds; a document without one counts as just sent.
+    document_dates: HashMap<(i64, i32), i64>,
     published_by_random_id: HashMap<(i64, i64), i32>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
@@ -628,6 +630,11 @@ impl FakeTransport {
             .document_mime_types
             .insert((chat, result.0), mime_type.to_owned());
         result
+    }
+
+    /// When a seeded document was sent.
+    pub fn set_document_date(&self, chat: i64, message: i32, unix_secs: i64) {
+        self.g().document_dates.insert((chat, message), unix_secs);
     }
 
     /// A document with a chosen caption, as another publisher or an edited copy would leave it.

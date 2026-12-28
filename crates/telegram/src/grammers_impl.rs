@@ -353,6 +353,16 @@ fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
     }
 }
 
+/// The filtered walks a listing needs, as indices of [`listing_filter`].
+fn listing_walks(_wanted: Wanted) -> Vec<usize> {
+    (0..LISTING_FILTERS).collect()
+}
+
+/// Walking newest first, whether this message and all older ones are of no interest.
+fn ends_walk(id: i32, _date: i64, after: i32, _since: i64) -> bool {
+    id <= after
+}
+
 type DocumentPage = (Vec<ChatDocument>, usize, Option<i32>);
 
 /// A flood wait, or the deadline: the listing stops here but keeps what it already has.
@@ -1239,7 +1249,7 @@ impl GrammersTransport {
             progress,
             limit,
             DOCUMENT_PAGE_SIZE,
-            LISTING_FILTERS,
+            listing_walks(Wanted::default()).len(),
             deadline,
             |filter, offset_id, page_size| async move {
                 // Telegram filters for files itself, so text messages cost no calls.
@@ -1254,7 +1264,7 @@ impl GrammersTransport {
                 let mut last_message_id = None;
                 while let Some(message) = messages.next().await.map_err(map_err)? {
                     // newest first: reaching what is already known ends the walk
-                    if message.id() <= after {
+                    if ends_walk(message.id(), message.date().timestamp(), after, 0) {
                         message_count = 0;
                         break;
                     }
@@ -3040,5 +3050,30 @@ mod retry_policy_tests {
                 .should_retry(&context(io(), 2))
                 .is_break()
         );
+    }
+
+    #[test]
+    fn only_the_walks_of_what_is_wanted_are_made() {
+        let only = |photos, videos, other| {
+            listing_walks(Wanted {
+                photos,
+                videos,
+                other,
+                since: 0,
+            })
+        };
+        // a photo or a video sent as a file is a plain document, so that walk always stays
+        assert_eq!(only(true, false, false), vec![0]);
+        assert_eq!(only(false, true, false), vec![0, 1, 4, 5]);
+        assert_eq!(only(false, false, true), vec![0, 2, 3]);
+        assert_eq!(listing_walks(Wanted::default()), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_walk_stops_at_the_start_date_or_at_what_is_known() {
+        assert!(ends_walk(9, 999, 0, 1000), "older than the start date");
+        assert!(!ends_walk(9, 1000, 0, 1000));
+        assert!(ends_walk(9, 5000, 9, 1000), "already known");
+        assert!(!ends_walk(10, 5000, 9, 1000));
     }
 }

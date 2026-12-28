@@ -272,6 +272,31 @@ pub struct ImportedChatInfo {
     pub id: i64,
     pub title: String,
     pub kind: ChatKind,
+    /// What was chosen when importing; chats imported before there was a choice bring everything.
+    #[serde(default)]
+    pub options: ChatImportOptions,
+}
+
+/// Which files of a chat are brought in, and from when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatImportOptions {
+    pub photos: bool,
+    pub videos: bool,
+    pub other: bool,
+    /// Unix seconds: older messages are left out. Fixed at import time.
+    pub since: Option<i64>,
+}
+
+impl Default for ChatImportOptions {
+    fn default() -> Self {
+        Self {
+            photos: true,
+            videos: true,
+            other: true,
+            since: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,6 +500,8 @@ pub enum RequestBody {
     /// Explicitly import one selected dialog as a local read-only drive listing.
     ImportChat {
         chat_id: i64,
+        #[serde(default)]
+        options: ChatImportOptions,
     },
     /// Remove one selected chat from this PC and hide its local read-only folder views.
     RemoveImportedChat {
@@ -564,7 +591,7 @@ impl RequestBody {
             | ClearCache { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
-            ImportChat { chat_id }
+            ImportChat { chat_id, .. }
             | RemoveImportedChat { chat_id }
             | ListImportedChatDocuments { chat_id } => {
                 if *chat_id == 0 {
@@ -1770,12 +1797,14 @@ mod wire_tests {
                     id: -7,
                     title: "Archive".into(),
                     kind: ChatKind::Group,
+                    options: Default::default(),
                 }],
             },
             ResponseBody::ImportedChat(ImportedChatInfo {
                 id: -7,
                 title: "Archive".into(),
                 kind: ChatKind::Group,
+                options: Default::default(),
             }),
             ResponseBody::ChatDocuments {
                 documents: vec![ChatDocumentInfo {
@@ -1968,5 +1997,22 @@ mod upload_protocol_tests {
                 .unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn importing_nothing_is_refused_and_an_old_request_means_everything() {
+        let nothing = RequestBody::ImportChat {
+            chat_id: -7,
+            options: ChatImportOptions {
+                photos: false,
+                videos: false,
+                other: false,
+                since: None,
+            },
+        };
+        assert!(nothing.validate().is_err());
+        let old: ImportedChatInfo =
+            serde_json::from_str(r#"{"id":-7,"title":"Archive","kind":"group"}"#).unwrap();
+        assert_eq!(old.options, ChatImportOptions::default());
     }
 }
