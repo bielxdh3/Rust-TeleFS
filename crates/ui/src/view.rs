@@ -2925,7 +2925,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
                     }
                     Dialog::KeepOffline { drive, path, .. } => {
-                        widgets::field(ui, "File or folder on the drive", path, r"T:\Photos", false, 4096);
+                        widgets::field(ui, "File or folder on the drive", path, "/Photos", false, 4096);
                         ui.add_space(theme::space::S);
                         if widgets::button(ui, widgets::Kind::Primary, None, "Keep offline", !path.trim().is_empty()).clicked() {
                             actions.push(Action::SetKeepOffline { path: path.clone(), keep: true });
