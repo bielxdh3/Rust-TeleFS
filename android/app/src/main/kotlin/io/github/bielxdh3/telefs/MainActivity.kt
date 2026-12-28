@@ -240,7 +240,7 @@ class MainActivity : ComponentActivity() {
         if (!copy.exists()) return
         // The hour the receiver has starts now.
         copy.parentFile?.setLastModified(System.currentTimeMillis())
-        sendCopy(this, copy)
+        if (viewModel.model.viewing) viewCopy(this, copy) else sendCopy(this, copy)
     }
 
     override fun onStart() {

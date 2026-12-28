@@ -186,6 +186,11 @@ fun FileScreen(model: AppModel, state: AppState) {
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             if (scrolls) name(below)
+            if (!state.demo) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    MainButton(stringResource(R.string.open_file), model::openWith)
+                }
+            }
             // Both are samples: the app reads no picture or page from a real file yet.
             if (state.demo) Preview(file)
             listOfNotNull(state.saveNote, FileNote.ShareFailed.takeIf { state.shareFailed }).forEach {

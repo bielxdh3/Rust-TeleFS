@@ -941,9 +941,19 @@ class AppModel(
     /** The name a copy of [name] is offered under. A placeholder must not pass for the user's file. */
     fun offeredName(name: String) = if (state.demo) "DEMO-$name.txt" else name
 
-    fun share() {
+    /** True when the copy asked for is to be looked at here, not sent to someone. */
+    var viewing = false
+        private set
+
+    fun share() = handOut(view = false)
+
+    /** Opens the open file in the app the person uses for its kind. */
+    fun openWith() = handOut(view = true)
+
+    private fun handOut(view: Boolean) {
         val file = reachable() ?: return
         if (preparing != null) return
+        viewing = view
         set(state.copy(shareFailed = false))
         onShare(file)
     }

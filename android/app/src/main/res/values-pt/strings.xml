@@ -255,4 +255,5 @@
     <string name="size_large">Grande</string>
     <string name="grid_size">Tamanho: %1$s</string>
     <string name="gallery_empty">Nada aqui</string>
+    <string name="open_file">Abrir</string>
 </resources>

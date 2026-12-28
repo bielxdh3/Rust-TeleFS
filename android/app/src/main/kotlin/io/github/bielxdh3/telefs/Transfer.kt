@@ -153,6 +153,20 @@ suspend fun shareCopy(context: Context, id: Int, name: String): File {
     }
 }
 
+/** Opens [copy] in the app for its kind, with a read grant for it and nothing else. */
+fun viewCopy(context: Context, copy: File) {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.share", copy)
+    val view = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, mimeType(copy.name))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        context.startActivity(view)
+    } catch (_: ActivityNotFoundException) {
+        copy.parentFile?.deleteRecursively()
+        Toast.makeText(context, R.string.download_no_app, Toast.LENGTH_LONG).show()
+    }
+}
+
 /** Opens the system's share sheet with a read grant for [copy] and nothing else. */
 fun sendCopy(context: Context, copy: File) {
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.share", copy)
