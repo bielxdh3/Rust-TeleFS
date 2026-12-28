@@ -631,7 +631,7 @@ trait LoginOps: Send + Sync {
         &'a self,
         phone: String,
         cancel: &'a runtime::Cancellation,
-    ) -> Pending<'a, ()>;
+    ) -> Pending<'a, bool>;
     fn submit_code<'a>(
         &'a self,
         code: String,
@@ -659,7 +659,7 @@ impl<T: Transport> LoginOps for login::Login<T> {
         &'a self,
         phone: String,
         cancel: &'a runtime::Cancellation,
-    ) -> Pending<'a, ()> {
+    ) -> Pending<'a, bool> {
         Box::pin(async move { Ok(self.request_code(phone, cancel).await?) })
     }
 
@@ -718,7 +718,7 @@ impl Login {
         self.0.check(&cancel.0).await
     }
 
-    pub async fn request_code(&self, phone: String, cancel: Arc<Cancellation>) -> Result<()> {
+    pub async fn request_code(&self, phone: String, cancel: Arc<Cancellation>) -> Result<bool> {
         self.0.request_code(phone, &cancel.0).await
     }
 

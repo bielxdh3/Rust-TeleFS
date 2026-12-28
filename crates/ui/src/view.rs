@@ -572,11 +572,19 @@ fn render_phone_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Act
 }
 
 fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
-    widgets::title(ui, "Enter the Telegram code", 18.0);
-    if let Some(phone) = model.login.code_sent_to.as_ref() {
-        widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
-    }
     let delivery = model.login.code_delivery.map(|(d, _)| d);
+    let by_email = delivery.is_some_and(|d| {
+        matches!(
+            d.via,
+            CodeVia::Email | CodeVia::EmailSetup | CodeVia::EmailSetupSent
+        )
+    });
+    if !by_email {
+        widgets::title(ui, "Enter the Telegram code", 18.0);
+        if let Some(phone) = model.login.code_sent_to.as_ref() {
+            widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
+        }
+    }
     let sent = delivery.and_then(|d| match d.via {
         CodeVia::App => Some("Sent to your Telegram app."),
         CodeVia::Sms => Some("Sent by SMS."),
@@ -729,13 +737,25 @@ fn short_error(message: &str) -> String {
 }
 
 fn error_message(ui: &mut egui::Ui, message: &str) {
+    error_banner(ui, message, |_| {});
+}
+
+fn closable_error(ui: &mut egui::Ui, drive: &str, message: &str, actions: &mut Vec<Action>) {
+    error_banner(ui, message, |ui| {
+        if widgets::icon_button(ui, widgets::icon::CLOSE, "Dismiss notification", true).clicked() {
+            actions.push(Action::DismissCardError(drive.into()));
+        }
+    });
+}
+
+fn error_banner(ui: &mut egui::Ui, message: &str, actions: impl FnOnce(&mut egui::Ui)) {
     widgets::banner(
         ui,
         widgets::Tone::Danger,
         widgets::icon::ERROR,
         "There was a problem",
         &short_error(&crate::model::localized_message(message)),
-        |_| {},
+        actions,
     );
 }
 
@@ -1288,13 +1308,13 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             ui.add_space(theme::space::XS);
             partly_unmounted_notice(ui);
         }
-        if let Some(error) = drive
-            .last_error
-            .as_deref()
-            .or_else(|| model.card_errors.get(&id).map(String::as_str))
-        {
+        // the drive's own error is its state and stays; a reported one can be closed
+        if let Some(error) = &drive.last_error {
             ui.add_space(theme::space::XS);
             error_message(ui, error);
+        } else if let Some(error) = model.card_errors.get(&id) {
+            ui.add_space(theme::space::XS);
+            closable_error(ui, &id, error, actions);
         }
         ui.add_space(theme::space::M);
         ui.horizontal(|ui| {
@@ -1973,7 +1993,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
             }
             if let Some(error) = model.card_errors.get(&id) {
-                error_message(ui, error);
+                closable_error(ui, &id, error, actions);
             }
             ui.add_space(theme::space::M);
             ui.horizontal_wrapped(|ui| {
@@ -2189,27 +2209,33 @@ const HOUR: u64 = 3_600;
 const INTERVAL_UNITS: [(u64, &str); 3] =
     [(HOUR, "Hours"), (24 * HOUR, "Days"), (168 * HOUR, "Weeks")];
 
-/// The backup interval as a number and its unit. The number counts once it is typed whole.
+/// The backup interval as a number and its unit. The number counts once it is typed whole;
+/// choosing another unit only converts what is shown.
 fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
-    let (day, week) = (INTERVAL_UNITS[1].0, INTERVAL_UNITS[2].0);
-    let mut unit = if saved.is_multiple_of(week) {
-        week
-    } else if saved.is_multiple_of(day) && saved > day {
-        day
-    } else {
-        HOUR
-    };
+    let [hour, day, week] = INTERVAL_UNITS.map(|(seconds, _)| seconds);
+    let chosen = ui.scope_id().with(("snapshot-unit-chosen", drive));
+    let mut unit =
+        ui.data(|data| data.get_temp::<u64>(chosen))
+            .unwrap_or(if saved.is_multiple_of(week) {
+                week
+            } else if saved.is_multiple_of(day) {
+                day
+            } else {
+                hour
+            });
     let mut interval = saved;
     let label = ui.label(tr("Automatic backup frequency"));
-    let amount = saved.div_ceil(unit);
-    let range = 1.0..=(MAX_SNAPSHOT_INTERVAL_SECS / unit) as f64;
-    let (response, typed) = number_box(ui, amount as f64, range, 0, "");
-    if response.labelled_by(label.id).lost_focus() && typed as u64 != amount {
-        interval = typed as u64 * unit;
+    // two decimals are enough to show any whole number of hours in days or weeks
+    let amount = (saved as f64 / unit as f64 * 100.0).round() / 100.0;
+    let decimals = if amount.fract() == 0.0 { 0 } else { 2 };
+    let range = hour as f64 / unit as f64..=MAX_SNAPSHOT_INTERVAL_SECS as f64 / unit as f64;
+    let (response, typed) = number_box(ui, amount, range, decimals, "");
+    if response.labelled_by(label.id).lost_focus() && typed != amount {
+        interval = ((typed * unit as f64 / hour as f64).round() as u64).max(1) * hour;
     }
     let before = unit;
     egui::ComboBox::from_id_salt(("snapshot-unit", drive))
-        .selected_text(tr(unit_name_of(unit)))
+        .selected_text(tr(unit_name_of(unit, amount == 1.0)))
         .show_ui(ui, |ui| {
             for (seconds, name) in INTERVAL_UNITS {
                 ui.selectable_value(&mut unit, seconds, tr(name));
@@ -2218,16 +2244,21 @@ fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
         .response
         .labelled_by(label.id);
     if unit != before {
-        interval = (amount * unit).min(MAX_SNAPSHOT_INTERVAL_SECS);
+        ui.data_mut(|data| data.insert_temp(chosen, unit));
+        ui.ctx().request_repaint();
     }
     interval
 }
 
-fn unit_name_of(seconds: u64) -> &'static str {
-    INTERVAL_UNITS
-        .iter()
-        .find(|(value, _)| *value == seconds)
-        .map_or("Hours", |(_, name)| name)
+fn unit_name_of(seconds: u64, one: bool) -> &'static str {
+    match (seconds / HOUR, one) {
+        (24, false) => "Days",
+        (24, true) => "Day",
+        (168, false) => "Weeks",
+        (168, true) => "Week",
+        (_, false) => "Hours",
+        (_, true) => "Hour",
+    }
 }
 
 fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
@@ -2924,6 +2955,20 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
                         dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
                     }
+                    Dialog::KeepOffline { drive, path, .. } => {
+                        widgets::field(ui, "File or folder on the drive", path, "/Photos", false, 4096);
+                        ui.add_space(theme::space::S);
+                        if widgets::button(ui, widgets::Kind::Primary, None, "Keep offline", !path.trim().is_empty()).clicked() {
+                            actions.push(Action::SetKeepOffline { path: path.clone(), keep: true });
+                        }
+                        ui.add_space(theme::space::M);
+                        for kept in model.keep_offline.get(drive.as_str()).into_iter().flatten() {
+                            let mut on = true;
+                            if widgets::toggle(ui, &mut on, kept, None).changed() {
+                                actions.push(Action::SetKeepOffline { path: kept.clone(), keep: false });
+                            }
+                        }
+                    }
                     Dialog::Trash { drive, confirm_empty, .. } => {
                         let entries = model.trash.get(drive.as_str());
                         match entries {
@@ -2995,6 +3040,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             }
                         }
                         ui.add_space(theme::space::S);
+                        if drive_settings_mounted && widgets::button(ui, widgets::Kind::Secondary, None, "Keep offline", !busy).clicked() {
+                            actions.push(Action::ShowKeepOffline(drive.clone()));
+                        }
                         advanced(ui, |ui| {
                             cache_age(ui, retention);
                             ui.add_space(theme::space::S);
@@ -3359,6 +3407,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::RemoveDrive { .. } => "Remove drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
+        Dialog::KeepOffline { .. } => "Keep offline",
         Dialog::DriveSettings { .. } => "Drive settings",
         Dialog::Unlock { .. } => "Unlock drive",
         Dialog::EnableEncryption { .. } => "Enable encryption",
@@ -3383,7 +3432,8 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::Unlock { drive, .. }
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
-        | Dialog::ChangePassword { drive, .. } => Busy::Drive(drive.clone()),
+        | Dialog::ChangePassword { drive, .. }
+        | Dialog::KeepOffline { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
@@ -3669,6 +3719,49 @@ mod tests {
             model,
             cache: ViewCache::default(),
             actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_phone_is_named_only_when_the_code_went_to_it() {
+        use telefs_ipc::protocol::{CodeDelivery, CodeVia};
+        for (via, on_phone) in [
+            (None, true),
+            (Some(CodeVia::App), true),
+            (Some(CodeVia::Sms), true),
+            (Some(CodeVia::Call), true),
+            (Some(CodeVia::Other), true),
+            (Some(CodeVia::Email), false),
+            (Some(CodeVia::EmailSetup), false),
+            (Some(CodeVia::EmailSetupSent), false),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(Lang::EnUs);
+            state.model.auth = Some(AuthInfo::CodeSent);
+            state.model.login.code_sent_to =
+                Some(crate::model::SecretText("+5511912345678".into()));
+            state.model.login.code_delivery = via.map(|via| {
+                let delivery = CodeDelivery {
+                    via,
+                    next: None,
+                    wait_secs: 0,
+                };
+                (delivery, std::time::Instant::now())
+            });
+            let harness = harness_for(state, vec2(860.0, 620.0));
+            harness.get_by_label("Start over");
+            assert_eq!(
+                harness.query_by_label("Enter the Telegram code").is_some(),
+                on_phone,
+                "title for {via:?}"
+            );
+            assert_eq!(
+                harness
+                    .query_by_label_contains("We sent a code to")
+                    .is_some(),
+                on_phone,
+                "phone line for {via:?}"
+            );
         }
     }
 
@@ -4809,8 +4902,9 @@ mod tests {
                 .count(),
             0
         );
-        // a day is shown in hours, the smallest unit offered
-        assert!(harness.query_all_by_value("24").count() > 0);
+        // the daily default reads as one day
+        assert!(harness.query_all_by_value("1").count() > 0);
+        assert_eq!(harness.query_all_by_value("24").count(), 0);
         harness
             .get_by_role_and_label(
                 egui::accesskit::Role::ComboBox,
@@ -4838,6 +4932,46 @@ mod tests {
             .click();
         harness.run_steps(2);
         assert_eq!(harness.query_all_by_label("Dias").count(), 1);
+    }
+
+    #[test]
+    fn choosing_another_backup_unit_converts_the_number_and_keeps_the_duration() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state
+            .model
+            .drives
+            .push(sample_drive("d1", DriveState::Stopped));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+        for (unit, shown) in [("Hours", "24"), ("Weeks", "0.14"), ("Days", "1")] {
+            harness
+                .get_by_role_and_label(
+                    egui::accesskit::Role::ComboBox,
+                    "Automatic backup frequency",
+                )
+                .click();
+            harness.run_steps(2);
+            harness.get_by_label(unit).click();
+            harness.run_steps(4);
+            let field = harness.get_by_role_and_label(
+                egui::accesskit::Role::TextInput,
+                "Automatic backup frequency",
+            );
+            assert_eq!(
+                field.accesskit_node().value().as_deref(),
+                Some(shown),
+                "{unit}"
+            );
+        }
+        assert!(
+            !harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::SetSnapshotInterval { .. })),
+            "choosing a unit must not change the backup frequency"
+        );
     }
 
     #[test]
@@ -5012,7 +5146,7 @@ mod tests {
                 egui::accesskit::Role::TextInput,
                 "Automatic backup frequency",
             )
-            .type_text("48");
+            .type_text("2");
         harness.run_steps(2);
         harness.key_press(egui::Key::Enter);
         harness.run_steps(2);

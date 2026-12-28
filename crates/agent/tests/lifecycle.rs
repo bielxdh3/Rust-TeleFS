@@ -9919,6 +9919,90 @@ async fn a_flood_wait_pauses_the_imported_chat_refresh() {
     fx.agent.shutdown().await;
 }
 
+/// Regression: one passing server error put a red box on the drive card.
+#[tokio::test]
+async fn a_passing_server_error_on_an_imported_chat_raises_no_notice() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(50);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Flaky chat");
+    fx.transport
+        .seed_document_with_mime(dialog.id, "a.pdf", "application/pdf", b"bytes".to_vec());
+    fx.transport.fail_next(
+        "list_documents",
+        2,
+        TgError::rpc(500, "RPC_CALL_FAIL", None),
+    );
+    let mut events = fx.agent.subscribe();
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
+    let file = format!("/Channels/Flaky chat ({})/Documents/a.pdf", dialog.id);
+    eventually("the listing after the errors", || async {
+        volume.stat(&file).is_ok()
+    })
+    .await;
+    while let Ok(event) = events.try_recv() {
+        if let Event::Notice { message, .. } = event {
+            assert!(!message.contains("Flaky chat"), "{message}");
+        }
+    }
+    fx.agent.shutdown().await;
+}
+
+/// A refresh that keeps failing is reported once, and taken back when it works again.
+#[tokio::test]
+async fn an_imported_chat_that_keeps_failing_is_reported_until_it_works() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(50);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let dialog = fx.transport.seed_group("Flaky chat");
+    fx.transport
+        .seed_document_with_mime(dialog.id, "a.pdf", "application/pdf", b"bytes".to_vec());
+    fx.transport.fail_next(
+        "list_documents",
+        5,
+        TgError::rpc(500, "RPC_CALL_FAIL", None),
+    );
+    let mut events = fx.agent.subscribe();
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
+    let mut notices = 0;
+    let said = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match events.recv().await {
+                Ok(Event::Notice { message, .. }) if message.contains("Flaky chat") => {
+                    notices += 1;
+                }
+                Ok(Event::NoticeCleared { message, .. }) if message.contains("Flaky chat") => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    said.expect("the box is taken back once a refresh works");
+    assert_eq!(notices, 1);
+    fx.agent.shutdown().await;
+}
+
 /// What was chosen at import time is what arrives: the kinds, and nothing older than the start
 /// date; a later restart and newer messages keep to the same choice.
 #[tokio::test]
@@ -9986,4 +10070,105 @@ async fn an_imported_chat_brings_only_what_was_chosen() {
     .await;
     assert_eq!(names(&volume), ["later.mp4", "new.mp4"]);
     restarted.shutdown().await;
+}
+
+/// One chat can be imported with filters and also mapped to a folder: the folder shows every
+/// file, the import only what was chosen.
+#[tokio::test]
+async fn a_filtered_import_does_not_narrow_the_same_chat_mapped_as_a_folder() {
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
+    let drive = add(&fx.agent, "shared", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let channel = fx.transport.seed_channel("Archive", "mapped channel");
+    for (name, mime) in [("pic.jpg", "image/jpeg"), ("guide.pdf", "application/pdf")] {
+        fx.transport
+            .seed_document_with_mime(channel.channel.id, name, mime, b"bytes".to_vec());
+    }
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: channel.channel.id,
+            options: telefs_ipc::protocol::ChatImportOptions {
+                videos: false,
+                other: false,
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(channel.channel.id),
+        },
+    )
+    .await;
+    let root = format!("/Canais/Archive ({})", channel.channel.id);
+    eventually("every file in the mapped folder", || async {
+        volume.stat("/Archive/Telegram/Photos/pic.jpg").is_ok()
+            && volume.stat("/Archive/Telegram/Documents/guide.pdf").is_ok()
+    })
+    .await;
+    assert!(volume.stat(&format!("{root}/Photos/pic.jpg")).is_ok());
+    assert!(volume.stat(&format!("{root}/Documents/guide.pdf")).is_err());
+    fx.agent.shutdown().await;
+}
+
+/// A new import lists the chat in full: a listing kept from before must not bring back a file
+/// that was deleted since.
+#[tokio::test]
+async fn a_new_import_does_not_reuse_an_older_listing_of_the_chat() {
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
+    let drive = add(&fx.agent, "shared", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let channel = fx.transport.seed_channel("Archive", "mapped channel");
+    let mut messages = Vec::new();
+    for name in ["old.pdf", "guide.pdf"] {
+        let (message, _) = fx.transport.seed_document_with_mime(
+            channel.channel.id,
+            name,
+            "application/pdf",
+            b"bytes".to_vec(),
+        );
+        messages.push(message);
+    }
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(channel.channel.id),
+        },
+    )
+    .await;
+    eventually("the channel listed once", || async {
+        volume.stat("/Archive/Telegram/Documents/old.pdf").is_ok()
+            && volume.stat("/Archive/Telegram/Documents/guide.pdf").is_ok()
+    })
+    .await;
+    fx.transport
+        .delete_messages(channel.channel, &messages[..1])
+        .await
+        .unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: channel.channel.id,
+            options: Default::default(),
+        },
+    )
+    .await;
+    let root = format!("/Canais/Archive ({})", channel.channel.id);
+    eventually("the imported folder", || async {
+        volume.stat(&format!("{root}/Documents/guide.pdf")).is_ok()
+    })
+    .await;
+    assert!(volume.stat(&format!("{root}/Documents/old.pdf")).is_err());
+    fx.agent.shutdown().await;
 }

@@ -1326,6 +1326,56 @@ fn notices_are_shown_and_stick_to_their_drive() {
     assert_eq!(r.toast_texts().len(), 2);
 }
 
+/// Regression: the box of a failed refresh stayed after a later one worked, and had no way out.
+#[test]
+fn a_drive_error_box_goes_away_when_it_is_over_or_closed() {
+    for lang in [crate::i18n::Lang::EnUs, crate::i18n::Lang::PtBr] {
+        crate::i18n::set_lang(lang);
+        let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+        let message = "Could not refresh imported chat Fotos";
+        let notice = || Event::Notice {
+            drive: Some("d1".into()),
+            message: message.into(),
+        };
+        let cleared = || Event::NoticeCleared {
+            drive: "d1".into(),
+            message: message.into(),
+        };
+
+        r.event(notice());
+        r.event(cleared());
+        assert_eq!(r.m().card_errors.get("d1"), None);
+
+        // another problem reported meanwhile is not cleared with it
+        r.event(notice());
+        r.event(Event::Notice {
+            drive: Some("d1".into()),
+            message: "upload of a.txt failed, retrying".into(),
+        });
+        r.event(cleared());
+        assert!(r.m().card_errors.contains_key("d1"));
+
+        r.act(Action::DismissCardError("d1".into()));
+        assert_eq!(r.m().card_errors.get("d1"), None);
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+/// The error box is not a dialog: closing the window works while it is shown.
+#[test]
+fn closing_the_window_works_while_a_drive_shows_an_error() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.c.model.prefs.tray_hint_shown = true;
+    r.event(Event::Notice {
+        drive: Some("d1".into()),
+        message: "Could not refresh imported chat Fotos".into(),
+    });
+    r.take_sent();
+    r.effects();
+    r.act(Action::CloseRequested);
+    assert_eq!(r.effects(), vec![Effect::HideWindow]);
+}
+
 /// Regression: the card went on saying the backup was postponed after the retry published it.
 #[test]
 fn a_published_backup_clears_only_the_backup_notice_of_the_card() {
@@ -3204,4 +3254,14 @@ fn a_newly_failed_upload_notifies_once_unless_switched_off() {
     assert!(!r.m().prefs.notify_upload_failures);
     r.event(failed("d1", 4));
     assert_eq!(notices(&mut r), vec![]);
+}
+
+#[test]
+fn keep_offline_takes_an_explorer_path() {
+    assert_eq!(
+        drive_path(r#""T:\Trip\a.bin""#).as_deref(),
+        Some("/Trip/a.bin")
+    );
+    assert_eq!(drive_path("Trip").as_deref(), Some("/Trip"));
+    assert_eq!(drive_path("  "), None);
 }

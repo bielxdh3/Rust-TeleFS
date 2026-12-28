@@ -252,6 +252,11 @@ pub enum Dialog {
         drive: DriveId,
         name: String,
     },
+    KeepOffline {
+        drive: DriveId,
+        name: String,
+        path: String,
+    },
     Trash {
         drive: DriveId,
         name: String,
@@ -402,6 +407,12 @@ pub enum Action {
         id: u64,
     },
     AskEmptyTrash,
+    ShowKeepOffline(DriveId),
+    /// The switch: keep the file or folder downloaded, or stop doing so.
+    SetKeepOffline {
+        path: String,
+        keep: bool,
+    },
     ConfirmEmptyTrash,
     OpenDriveSettings(DriveId),
     SubmitDriveSettings,
@@ -493,6 +504,8 @@ pub enum Action {
     GetWinFsp,
     OpenUrl(String),
     DismissToast(u64),
+    /// Close the error box of a drive.
+    DismissCardError(DriveId),
     // window and tray
     CloseRequested,
     ConfirmCloseHint,
@@ -558,6 +571,7 @@ enum Pending {
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
     ListTrash(DriveId),
+    KeepOffline(DriveId),
     RestoreTrash(DriveId, u64),
     EmptyTrash(DriveId),
     Snapshot(DriveId),
@@ -768,6 +782,8 @@ pub struct Model {
     backup_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
     pub trash: BTreeMap<DriveId, Vec<TrashItem>>,
+    /// Paths kept offline, as last answered by the agent.
+    pub keep_offline: BTreeMap<DriveId, Vec<String>>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
     pub available_chats_error: Option<String>,
@@ -895,6 +911,7 @@ impl Model {
             backup_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
             trash: BTreeMap::new(),
+            keep_offline: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
             available_chats_error: None,
@@ -1259,6 +1276,11 @@ impl Model {
                 Event::Transfers(t) => {
                     self.note_failed_uploads(&t.drive, t.stats.failed);
                     self.transfers.insert(t.drive, t.stats);
+                }
+                Event::NoticeCleared { drive, message } => {
+                    if self.card_errors.get(&drive) == Some(&localized_message(&message)) {
+                        self.card_errors.remove(&drive);
+                    }
                 }
                 Event::Notice { drive, message } => {
                     let of_backup =
@@ -1953,6 +1975,42 @@ impl Model {
                     );
                 }
             }
+            Action::ShowKeepOffline(id) => {
+                if let Some(d) = self.drive(&id) {
+                    let name = d.name.clone();
+                    self.dialog = Some(Dialog::KeepOffline {
+                        drive: id.clone(),
+                        name,
+                        path: String::new(),
+                    });
+                    self.request(
+                        RequestBody::ListKeepOffline { drive: id.clone() },
+                        Pending::KeepOffline(id),
+                    );
+                }
+            }
+            Action::SetKeepOffline { path, keep } => {
+                if let Some(Dialog::KeepOffline {
+                    drive, path: typed, ..
+                }) = &mut self.dialog
+                {
+                    let Some(path) = drive_path(&path) else {
+                        return;
+                    };
+                    if keep {
+                        typed.clear();
+                    }
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetKeepOffline {
+                            drive: drive.clone(),
+                            path,
+                            keep,
+                        },
+                        Pending::KeepOffline(drive),
+                    );
+                }
+            }
             Action::AskEmptyTrash => {
                 if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
                     *confirm_empty = true;
@@ -2398,6 +2456,9 @@ impl Model {
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
             Action::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+            Action::DismissCardError(drive) => {
+                self.card_errors.remove(&drive);
+            }
             Action::CloseRequested => {
                 if self.zoom_save_at.is_some() {
                     self.save_prefs();
@@ -3065,6 +3126,22 @@ impl Model {
                 Ok(_) => {}
                 Err(e) => self.fail(&id, &e),
             },
+            (Pending::KeepOffline(id), r) => match r {
+                Ok(ResponseBody::KeepOffline { paths, short_bytes }) => {
+                    if short_bytes > 0 {
+                        self.toast(
+                            ToastKind::Error,
+                            tf!(
+                                "Not enough room on the cache disk: {} more needed.",
+                                crate::format::bytes(short_bytes)
+                            ),
+                        );
+                    }
+                    self.keep_offline.insert(id, paths);
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(&id, &e),
+            },
             (Pending::ListTrash(id), r) => {
                 self.busy.remove(&Busy::Trash(id.clone()));
                 match r {
@@ -3529,6 +3606,7 @@ impl Model {
                 Dialog::RemoveDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::Trash { drive, .. }
+                | Dialog::KeepOffline { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
@@ -3643,3 +3721,18 @@ mod session_tests;
 mod start_error_tests;
 #[cfg(test)]
 mod tests;
+
+/// The path inside the drive for what the person typed or pasted: `T:\Trip` and `Trip` are
+/// both `/Trip`. `None` for nothing.
+fn drive_path(typed: &str) -> Option<String> {
+    let typed = typed.trim().trim_matches('"');
+    if typed.is_empty() {
+        return None;
+    }
+    let typed = match typed.split_once(':') {
+        Some((letter, rest)) if letter.len() == 1 => rest,
+        _ => typed,
+    };
+    let joined = typed.replace('\\', "/");
+    Some(format!("/{}", joined.trim_matches('/')))
+}

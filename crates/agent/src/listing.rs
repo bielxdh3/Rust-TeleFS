@@ -57,16 +57,35 @@ impl Listings {
         }
     }
 
-    fn file(&self, dialog: i64) -> PathBuf {
-        self.dir.join(format!("imported-listing-{dialog}.json"))
+    /// One file per chat and filters: a filtered listing never answers for another.
+    fn file(&self, dialog: i64, wanted: Wanted) -> PathBuf {
+        let Wanted {
+            photos,
+            videos,
+            other,
+            since,
+        } = wanted;
+        self.dir.join(format!(
+            "imported-listing-{dialog}-{}{}{}-{since}.json",
+            u8::from(photos),
+            u8::from(videos),
+            u8::from(other)
+        ))
     }
 
     /// The next refresh of `dialog` lists it in full again.
     pub(crate) fn forget(&self, dialog: i64) {
-        if let Err(e) = std::fs::remove_file(self.file(dialog))
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!("could not drop the listing of chat {dialog}: {e}");
+        let prefix = format!("imported-listing-{dialog}-");
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return; // nothing was ever listed
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix)
+                && let Err(e) = std::fs::remove_file(entry.path())
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("could not drop the listing of chat {dialog}: {e}");
+            }
         }
     }
 
@@ -79,7 +98,7 @@ impl Listings {
         wanted: Wanted,
     ) -> Result<Vec<ChatDocument>, String> {
         // an unreadable or old file is only a cache: list in full again
-        let known = std::fs::read(self.file(dialog))
+        let known = std::fs::read(self.file(dialog, wanted))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Known>(&bytes).ok())
             .filter(|known| known.version == 1);
@@ -130,7 +149,7 @@ impl Listings {
             full_at_ms,
             documents,
         };
-        if let Err(e) = self.save(dialog, &known) {
+        if let Err(e) = self.save(dialog, wanted, &known) {
             tracing::warn!("could not keep the listing of chat {dialog}: {e}");
         }
         Ok(documents_of(known))
@@ -143,9 +162,9 @@ impl Listings {
             .insert(dialog, Instant::now() + how_long);
     }
 
-    fn save(&self, dialog: i64, known: &Known) -> std::io::Result<()> {
+    fn save(&self, dialog: i64, wanted: Wanted, known: &Known) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let file = self.file(dialog);
+        let file = self.file(dialog, wanted);
         let tmp = file.with_extension("json.tmp");
         telefs_core::write_synced(&tmp, &serde_json::to_vec(known)?)?;
         std::fs::rename(&tmp, file)

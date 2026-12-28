@@ -1,0 +1,129 @@
+//! "Keep offline": marked files and folders are downloaded whole into the read cache, where
+//! neither the size limit, the retention age nor "clear cache" drops them (see `pinned_nodes`).
+
+use super::*;
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Mark or unmark a file or folder. Marking returns how many bytes the cache disk is short
+    /// of holding it (0 = it fits, or the disk cannot be asked).
+    pub fn set_keep_offline(&self, path: &str, keep: bool) -> Result<u64> {
+        let id = self.resolve(path)?.id;
+        let sql = if keep {
+            "INSERT OR IGNORE INTO offline_pins(node) VALUES (?1)"
+        } else {
+            "DELETE FROM offline_pins WHERE node = ?1"
+        };
+        self.inner.db.with(|c| {
+            c.execute(sql, [id as i64])?;
+            Ok(())
+        })?;
+        let Some((free, total)) = self.inner.cfg.free_space.as_ref().and_then(|s| s.get()) else {
+            return Ok(0);
+        };
+        if !keep {
+            return Ok(0);
+        }
+        // what is still to download under every mark, not only this one
+        let missing = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(MAX(n.size - COALESCE(e.bytes, 0), 0)), 0)
+                 FROM nodes n LEFT JOIN cache_entries e ON e.node = n.id
+                 WHERE n.kind = 1 AND n.id IN (SELECT id FROM pinned_nodes)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })?;
+        let reserve = total / 100 * u64::from(self.inner.cfg.disk_free_reserve_percent);
+        Ok(missing.saturating_sub(free.saturating_sub(reserve)))
+    }
+
+    /// Paths of the marked files and folders that still exist.
+    pub fn keep_offline_paths(&self) -> Result<Vec<String>> {
+        let ids = self.inner.db.with(|c| {
+            Ok(c.prepare(
+                "SELECT o.node FROM offline_pins o JOIN nodes n ON n.id = o.node
+                 WHERE n.deleted = 0",
+            )?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut paths = Vec::new();
+        for id in ids {
+            let mut names = Vec::new();
+            let mut node = self.inner.catalog.get(id as NodeId)?;
+            while let Some(parent) = node.parent {
+                names.push(node.name);
+                node = self.inner.catalog.get(parent)?;
+            }
+            names.reverse();
+            paths.push(format!("/{}", names.join("/")));
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Download every block of the marked files that the cache does not hold yet, including
+    /// new versions. A file that fails does not stop the others; the first error is returned.
+    pub async fn fetch_offline(&self) -> Result<()> {
+        let files = self.inner.db.with(|c| {
+            Ok(c.prepare(
+                "SELECT id, version, size FROM nodes
+                 WHERE kind = 1 AND size > 0 AND id IN (SELECT id FROM pinned_nodes)",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut first_error = None;
+        for (id, version, size) in files {
+            if let Err(e) = self.fetch_file(id, version, size).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn fetch_file(&self, id: NodeId, version: u64, size: u64) -> Result<()> {
+        // unconfirmed edits are already local and are never dropped
+        if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            return Ok(());
+        }
+        let parts = self
+            .inner
+            .db
+            .with(|c| parts_in(c, id, version, "live", 0, size))?;
+        for p in parts {
+            let cached = |k: u64| {
+                self.inner
+                    .cache
+                    .has_block(id, version, p.offset + k * p.block_size)
+            };
+            let mut k = 0;
+            while k < p.nblocks() {
+                if cached(k)? {
+                    k += 1;
+                    continue;
+                }
+                let mut k1 = k;
+                while k1 + 1 < p.nblocks() && k1 + 1 - k < MAX_RUN_BLOCKS && !cached(k1 + 1)? {
+                    k1 += 1;
+                }
+                let data = self.fetch_run(&p, k, k1).await?;
+                for j in k..=k1 {
+                    let blk = &data[((j - k) * p.block_size) as usize..][..p.block_len(j) as usize];
+                    // no room, or the file changed meanwhile: the next pass tries again
+                    if !self.cache_block(id, version, &p, j, blk)? {
+                        return Ok(());
+                    }
+                }
+                k = k1 + 1;
+            }
+        }
+        Ok(())
+    }
+}

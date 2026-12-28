@@ -327,6 +327,15 @@ pub struct Cache {
     test_hook: Mutex<Option<CacheTestHook>>,
 }
 
+fn is_pinned(c: &Connection, node: NodeId) -> Result<bool> {
+    // shortcut: walks every marked folder per call; index the pinned set if marks reach ~100k files
+    Ok(c.query_row(
+        "SELECT ?1 IN (SELECT id FROM pinned_nodes)",
+        [node as i64],
+        |r| r.get(0),
+    )?)
+}
+
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     Ok(c.query_row(
         "SELECT dirty, bytes, version, unsynced, base_len, res_block, volatile, base_mtime FROM cache_entries WHERE node = ?1",
@@ -596,13 +605,15 @@ impl Cache {
                 |row| row.get(0),
             )?;
             let used: i64 = c.query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries",
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                 WHERE dirty = 1 OR node NOT IN (SELECT id FROM pinned_nodes)",
                 [],
                 |row| row.get(0),
             )?;
             let clean_other: i64 = c.query_row(
                 "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
-                 WHERE dirty = 0 AND node <> ?1",
+                 WHERE dirty = 0 AND node <> ?1
+                   AND node NOT IN (SELECT id FROM pinned_nodes)",
                 [node as i64],
                 |row| row.get(0),
             )?;
@@ -768,7 +779,10 @@ impl Cache {
     /// that already opened a block keeps its bytes.
     pub fn clear_clean(&self) -> Result<u64> {
         self.db.with(|c| {
-            let mut st = c.prepare("SELECT node, bytes FROM cache_entries WHERE dirty = 0")?;
+            let mut st = c.prepare(
+                "SELECT node, bytes FROM cache_entries
+                 WHERE dirty = 0 AND node NOT IN (SELECT id FROM pinned_nodes)",
+            )?;
             let victims = st
                 .query_map([], |r| {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
@@ -790,7 +804,9 @@ impl Cache {
         self.db.with(|c| {
             let victims = c
                 .prepare(
-                    "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND last_access < ?1",
+                    "SELECT node, bytes FROM cache_entries
+                     WHERE dirty = 0 AND last_access < ?1
+                       AND node NOT IN (SELECT id FROM pinned_nodes)",
                 )?
                 .query_map([cutoff_ms], |r| {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
@@ -843,8 +859,10 @@ impl Cache {
         dirty: bool,
         bytes: u64,
     ) -> Result<()> {
+        let pinned = is_pinned(c, node)?;
         let others: i64 = c.query_row(
-            "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE node <> ?1",
+            "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE node <> ?1
+             AND (dirty = 1 OR node NOT IN (SELECT id FROM pinned_nodes))",
             [node as i64],
             |r| r.get(0),
         )?;
@@ -865,7 +883,7 @@ impl Cache {
         let on_disk = !dirty || self.memory_staging.is_none();
         let mut short_of_reserve = 0;
         if on_disk
-            && (dirty || unlimited)
+            && (dirty || unlimited || pinned)
             && let Some((percent, space)) = &self.disk_reserve
             && let Some((free, total_disk)) = space.get()
         {
@@ -883,7 +901,8 @@ impl Cache {
                 let reclaimable: i64 = if unlimited {
                     c.query_row(
                         "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
-                         WHERE dirty = 0 AND node <> ?1",
+                         WHERE dirty = 0 AND node <> ?1
+                           AND node NOT IN (SELECT id FROM pinned_nodes)",
                         [node as i64],
                         |r| r.get(0),
                     )?
@@ -897,12 +916,18 @@ impl Cache {
                 }
             }
         }
-        let over_limit = (others as u64 + bytes).saturating_sub(self.limit);
+        // a marked file may go past the size limit; only the disk bounds it
+        let over_limit = if pinned && !dirty {
+            0
+        } else {
+            (others as u64 + bytes).saturating_sub(self.limit)
+        };
         let mut need = over_limit.max(short_of_reserve);
         if need > 0 {
             let mut victims = Vec::new();
             let mut st = c.prepare(
-                "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND node <> ?1 ORDER BY last_access, node",
+                "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND node <> ?1
+                 AND node NOT IN (SELECT id FROM pinned_nodes) ORDER BY last_access, node",
             )?;
             let mut rows = st.query([node as i64])?;
             while need > 0 {
@@ -1075,7 +1100,7 @@ impl Cache {
             Done(bool),
             Write(File),
         }
-        if !self.read_cache {
+        if !self.read_cache && !self.db.with(|c| is_pinned(c, node))? {
             return Ok(false);
         }
         // An entry of another version, or whose file is gone, is obsolete. Its removal is committed

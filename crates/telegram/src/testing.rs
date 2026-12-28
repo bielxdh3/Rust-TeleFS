@@ -719,6 +719,7 @@ impl FakeTransport {
                 .or_insert_with(|| format!("ref-{}", g.ref_counter).into_bytes())
                 .clone();
             DocRef {
+                photo_size: None,
                 id: doc_id,
                 access_hash: doc_id * 3,
                 file_reference: reference,

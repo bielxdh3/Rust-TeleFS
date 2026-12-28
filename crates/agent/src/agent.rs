@@ -157,6 +157,10 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
     safe
 }
 
+/// Refreshes of an imported chat that must fail in a row before the window is told: one passing
+/// server error is retried on the next pass without a word.
+const FAILED_REFRESHES_BEFORE_NOTICE: u32 = 3;
+
 /// The folder of imported chats: in Portuguese and in English.
 const IMPORT_FOLDERS: [&str; 2] = ["Canais", "Channels"];
 
@@ -2701,6 +2705,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             },
             options,
         };
+        // a listing kept from an earlier import (or written after its removal) is not this one's
+        self.listings.forget(chat_id);
         {
             let _persist = lock(&self.persist);
             let mut chats = lock(&self.imported_chats);
@@ -3768,6 +3774,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         });
+        let (offline, offline_cancel, offline_id) = (volume.clone(), cancel.clone(), id.to_owned());
+        let keep_offline = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = offline_cancel.cancelled() => return,
+                    () = tokio::time::sleep(tick) => {}
+                }
+                tokio::select! {
+                    () = offline_cancel.cancelled() => return,
+                    // without internet this fails every pass, so it stays out of the warnings
+                    r = offline.fetch_offline() => if let Err(e) = r {
+                        tracing::debug!("keep offline on {offline_id}: {e}");
+                    }
+                }
+            }
+        });
         // Keep remote-part collection after sync, but let uploads cycle independently.
         let (synced, sync_volume, sync_cancel, sync_events, sync_id) = (
             snap.clone(),
@@ -3956,27 +3978,41 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let listings = self.listings.clone();
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
+                // chat -> refreshes failed in a row, and what the window is told about it
+                let mut failing = HashMap::<i64, (u32, String)>::new();
+                let cleared = |(count, message): (u32, String)| {
+                    if count >= FAILED_REFRESHES_BEFORE_NOTICE {
+                        let _ = events.send(Event::NoticeCleared {
+                            drive: id_s.clone(),
+                            message,
+                        });
+                    }
+                };
                 loop {
                     let mut fetched = HashMap::<
-                        i64,
+                        (i64, Wanted),
                         Result<Arc<(Vec<String>, Vec<RemoteViewFile>)>, String>,
                     >::new();
                     let imported: Vec<_> = lock(&chats).values().cloned().collect();
                     for chat in imported {
-                        let tree = match fetched.get(&chat.id) {
+                        let key = (chat.id, wanted(chat.options));
+                        let tree = match fetched.get(&key) {
                             Some(tree) => tree.clone(),
                             None => {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every, wanted(chat.options)) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every, key.1) => tree.map(Arc::new),
                                 };
-                                fetched.insert(chat.id, tree.clone());
+                                fetched.insert(key, tree.clone());
                                 tree
                             }
                         };
                         match tree {
                             Ok(tree) => {
+                                if let Some(failed) = failing.remove(&chat.id) {
+                                    cleared(failed);
+                                }
                                 let _sync_guard = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
@@ -3998,14 +4034,30 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             }
                             Err(error) => {
                                 tracing::warn!("imported chat {} on {id_s}: {error}", chat.id);
-                                let _ = events.send(Event::Notice {
-                                    drive: Some(id_s.clone()),
-                                    message: format!(
-                                        "Could not refresh imported chat {}",
-                                        chat.title
-                                    ),
-                                });
+                                let (count, message) =
+                                    failing.entry(chat.id).or_insert_with(|| {
+                                        let title = &chat.title;
+                                        (0, format!("Could not refresh imported chat {title}"))
+                                    });
+                                *count = count.saturating_add(1);
+                                if *count == FAILED_REFRESHES_BEFORE_NOTICE {
+                                    let _ = events.send(Event::Notice {
+                                        drive: Some(id_s.clone()),
+                                        message: message.clone(),
+                                    });
+                                }
                             }
+                        }
+                    }
+                    // a chat that was removed has nothing left to report
+                    let gone: Vec<i64> = {
+                        let chats = lock(&chats);
+                        let ids = failing.keys().copied();
+                        ids.filter(|id| !chats.contains_key(id)).collect()
+                    };
+                    for id in gone {
+                        if let Some(failed) = failing.remove(&id) {
+                            cleared(failed);
                         }
                     }
 
@@ -4018,15 +4070,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             FolderSyncState::Syncing,
                             None,
                         );
-                        let tree = match fetched.get(&route.dialog_id) {
+                        let key = (route.dialog_id, Wanted::default());
+                        let tree = match fetched.get(&key) {
                             Some(tree) => tree.clone(),
                             None => {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(&listings, transport.as_ref(), route.dialog_id, remote_check_every, Wanted::default()) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), route.dialog_id, remote_check_every, key.1) => tree.map(Arc::new),
                                 };
-                                fetched.insert(route.dialog_id, tree.clone());
+                                fetched.insert(key, tree.clone());
                                 tree
                             }
                         };
@@ -4181,6 +4234,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             remote_watch,
             imported_views,
             previews,
+            keep_offline,
         ]
     }
 
@@ -5739,6 +5793,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
                     .map_err(core_err)?;
                 Ok(ResponseBody::CacheCleared { freed_bytes })
+            }
+            SetKeepOffline { drive, path, keep } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let short_bytes = volume.set_keep_offline(&path, keep).map_err(core_err)?;
+                let paths = volume.keep_offline_paths().map_err(core_err)?;
+                Ok(ResponseBody::KeepOffline { paths, short_bytes })
+            }
+            ListKeepOffline { drive } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let paths = volume.keep_offline_paths().map_err(core_err)?;
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes: 0,
+                })
             }
             GetCacheOptions { drive } => {
                 let d = self.need_drive(&drive)?;
