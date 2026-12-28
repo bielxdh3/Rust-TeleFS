@@ -380,19 +380,21 @@ class AppModel(
     fun backUp() {
         if (state.screen != Screen.Main || state.readOnly || login == null || backingUp) return
         val drive = repository.openDrive ?: return
-        val folders = backups.folders.filter { it.drive == drive }
-        if (folders.isEmpty()) return
+        if (backups.folders.none { it.drive == drive }) return
         backingUp = true
         val mine = session0
         scope.launch {
             try {
                 var queued = 0
-                for (folder in folders) {
-                    // Signed out or on another drive: what is listed now is not this folder's.
-                    if (session0 !== mine || repository.openDrive != drive) break
-                    // Removed while an earlier one was being read.
-                    if (folder !in backups.folders) continue
-                    val done = attempt { Backup(phone, backups).run(folder, backupDrive(drive)) }
+                val seen = mutableSetOf<BackupFolder>()
+                // Signed out or on another drive: what is listed now is not these folders'.
+                while (session0 === mine && repository.openDrive == drive) {
+                    // Read again each time: one may have been added or removed meanwhile.
+                    val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
+                    seen += folder
+                    val done = attempt {
+                        Backup(phone, backups).run(folder, backupDrive(drive)) { folder in backups.folders }
+                    }
                     queued += done.getOrDefault(0)
                 }
                 if (queued > 0 && session0 === mine) {
