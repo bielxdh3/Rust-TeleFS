@@ -268,3 +268,29 @@ async fn a_marked_remote_view_with_no_disk_room_is_not_downloaded_again_on_the_n
     fx.vol.fetch_offline().await.unwrap();
     assert_eq!(fx.storage.calls(Op::Get), asked);
 }
+
+#[tokio::test]
+async fn a_full_disk_holds_back_every_marked_file_without_downloading() {
+    let (free, cfg) = disk_with_reserve();
+    let mut fx = Fx::with_config(cfg);
+    uploaded(&fx, "/a.bin", &vec![1u8; 3000]).await;
+    uploaded(&fx, "/b.bin", &vec![2u8; 3000]).await;
+    fx.reopen_with_cold_cache();
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+    fx.vol.set_keep_offline("/b.bin", true).unwrap();
+    free.store(1000, Ordering::Relaxed); // the disk fills up: below the reserve
+
+    let asked = fx.storage.calls(Op::Get);
+    assert!(fx.vol.fetch_offline().await.is_err());
+    assert_eq!(fx.storage.calls(Op::Get), asked);
+
+    // the wait is for the whole queue, not for the file that hit the limit
+    free.store(500_000, Ordering::Relaxed);
+    fx.vol.fetch_offline().await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Get), asked);
+
+    // marking again asks at once, and both files arrive
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().cache.clean_bytes, 6000);
+}
