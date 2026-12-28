@@ -9829,6 +9829,35 @@ async fn an_imported_chat_that_keeps_failing_is_reported_until_it_works() {
     fx.agent.shutdown().await;
 }
 
+/// Regression: the listing of a removed chat ran on, and every other chat waited behind it.
+#[tokio::test]
+async fn removing_an_import_stops_its_listing() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let big = fx.transport.seed_group("Big chat");
+    let other = fx.transport.seed_group("Other chat");
+    fx.transport
+        .seed_document_with_mime(other.id, "a.pdf", "application/pdf", b"bytes".to_vec());
+    let (reached, _release) = fx.transport.pause_next_call("list_documents");
+    let import = |chat_id| RequestBody::ImportChat {
+        chat_id,
+        options: Default::default(),
+    };
+    ok(&fx.agent, import(big.id)).await;
+    reached.notified().await;
+    ok(
+        &fx.agent,
+        RequestBody::RemoveImportedChat { chat_id: big.id },
+    )
+    .await;
+    ok(&fx.agent, import(other.id)).await;
+    let file = format!("/Channels/Other chat ({})/Documents/a.pdf", other.id);
+    eventually("the other chat", || async { volume.stat(&file).is_ok() }).await;
+    fx.agent.shutdown().await;
+}
+
 /// What was chosen at import time is what arrives: the kinds, and nothing older than the start
 /// date; a later restart and newer messages keep to the same choice.
 #[tokio::test]

@@ -2753,9 +2753,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut removed = Vec::new();
         for (drive, (run, _)) in drives.iter().zip(&held) {
             if let Some(volume) = &run.volume {
-                for root in &roots {
-                    volume.remove_readonly_remote_tree(root).map_err(core_err)?;
-                }
+                let (volume, roots) = (volume.clone(), roots.clone());
+                tokio::task::spawn_blocking(move || {
+                    roots
+                        .iter()
+                        .try_for_each(|root| volume.remove_readonly_remote_tree(root))
+                })
+                .await
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                .map_err(core_err)?;
                 removed.push(drive);
             }
         }
@@ -3915,9 +3921,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         let tree = match fetched.get(&key) {
                             Some(tree) => tree.clone(),
                             None => {
+                                let mut registry = changes.clone();
+                                let removed = async {
+                                    while lock(&chats).contains_key(&chat.id) {
+                                        if registry.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                };
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
+                                    () = removed => continue,
                                     tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every, key.1) => tree.map(Arc::new),
                                 };
                                 fetched.insert(key, tree.clone());
