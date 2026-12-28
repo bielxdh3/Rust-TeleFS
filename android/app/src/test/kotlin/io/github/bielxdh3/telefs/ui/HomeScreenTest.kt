@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performClick
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.favorites
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
