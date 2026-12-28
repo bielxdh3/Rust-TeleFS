@@ -9858,6 +9858,59 @@ async fn removing_an_import_stops_its_listing() {
     fx.agent.shutdown().await;
 }
 
+async fn next_notice(events: &mut tokio::sync::broadcast::Receiver<Event>, title: &str) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message.contains(title)
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no notice about {title}"));
+}
+
+/// The window keeps one box per drive: when one chat's box is taken back, another chat still
+/// failing is said again, and a failure that lasts is repeated for a window opened later.
+#[tokio::test]
+async fn a_chat_that_keeps_failing_is_said_again() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(20);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let first = fx.transport.seed_group("First chat");
+    let second = fx.transport.seed_group("Second chat");
+    fx.transport.fail_next(
+        "list_documents",
+        100_000,
+        TgError::rpc(500, "RPC_CALL_FAIL", None),
+    );
+    let mut events = fx.agent.subscribe();
+    for chat_id in [first.id, second.id] {
+        ok(
+            &fx.agent,
+            RequestBody::ImportChat {
+                chat_id,
+                options: Default::default(),
+            },
+        )
+        .await;
+    }
+    next_notice(&mut events, "First chat").await;
+    // still failing: said again without anything else happening
+    next_notice(&mut events, "First chat").await;
+    ok(
+        &fx.agent,
+        RequestBody::RemoveImportedChat { chat_id: first.id },
+    )
+    .await;
+    next_notice(&mut events, "Second chat").await;
+    fx.agent.shutdown().await;
+}
+
 /// What was chosen at import time is what arrives: the kinds, and nothing older than the start
 /// date; a later restart and newer messages keep to the same choice.
 #[tokio::test]

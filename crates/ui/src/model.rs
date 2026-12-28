@@ -1238,13 +1238,19 @@ impl Model {
                         Some(d) => tf!("{}: {}", d.name, message),
                         None => message.clone(),
                     };
+                    // said again while its box is still up: the toast was already shown
+                    let repeated = drive
+                        .as_ref()
+                        .is_some_and(|id| self.card_errors.get(id) == Some(&message));
                     if let Some(id) = drive {
                         if of_backup {
                             self.backup_errors.insert(id.clone(), message.clone());
                         }
                         self.card_errors.insert(id, message);
                     }
-                    self.toast(ToastKind::Info, text);
+                    if !repeated {
+                        self.toast(ToastKind::Info, text);
+                    }
                 }
             },
         }

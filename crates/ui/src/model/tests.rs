@@ -1185,6 +1185,19 @@ fn notices_are_shown_and_stick_to_their_drive() {
     assert_eq!(r.toast_texts().len(), 2);
 }
 
+/// The agent repeats a failure that lasts; the toast is not repeated while its box is up.
+#[test]
+fn a_repeated_drive_notice_is_not_toasted_again() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    let notice = || Event::Notice {
+        drive: Some("d1".into()),
+        message: "Could not refresh imported chat Fotos".into(),
+    };
+    r.event(notice());
+    r.event(notice());
+    assert_eq!(r.toast_texts().len(), 1);
+}
+
 /// Regression: the box of a failed refresh stayed after a later one worked, and had no way out.
 #[test]
 fn a_drive_error_box_goes_away_when_it_is_over_or_closed() {

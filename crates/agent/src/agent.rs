@@ -158,6 +158,9 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
 /// Refreshes of an imported chat that must fail in a row before the window is told: one passing
 /// server error is retried on the next pass without a word.
 const FAILED_REFRESHES_BEFORE_NOTICE: u32 = 3;
+/// A failure that lasts is said again every this many passes: the window keeps one box per drive
+/// and is not told what happened before it connected.
+const FAILED_REFRESHES_BETWEEN_NOTICES: u32 = 10;
 
 /// The folder of imported chats: in Portuguese and in English.
 const IMPORT_FOLDERS: [&str; 2] = ["Canais", "Channels"];
@@ -3973,7 +3976,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                         (0, format!("Could not refresh imported chat {title}"))
                                     });
                                 *count = count.saturating_add(1);
-                                if *count == FAILED_REFRESHES_BEFORE_NOTICE {
+                                if count
+                                    .checked_sub(FAILED_REFRESHES_BEFORE_NOTICE)
+                                    .is_some_and(|n| n % FAILED_REFRESHES_BETWEEN_NOTICES == 0)
+                                {
                                     let _ = events.send(Event::Notice {
                                         drive: Some(id_s.clone()),
                                         message: message.clone(),
