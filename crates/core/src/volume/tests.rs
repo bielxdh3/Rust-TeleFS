@@ -2544,7 +2544,7 @@ async fn another_files_large_upload_error_does_not_fail_this_writer() {
     fx.storage.fail_next(
         Op::Put,
         2, // both parts in flight
-        Fault::Error(crate::error::StorageError::permanent("other file")),
+        Fault::Permanent,
     );
 
     let mine = v.create("/mine.bin").unwrap();
@@ -2563,11 +2563,7 @@ async fn another_files_queued_upload_error_does_not_fail_this_writer() {
         v.write(h, 0, &pattern(MIB as usize / 2)).await.unwrap();
         v.close(h).unwrap();
     }
-    fx.storage.fail_next(
-        Op::Put,
-        1,
-        Fault::Error(crate::error::StorageError::permanent("other file")),
-    );
+    fx.storage.fail_next(Op::Put, 1, Fault::Permanent);
 
     let mine = v.create("/mine.bin").unwrap();
     v.write(mine, 0, b"x").await.unwrap();
