@@ -356,6 +356,17 @@ fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     .optional()?)
 }
 
+fn block_cached(c: &Connection, node: NodeId, version: u64, off: u64) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT 1 FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
+         WHERE p.node = ?1 AND p.off = ?2 AND e.version = ?3 AND e.dirty = 0",
+        (node as i64, off as i64, version as i64),
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
+}
+
 impl Cache {
     /// Open the cache directory, dropping stray files and clean entries whose file is gone.
     pub fn open(db: Db, dir: PathBuf, limit: u64) -> Result<Self> {
@@ -963,20 +974,17 @@ impl Cache {
     /// Is the block starting at file offset `off` cached for the published `version`?
     pub fn has_block(&self, node: NodeId, version: u64, off: u64) -> Result<bool> {
         self.db.with(|c| {
-            let hit = c
-                .query_row(
-                    "SELECT 1 FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
-                 WHERE p.node = ?1 AND p.off = ?2 AND e.version = ?3 AND e.dirty = 0",
-                    (node as i64, off as i64, version as i64),
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
+            let hit = block_cached(c, node, version, off)?;
             if hit {
                 Self::touch(c, node)?;
             }
             Ok(hit)
         })
+    }
+
+    /// [`Cache::has_block`] for background checks: it does not count as a use of the entry.
+    pub fn holds_block(&self, node: NodeId, version: u64, off: u64) -> Result<bool> {
+        self.db.with(|c| block_cached(c, node, version, off))
     }
 
     /// Open the cache file to read the block of the published `version` that covers
