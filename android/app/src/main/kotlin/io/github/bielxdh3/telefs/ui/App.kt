@@ -63,8 +63,8 @@ fun App(
     model: AppModel,
     state: AppState,
     lock: AppLock = remember { AppLock(false, { false }, { 0 }) {} },
-    ask: Ask = { _, _ -> {} },
     updater: Updater? = null,
+    ask: Ask = { _, _ -> {} },
 ) {
     val activity = LocalActivity.current as ComponentActivity
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }

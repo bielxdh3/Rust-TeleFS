@@ -184,7 +184,7 @@ class MainActivity : ComponentActivity() {
         }
         deleteShares(app, SHARE_KEPT_MS)
         val updater = viewModel.updater(this)
-        setContent { App(viewModel.model, viewModel.state, lock, ::ask, updater) }
+        setContent { App(viewModel.model, viewModel.state, lock, updater, ::ask) }
         // Once: not again when the activity is recreated or reopened from the recent apps.
         val old = savedInstanceState != null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         if (!old) takeShared(intent)
