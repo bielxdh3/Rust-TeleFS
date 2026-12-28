@@ -774,6 +774,18 @@ impl Handler for FakeAgent {
     }
 }
 
+fn kept(s: &State, drive: &str) -> ResponseBody {
+    ResponseBody::KeepOffline {
+        paths: s
+            .kept
+            .iter()
+            .filter(|(d, _)| d == drive)
+            .map(|(_, path)| path.clone())
+            .collect(),
+        short_bytes: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,17 +873,5 @@ mod tests {
             .map(|r| matches!(r, ResponseBody::Drive(d) if d.state == DriveState::Stopped)),
             Ok(true)
         );
-    }
-}
-
-fn kept(s: &State, drive: &str) -> ResponseBody {
-    ResponseBody::KeepOffline {
-        paths: s
-            .kept
-            .iter()
-            .filter(|(d, _)| d == drive)
-            .map(|(_, path)| path.clone())
-            .collect(),
-        short_bytes: 0,
     }
 }
