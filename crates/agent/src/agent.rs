@@ -5201,7 +5201,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             if lock(&d.rec).encrypted_data && has_stored_data(&root).map_err(core_err)? {
                 // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
                 // make the files written so far unreadable.
-                let unknown = !try_holds_a_catalog(&root).map_err(core_err)?
+                let unknown = !try_holds_a_catalog(&root)
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
                     || has_unconfirmed_local_data(&root).map_err(core_err)?;
                 if unknown {
                     return Err(err(
