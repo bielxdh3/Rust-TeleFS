@@ -27,7 +27,6 @@ const BUCKET_MS: i64 = 5_000;
 const BUCKETS: usize = (HISTORY_MS / BUCKET_MS) as usize;
 #[cfg(test)]
 const CHART_SUBSAMPLES: usize = 8;
-/// A finished upload from an earlier session stays listed for this long.
 
 const RING_SIZE: f32 = 132.0;
 const RING_STROKE: f32 = 14.0;
