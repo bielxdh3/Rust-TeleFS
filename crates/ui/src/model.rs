@@ -466,6 +466,7 @@ pub enum Action {
     ConfirmStopAgent,
     LoadLogs,
     CopyLogs,
+    ClearLogs,
     CheckWinFsp,
     GetWinFsp,
     OpenUrl(String),
@@ -2161,6 +2162,7 @@ impl Model {
                 self.log_copy_until = None;
                 self.effects.push(Effect::CopyText(self.logs.join("\n")));
             }
+            Action::ClearLogs => {}
             Action::CheckForUpdates => {
                 if self.busy.insert(Busy::UpdateCheck) {
                     self.update_info = None;

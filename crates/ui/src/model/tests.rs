@@ -2330,6 +2330,47 @@ fn diagnostics_fetch_and_copy_the_log() {
     assert_eq!(r.effects(), vec![Effect::CopyText("one\ntwo".into())]);
 }
 
+/// Clearing only forgets what was shown: nothing is asked of the agent, which alone touches the
+/// log files, and the choice outlives the window.
+#[test]
+fn cleared_log_lines_stay_out_of_the_view_and_the_copy() {
+    let old = "2000-01-01T00:00:00.000000Z  INFO old".to_owned();
+    let new = "2999-01-01T00:00:00.000000Z  INFO new".to_owned();
+    let file = vec![old.clone(), "  trace of old".into(), new.clone(), "  trace of new".into()];
+    let load = |r: &mut Rig, lines: &[String]| {
+        r.act(Action::LoadLogs);
+        r.reply(
+            |b| matches!(b, RequestBody::Diagnostics { .. }),
+            Ok(ResponseBody::Logs {
+                lines: lines.to_vec(),
+            }),
+        );
+    };
+    let mut r = Rig::logged_in(vec![]);
+    load(&mut r, &file[..2]);
+    r.mark();
+    r.effects();
+
+    r.act(Action::ClearLogs);
+    assert!(r.m().logs.is_empty());
+    assert!(r.sent().is_empty(), "the files are left alone");
+    let effects = r.effects();
+    let [Effect::SaveSettings(saved)] = &effects[..] else {
+        panic!("only the choice is saved: {effects:?}");
+    };
+
+    load(&mut r, &file);
+    assert_eq!(r.m().logs, file[2..]);
+    r.act(Action::CopyLogs);
+    assert_eq!(r.effects(), vec![Effect::CopyText(file[2..].join("\n"))]);
+
+    // the window is closed and opened again
+    let mut again = Rig::logged_in(vec![]);
+    again.c.model.prefs = saved.clone();
+    load(&mut again, &file);
+    assert_eq!(again.m().logs, file[2..]);
+}
+
 #[test]
 fn closing_the_window_hides_it_and_explains_that_once() {
     let mut r = Rig::logged_in(vec![]);
