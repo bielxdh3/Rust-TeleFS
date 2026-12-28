@@ -5137,6 +5137,50 @@ mod tests {
     }
 
     #[test]
+    fn the_import_period_row_says_from_when_in_both_languages() {
+        for (lang, labels) in [
+            (
+                Lang::EnUs,
+                ["From:", "Always", "Last 30 days", "Last year", "A date"],
+            ),
+            (
+                Lang::PtBr,
+                [
+                    "A partir de:",
+                    "Sempre",
+                    "Últimos 30 dias",
+                    "Último ano",
+                    "Uma data",
+                ],
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.available_chats = vec![ChatInfo {
+                id: -1001,
+                title: "Archive channel".into(),
+                kind: ChatKind::Channel,
+            }];
+            let mut harness = Harness::builder()
+                .with_size(vec2(1_080.0, 1_600.0))
+                .with_context_setup(|ctx| {
+                    crate::fonts::install(ctx);
+                })
+                .build_ui_state(
+                    |ui, state: &mut TestUi| {
+                        render(ui, &mut state.model, &mut state.cache);
+                    },
+                    state,
+                );
+            harness.run();
+            for label in labels {
+                harness.get_by_label(label);
+            }
+        }
+    }
+
+    #[test]
     fn conversation_list_error_has_an_accessible_retry_action() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
