@@ -90,8 +90,19 @@ pub fn volume_space(capacity: u64, used: u64) -> (u64, u64) {
     (capacity, capacity.saturating_sub(used))
 }
 
+/// A file that only exists in Telegram: Explorer must not read it for thumbnails.
+pub fn remote_view(attributes: u32) -> u32 {
+    attributes
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remote_view_file_is_marked_offline_so_explorer_does_not_read_it() {
+        let file = super::attributes(telefs_core::catalog::NodeKind::File, true);
+        assert_eq!(super::remote_view(file), file | 0x1000);
+    }
+
     #[test]
     fn free_space_is_the_drive_size_minus_the_stored_files() {
         assert_eq!(
