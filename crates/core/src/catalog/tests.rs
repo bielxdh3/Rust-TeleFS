@@ -11,6 +11,30 @@ fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
 }
 
+/// Regression: every refresh rewrote every entry of an imported chat, holding the catalog's
+/// writer for as long as that took.
+#[test]
+fn applying_an_unchanged_remote_tree_writes_nothing() {
+    let (_d, cat, db) = setup();
+    let files = [RemoteViewFile {
+        path: "Documents/a.pdf".into(),
+        size: 3,
+        remote: RemoteRef("r1".into()),
+    }];
+    let apply = || {
+        cat.replace_readonly_remote_tree("/Channels/c", &["Documents".into()], &files)
+            .unwrap();
+    };
+    let changes = || {
+        db.with(|c| Ok(c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    apply();
+    let before = changes();
+    apply();
+    assert_eq!(changes(), before);
+}
+
 #[test]
 fn mkdir_create_lookup_list_stat() {
     let (_d, cat, _) = setup();

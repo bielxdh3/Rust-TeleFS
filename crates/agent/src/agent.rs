@@ -3934,18 +3934,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                     () = c.cancelled() => return,
                                     guard = sync_lock.lock() => guard,
                                 };
-                                if lock(&chats).contains_key(&chat.id)
-                                    && let Err(error) = apply_remote_tree(
-                                        &vol,
-                                        &imported_chat_root(
-                                            imported_folder(&vol, &ui_settings),
-                                            &chat,
-                                        ),
-                                        &tree.0,
-                                        &tree.1,
-                                    )
-                                {
-                                    tracing::warn!("imported chat {} on {id_s}: {error}", chat.id);
+                                if lock(&chats).contains_key(&chat.id) {
+                                    let (vol, ui, id) = (vol.clone(), ui_settings.clone(), chat.id);
+                                    // a big chat takes seconds to write: not on a runtime thread
+                                    let applied = tokio::task::spawn_blocking(move || {
+                                        let folder = imported_folder(&vol, &ui);
+                                        let root = imported_chat_root(folder, &chat);
+                                        apply_remote_tree(&vol, &root, &tree.0, &tree.1)
+                                    })
+                                    .await
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|applied| applied);
+                                    if let Err(error) = applied {
+                                        tracing::warn!("imported chat {id} on {id_s}: {error}");
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -4057,12 +4059,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             continue;
                         };
                         // by node: the person may rename the folder while this runs
-                        let current_name = match vol.replace_readonly_remote_view(
-                            folder_node,
-                            "Telegram",
-                            &tree.0,
-                            &tree.1,
-                        ) {
+                        let (view, files) = (vol.clone(), tree.clone());
+                        let applied = tokio::task::spawn_blocking(move || {
+                            view.replace_readonly_remote_view(
+                                folder_node,
+                                "Telegram",
+                                &files.0,
+                                &files.1,
+                            )
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|applied| applied.map_err(|error| error.to_string()));
+                        let current_name = match applied {
                             Ok(name) => name,
                             Err(error) => {
                                 set_folder_view_status(

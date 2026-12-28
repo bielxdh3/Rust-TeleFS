@@ -82,7 +82,7 @@ fn ensure_remote_view_directory(c: &Connection, path: &VPath) -> Result<Node> {
         None => mkdir(c, parent.id, name)?,
     };
     c.execute(
-        "UPDATE nodes SET readonly = 1 WHERE id = ?1",
+        "UPDATE nodes SET readonly = 1 WHERE id = ?1 AND readonly = 0",
         [node.id as i64],
     )?;
     c.execute(
@@ -170,7 +170,8 @@ fn replace_remote_tree(
             None => create(c, parent, name)?,
         };
         c.execute(
-            "UPDATE nodes SET size = ?1, readonly = 1 WHERE id = ?2",
+            "UPDATE nodes SET size = ?1, readonly = 1
+             WHERE id = ?2 AND (size <> ?1 OR readonly = 0)",
             (file.size as i64, node.id as i64),
         )?;
         c.execute(
