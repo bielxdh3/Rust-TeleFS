@@ -748,6 +748,10 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
         assert!(installer.contains(&format!(
             "LangString {key} ${{LANG_PORTUGUESEBR}} \"{portuguese}\""
         )));
+        // the app no longer prints the installer's explanations, only the choices and the warning
+        if matches!(key, "WM_SAFE_DETAILS" | "WM_SAFE_RAM" | "WM_APPLIES") {
+            continue;
+        }
         let expected_pair = compact_rust_formatting(&format!("(\"{english}\", \"{portuguese}\")"));
         // rustfmt keeps a trailing tuple comma on multi-line pairs and omits it on one-line pairs.
         let expected_pair_with_comma =
@@ -759,20 +763,6 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
         );
     }
 
-    let english_ram_copy =
-        "Uses up to {} MB of memory per drive for the copy buffer, plus 1 MB per active upload.";
-    let portuguese_ram_copy =
-        "Usa até {} MB de memória por drive para a cópia, mais 1 MB por envio ativo.";
-    let ram_copy_pair = compact_rust_formatting(&format!(
-        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\")"
-    ));
-    let ram_copy_pair_with_comma = compact_rust_formatting(&format!(
-        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\",)"
-    ));
-    assert!(
-        compact_settings.contains(&ram_copy_pair)
-            || compact_settings.contains(&ram_copy_pair_with_comma)
-    );
     assert!(installer.contains(
         "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory per drive (change it in the app's Settings), plus 1 MB per upload.\""
     ));

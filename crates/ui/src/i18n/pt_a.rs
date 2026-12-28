@@ -63,16 +63,8 @@ pub static PT_A: &[(&str, &str)] = &[
         "Conectando ao agente local…",
     ),
     (
-        "The desktop window can close while the agent keeps running.",
-        "A janela pode ser fechada e o agente continua rodando.",
-    ),
-    (
         "Starting the agent and connecting to Telegram...",
         "Iniciando o agente e conectando ao Telegram...",
-    ),
-    (
-        "Drives with local data can mount while the agent connects to Telegram.",
-        "Drives com dados locais podem ser montados enquanto o agente se conecta ao Telegram.",
     ),
     (
         "Checking account and drives",
@@ -86,16 +78,8 @@ pub static PT_A: &[(&str, &str)] = &[
         "Connect your Telegram account",
         "Conecte sua conta do Telegram",
     ),
-    (
-        "Your sign-in stays on this computer and is handled by the agent.",
-        "Seu login fica neste computador e é tratado pelo agente.",
-    ),
     ("Scan a QR code", "Ler um QR code"),
     ("Use phone number", "Usar o número de telefone"),
-    (
-        "TeleFS will never ask you to share your Telegram code or password.",
-        "O TeleFS nunca vai pedir para você compartilhar seu código ou sua senha do Telegram.",
-    ),
     ("Scan with Telegram", "Leia com o Telegram"),
     (
         "Open Telegram on your phone, then scan this one-time code.",
@@ -116,29 +100,17 @@ pub static PT_A: &[(&str, &str)] = &[
         "QR code de login do Telegram, de uso único",
     ),
     ("Sign in with your phone", "Entrar com o telefone"),
-    (
-        "Include your country code. Brazilian local numbers may omit +55.",
-        "Inclua o código do país. Números brasileiros podem omitir o +55.",
-    ),
     ("Phone number", "Número de telefone"),
     ("Sending…", "Enviando…"),
     ("Send sign-in code", "Enviar código de login"),
     ("Enter the Telegram code", "Digite o código do Telegram"),
     ("We sent a code to {}.", "Enviamos um código para {}."),
-    (
-        "Enter the latest code Telegram sent to your account.",
-        "Digite o último código que o Telegram enviou para sua conta.",
-    ),
     ("Sign-in code", "Código de login"),
     ("Digits from Telegram", "Dígitos do Telegram"),
     ("Checking…", "Verificando…"),
     ("Continue", "Continuar"),
     ("Start over", "Recomeçar"),
     ("Two-step verification", "Verificação em duas etapas"),
-    (
-        "Telegram requires your account password to finish signing in.",
-        "O Telegram pede a senha da sua conta para concluir o login.",
-    ),
     (
         "Telegram password hint: {}",
         "Dica da senha do Telegram: {}",
@@ -178,18 +150,10 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Online", "Online"),
     ("Sign out…", "Sair da conta…"),
     ("Drives", "Drives"),
-    (
-        "Mount, unlock, and manage your private cloud volumes.",
-        "Monte, desbloqueie e gerencie seus volumes privados na nuvem.",
-    ),
     ("Add drive", "Adicionar drive"),
     (
         "Install WinFsp to mount drives in Explorer",
         "Instale o WinFsp para montar drives no Explorer",
-    ),
-    (
-        "The agent and your account are connected. Drive mounting becomes available after the Windows file-system driver is installed.",
-        "O agente e sua conta estão conectados. A montagem de drives fica disponível depois que o driver de sistema de arquivos do Windows for instalado.",
     ),
     ("Get WinFsp", "Baixar o WinFsp"),
     ("Check again", "Verificar de novo"),
@@ -200,10 +164,6 @@ pub static PT_A: &[(&str, &str)] = &[
     ("In Explorer", "No Explorer"),
     ("Bytes to confirm", "Bytes a confirmar"),
     ("Create your first drive", "Crie seu primeiro drive"),
-    (
-        "A private Telegram channel will hold the remote data for this drive.",
-        "Um canal privado do Telegram vai guardar os dados remotos deste drive.",
-    ),
     ("Add a drive", "Adicionar um drive"),
     ("Stopped", "Parado"),
     ("Locked", "Bloqueado"),
@@ -247,10 +207,6 @@ pub static PT_A: &[(&str, &str)] = &[
     (
         "A local save is not yet a remote copy",
         "Salvar no PC ainda não é uma cópia remota",
-    ),
-    (
-        "Keep TeleFS online until pending files finish uploading. Failed and unverified items remain visible for a deliberate recovery choice.",
-        "Mantenha o TeleFS ligado até os arquivos pendentes terminarem de subir. Itens com falha e não verificados continuam visíveis para você decidir como recuperar.",
     ),
     ("Uploads", "Envios"),
     ("Pause upload", "Pausar envio"),
@@ -330,18 +286,11 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Split into {} parts of {}", "Dividido em {} partes de {}"),
     ("Part size: {}", "Tamanho de cada parte: {}"),
     ("Advanced", "Avançado"),
+    ("Experimental", "Experimental"),
     ("Upload part size", "Tamanho das partes de upload"),
     (
         "Group small files into one upload",
         "Agrupar arquivos pequenos em um só envio",
-    ),
-    (
-        "Experimental. Folders with many small files upload faster. Applies after the next drive mount.",
-        "Experimental. Pastas com muitos arquivos pequenos sobem mais rápido. Vale a partir da próxima montagem do drive.",
-    ),
-    (
-        "Applies to new uploads after the next drive mount. Existing files keep their stored part size.",
-        "Aplica-se a novos uploads após a próxima montagem do drive. Os arquivos existentes mantêm o tamanho de parte armazenado.",
     ),
     (
         "Upload part size must be 32, 64, or 128 MiB.",
@@ -410,15 +359,6 @@ pub static PT_A: &[(&str, &str)] = &[
         "Crie um drive para ver aqui a atividade de transferência dele.",
     ),
     ("Sync & backup", "Sincronia e backup"),
-    (
-        "Back up your file list, import chosen conversations, and send folders to other channels.",
-        "Faça backup da lista de arquivos, importe conversas escolhidas e envie pastas para outros canais.",
-    ),
-    ("What the backup protects", "O que o backup protege"),
-    (
-        "Backups save file and folder names plus their destinations, so another PC can restore the same drive. File contents are sent separately.",
-        "Os backups guardam os nomes dos arquivos e das pastas e seus destinos, para outro PC restaurar o mesmo drive. O conteúdo dos arquivos é enviado separadamente.",
-    ),
     ("Conversation imports", "Importação de conversas"),
     (
         "Refresh chats and folder destinations",
@@ -427,10 +367,6 @@ pub static PT_A: &[(&str, &str)] = &[
     (
         "Import selected conversations",
         "Importar conversas escolhidas",
-    ),
-    (
-        "Imported chats are read-only listings. Filter and choose the sources explicitly; TeleFS does not scan your other conversations.",
-        "Conversas importadas são listagens somente leitura. Filtre e escolha as fontes; o TeleFS não varre suas outras conversas.",
     ),
     (
         "Retry conversation list",
@@ -469,10 +405,6 @@ pub static PT_A: &[(&str, &str)] = &[
     (
         "Loading imported chat listings…",
         "Carregando as listagens importadas…",
-    ),
-    (
-        "Imported chats will appear here with their remote documents.",
-        "As conversas importadas aparecem aqui com seus documentos remotos.",
     ),
     ("Loading files…", "Carregando arquivos…"),
     ("List remote files", "Listar arquivos remotos"),
@@ -518,16 +450,8 @@ pub static PT_A: &[(&str, &str)] = &[
         "Backup automático da lista de arquivos",
     ),
     (
-        "Backups save file and folder names so you can restore this drive on another PC.",
-        "Os backups guardam os nomes dos arquivos e das pastas para você restaurar este drive em outro PC.",
-    ),
-    (
         "Automatic backup frequency",
         "Frequência do backup automático",
-    ),
-    (
-        "Choose a backup interval from 5 minutes to 24 hours.",
-        "Escolha um intervalo de 5 minutos a 24 horas para o backup.",
     ),
     (
         "Last backup: {} · saved to Telegram",
@@ -538,10 +462,6 @@ pub static PT_A: &[(&str, &str)] = &[
         "O horário do último backup ainda não está disponível.",
     ),
     ("Folder destinations", "Destino das pastas"),
-    (
-        "Files in /Photos can go to another Telegram channel; other folders stay on the main channel.",
-        "Os arquivos de /Fotos podem ir para outro canal do Telegram; as outras pastas ficam no canal principal.",
-    ),
     ("Add folder destination", "Adicionar destino de pasta"),
     (
         "A new top-level folder creates a private channel in your Telegram, and a private channel you create later appears as a folder. What already exists is not changed.",

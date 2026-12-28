@@ -454,7 +454,9 @@ pub fn banner(
                 ui.label(RichText::new(glyph).font(icon_font(18.0)).color(fg));
                 ui.vertical(|ui| {
                     ui.label(RichText::new(heading).font(semibold(14.5)).color(p.text));
-                    ui.label(RichText::new(body).color(p.text));
+                    if !body.is_empty() {
+                        ui.label(RichText::new(body).color(p.text));
+                    }
                     ui.add_space(space::XS);
                     ui.horizontal_wrapped(actions);
                 });
