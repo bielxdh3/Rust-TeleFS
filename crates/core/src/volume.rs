@@ -22,7 +22,7 @@ use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
@@ -496,6 +496,8 @@ struct Inner<S> {
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
     verify_uploads: AtomicBool,
+    /// See [`Volume::set_upload_check_off_file`].
+    check_off_file: OnceLock<std::path::PathBuf>,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -915,6 +917,7 @@ impl<S: RemoteStorage> Volume<S> {
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
                 verify_uploads: AtomicBool::new(false),
+                check_off_file: OnceLock::new(),
                 previews,
                 recent_runs: Mutex::default(),
                 cfg,
@@ -965,6 +968,17 @@ impl<S: RemoteStorage> Volume<S> {
     /// Read every part back before it counts as uploaded. Costs a download of everything sent.
     pub fn set_verify_uploads(&self, on: bool) {
         self.inner.verify_uploads.store(on, Ordering::SeqCst);
+    }
+
+    /// While a file exists at `path`, uploads are not read back. Looked at before every check,
+    /// so switching applies to a volume already in use. Only the first path given counts.
+    pub fn set_upload_check_off_file(&self, path: std::path::PathBuf) {
+        let _ = self.inner.check_off_file.set(path);
+    }
+
+    fn verifying(&self) -> bool {
+        self.inner.verify_uploads.load(Ordering::SeqCst)
+            && !self.inner.check_off_file.get().is_some_and(|p| p.is_file())
     }
 
     /// Refuse (or accept again) every change to files and folders. Reads and uploads of what is
@@ -2502,7 +2516,7 @@ impl<S: RemoteStorage> Volume<S> {
                 Ok(Some(remote)) => {
                     let mut sent = Hashed::new(reader);
                     sent.drain().await?;
-                    if self.inner.verify_uploads.load(Ordering::SeqCst) {
+                    if self.verifying() {
                         let hash = sent.hash.finalize();
                         self.confirm_part(&remote, 0, remote_len, hash.as_bytes())
                             .await?;
@@ -2531,7 +2545,7 @@ impl<S: RemoteStorage> Volume<S> {
         reader: R,
     ) -> std::result::Result<RemoteRef, StorageError> {
         let storage = &self.inner.storage;
-        if !self.inner.verify_uploads.load(Ordering::SeqCst) {
+        if !self.verifying() {
             return storage
                 .put_part_with_id_to(namespace, upload_id, len, reader)
                 .await;

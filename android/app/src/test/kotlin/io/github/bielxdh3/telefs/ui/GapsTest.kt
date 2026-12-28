@@ -104,12 +104,12 @@ class GapsTest {
     }
 
     @Test
-    fun anEmptyFolderHasNeitherSearchNorTotal() {
+    fun anEmptyFolderKeepsTheSearchButHasNoTotal() {
         signIn()
         model.open(3)
         show { FilesScreen(model, it) }
         says(text(R.string.folder_empty))
-        rule.onNode(hasSetTextAction()).assertDoesNotExist()
+        rule.onNode(hasSetTextAction()).assertExists()
         rule.onNodeWithText(" files", substring = true).assertDoesNotExist()
         says(text(R.string.upload))
     }

@@ -786,7 +786,7 @@ impl<S: RemoteStorage> Volume<S> {
             .max()
             .unwrap_or(0);
         // found after a crash, so never read back yet
-        if self.inner.verify_uploads.load(Ordering::SeqCst) {
+        if self.verifying() {
             for r in &rows {
                 let stored = r.4 + r.4.div_ceil(r.6.max(1)) * r.8;
                 self.confirm_part(remote, r.3, stored, &r.5).await?;
