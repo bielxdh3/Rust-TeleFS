@@ -166,9 +166,10 @@ impl<S: RemoteStorage> Volume<S> {
                 let data = self.fetch_run(&p, k, k1).await?;
                 for j in k..=k1 {
                     let blk = &data[((j - k) * p.block_size) as usize..][..p.block_len(j) as usize];
-                    // no room, or the file changed meanwhile: the next pass tries again
+                    // no room (or the file changed meanwhile): back off instead of
+                    // downloading the same run again on every pass
                     if !self.cache_block(id, version, &p, j, blk)? {
-                        return Ok(());
+                        return Err(CoreError::NoSpace);
                     }
                 }
                 k = k1 + 1;
@@ -205,7 +206,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             for (j, block) in (0..).zip(data.chunks(grain as usize)) {
                 if !self.cache_block_at(id, version, start + j * grain, block)? {
-                    return Ok(());
+                    return Err(CoreError::NoSpace);
                 }
             }
             start = end;
