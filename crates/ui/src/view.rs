@@ -6129,12 +6129,31 @@ mod tests {
 
     /// Opens the collapsed Advanced section of the screen or dialog on top.
     fn open_advanced(harness: &mut Harness<'_, TestUi>) {
+        open_advanced_titled(harness, "Advanced");
+    }
+
+    /// The section is the last thing on its screen, so scroll to the end as a
+    /// person would: a click outside the visible area reaches nothing.
+    fn open_advanced_titled(harness: &mut Harness<'_, TestUi>, title: &str) {
+        fn to_end(harness: &mut Harness<'_, TestUi>) {
+            harness.hover_at(egui::pos2(600.0, 300.0));
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -10_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(30);
+        }
+        to_end(harness);
         harness
-            .query_all_by_role_and_label(egui::accesskit::Role::DisclosureTriangle, "Advanced")
+            .query_all_by_role_and_label(egui::accesskit::Role::DisclosureTriangle, title)
             .last()
             .expect("an Advanced section")
             .click();
         harness.run_steps(8);
+        to_end(harness);
     }
 
     #[test]
@@ -6380,10 +6399,7 @@ mod tests {
                 } else {
                     "Avançado"
                 };
-                harness
-                    .get_by_role_and_label(egui::accesskit::Role::DisclosureTriangle, title)
-                    .click();
-                harness.run_steps(8);
+                open_advanced_titled(&mut harness, title);
                 assert_eq!(harness.query_all_by_label(warning).count(), shown, "{mb}");
             }
         }
