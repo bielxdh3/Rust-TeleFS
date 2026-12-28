@@ -2118,7 +2118,7 @@ const INTERVAL_UNITS: [(u64, &str); 3] =
 /// choosing another unit only converts what is shown.
 fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
     let [hour, day, week] = INTERVAL_UNITS.map(|(seconds, _)| seconds);
-    let chosen = egui::Id::new(("snapshot-unit-chosen", drive));
+    let chosen = ui.scope_id().with(("snapshot-unit-chosen", drive));
     let mut unit =
         ui.data(|data| data.get_temp::<u64>(chosen))
             .unwrap_or(if saved.is_multiple_of(week) {
