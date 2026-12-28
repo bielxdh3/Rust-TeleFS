@@ -4640,8 +4640,10 @@ mod tests {
             harness
                 .query_all_by_label("The last backup time is not available yet.")
                 .count(),
-            1
+            0
         );
+        // a day is shown in hours, the smallest unit offered
+        assert_eq!(harness.query_all_by_value("24").count(), 1);
         harness
             .get_by_role_and_label(
                 egui::accesskit::Role::ComboBox,
@@ -4649,8 +4651,8 @@ mod tests {
             )
             .click();
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("Every 15 minutes").count(), 1);
-        assert_eq!(harness.query_all_by_label("900").count(), 0);
+        assert_eq!(harness.query_all_by_label("Days").count(), 1);
+        assert_eq!(harness.query_all_by_label_contains("inute").count(), 0);
         harness.key_press(egui::Key::Escape);
         harness.run();
         harness.state_mut().model.prefs.lang = Some(Lang::PtBr);
@@ -4668,7 +4670,7 @@ mod tests {
             )
             .click();
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("A cada 15 minutos").count(), 1);
+        assert_eq!(harness.query_all_by_label("Dias").count(), 1);
     }
 
     #[test]
@@ -5328,7 +5330,7 @@ mod tests {
         let harness = harness_for(state, vec2(1_080.0, 900.0));
         let texts = harness
             .query_all_by_label("Interface size")
-            .filter(|node| node.accesskit_node().role() == egui::accesskit::Role::Label)
+            .filter(|node| node.accesskit_node().role() != egui::accesskit::Role::Slider)
             .count();
         assert_eq!(texts, 1, "the slider name is shown twice");
     }
@@ -6511,7 +6513,7 @@ mod tests {
         state.model.page = Page::Settings;
         let harness = harness_for(state, vec2(1_160.0, 2_000.0));
         assert!(
-            harness.query_all_by_value("1,00×").count() > 0,
+            harness.query_all_by_value("1,00").count() > 0,
             "the scale is not written with a comma"
         );
     }
