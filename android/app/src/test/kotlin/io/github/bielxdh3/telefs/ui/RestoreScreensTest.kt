@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.Tab
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
