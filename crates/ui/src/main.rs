@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use telefs_ipc::pipe::default_pipe_name;
-    use telefs_ipc::protocol::{MAX_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB, WriteMode};
+    use telefs_ipc::protocol::WriteMode;
     use telefs_ui::{
         fonts,
         i18n::Lang,
@@ -73,7 +73,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            "--set-installer-preferences" if args.len() == 3 || args.len() == 5 => {
+            "--set-installer-preferences" if args.len() == 3 || args.len() == 4 => {
                 let Some(language) = args[1].to_str().and_then(Lang::from_code) else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -98,7 +98,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                         "the per-user settings directory is unavailable",
                     )
                 })?;
-                if args.len() == 5 {
+                if args.len() == 4 {
                     let mode = match args[3].to_str() {
                         Some("save_ssd") => WriteMode::SaveSsd,
                         Some("safer_power_loss") => WriteMode::SaferPowerLoss,
@@ -110,24 +110,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                             .into());
                         }
                     };
-                    let buffer_limit_mb = args[4]
-                        .to_str()
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .filter(|mb| (MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(mb))
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!(
-                                    "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB"
-                                ),
-                            )
-                        })?;
-                    prefs.set_installer_preferences(
-                        language,
-                        start_with_windows,
-                        mode,
-                        buffer_limit_mb,
-                    )?;
+                    prefs.set_installer_preferences(language, start_with_windows, mode)?;
                 } else {
                     prefs.set_distribution_preferences(language, start_with_windows)?;
                 }

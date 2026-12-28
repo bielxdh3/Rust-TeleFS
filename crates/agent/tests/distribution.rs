@@ -651,7 +651,7 @@ fn silent_install_defaults_to_ssd_saving_and_accepts_a_mode_override() {
     assert!(on_init.contains("StrCpy $WriteMode \"save_ssd\""));
     assert!(on_init.contains("StrCmp $WriteMode \"safer_power_loss\" write_mode_ready"));
     assert!(installer.contains(
-        r#"ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode" "$WriteBufferMb"' $3"#
+        r#"ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode"' $3"#
     ));
 }
 
@@ -774,50 +774,37 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
             || compact_settings.contains(&ram_copy_pair_with_comma)
     );
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory per drive (change it on the next page or in the app), plus 1 MB per upload.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory per drive (change it in the app's Settings), plus 1 MB per upload.\""
     ));
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória por drive (muda na próxima página ou no app), mais 1 MB por envio.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória por drive (muda nas Configurações do app), mais 1 MB por envio.\""
     ));
 }
 
 #[test]
-fn installer_lets_the_user_choose_a_buffer_above_20_percent_and_only_warns() {
+fn installer_has_no_copy_memory_page() {
     let installer = include_str!("../../../distribution/installer.nsi");
-    assert!(installer.contains("Page custom BufferPageCreate BufferPageLeave"));
-    let leave = installer
-        .split_once("Function BufferPageLeave")
-        .unwrap()
-        .1
-        .split_once("FunctionEnd")
-        .unwrap()
-        .0;
-    assert!(leave.contains("StrCpy $WriteBufferMb $1"));
-    assert!(
-        leave.contains("$1 > $PcMemoryMb"),
-        "only the memory bounds it"
-    );
-    let warning = leave.split_once("IntOp $2 $PcMemoryMb / 5").unwrap().1;
-    assert!(warning.contains("$(BUF_WARNING)"));
-    assert!(!warning.contains("Abort"), "the warning must not block");
+    for gone in [
+        "BufferPage",
+        "BUF_",
+        "GetPhysicallyInstalledSystemMemory",
+        "PcMemoryMb",
+        "WriteBufferInput",
+    ] {
+        assert!(!installer.contains(gone), "the installer still has {gone}");
+    }
 }
 
+/// The size is changed only in the app's Settings: an update keeps it and a fresh install gets
+/// the app's default.
 #[test]
-fn installer_skips_the_buffer_page_when_the_memory_cannot_be_read() {
+fn installer_does_not_write_the_buffer_value() {
     let installer = include_str!("../../../distribution/installer.nsi");
-    let create = installer_function(installer, "BufferPageCreate");
-    let (read, after) = create
-        .split_once("GetPhysicallyInstalledSystemMemory(*l .r0) i .r1'")
-        .expect("the return value of the memory call is read");
-    assert!(read.contains("save_ssd"));
-    let check = after
-        .split_once("nsDialogs::Create")
-        .expect("the page is built after the check")
-        .0;
-    // Abort in a page's create function skips it, so the value already read is kept
-    assert!(check.contains("${If} $1 = 0"));
-    assert!(check.contains("Abort"));
-    assert!(!check.contains("StrCpy $WriteBufferMb"));
+    let save = installer_function(installer, "SaveInstallerPreferences");
+    assert!(save.contains("--set-installer-preferences"));
+    assert!(!save.contains("$WriteBufferMb"));
+    let main = compact_rust_formatting(include_str!("../../ui/src/main.rs"));
+    assert!(main.contains(r#""--set-installer-preferences"ifargs.len()==3||args.len()==4=>"#));
 }
 
 #[test]
