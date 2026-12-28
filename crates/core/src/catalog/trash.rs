@@ -245,6 +245,24 @@ impl Catalog {
                     c.execute("UPDATE nodes SET trashed_at = 0 WHERE id = ?1", [id])?;
                 }
             }
+            // Sync carries the move but not the stamp: a file another PC put in a folder the
+            // recycle bin made starts its retention when this PC first sees it.
+            for id in &files {
+                c.execute(
+                    "UPDATE nodes SET trashed_at = ?2 WHERE id = ?1 AND trashed_at = 0
+                     AND parent IN (SELECT id FROM nodes WHERE uid LIKE 'trash:%')",
+                    (*id as i64, now),
+                )?;
+            }
+            // Sync carries the move but not the stamp: a file another PC put in a folder the
+            // recycle bin made starts its retention when this PC first sees it.
+            for id in &files {
+                c.execute(
+                    "UPDATE nodes SET trashed_at = ?2 WHERE id = ?1 AND trashed_at = 0
+                     AND parent IN (SELECT id FROM nodes WHERE uid LIKE 'trash:%')",
+                    (*id as i64, now),
+                )?;
+            }
             let mut expired = Vec::new();
             for id in files {
                 let old: bool = c.query_row(
