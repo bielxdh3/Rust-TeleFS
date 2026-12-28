@@ -249,6 +249,18 @@ pub struct AddDrive {
     pub options: DriveOptions,
 }
 
+/// Longest Explorer volume label, in bytes.
+pub const MAX_LABEL_BYTES: usize = 32;
+
+/// A drive name as an Explorer volume label: cut to [`MAX_LABEL_BYTES`] between characters.
+pub fn volume_label(name: &str) -> String {
+    let mut end = name.len().min(MAX_LABEL_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].trim_end().to_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatKind {
@@ -342,6 +354,11 @@ pub enum RequestBody {
     AddDrive(AddDrive),
     RemoveDrive {
         drive: DriveId,
+    },
+    /// Give a drive another name: in the app, as its Explorer label and on its Telegram channel.
+    RenameDrive {
+        drive: DriveId,
+        name: String,
     },
     Mount {
         drive: DriveId,
@@ -618,6 +635,14 @@ impl RequestBody {
                 } else {
                     Ok(())
                 }
+            }
+            RenameDrive { drive, name } => {
+                d(drive)?;
+                s("name", name, 128)?;
+                if name.trim().is_empty() {
+                    return Err("name is empty".into());
+                }
+                Ok(())
             }
             SetDriveSync { drive, .. } => d(drive),
             ForgetSyncDevice { drive, device } => {

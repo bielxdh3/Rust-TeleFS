@@ -54,7 +54,7 @@ fn defaults_prefer_t_then_the_next_free_letter() {
         f.auto_mount,
         "new drives mount at start-up unless turned off"
     );
-    assert_eq!(f.label, "TeleFS");
+    assert_eq!(f.label, "", "the label follows the drive's name");
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn a_valid_form_becomes_the_request() {
         r.options,
         DriveOptions {
             mount_point: "T:".into(),
-            label: "TeleFS".into(),
+            label: "Photos".into(),
             cache_limit: GB,
             read_cache: true,
             cache_unlimited: false,
@@ -88,6 +88,17 @@ fn a_valid_form_becomes_the_request() {
     assert_eq!(r.options.mount_point, r"D:\Mounts\photos");
     assert_eq!(r.name, "Photos");
     assert_eq!(r.channel, Some(-1001234567890));
+}
+
+#[test]
+fn a_long_name_is_cut_to_fit_the_explorer_label() {
+    let mut f = valid();
+    f.name = "ç".repeat(20);
+    let r = f.to_request().unwrap();
+    assert_eq!(r.options.label, "ç".repeat(16));
+    let mut f = valid();
+    f.label = "Mine".into();
+    assert_eq!(f.to_request().unwrap().options.label, "Mine");
 }
 
 #[test]

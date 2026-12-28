@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use telefs_ipc::protocol::{
     AddDrive, DEFAULT_DRIVE_SIZE_BYTES, DriveOptions, MAX_DRIVE_SIZE_BYTES, MIN_DRIVE_SIZE_BYTES,
+    volume_label,
 };
 
 pub const GB: u64 = 1_000_000_000;
@@ -115,7 +116,7 @@ impl AddDriveForm {
     pub fn new(free: &[char]) -> Self {
         Self {
             name: String::new(),
-            label: "TeleFS".into(),
+            label: String::new(),
             target: suggest_letter(free).map_or_else(
                 || {
                     MountTarget::Folder(suggest_folder(
@@ -148,6 +149,7 @@ impl AddDriveForm {
                 MAX_NAME
             ));
         }
+        // An empty label is the drive's name.
         let label = self.label.trim();
         if label.len() > MAX_LABEL {
             return Err(crate::tf!(
@@ -201,7 +203,11 @@ impl AddDriveForm {
             channel,
             options: DriveOptions {
                 mount_point,
-                label: label.to_owned(),
+                label: if label.is_empty() {
+                    volume_label(name)
+                } else {
+                    label.to_owned()
+                },
                 cache_limit: u64::from(self.cache_gb) * GB,
                 read_cache: true,
                 cache_unlimited: self.cache_unlimited,

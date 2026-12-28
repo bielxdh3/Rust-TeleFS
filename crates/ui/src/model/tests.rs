@@ -891,6 +891,64 @@ fn drive_settings_change_the_cache_limit() {
 }
 
 #[test]
+fn drive_settings_rename_the_drive() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    let renames = |r: &Rig| -> Vec<RequestBody> {
+        r.sent()
+            .into_iter()
+            .filter(|b| matches!(b, RequestBody::RenameDrive { .. }))
+            .collect()
+    };
+    let type_name = |r: &mut Rig, typed: &str| {
+        r.act(Action::OpenDriveSettings("d1".into()));
+        let Some(Dialog::DriveSettings { name, .. }) = &mut r.c.model.dialog else {
+            panic!()
+        };
+        *name = typed.into();
+        r.mark();
+        r.act(Action::SubmitDriveSettings);
+    };
+
+    let saved = |r: &mut Rig| {
+        r.reply(
+            |b| matches!(b, RequestBody::SetStorageOptions { .. }),
+            Ok(ResponseBody::Ack),
+        );
+    };
+
+    type_name(&mut r, "Drive d1");
+    assert!(renames(&r).is_empty(), "an unchanged name is not sent");
+    saved(&mut r);
+
+    type_name(&mut r, "   ");
+    assert!(r.sent().is_empty(), "a drive keeps a name");
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::DriveSettings { error: Some(_), .. })
+    ));
+
+    type_name(&mut r, "  Work ");
+    assert_eq!(
+        renames(&r),
+        vec![RequestBody::RenameDrive {
+            drive: "d1".into(),
+            name: "Work".into(),
+        }]
+    );
+    // the rename is answered before the other settings, which were copied before it
+    let mut renamed = drive("d1", DriveState::Stopped);
+    renamed.name = "Work".into();
+    renamed.options.label = "Work".into();
+    r.reply(
+        |b| matches!(b, RequestBody::RenameDrive { .. }),
+        Ok(ResponseBody::Drive(renamed)),
+    );
+    saved(&mut r);
+    assert_eq!(r.m().drives[0].name, "Work");
+    assert_eq!(r.m().drives[0].options.label, "Work");
+}
+
+#[test]
 fn drive_settings_change_the_size_windows_shows() {
     use crate::forms::{DriveSize, SizeUnit};
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
