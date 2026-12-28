@@ -113,6 +113,16 @@ fn build_suffix_is_part_of_the_displayed_agent_version() {
 }
 
 #[test]
+fn a_deletion_is_reported_once_with_its_total() {
+    let mut pending = 0;
+    assert_eq!(finished_deletions(&mut pending, 0), None);
+    assert_eq!(finished_deletions(&mut pending, 3), None);
+    assert_eq!(finished_deletions(&mut pending, 2), None);
+    assert_eq!(finished_deletions(&mut pending, 0), Some(5));
+    assert_eq!(finished_deletions(&mut pending, 0), None);
+}
+
+#[test]
 fn upload_diagnostics_count_only_parts_waiting_to_start() {
     let files = [
         CoreUploadFileProgress {

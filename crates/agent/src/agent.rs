@@ -1909,6 +1909,13 @@ fn queued_upload_parts(files: &[CoreUploadFileProgress]) -> u64 {
         .sum()
 }
 
+/// Add up the files deleted per sample and report the total once a sample brings none: one line
+/// for a whole deletion, however many files it takes.
+fn finished_deletions(pending: &mut u64, sampled: u64) -> Option<u64> {
+    *pending += sampled;
+    (sampled == 0 && *pending > 0).then(|| std::mem::take(pending))
+}
+
 fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {
     if elapsed.is_zero() {
         0.0
@@ -2075,6 +2082,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
+            let mut deletions = 0;
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -2092,11 +2100,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let mut in_flight_parts = 0u64;
                 let mut upload_buffers = 0u64;
                 let mut work = UploadWorkTimings::default();
+                let mut deleted = 0;
                 for drive in drives {
                     let volume = drive.run.lock().await.volume.clone();
                     let Some(volume) = volume else {
                         continue;
                     };
+                    deleted += volume.take_deleted_files();
                     let report = volume.clone();
                     let progress =
                         tokio::task::spawn_blocking(move || report.upload_progress(day_start_ms));
@@ -2118,6 +2128,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     work.permit_wait_total += timings.permit_wait_total;
                     work.permit_wait_count += timings.permit_wait_count;
                     work.permit_wait_max = work.permit_wait_max.max(timings.permit_wait_max);
+                }
+                if let Some(files) = finished_deletions(&mut deletions, deleted) {
+                    tracing::info!(files, "files deleted");
                 }
                 let stats = agent.transport.upload_stats();
                 let sampled_at = tokio::time::Instant::now();

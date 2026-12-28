@@ -2233,6 +2233,23 @@ async fn a_slow_group_is_sent_with_what_it_has() {
     assert_eq!(reports.len(), 2, "{reports:?}");
 }
 
+#[tokio::test]
+async fn deleted_files_are_counted_once_and_folders_are_not() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    v.mkdir("/dir").unwrap();
+    for path in ["/dir/a", "/dir/b"] {
+        let h = put(&v, path, b"data").await;
+        v.close(h).unwrap();
+    }
+    for path in ["/dir/a", "/dir/b", "/dir"] {
+        v.delete(path).unwrap();
+    }
+
+    assert_eq!(v.take_deleted_files(), 2);
+    assert_eq!(v.take_deleted_files(), 0);
+}
+
 /// Two queued small files, and the next job that is given back fails to be.
 async fn two_jobs_and_a_failing_requeue(fx: &Fx) -> (Vol, NodeId) {
     let v = fx.open("boot");
