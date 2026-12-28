@@ -2114,27 +2114,33 @@ const HOUR: u64 = 3_600;
 const INTERVAL_UNITS: [(u64, &str); 3] =
     [(HOUR, "Hours"), (24 * HOUR, "Days"), (168 * HOUR, "Weeks")];
 
-/// The backup interval as a number and its unit. The number counts once it is typed whole.
+/// The backup interval as a number and its unit. The number counts once it is typed whole;
+/// choosing another unit only converts what is shown.
 fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
-    let (day, week) = (INTERVAL_UNITS[1].0, INTERVAL_UNITS[2].0);
-    let mut unit = if saved.is_multiple_of(week) {
-        week
-    } else if saved.is_multiple_of(day) && saved > day {
-        day
-    } else {
-        HOUR
-    };
+    let [hour, day, week] = INTERVAL_UNITS.map(|(seconds, _)| seconds);
+    let chosen = ui.scope_id().with(("snapshot-unit-chosen", drive));
+    let mut unit =
+        ui.data(|data| data.get_temp::<u64>(chosen))
+            .unwrap_or(if saved.is_multiple_of(week) {
+                week
+            } else if saved.is_multiple_of(day) {
+                day
+            } else {
+                hour
+            });
     let mut interval = saved;
     let label = ui.label(tr("Automatic backup frequency"));
-    let amount = saved.div_ceil(unit);
-    let range = 1.0..=(MAX_SNAPSHOT_INTERVAL_SECS / unit) as f64;
-    let (response, typed) = number_box(ui, amount as f64, range, 0, "");
-    if response.labelled_by(label.id).lost_focus() && typed as u64 != amount {
-        interval = typed as u64 * unit;
+    // two decimals are enough to show any whole number of hours in days or weeks
+    let amount = (saved as f64 / unit as f64 * 100.0).round() / 100.0;
+    let decimals = if amount.fract() == 0.0 { 0 } else { 2 };
+    let range = hour as f64 / unit as f64..=MAX_SNAPSHOT_INTERVAL_SECS as f64 / unit as f64;
+    let (response, typed) = number_box(ui, amount, range, decimals, "");
+    if response.labelled_by(label.id).lost_focus() && typed != amount {
+        interval = ((typed * unit as f64 / hour as f64).round() as u64).max(1) * hour;
     }
     let before = unit;
     egui::ComboBox::from_id_salt(("snapshot-unit", drive))
-        .selected_text(tr(unit_name_of(unit)))
+        .selected_text(tr(unit_name_of(unit, amount == 1.0)))
         .show_ui(ui, |ui| {
             for (seconds, name) in INTERVAL_UNITS {
                 ui.selectable_value(&mut unit, seconds, tr(name));
@@ -2143,16 +2149,21 @@ fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
         .response
         .labelled_by(label.id);
     if unit != before {
-        interval = (amount * unit).min(MAX_SNAPSHOT_INTERVAL_SECS);
+        ui.data_mut(|data| data.insert_temp(chosen, unit));
+        ui.ctx().request_repaint();
     }
     interval
 }
 
-fn unit_name_of(seconds: u64) -> &'static str {
-    INTERVAL_UNITS
-        .iter()
-        .find(|(value, _)| *value == seconds)
-        .map_or("Hours", |(_, name)| name)
+fn unit_name_of(seconds: u64, one: bool) -> &'static str {
+    match (seconds / HOUR, one) {
+        (24, false) => "Days",
+        (24, true) => "Day",
+        (168, false) => "Weeks",
+        (168, true) => "Week",
+        (_, false) => "Hours",
+        (_, true) => "Hour",
+    }
 }
 
 fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
@@ -4642,8 +4653,9 @@ mod tests {
                 .count(),
             0
         );
-        // a day is shown in hours, the smallest unit offered
-        assert!(harness.query_all_by_value("24").count() > 0);
+        // the daily default reads as one day
+        assert!(harness.query_all_by_value("1").count() > 0);
+        assert_eq!(harness.query_all_by_value("24").count(), 0);
         harness
             .get_by_role_and_label(
                 egui::accesskit::Role::ComboBox,
@@ -4671,6 +4683,46 @@ mod tests {
             .click();
         harness.run_steps(2);
         assert_eq!(harness.query_all_by_label("Dias").count(), 1);
+    }
+
+    #[test]
+    fn choosing_another_backup_unit_converts_the_number_and_keeps_the_duration() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state
+            .model
+            .drives
+            .push(sample_drive("d1", DriveState::Stopped));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+        for (unit, shown) in [("Hours", "24"), ("Weeks", "0.14"), ("Days", "1")] {
+            harness
+                .get_by_role_and_label(
+                    egui::accesskit::Role::ComboBox,
+                    "Automatic backup frequency",
+                )
+                .click();
+            harness.run_steps(2);
+            harness.get_by_label(unit).click();
+            harness.run_steps(4);
+            let field = harness.get_by_role_and_label(
+                egui::accesskit::Role::TextInput,
+                "Automatic backup frequency",
+            );
+            assert_eq!(
+                field.accesskit_node().value().as_deref(),
+                Some(shown),
+                "{unit}"
+            );
+        }
+        assert!(
+            !harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::SetSnapshotInterval { .. })),
+            "choosing a unit must not change the backup frequency"
+        );
     }
 
     #[test]
@@ -4845,7 +4897,7 @@ mod tests {
                 egui::accesskit::Role::TextInput,
                 "Automatic backup frequency",
             )
-            .type_text("48");
+            .type_text("2");
         harness.run_steps(2);
         harness.key_press(egui::Key::Enter);
         harness.run_steps(2);

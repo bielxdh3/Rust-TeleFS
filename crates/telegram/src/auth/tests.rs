@@ -446,6 +446,7 @@ fn debug_output_never_shows_tokens_or_references() {
     };
     assert!(!format!("{m:?}").contains("83, 69"));
     let doc = crate::transport::DocRef {
+        photo_size: None,
         id: 1,
         access_hash: 777_888,
         file_reference: vec![9, 9, 9, 42],

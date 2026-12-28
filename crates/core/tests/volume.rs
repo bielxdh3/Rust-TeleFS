@@ -3350,3 +3350,37 @@ async fn a_remote_view_read_is_cached_and_not_downloaded_again() {
     assert_eq!(fx.storage.calls(Op::Get), first, "downloaded again");
     assert_eq!(fx.vol.read(handle, 0, 5000).await.unwrap(), bytes);
 }
+
+/// Small sequential reads of an imported file must not fetch the same block again when the read
+/// cache keeps nothing, whether it is turned off or has no room.
+#[tokio::test]
+async fn a_remote_view_read_without_cache_does_not_download_the_same_block_again() {
+    let mut off = config(1024, 1 << 20);
+    off.read_cache = false;
+    for (case, cfg) in [("cache off", off), ("cache full", config(1024, 1))] {
+        let fx = Fx::with_config(cfg);
+        let bytes: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        let remote = fx
+            .storage
+            .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.clone()))
+            .await
+            .unwrap();
+        fx.vol
+            .replace_readonly_remote_tree(
+                "/Archive",
+                &[],
+                &[RemoteViewFile {
+                    path: "photo.jpg".into(),
+                    size: bytes.len() as u64,
+                    remote,
+                }],
+            )
+            .unwrap();
+        let handle = fx.vol.open_file("/Archive/photo.jpg").unwrap();
+        for at in [0, 64, 128, 192] {
+            let read = fx.vol.read(handle, at as u64, 64).await.unwrap();
+            assert_eq!(read, bytes[at..at + 64], "{case}");
+        }
+        assert_eq!(fx.storage.calls(Op::Get), 1, "{case}: downloaded again");
+    }
+}

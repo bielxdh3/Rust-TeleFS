@@ -2679,6 +2679,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             },
             options,
         };
+        // a listing kept from an earlier import (or written after its removal) is not this one's
+        self.listings.forget(chat_id);
         {
             let _persist = lock(&self.persist);
             let mut chats = lock(&self.imported_chats);
@@ -3890,20 +3892,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
                 loop {
                     let mut fetched = HashMap::<
-                        i64,
+                        (i64, Wanted),
                         Result<Arc<(Vec<String>, Vec<RemoteViewFile>)>, String>,
                     >::new();
                     let imported: Vec<_> = lock(&chats).values().cloned().collect();
                     for chat in imported {
-                        let tree = match fetched.get(&chat.id) {
+                        let key = (chat.id, wanted(chat.options));
+                        let tree = match fetched.get(&key) {
                             Some(tree) => tree.clone(),
                             None => {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every, wanted(chat.options)) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every, key.1) => tree.map(Arc::new),
                                 };
-                                fetched.insert(chat.id, tree.clone());
+                                fetched.insert(key, tree.clone());
                                 tree
                             }
                         };
@@ -3950,15 +3953,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             FolderSyncState::Syncing,
                             None,
                         );
-                        let tree = match fetched.get(&route.dialog_id) {
+                        let key = (route.dialog_id, Wanted::default());
+                        let tree = match fetched.get(&key) {
                             Some(tree) => tree.clone(),
                             None => {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(&listings, transport.as_ref(), route.dialog_id, remote_check_every, Wanted::default()) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), route.dialog_id, remote_check_every, key.1) => tree.map(Arc::new),
                                 };
-                                fetched.insert(route.dialog_id, tree.clone());
+                                fetched.insert(key, tree.clone());
                                 tree
                             }
                         };

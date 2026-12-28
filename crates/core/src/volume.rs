@@ -1456,6 +1456,12 @@ impl<S: RemoteStorage> Volume<S> {
                 k += 1;
                 continue;
             }
+            // what a disabled or full cache did not keep is still in the last runs fetched
+            if let Some(d) = self.recent_run_bytes(id, version, from, to) {
+                out.extend_from_slice(&d);
+                k += 1;
+                continue;
+            }
             let mut k1 = k;
             while k1 < last
                 && k1 - k + 1 < MAX_RUN_BLOCKS
@@ -1479,6 +1485,7 @@ impl<S: RemoteStorage> Volume<S> {
                     node.name
                 )));
             }
+            self.remember_run(id, version, start, &data);
             let to = end.min(block_end(k1));
             out.extend_from_slice(&data[(from - start) as usize..(to - start) as usize]);
             for (j, block) in (k..).zip(data.chunks(grain as usize)) {

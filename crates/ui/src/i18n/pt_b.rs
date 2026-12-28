@@ -884,6 +884,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Written to SSD", "Gravado no SSD"),
     ("Hours", "Horas"),
+    ("Day", "Dia"),
+    ("Week", "Semana"),
     ("Days", "Dias"),
     ("Weeks", "Semanas"),
     ("Cache folder", "Pasta do cache"),
