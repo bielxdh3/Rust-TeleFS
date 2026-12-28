@@ -474,6 +474,8 @@ class AppModel(
         state = new
         if (repository.demo && new.screen == Screen.Main) new.drive?.let { catalogs[it.id] = new.entries }
         onChange(new)
+        // A share that came before a drive was on screen.
+        if (new.screen == Screen.Main) takeIncoming()
     }
 
     private fun show(screen: Screen) = set(state.copy(screen = screen, error = null, qrAge = 0))
