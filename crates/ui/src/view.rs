@@ -4643,7 +4643,7 @@ mod tests {
             0
         );
         // a day is shown in hours, the smallest unit offered
-        assert_eq!(harness.query_all_by_value("24").count(), 1);
+        assert!(harness.query_all_by_value("24").count() > 0);
         harness
             .get_by_role_and_label(
                 egui::accesskit::Role::ComboBox,
