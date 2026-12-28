@@ -2559,6 +2559,12 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 actions.push(Action::SetUploadPartSizeMb(part_size_mb));
             }
             ui.add_space(theme::space::M);
+            let mut check = model.verify_uploads;
+            let label = "Check uploads (downloads each file again)";
+            if widgets::toggle(ui, &mut check, label, None).changed() {
+                actions.push(Action::SetVerifyUploads(check));
+            }
+            ui.add_space(theme::space::M);
             let mut group = model.group_small_files;
             if widgets::toggle(ui, &mut group, "Group small files into one upload", None)
                 .on_hover_text(tr("Experimental"))

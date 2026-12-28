@@ -289,6 +289,10 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Experimental", "Experimental"),
     ("Upload part size", "Tamanho das partes de upload"),
     (
+        "Check uploads (downloads each file again)",
+        "Conferir envios (baixa cada arquivo de novo)",
+    ),
+    (
         "Group small files into one upload",
         "Agrupar arquivos pequenos em um só envio",
     ),

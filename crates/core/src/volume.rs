@@ -495,6 +495,7 @@ struct Inner<S> {
     write_blocked: AtomicBool,
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
+    verify_uploads: AtomicBool,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -542,6 +543,44 @@ impl<S> Drop for PartialWrite<S> {
             // the job is still queued and runs when its delay ends
             tracing::warn!("could not hurry a deferred upload: {e}");
         }
+    }
+}
+
+/// Hashes what is read through it.
+struct Hashed<R> {
+    inner: R,
+    hash: blake3::Hasher,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> Hashed<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hash: blake3::Hasher::new(),
+        }
+    }
+
+    /// Read to the end, so the hash covers everything and the source finished its own.
+    async fn drain(&mut self) -> std::result::Result<(), StorageError> {
+        tokio::io::copy(self, &mut tokio::io::sink())
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        Ok(())
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Hashed<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = poll {
+            self.hash.update(&buf.filled()[before..]);
+        }
+        poll
     }
 }
 
@@ -875,6 +914,7 @@ impl<S: RemoteStorage> Volume<S> {
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
+                verify_uploads: AtomicBool::new(false),
                 previews,
                 recent_runs: Mutex::default(),
                 cfg,
@@ -922,7 +962,10 @@ impl<S: RemoteStorage> Volume<S> {
 
     // ----- namespace -----
 
-    pub fn set_verify_uploads(&self, _on: bool) {}
+    /// Read every part back before it counts as uploaded. Costs a download of everything sent.
+    pub fn set_verify_uploads(&self, on: bool) {
+        self.inner.verify_uploads.store(on, Ordering::SeqCst);
+    }
 
     /// Refuse (or accept again) every change to files and folders. Reads and uploads of what is
     /// already queued are not affected.
@@ -2406,15 +2449,19 @@ impl<S: RemoteStorage> Volume<S> {
         namespace: Option<String>,
         upload_id: UploadId,
         remote_len: u64,
-        mut reader: R,
+        reader: R,
         dispatched_before: bool,
     ) -> std::result::Result<RemoteRef, StorageError> {
         if dispatched_before {
             match self.inner.storage.settle_part_upload(upload_id).await {
                 Ok(Some(remote)) => {
-                    tokio::io::copy(&mut reader, &mut tokio::io::sink())
-                        .await
-                        .map_err(|e| StorageError::transient(e.to_string()))?;
+                    let mut sent = Hashed::new(reader);
+                    sent.drain().await?;
+                    if self.inner.verify_uploads.load(Ordering::SeqCst) {
+                        let hash = sent.hash.finalize();
+                        self.confirm_part(&remote, 0, remote_len, hash.as_bytes())
+                            .await?;
+                    }
                     return Ok(remote);
                 }
                 Ok(None) => {}
@@ -2425,10 +2472,79 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         let _active = ActiveUploadPart::new(&self.inner.active_upload_parts);
-        self.inner
-            .storage
-            .put_part_with_id_to(namespace, upload_id, remote_len, reader)
+        self.send_part(namespace, upload_id, remote_len, reader)
             .await
+    }
+
+    /// Every part leaves through here. With upload checking on it is read back and compared
+    /// before anyone is told it arrived.
+    pub(super) async fn send_part<R: tokio::io::AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        upload_id: UploadId,
+        len: u64,
+        reader: R,
+    ) -> std::result::Result<RemoteRef, StorageError> {
+        let storage = &self.inner.storage;
+        if !self.inner.verify_uploads.load(Ordering::SeqCst) {
+            return storage
+                .put_part_with_id_to(namespace, upload_id, len, reader)
+                .await;
+        }
+        let mut sent = Hashed::new(reader);
+        let remote = storage
+            .put_part_with_id_to(namespace, upload_id, len, &mut sent)
+            .await?;
+        // a backend that already held the part may not have read it
+        sent.drain().await?;
+        let hash = sent.hash.finalize();
+        self.confirm_part(&remote, 0, len, hash.as_bytes()).await?;
+        Ok(remote)
+    }
+
+    /// Compare `len` bytes of `remote` from `offset` with their hash. A copy that differs is
+    /// removed, so the next attempt sends the bytes again.
+    pub(super) async fn confirm_part(
+        &self,
+        remote: &RemoteRef,
+        offset: u64,
+        len: u64,
+        expected: &[u8],
+    ) -> std::result::Result<(), StorageError> {
+        const STEP: u64 = 4 << 20;
+        let mut hash = blake3::Hasher::new();
+        let mut at = 0;
+        while at < len {
+            let want = STEP.min(len - at);
+            let data = {
+                let _permit = self
+                    .inner
+                    .remote
+                    .acquire()
+                    .await
+                    .map_err(|e| StorageError::transient(e.to_string()))?;
+                self.inner
+                    .storage
+                    .get_range(remote, offset + at, want)
+                    .await
+                    // not knowing is no reason to give the file up: it is asked again
+                    .map_err(|e| StorageError::transient(e.to_string()))?
+            };
+            if data.len() as u64 != want {
+                return Err(StorageError::transient(
+                    "short read while checking an upload",
+                ));
+            }
+            hash.update(&data);
+            at += want;
+        }
+        if hash.finalize().as_bytes() != expected {
+            self.inner.storage.delete(remote).await?;
+            return Err(StorageError::transient(
+                "the uploaded copy differs from what was sent",
+            ));
+        }
+        Ok(())
     }
 
     async fn upload(&self, id: NodeId, token: &CancellationToken) -> Result<UploadOutcome> {

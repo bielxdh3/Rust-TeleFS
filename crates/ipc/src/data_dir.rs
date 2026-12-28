@@ -11,6 +11,8 @@ pub const PORTABLE_DATA_DIR: &str = "TeleFS-data";
 /// File next to the exe that turns a copy portable (the folder itself works too).
 pub const PORTABLE_MARKER: &str = "portable";
 
+/// Present when the person switched the reading back of uploads off.
+pub const SKIP_UPLOAD_CHECK_FILE: &str = "skip-upload-check";
 /// The rule with its inputs given, so it can be tested. `exists` says whether a path exists.
 /// A file in the data folder whose presence turns on the experimental grouping of small files
 /// into one upload: the window writes it, the agent looks for it at every mount.

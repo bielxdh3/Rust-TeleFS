@@ -736,7 +736,7 @@ impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
             group_small_files: false,
-            verify_uploads: false,
+            verify_uploads: true,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -2053,7 +2053,10 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
-            Action::SetVerifyUploads(_) => {}
+            Action::SetVerifyUploads(b) => {
+                self.verify_uploads = b;
+                self.effects.push(Effect::SaveVerifyUploads(b));
+            }
             Action::SetGroupSmallFiles(b) => {
                 self.group_small_files = b;
                 self.effects.push(Effect::SaveGroupSmallFiles(b));
