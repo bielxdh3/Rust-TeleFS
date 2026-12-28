@@ -10201,3 +10201,79 @@ async fn the_chosen_upload_part_size_is_used_in_ram_mode() {
 
     assert_eq!(files[0].part_size_bytes, 128 << 20);
 }
+
+/// 1.0.x refuses fields it does not know, so the files it reads must keep its shape.
+#[tokio::test]
+async fn saved_files_stay_readable_by_the_first_release() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldOptions {
+        mount_point: String,
+        label: String,
+        cache_limit: u64,
+        read_cache: bool,
+        cache_dir: Option<String>,
+        auto_mount: bool,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldChat {
+        id: i64,
+        title: String,
+        kind: serde_json::Value,
+    }
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "old", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetStorageOptions {
+            drive: drive.id.clone(),
+            cache_limit: drive.options.cache_limit,
+            read_cache: drive.options.read_cache,
+            cache_dir: None,
+            cache_unlimited: true,
+            cache_retention: Default::default(),
+            size_bytes: Some(2 << 50),
+            preview_limit: None,
+        },
+    )
+    .await;
+    let dialog = fx.transport.seed_group("Reference group");
+    let options = telefs_ipc::protocol::ChatImportOptions {
+        photos: false,
+        ..Default::default()
+    };
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options,
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+
+    let read = |path: std::path::PathBuf| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let drives = read(fx.paths.drives_file());
+    serde_json::from_value::<OldOptions>(drives["drives"][0]["options"].clone()).unwrap();
+    let chats = read(fx.paths.imported_chats_file());
+    serde_json::from_value::<OldChat>(chats["chats"][0].clone()).unwrap();
+    // nothing chosen is lost on the way
+    let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].options.size_bytes, 2 << 50);
+    assert!(saved[0].options.cache_unlimited);
+
+    // a file an earlier 1.2 wrote is rewritten in the old shape, unknown fields and all
+    let mut wide = drives.clone();
+    wide["drives"][0]["options"]["size_bytes"] = serde_json::json!(3_u64 << 50);
+    wide["drives"][0]["options"]["from_the_future"] = serde_json::json!(1);
+    std::fs::write(fx.paths.drives_file(), serde_json::to_vec(&wide).unwrap()).unwrap();
+    let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].options.size_bytes, 3 << 50);
+    let drives = read(fx.paths.drives_file());
+    serde_json::from_value::<OldOptions>(drives["drives"][0]["options"].clone()).unwrap();
+}
