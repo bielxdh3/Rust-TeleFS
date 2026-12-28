@@ -1149,6 +1149,9 @@ impl Transport for FakeTransport {
             .iter_mut()
             .find(|c| c.channel == channel)
             .ok_or_else(|| rpc(400, "CHANNEL_INVALID"))?;
+        if c.title == title {
+            return Err(rpc(400, "CHAT_NOT_MODIFIED"));
+        }
         c.title = title.to_owned();
         if let Some(dialog) = g.dialogs.iter_mut().find(|dialog| dialog.id == channel.id) {
             dialog.title = title.to_owned();

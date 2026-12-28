@@ -1831,6 +1831,34 @@ async fn renaming_a_drive_renames_its_label_and_its_channel() {
 }
 
 #[tokio::test]
+async fn renaming_a_drive_to_the_title_its_channel_already_has_saves_the_name() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "My volume", "X:").await;
+    let channel = telefs_telegram::channel::ChannelManager::new(fx.transport.clone())
+        .discover()
+        .await
+        .unwrap()[0]
+        .channel
+        .channel;
+    // Another PC renamed the channel first; this one still has the old name.
+    fx.transport.set_title(channel, "Trabalho").await.unwrap();
+
+    let rename = RequestBody::RenameDrive {
+        drive: d.id.clone(),
+        name: "Trabalho".into(),
+    };
+    let ResponseBody::Drive(renamed) = ok(&fx.agent, rename).await else {
+        panic!()
+    };
+    assert_eq!(renamed.name, "Trabalho");
+    assert_eq!(renamed.options.label, "Trabalho");
+    let saved = load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].name, "Trabalho");
+    assert_eq!(saved[0].options.label, "Trabalho");
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_new_pc_adopting_a_drive_restores_its_pinned_snapshot_before_mount() {
     let owner = fixture(fast(), true).await;
     let original = add(&owner.agent, "shared", "X:").await;
