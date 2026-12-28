@@ -190,13 +190,18 @@ private class FakeBackups : BackupStore {
 
 private class FakePhone : PhoneFolders {
     var looked = 0
+    var names = listOf("a.jpg")
+    var opened: (String) -> Unit = {}
 
     override fun files(tree: String): List<PhoneFile> {
         looked++
-        return listOf(PhoneFile("a.jpg", 1, 1, "content://camera/a.jpg"))
+        return names.map { PhoneFile(it, 1, 1, "$tree/$it") }
     }
 
-    override fun open(source: String) = ByteArrayInputStream(ByteArray(1))
+    override fun open(source: String): ByteArrayInputStream {
+        opened(source)
+        return ByteArrayInputStream(ByteArray(1))
+    }
 }
 
 private class FakeSends : SendStore {
@@ -533,6 +538,31 @@ class RealAccountTest {
 
         assertEquals(emptyList<BackupFolder>(), model.state.backupFolders)
         assertEquals(emptyList<BackupFolder>(), backups.folders)
+    }
+
+    @Test
+    fun removingAFolderStopsItsRunningBackup() {
+        val model = backingUp()
+        phone.names = listOf("a.jpg", "b.jpg")
+        phone.opened = { model.removeBackupFolder("content://camera") }
+
+        model.addBackupFolder("content://camera", "Camera")
+
+        assertEquals(listOf("a.jpg"), drive.files.map { it.stat().name })
+    }
+
+    @Test
+    fun aFolderAddedDuringABackupIsIncludedInIt() {
+        val model = backingUp()
+        phone.opened = {
+            phone.opened = {}
+            model.addBackupFolder("content://music", "Music")
+        }
+
+        model.addBackupFolder("content://camera", "Camera")
+
+        assertEquals(2, phone.looked)
+        assertEquals(listOf("a.jpg", "a.jpg"), drive.files.map { it.stat().name })
     }
 
     @Test
