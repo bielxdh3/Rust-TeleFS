@@ -114,7 +114,7 @@ data class AppState(
     val error: SignInError? = null,
     val drives: List<Drive> = emptyList(),
     val drive: Drive? = null,
-    val tab: Tab = Tab.Files,
+    val tab: Tab = Tab.Home,
     val entries: List<Entry> = emptyList(),
     val folderId: Int? = null,
     val query: String = "",
@@ -780,7 +780,7 @@ class AppModel(
                 readOnly = false,
                 trash = null,
                 emptyingTrash = false,
-                tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
+                tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Home,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
             ),
@@ -1116,7 +1116,7 @@ class AppModel(
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
             Screen.Main ->
-                state.tab != Tab.Files || state.folderId != null || state.fileId != null || state.trash != null
+                state.tab != Tab.Home || state.trash != null
             else -> true
         }
 
@@ -1134,9 +1134,9 @@ class AppModel(
                 set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
             state.screen != Screen.Main -> show(Screen.Phone)
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
-            state.tab != Tab.Files -> select(Tab.Files)
-            state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
-            else -> set(state.copy(folderId = state.folder?.parent, query = ""))
+            state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
+            state.tab == Tab.Files && state.folderId != null -> set(state.copy(folderId = state.folder?.parent, query = ""))
+            else -> select(Tab.Home)
         }
         return true
     }
