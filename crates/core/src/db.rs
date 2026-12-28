@@ -495,6 +495,20 @@ fn migrate_with(
     Ok(())
 }
 
+/// A database as the release with catalog schema `upto` made it.
+#[cfg(test)]
+pub(crate) fn apply_schema(c: &Connection, upto: u32) {
+    c.execute_batch(
+        "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+    )
+    .unwrap();
+    for &(version, sql) in MIGRATIONS.iter().filter(|m| m.0 <= upto) {
+        c.execute_batch(sql).unwrap();
+        c.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version])
+            .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

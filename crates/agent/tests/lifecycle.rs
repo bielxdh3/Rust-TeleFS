@@ -10,6 +10,7 @@ use telefs_agent::drive::{DriveRecord, FileKeyStore, load_drives, save_drives};
 use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
 use telefs_core::crypto::{KdfParams, create_key};
+use telefs_core::db::CURRENT_SCHEMA_VERSION;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
@@ -260,7 +261,7 @@ async fn write_file(vol: &Vol, path: &str, data: &[u8]) {
 
 async fn seed_disk_dirty_file(paths: &Paths, drive: &str, path: &str, data: &[u8], limit: u64) {
     let volume = Volume::open(
-        &paths.drive_dir(drive).join("vol"),
+        &paths.volume_dir(drive),
         Arc::new(MemoryStorage::new()),
         VolumeConfig {
             cache_limit: 1 << 30,
@@ -555,7 +556,7 @@ fn short_stop() -> Timings {
 
 /// The folder a disk write would use for a drive: a RAM-buffer stop must leave it empty.
 fn cache_folder(fx: &Fx, drive: &str) -> PathBuf {
-    fx.paths.drive_dir(drive).join("vol").join("cache")
+    fx.paths.volume_dir(drive).join("cache")
 }
 
 /// Every file below `dir` (none when the folder does not exist).
@@ -1524,7 +1525,7 @@ async fn auto_mount_does_not_wait_for_the_best_effort_premium_probe() {
         }],
     )
     .unwrap();
-    let volume_root = paths.drive_dir("drive1").join("vol");
+    let volume_root = paths.volume_dir("drive1");
     drop(
         Volume::open(
             &volume_root,
@@ -1572,7 +1573,7 @@ async fn a_timed_out_startup_check_does_not_block_local_auto_mount() {
         }],
     )
     .unwrap();
-    let volume_root = paths.drive_dir("drive1").join("vol");
+    let volume_root = paths.volume_dir("drive1");
     drop(
         Volume::open(
             &volume_root,
@@ -1715,7 +1716,7 @@ async fn a_rejected_session_stops_provisional_mounts_and_keeps_the_queue() {
     fx.agent.shutdown().await;
     fx.mounter.mounted.lock().unwrap().clear();
     let volume = Volume::open(
-        &fx.paths.drive_dir(&id).join("vol"),
+        &fx.paths.volume_dir(&id),
         Arc::new(MemoryStorage::new()),
         VolumeConfig::default(),
     )
@@ -2037,7 +2038,7 @@ async fn snapshot_restore_does_not_replace_or_discard_incomplete_local_state() {
         ResponseBody::Drive(d) => d,
         other => panic!("{other:?}"),
     };
-    let root = paths.drive_dir(&adopted.id).join("vol");
+    let root = paths.volume_dir(&adopted.id);
     let dirty = root.join("cache").join("unverified.bin");
     std::fs::create_dir_all(dirty.parent().unwrap()).unwrap();
     std::fs::write(&dirty, b"unverified local bytes").unwrap();
@@ -2653,7 +2654,7 @@ async fn an_unlink_stopped_before_its_cleanup_is_finished_by_the_next_mount() {
     .await;
 
     // the catalog refuses the removal, as if the agent stopped right after saving the route
-    let catalog = fx.paths.drive_dir(&drive.id).join("vol").join("catalog.db");
+    let catalog = fx.paths.volume_dir(&drive.id).join("catalog.db");
     let catalog = rusqlite::Connection::open(catalog).unwrap();
     catalog
         .execute_batch(
@@ -2822,7 +2823,7 @@ async fn a_folder_renamed_before_the_cleanup_still_loses_its_telegram_folder() {
     })
     .await;
 
-    let catalog = fx.paths.drive_dir(&drive.id).join("vol").join("catalog.db");
+    let catalog = fx.paths.volume_dir(&drive.id).join("catalog.db");
     let catalog = rusqlite::Connection::open(catalog).unwrap();
     catalog
         .execute_batch(
@@ -2874,7 +2875,7 @@ async fn a_failed_folder_cleanup_leaves_the_import_to_be_removed_again() {
     })
     .await;
 
-    let catalog = fx.paths.drive_dir(&drive.id).join("vol").join("catalog.db");
+    let catalog = fx.paths.volume_dir(&drive.id).join("catalog.db");
     let catalog = rusqlite::Connection::open(catalog).unwrap();
     catalog
         .execute_batch(
@@ -4574,8 +4575,7 @@ async fn restore_catalog_needs_a_stopped_drive_with_nothing_pending() {
     .await;
     assert!(
         fx.paths
-            .drive_dir(&d.id)
-            .join("vol")
+            .volume_dir(&d.id)
             .join("catalog.db.before-restore")
             .exists(),
         "the old catalog is kept aside"
@@ -4821,7 +4821,7 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
     record.known_channels = routing.known_channels.clone();
     telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
 
-    let root = fx.paths.drive_dir(&drive.id).join("vol");
+    let root = fx.paths.volume_dir(&drive.id);
     let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("snapshot-state.json"));
     std::fs::copy(&staged, root.join("catalog.db.restore-pending")).unwrap();
     let journal = serde_json::json!({
@@ -4879,12 +4879,12 @@ async fn invalid_restore_state_blocks_only_its_drive_during_startup() {
     let healthy = add(&fx.agent, "healthy", healthy_mount.to_str().unwrap()).await;
     fx.agent.shutdown().await;
 
-    let root = fx.paths.drive_dir(&bad.id).join("vol");
+    let root = fx.paths.volume_dir(&bad.id);
     std::fs::create_dir_all(&root).unwrap();
     let journal = root.join("restore.pending.json");
     std::fs::write(&journal, b"{not valid json").unwrap();
 
-    let missing_root = fx.paths.drive_dir(&missing_stage.id).join("vol");
+    let missing_root = fx.paths.volume_dir(&missing_stage.id);
     std::fs::create_dir_all(&missing_root).unwrap();
     std::fs::write(missing_root.join("catalog.db"), b"the active catalog").unwrap();
     let missing_stage_journal = serde_json::json!({
@@ -4976,7 +4976,7 @@ async fn explicit_restore_clears_boot_recovery_error_for_same_process_mount() {
     fx.mounter.mounted.lock().unwrap().clear();
     fx.agent.shutdown().await;
 
-    let root = fx.paths.drive_dir(&drive.id).join("vol");
+    let root = fx.paths.volume_dir(&drive.id);
     let journal = root.join("restore.pending.json");
     std::fs::write(&journal, b"{broken journal").unwrap();
     let (recovered, mounter) = build(&fx.paths, &fx.transport, fast());
@@ -5073,7 +5073,7 @@ async fn remove_drive_refuses_a_missing_catalog_when_local_data_and_key_remain()
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "orphaned", "X:").await;
     mount(&fx.agent, &d.id).await;
-    let volume_root = fx.paths.drive_dir(&d.id).join("vol");
+    let volume_root = fx.paths.volume_dir(&d.id);
     ok(
         &fx.agent,
         RequestBody::Unmount {
@@ -5128,7 +5128,9 @@ async fn remove_drive_refuses_a_missing_catalog_with_an_external_cache_orphan() 
     .unwrap();
     ok(&fx.agent, options).await;
 
-    let marker = custom_cache.join(&d.id).join("orphan.dat");
+    let marker = custom_cache
+        .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
+        .join("orphan.dat");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, b"external cache bytes").unwrap();
     let error = fx
@@ -5152,7 +5154,7 @@ async fn remove_drive_refuses_a_missing_catalog_with_an_external_cache_orphan() 
 async fn a_never_mounted_drive_can_be_removed_without_local_volume_state() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "never mounted", "X:").await;
-    assert!(!fx.paths.drive_dir(&d.id).join("vol").exists());
+    assert!(!fx.paths.volume_dir(&d.id).exists());
 
     ok(
         &fx.agent,
@@ -5388,7 +5390,7 @@ async fn a_mounted_drive_preloads_thumbnails_in_the_background() {
     mount(&fx.agent, &d.id).await;
     let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     write_file(&vol, "/photo.jpg", &[7; 4096]).await;
-    let previews = fx.paths.drive_dir(&d.id).join("vol/cache/previews");
+    let previews = fx.paths.volume_dir(&d.id).join("cache/previews");
     eventually("the photo to be preloaded", || async {
         std::fs::read_dir(&previews).is_ok_and(|mut files| files.next().is_some())
     })
@@ -5397,14 +5399,14 @@ async fn a_mounted_drive_preloads_thumbnails_in_the_background() {
 }
 
 #[tokio::test]
-async fn a_mounted_drive_rejects_read_cache_changes() {
+async fn read_cache_settings_apply_to_a_mounted_drive_by_mounting_it_again() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
     mount(&fx.agent, &d.id).await;
     let cache_dir = fx._dir.path().join("custom-cache");
-    let error = fx
-        .agent
-        .handle(RequestBody::SetStorageOptions {
+    ok(
+        &fx.agent,
+        RequestBody::SetStorageOptions {
             drive: d.id.clone(),
             cache_limit: d.options.cache_limit,
             read_cache: false,
@@ -5413,14 +5415,86 @@ async fn a_mounted_drive_rejects_read_cache_changes() {
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
             size_bytes: None,
             preview_limit: None,
-        })
+        },
+    )
+    .await;
+    assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 2);
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].state, DriveState::Mounted);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn encryption_toggles_on_a_mounted_drive_which_comes_back_by_itself() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    for (mounts, enabled) in [(2, true), (3, false)] {
+        let ResponseBody::Drive(i) = ok(
+            &fx.agent,
+            RequestBody::SetEncryption {
+                drive: d.id.clone(),
+                enabled,
+                password: Secret::new(if enabled { "password" } else { "" }),
+            },
+        )
         .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(
-        error.message.to_lowercase().contains("unmount"),
-        "{error:?}"
-    );
+        else {
+            panic!()
+        };
+        assert_eq!(i.encrypted, enabled);
+        assert_eq!(i.state, DriveState::Mounted);
+        assert_eq!(fx.mounter.mounted.lock().unwrap().len(), mounts);
+    }
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_write_mode_mounts_running_drives_again() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let set = |mode| RequestBody::SetWriteMode {
+        mode,
+        buffer_limit_mb: 256,
+        upload_part_size_mb: 32,
+    };
+    ok(&fx.agent, set(WriteMode::SaveSsd)).await;
+    assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 1, "same mode");
+    ok(&fx.agent, set(WriteMode::SaferPowerLoss)).await;
+    assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 2);
+    fx.agent.shutdown().await;
+}
+
+/// The speed follows the chunks Telegram acknowledged, not only the parts it finished.
+#[tokio::test]
+async fn upload_speed_is_reported_before_any_part_completes() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    // 16 MiB in one part at 2 MiB/s: about eight seconds on the wire
+    fx.transport.set_shared_upload_cap(2 << 20);
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/big.bin", &vec![7_u8; 16 << 20]).await;
+    let sample = || async {
+        let ResponseBody::UploadProgress { drives } =
+            ok(&fx.agent, RequestBody::UploadProgress { drive: None }).await
+        else {
+            panic!()
+        };
+        (
+            drives[0].sample.bytes_per_sec,
+            drives[0].files[0].confirmed_parts,
+        )
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    sample().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (speed, confirmed) = sample().await;
+    assert_eq!(confirmed, 0, "the part is still on the wire");
+    assert!(speed > 0, "chunks were acknowledged");
     fx.agent.shutdown().await;
 }
 
@@ -5432,7 +5506,7 @@ async fn a_cache_folder_cannot_change_while_dirty_data_is_local() {
 
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
-    let root = fx.paths.drive_dir(&d.id).join("vol");
+    let root = fx.paths.volume_dir(&d.id);
     std::fs::create_dir_all(&root).unwrap();
     let db = Db::open(&root.join("catalog.db")).unwrap();
     let node = Catalog::new(db.clone()).create(ROOT_ID, "file").unwrap().id;
@@ -5775,7 +5849,7 @@ async fn a_failed_restore_keeps_the_active_catalog() {
     fx.mounter.mounted.lock().unwrap().clear();
 
     // a non-empty directory in the backup slot: the catalog cannot be moved there
-    let root = fx.paths.drive_dir(&d.id).join("vol");
+    let root = fx.paths.volume_dir(&d.id);
     std::fs::create_dir_all(root.join("catalog.db.before-restore").join("x")).unwrap();
     let e = fx
         .agent
@@ -5853,6 +5927,10 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
         .await
         .expect_err("encrypted parts would become unreadable");
     assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(
+        e.message.starts_with("Files encrypted with this key: 1 ("),
+        "{e:?}"
+    );
     let ResponseBody::Drives { drives: l } = ok(&fx.agent, RequestBody::ListDrives).await else {
         panic!()
     };
@@ -6179,7 +6257,7 @@ async fn removing_a_confirmed_drive_deletes_only_its_own_folder() {
     snapshot_then_unmount(&fx, &d.id).await;
     let other = fx.paths.drive_dir("someone-else");
     std::fs::create_dir_all(other.join("vol")).unwrap();
-    assert!(fx.paths.drive_dir(&d.id).join("vol").exists());
+    assert!(fx.paths.volume_dir(&d.id).exists());
 
     ok(
         &fx.agent,
@@ -6218,7 +6296,7 @@ async fn removing_a_drive_with_files_still_waiting_to_upload_deletes_nothing() {
         "{}",
         error.message
     );
-    assert!(fx.paths.drive_dir(&d.id).join("vol").exists());
+    assert!(fx.paths.volume_dir(&d.id).exists());
     let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
         panic!()
     };
@@ -6245,7 +6323,9 @@ async fn removing_a_drive_deletes_only_its_subfolder_of_a_custom_cache_folder() 
     mount(&fx.agent, &d.id).await;
     snapshot_then_unmount(&fx, &d.id).await;
     assert!(
-        custom.join(&d.id).exists(),
+        custom
+            .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
+            .exists(),
         "the drive cached into its subfolder"
     );
 
@@ -6257,7 +6337,11 @@ async fn removing_a_drive_deletes_only_its_subfolder_of_a_custom_cache_folder() 
     )
     .await;
 
-    assert!(!custom.join(&d.id).exists());
+    assert!(
+        !custom
+            .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
+            .exists()
+    );
     assert!(custom.join("keep.txt").exists(), "the shared folder stays");
     assert!(!fx.paths.drive_dir(&d.id).exists());
     fx.agent.shutdown().await;
@@ -6284,13 +6368,7 @@ async fn assert_remove_refused_and_nothing_deleted(fx: &Fx, id: &str) {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
     assert!(error.message.contains(NOT_SAVED), "{}", error.message);
-    assert!(
-        fx.paths
-            .drive_dir(id)
-            .join("vol")
-            .join("catalog.db")
-            .exists()
-    );
+    assert!(fx.paths.volume_dir(id).join("catalog.db").exists());
     let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
         panic!()
     };
@@ -6365,8 +6443,12 @@ async fn a_folder_that_cannot_be_deleted_is_reported_not_swallowed() {
     mount(&fx.agent, &d.id).await;
     snapshot_then_unmount(&fx, &d.id).await;
     // the drive's cache subfolder is replaced by a plain file: deleting it as a folder fails
-    std::fs::remove_dir_all(custom.join(&d.id)).unwrap();
-    std::fs::write(custom.join(&d.id), b"x").unwrap();
+    std::fs::remove_dir_all(custom.join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))).unwrap();
+    std::fs::write(
+        custom.join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id)),
+        b"x",
+    )
+    .unwrap();
     let mut events = fx.agent.subscribe();
 
     ok(

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
-use telefs_core::db::Db;
+use telefs_core::db::{CURRENT_SCHEMA_VERSION, Db};
 use telefs_core::error::{CoreError, Result as CoreResult};
 use telefs_core::volume::try_holds_a_catalog;
 use telefs_ipc::protocol::{
@@ -167,11 +167,17 @@ pub fn save_drives(path: &Path, drives: &[DriveRecord]) -> Result<(), String> {
 /// Config every mounted volume is opened with. `boot_id` lets core notice a reboot and mark
 /// unflushed data `unverified` instead of uploading possibly damaged bytes.
 pub fn cache_dir_for_drive(options: &DriveOptions, root: &Path, drive_id: &str) -> PathBuf {
+    custom_cache_base(options, drive_id)
+        .map(|own| telefs_core::upgrade::custom_cache_dir(&own))
+        .unwrap_or_else(|| root.join("cache"))
+}
+
+/// The drive's folder under a custom cache location, as releases up to 1.0.2 use it.
+pub fn custom_cache_base(options: &DriveOptions, drive_id: &str) -> Option<PathBuf> {
     options
         .cache_dir
         .as_deref()
         .map(|base| PathBuf::from(base).join(drive_id))
-        .unwrap_or_else(|| root.join("cache"))
 }
 
 /// The folders that hold only this drive's local data: its own folder under `drives_root`
@@ -202,9 +208,18 @@ pub fn local_data_dirs(
         if !cache.is_absolute() || drives_root.starts_with(&cache) {
             return Err("the cache folder is not a safe place to delete from".into());
         }
+        let current = telefs_core::upgrade::custom_cache_dir(&cache);
+        // an upgrade leaves behind the cache of the release it copied from
+        for schema in 1..CURRENT_SCHEMA_VERSION {
+            let older = telefs_core::upgrade::cache_of(&cache, schema);
+            if older.try_exists().unwrap_or(true) {
+                dirs.push(older);
+            }
+        }
         if cache != own {
             dirs.push(cache);
         }
+        dirs.push(current);
     }
     Ok(dirs)
 }

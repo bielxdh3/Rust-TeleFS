@@ -1,5 +1,6 @@
 use super::*;
 use telefs_core::crypto::{KdfParams, change_password, create_key, unlock_key};
+use telefs_core::db::CURRENT_SCHEMA_VERSION;
 
 fn rec(id: &str) -> DriveRecord {
     DriveRecord {
@@ -178,7 +179,9 @@ fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
     assert!(!cfg.read_cache);
     assert_eq!(
         cfg.cache_dir,
-        Some(PathBuf::from(r"E:\TeleFS-cache\drive-1"))
+        Some(PathBuf::from(format!(
+            r"E:\TeleFS-cache\drive-1-v{CURRENT_SCHEMA_VERSION}"
+        )))
     );
 }
 
@@ -239,7 +242,18 @@ fn local_data_folders_are_only_the_drives_own_folders() {
     options.cache_dir = Some(custom.to_string_lossy().into_owned());
     assert_eq!(
         local_data_dirs(&drives, &options, "d1").unwrap(),
-        vec![drives.join("d1"), custom.join("d1")]
+        vec![
+            drives.join("d1"),
+            custom.join("d1"),
+            custom.join(format!("d1-v{CURRENT_SCHEMA_VERSION}"))
+        ]
+    );
+    // the cache an upgrade from 1.2 copied from stays on disk, and goes with the drive
+    std::fs::create_dir_all(custom.join("d1-v28")).unwrap();
+    assert!(
+        local_data_dirs(&drives, &options, "d1")
+            .unwrap()
+            .contains(&custom.join("d1-v28"))
     );
     for bad in ["", ".", "..", "../x", "a/b", "a\\b", "C:\\x", "d1/.."] {
         assert!(
@@ -253,8 +267,8 @@ fn local_data_folders_are_only_the_drives_own_folders() {
     options.cache_dir = Some(drives.to_string_lossy().into_owned());
     assert_eq!(
         local_data_dirs(&drives, &options, "d1").unwrap().len(),
-        1,
-        "the same folder is not listed twice"
+        2,
+        "the drive's folder is listed once, next to this release's cache folder"
     );
 }
 
