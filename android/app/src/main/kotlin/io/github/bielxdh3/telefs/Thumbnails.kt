@@ -16,6 +16,9 @@ private const val TILE_SIDE = 320
 fun decodeThumbnail(bytes: ByteArray): Bitmap? {
     val exif = ExifInterface(ByteArrayInputStream(bytes))
     exif.thumbnailBitmap?.let { return upright(it, exif) }
+    // Only the start of a large picture was read, and Android decodes that into a mostly empty tile.
+    // shortcut: a whole picture of exactly this size is taken for a start; pass the file size in if it matters.
+    if (bytes.size == PICTURE_START) return null
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     var sample = 1
