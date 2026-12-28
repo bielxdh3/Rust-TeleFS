@@ -203,7 +203,9 @@ data class AppState(
         } else {
             compareByDescending { it.modified }
         }
-        return entries.filter { it.parent == folderId && it.name.contains(query.trim(), ignoreCase = true) }
+        // A search looks through the whole drive; without one, the open folder is shown.
+        val wanted = query.trim()
+        return entries.filter { if (wanted.isEmpty()) it.parent == folderId else it.name.contains(wanted, ignoreCase = true) }
             .sortedWith(compareByDescending<Entry> { it.isFolder }.then(order))
     }
 }
