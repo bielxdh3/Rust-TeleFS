@@ -13,6 +13,16 @@ pub(super) struct Retry {
     at: Instant,
 }
 
+/// The disk had no room: when the marked files may be asked for again.
+pub(super) struct Full {
+    failures: u32,
+    at: Instant,
+}
+
+fn backoff(failures: u32) -> Duration {
+    RETRY_MAX.min(RETRY_BASE * 2u32.pow(failures.min(4)))
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Mark or unmark a file or folder. Marking returns how many bytes the cache disk is short
     /// of holding it (0 = it fits, or the disk cannot be asked).
@@ -29,9 +39,7 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         // asked by hand: try at once whatever had failed before
         lock(&self.inner.offline_retry).clear();
-        let Some((free, total)) = self.inner.cfg.free_space.as_ref().and_then(|s| s.get()) else {
-            return Ok(0);
-        };
+        *lock(&self.inner.offline_full) = None;
         if !keep {
             return Ok(0);
         }
@@ -45,6 +53,16 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get::<_, i64>(0),
             )? as u64)
         })?;
+        Ok(self
+            .offline_room()?
+            .map_or(0, |room| missing.saturating_sub(room)))
+    }
+
+    /// Bytes of marked data the cache disk can still take, `None` when it cannot be asked.
+    fn offline_room(&self) -> Result<Option<u64>> {
+        let Some((free, total)) = self.inner.cfg.free_space.as_ref().and_then(|s| s.get()) else {
+            return Ok(None);
+        };
         // unmarked read cache makes way for marked data, so it counts as room
         let evictable = self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -55,8 +73,25 @@ impl<S: RemoteStorage> Volume<S> {
             )? as u64)
         })?;
         let reserve = total / 100 * u64::from(self.inner.cfg.disk_free_reserve_percent);
-        let room = free.saturating_add(evictable).saturating_sub(reserve);
-        Ok(missing.saturating_sub(room))
+        Ok(Some(free.saturating_add(evictable).saturating_sub(reserve)))
+    }
+
+    /// Fails with `NoSpace` when `bytes` would not fit, so they are not downloaded at all.
+    fn check_offline_room(&self, bytes: u64) -> Result<()> {
+        match self.offline_room()? {
+            Some(room) if room < bytes => Err(CoreError::NoSpace),
+            _ => Ok(()),
+        }
+    }
+
+    /// The cache turned a block down. That is lack of room only while the file is still the
+    /// same and has no local edits; otherwise a later pass sorts it out.
+    fn refused(&self, id: NodeId, version: u64) -> Result<()> {
+        let same = matches!(self.inner.catalog.get(id), Ok(n) if n.version == version);
+        if same && !self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            return Err(CoreError::NoSpace);
+        }
+        Ok(())
     }
 
     /// Paths of the marked files and folders that still exist.
@@ -86,8 +121,13 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Download every block of the marked files that the cache does not hold yet, including
     /// new versions. A file that fails does not stop the others; the first error is returned,
-    /// and that file is left alone for a while (longer after each failure).
+    /// and that file is left alone for a while (longer after each failure). No disk room ends
+    /// the pass and holds back every file the same way.
     pub async fn fetch_offline(&self) -> Result<()> {
+        let full_before = match &*lock(&self.inner.offline_full) {
+            Some(f) if Instant::now() < f.at => return Ok(()),
+            f => f.as_ref().map_or(0, |f| f.failures),
+        };
         let files = self.inner.db.with(|c| {
             Ok(c.prepare(
                 "SELECT id, version, size FROM nodes
@@ -113,8 +153,15 @@ impl<S: RemoteStorage> Volume<S> {
                 Ok(()) => {
                     lock(&self.inner.offline_retry).remove(&id);
                 }
+                Err(e @ CoreError::NoSpace) => {
+                    *lock(&self.inner.offline_full) = Some(Full {
+                        failures: full_before + 1,
+                        at: Instant::now() + backoff(full_before),
+                    });
+                    return Err(first_error.unwrap_or(e));
+                }
                 Err(e) => {
-                    let wait = RETRY_MAX.min(RETRY_BASE * 2u32.pow(failures.min(4)));
+                    let wait = backoff(failures);
                     let retry = Retry {
                         version,
                         failures: failures + 1,
@@ -125,6 +172,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         }
+        *lock(&self.inner.offline_full) = None;
         first_error.map_or(Ok(()), Err)
     }
 
@@ -163,13 +211,12 @@ impl<S: RemoteStorage> Volume<S> {
                 while k1 + 1 < p.nblocks() && k1 + 1 - k < MAX_RUN_BLOCKS && !cached(k1 + 1)? {
                     k1 += 1;
                 }
+                self.check_offline_room((k..=k1).map(|j| p.block_len(j)).sum())?;
                 let data = self.fetch_run(&p, k, k1).await?;
                 for j in k..=k1 {
                     let blk = &data[((j - k) * p.block_size) as usize..][..p.block_len(j) as usize];
-                    // no room (or the file changed meanwhile): back off instead of
-                    // downloading the same run again on every pass
                     if !self.cache_block(id, version, &p, j, blk)? {
-                        return Err(CoreError::NoSpace);
+                        return self.refused(id, version);
                     }
                 }
                 k = k1 + 1;
@@ -192,6 +239,7 @@ impl<S: RemoteStorage> Volume<S> {
                 end += grain;
             }
             let want = end.min(size) - start;
+            self.check_offline_room(want)?;
             let data = {
                 let _permit = self
                     .inner
@@ -206,7 +254,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             for (j, block) in (0..).zip(data.chunks(grain as usize)) {
                 if !self.cache_block_at(id, version, start + j * grain, block)? {
-                    return Err(CoreError::NoSpace);
+                    return self.refused(id, version);
                 }
             }
             start = end;
