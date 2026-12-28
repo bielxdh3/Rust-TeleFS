@@ -647,6 +647,11 @@ fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
 }
 
 impl Tones {
+    /// The tones of the theme and accent the context currently shows.
+    pub fn current(ctx: &egui::Context) -> Self {
+        Self::for_theme(ctx.theme())
+    }
+
     pub fn for_theme(theme: Theme) -> Self {
         match theme {
             Theme::Dark => Self {
@@ -781,7 +786,7 @@ fn page(
         state.batch_eta_filter = state.drive_filter.clone();
         state.batch_eta.reset();
     }
-    let tones = Tones::for_theme(ui.ctx().theme());
+    let tones = Tones::current(ui.ctx());
     let mut actions = Vec::new();
     let pause_all_drive = state.drive_filter.clone();
     let can_pause_all = state.files.iter().any(|((drive, _), file)| {

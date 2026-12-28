@@ -6127,6 +6127,30 @@ mod tests {
         harness.get_by_label("Cache folder");
     }
 
+    #[test]
+    fn a_file_with_no_known_deletion_time_shows_no_age() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.unix_now = 1_800_000_000;
+        state.model.trash.insert(
+            "a".into(),
+            vec![telefs_ipc::protocol::TrashItem {
+                id: 7,
+                path: "/f.txt".into(),
+                size: 10,
+                deleted_ms: 0,
+            }],
+        );
+        state.model.dialog = Some(Dialog::Trash {
+            drive: "a".into(),
+            name: "Drive a".into(),
+            confirm_empty: false,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("/f.txt");
+        assert_eq!(harness.query_all_by_label_contains("days ago").count(), 0);
+    }
+
     /// Opens the collapsed Advanced section of the screen or dialog on top.
     fn open_advanced(harness: &mut Harness<'_, TestUi>) {
         open_advanced_titled(harness, "Advanced");
