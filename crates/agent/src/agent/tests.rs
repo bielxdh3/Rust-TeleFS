@@ -113,6 +113,17 @@ fn build_suffix_is_part_of_the_displayed_agent_version() {
 }
 
 #[test]
+fn the_displayed_agent_version_carries_the_short_commit() {
+    assert_eq!(with_commit("1.2.0-r".into(), "86678f9"), "1.2.0-r 86678f9");
+    assert_eq!(with_commit("1.2.0-r".into(), ""), "1.2.0-r");
+    let built = env!("TELEFS_BUILD_COMMIT");
+    assert!(
+        built.len() <= 7 && built.chars().all(|c| c.is_ascii_hexdigit()),
+        "{built}"
+    );
+}
+
+#[test]
 fn a_deletion_is_reported_once_with_its_total() {
     let mut pending = 0;
     assert_eq!(finished_deletions(&mut pending, 0), None);

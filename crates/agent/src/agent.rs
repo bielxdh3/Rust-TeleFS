@@ -77,8 +77,16 @@ fn agent_version_with_suffix(package_version: &str, suffix: &str) -> String {
     format!("{package_version}-{suffix}")
 }
 
+/// The version the window shows: the commit tells builds of one version apart.
+fn with_commit(version: String, commit: &str) -> String {
+    format!("{version} {commit}").trim_end().to_owned()
+}
+
 fn agent_version() -> String {
-    agent_version_with_suffix(env!("CARGO_PKG_VERSION"), env!("TELEFS_BUILD_SUFFIX"))
+    with_commit(
+        agent_version_with_suffix(env!("CARGO_PKG_VERSION"), env!("TELEFS_BUILD_SUFFIX")),
+        env!("TELEFS_BUILD_COMMIT"),
+    )
 }
 
 fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
