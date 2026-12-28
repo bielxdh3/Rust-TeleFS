@@ -2226,13 +2226,16 @@ impl<S: RemoteStorage> Volume<S> {
         k: u64,
         data: &[u8],
     ) -> Result<bool> {
+        self.cache_block_at(id, version, p.offset + k * p.block_size, data)
+    }
+
+    /// Cache the block at `off`, unless the file has moved on from `version`.
+    fn cache_block_at(&self, id: NodeId, version: u64, off: u64, data: &[u8]) -> Result<bool> {
         let guard = self.guard(id);
         let _st = lock(&guard);
         match self.inner.catalog.get(id) {
             Ok(n) if n.version == version => {
-                self.inner
-                    .cache
-                    .put_clean_block(id, version, p.offset + k * p.block_size, data)
+                self.inner.cache.put_clean_block(id, version, off, data)
             }
             _ => Ok(false),
         }

@@ -93,6 +93,10 @@ impl<S: RemoteStorage> Volume<S> {
         if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
             return Ok(());
         }
+        // a read-only remote view has no parts of its own
+        if let Some(remote) = self.inner.catalog.remote_view_file(id)? {
+            return self.fetch_view(id, version, size, &remote).await;
+        }
         let parts = self
             .inner
             .db
@@ -123,6 +127,42 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 k = k1 + 1;
             }
+        }
+        Ok(())
+    }
+
+    async fn fetch_view(&self, id: NodeId, version: u64, size: u64, r: &RemoteRef) -> Result<()> {
+        let grain = self.inner.cfg.block_size;
+        let cached = |off: u64| self.inner.cache.has_block(id, version, off);
+        let mut start = 0;
+        while start < size {
+            if cached(start)? {
+                start += grain;
+                continue;
+            }
+            let mut end = start + grain;
+            while end < size && end - start < grain * MAX_RUN_BLOCKS && !cached(end)? {
+                end += grain;
+            }
+            let want = end.min(size) - start;
+            let data = {
+                let _permit = self
+                    .inner
+                    .remote
+                    .acquire()
+                    .await
+                    .map_err(|_| CoreError::Cancelled)?;
+                self.inner.storage.get_range(r, start, want).await?
+            };
+            if data.len() as u64 != want {
+                return Err(CoreError::Integrity("short read from remote view".into()));
+            }
+            for (j, block) in (0..).zip(data.chunks(grain as usize)) {
+                if !self.cache_block_at(id, version, start + j * grain, block)? {
+                    return Ok(());
+                }
+            }
+            start = end;
         }
         Ok(())
     }
