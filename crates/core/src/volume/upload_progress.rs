@@ -48,6 +48,12 @@ impl<S: RemoteStorage> Volume<S> {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Test support: run `f` while the connection that reports read from is taken.
+    #[doc(hidden)]
+    pub fn hold_reports<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
+        self.inner.db.report(|_| Ok(f()))
+    }
+
     /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {

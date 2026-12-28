@@ -9998,3 +9998,38 @@ async fn a_new_import_does_not_reuse_an_older_listing_of_the_chat() {
     assert!(volume.stat(&format!("{root}/Documents/old.pdf")).is_err());
     fx.agent.shutdown().await;
 }
+
+/// Regression: queue reports were read on the runtime's own threads, so a few slow ones left none
+/// to answer the pipe or move uploads.
+#[tokio::test]
+async fn a_slow_upload_report_does_not_stop_the_agent() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Slow", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // a report in progress until the test lets it end (five seconds at the most)
+    let holder = std::thread::spawn(move || {
+        volume.hold_reports(|| {
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        })
+    });
+    held_rx.recv().unwrap();
+    let agent = fx.agent.clone();
+    let progress = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::UploadProgress { drive: None })
+            .await
+    });
+    // this runtime has one thread: a report read on it would keep us here until the report ends
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = release_tx.send(());
+
+    assert!(
+        holder.join().unwrap().unwrap(),
+        "the runtime was stuck behind the report"
+    );
+    progress.await.unwrap().unwrap();
+}

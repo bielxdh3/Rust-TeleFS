@@ -1823,6 +1823,17 @@ fn validate_cache_limit(limit: u64) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// Queue reports read the whole queue: they run off the runtime's few threads, which have the
+/// pipe to answer and uploads to move.
+async fn off_runtime<R: Send + 'static>(
+    report: impl FnOnce() -> Result<R, CoreError> + Send + 'static,
+) -> Result<R, ErrorBody> {
+    tokio::task::spawn_blocking(report)
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(core_err)
+}
+
 fn transfer_info(s: &VolumeStats) -> TransferInfo {
     TransferInfo {
         staged: s.queue.staged,
@@ -2086,7 +2097,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     let Some(volume) = volume else {
                         continue;
                     };
-                    if let Ok((files, _)) = volume.upload_progress(day_start_ms) {
+                    let report = volume.clone();
+                    let progress =
+                        tokio::task::spawn_blocking(move || report.upload_progress(day_start_ms));
+                    if let Ok(Ok((files, _))) = progress.await {
                         queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
                         in_flight_parts = in_flight_parts.saturating_add(
                             files
@@ -3694,7 +3708,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         tracing::warn!("read cache retention on {id_s}: {e}");
                     }
                 }
-                if let Ok(s) = vol.stats() {
+                let report = vol.clone();
+                if let Ok(Ok(s)) = tokio::task::spawn_blocking(move || report.stats()).await {
                     let t = transfer_info(&s);
                     if last != Some(t) {
                         last = Some(t);
@@ -4720,7 +4735,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 continue;
             }
             if let Some(vol) = d.run.lock().await.volume.clone() {
-                let s = vol.stats().map_err(core_err)?;
+                let s = off_runtime(move || vol.stats()).await?;
                 out.push(DriveTransfers {
                     drive: id,
                     stats: transfer_info(&s),
@@ -4754,9 +4769,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let Some(volume) = volume else {
                 continue;
             };
-            let stats = volume.stats().map_err(core_err)?;
-            let (core_files, confirmed_today) =
-                volume.upload_progress(day_start_ms).map_err(core_err)?;
+            let (stats, (core_files, confirmed_today)) =
+                off_runtime(move || Ok((volume.stats()?, volume.upload_progress(day_start_ms)?)))
+                    .await?;
             let current_bytes = core_files
                 .iter()
                 .filter(|file| file.state != CoreUploadFileState::Confirmed)
