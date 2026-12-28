@@ -85,6 +85,8 @@ struct ImportedPart {
     /// Where an encrypted part was sealed, when it was not sent this time.
     place: reuse::Place,
     resent_parts: u64,
+    /// Kept until a reused part is recorded.
+    _claim: Option<reuse::Claim>,
 }
 
 struct ImportPartJob {
@@ -255,9 +257,29 @@ impl<S: RemoteStorage> Volume<S> {
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
         for remote in remotes {
+            let Some(_claim) = self.claim_delete(&remote) else {
+                continue; // an import is taking it over
+            };
+            // an import may have taken it since the list was made
+            let used = self.inner.db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM parts q JOIN nodes m ON m.id = q.node
+                         WHERE q.remote_ref = ?1
+                           AND NOT (m.deleted = 1 AND m.content_lost = 4 AND q.state = 'obsolete'))",
+                    [&remote.0],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+            if used {
+                continue;
+            }
             self.inner.storage.delete(&remote).await?;
             self.inner.db.tx(|c| {
-                c.execute("DELETE FROM parts WHERE remote_ref = ?1", [&remote.0])?;
+                c.execute(
+                    "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'",
+                    [&remote.0],
+                )?;
                 Ok(())
             })?;
         }
@@ -567,6 +589,11 @@ impl<S: RemoteStorage> Volume<S> {
                 self.identical_part(idx, offset, len, block_size, overhead, content, true)?;
             let node = self.inner.catalog.get(id)?;
             let new_id = publication_id.for_part(idx, offset, len, block_size, overhead, target);
+            let claim = match &found {
+                Some(part) => self.claim_reuse(&part.remote)?,
+                None => None,
+            };
+            let found = found.filter(|_| claim.is_some());
             if let (Some(source), _) = self.placed_part(&node, new_id, found).await? {
                 stamp.check(&file)?;
                 return Ok(ImportedPart {
@@ -578,6 +605,7 @@ impl<S: RemoteStorage> Volume<S> {
                     upload_id: new_id,
                     place: source.place,
                     resent_parts: 0,
+                    _claim: claim,
                 });
             }
         }
@@ -683,6 +711,7 @@ impl<S: RemoteStorage> Volume<S> {
                     upload_id,
                     place: reuse::OWN_PLACE,
                     resent_parts,
+                    _claim: None,
                 });
             }
             // Keep the reference only to retire it; a changed source needs a new identity.

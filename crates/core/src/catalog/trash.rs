@@ -224,9 +224,9 @@ impl Catalog {
         self.db.tx(prune)
     }
 
-    /// Stamp the files moved into the trash by hand, forget the stamp of those moved out, and
-    /// return the ones kept longer than the retention at `now`. A file with data still to be
-    /// uploaded never expires.
+    /// Forget the stamp of the files moved out of the trash, and return those the recycle bin
+    /// moved there longer than the retention ago. Anything else in the folder, such as one the
+    /// person already had, is theirs and never expires; nor does a file still to be uploaded.
     pub(crate) fn expired_trash(&self, now: i64) -> Result<Vec<NodeId>> {
         self.db.tx(|c| {
             let days = days(c)?;
@@ -247,12 +247,8 @@ impl Catalog {
             }
             let mut expired = Vec::new();
             for id in files {
-                c.execute(
-                    "UPDATE nodes SET trashed_at = ?2 WHERE id = ?1 AND trashed_at = 0",
-                    (id as i64, now),
-                )?;
                 let old: bool = c.query_row(
-                    "SELECT trashed_at <= ?2
+                    "SELECT trashed_at <> 0 AND trashed_at <= ?2
                         AND NOT EXISTS (SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1)
                      FROM nodes WHERE id = ?1",
                     (id as i64, now - days * DAY_MS),
