@@ -379,6 +379,8 @@ struct OpenHandle {
 struct Inner<S> {
     /// [`VolumeConfig::part_size`], which can change while the volume is open.
     part_size: AtomicU64,
+    /// Largest part uploaded from RAM; a part size a person chose raises or lowers it.
+    memory_part_cap: AtomicU64,
     db: Db,
     catalog: Catalog,
     cache: Cache,
@@ -760,6 +762,7 @@ impl<S: RemoteStorage> Volume<S> {
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
                 part_size: AtomicU64::new(cfg.part_size),
+                memory_part_cap: AtomicU64::new(spill::MEMORY_STAGING_PART_CAP),
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
                 paused: tokio::sync::Notify::new(),

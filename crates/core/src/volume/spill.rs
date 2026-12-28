@@ -10,8 +10,8 @@ use super::*;
 use std::collections::HashSet;
 use std::time::Instant;
 
-/// Largest part uploaded while its blocks live in RAM.
-const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
+/// Largest part uploaded while its blocks live in RAM, unless a person chose another size.
+pub(super) const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
 
 /// Complete parts of a file chosen for upload, and what uploading them needs.
 struct PartPlan {
@@ -55,6 +55,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn set_part_size(&self, bytes: u64) {
         let bytes = bytes.max(1);
         self.inner.part_size.store(bytes, Ordering::Relaxed);
+        self.inner.memory_part_cap.store(bytes, Ordering::Relaxed);
         let (overhead, block_size, part) = self.part_geometry();
         let remote = part.saturating_add(part.div_ceil(block_size).saturating_mul(overhead));
         let budget = remote.saturating_mul(self.inner.max_upload_parts as u64);
@@ -91,7 +92,7 @@ impl<S: RemoteStorage> Volume<S> {
             if self.inner.cfg.memory_staging {
                 // A writer blocked on a full RAM buffer waits for a whole part to be confirmed;
                 // small parts keep that wait (and so the latency of a cancelled copy) short.
-                ps = ps.min(MEMORY_STAGING_PART_CAP);
+                ps = ps.min(self.inner.memory_part_cap.load(Ordering::Relaxed));
             }
             ps = (ps / r).max(1) * r;
         }

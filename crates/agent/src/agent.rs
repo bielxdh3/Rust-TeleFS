@@ -3617,6 +3617,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         {
             bundle_limit = bundle_limit.max(BUNDLE_MAX_FILE);
         }
+        // the person's choice, which RAM staging would otherwise cap
+        volume.set_part_size(u64::from(settings.upload_part_size_mb) << 20);
         volume.set_bundle_limit(bundle_limit);
         if bundle_limit > 0 {
             volume.set_bundle_wait(BUNDLE_WAIT);
