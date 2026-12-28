@@ -255,6 +255,18 @@ pub trait Transport: Send + Sync + 'static {
         dialog: i64,
         limit: usize,
     ) -> impl Future<Output = TgResult<ChatListing>> + Send;
+    /// The documents of `dialog` newer than message `after`, without walking the older history.
+    fn list_new_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send {
+        async move {
+            let mut listing = self.list_documents(dialog, usize::MAX).await?;
+            listing.documents.retain(|d| d.message_id > after);
+            Ok(listing)
+        }
+    }
     /// Refresh document metadata in any explicitly selected dialog. The default supports
     /// broadcast channels for transports that only implement the older channel lookup.
     fn get_dialog_message(

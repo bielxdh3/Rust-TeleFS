@@ -5,6 +5,7 @@ use telefs_core::catalog::{Node, NodeKind};
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 pub const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 pub const FILE_DIRECTORY_FILE: u32 = 0x1;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
@@ -90,8 +91,19 @@ pub fn volume_space(capacity: u64, used: u64) -> (u64, u64) {
     (capacity, capacity.saturating_sub(used))
 }
 
+/// A file that only exists in Telegram: Explorer must not read it for thumbnails.
+pub fn remote_view(attributes: u32) -> u32 {
+    attributes | FILE_ATTRIBUTE_OFFLINE
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remote_view_file_is_marked_offline_so_explorer_does_not_read_it() {
+        let file = super::attributes(telefs_core::catalog::NodeKind::File, true);
+        assert_eq!(super::remote_view(file), file | 0x1000);
+    }
+
     #[test]
     fn free_space_is_the_drive_size_minus_the_stored_files() {
         assert_eq!(

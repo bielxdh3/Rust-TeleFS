@@ -1062,6 +1062,34 @@ impl Transport for FakeTransport {
         })
     }
 
+    async fn list_new_documents(&self, dialog: i64, after: i32) -> TgResult<ChatListing> {
+        self.enter("list_new_documents").await?;
+        let g = self.g();
+        let documents = g
+            .messages
+            .range((dialog, after.saturating_add(1))..=(dialog, i32::MAX))
+            .rev()
+            .filter_map(|((_, id), m)| {
+                let (_, bytes) = m.doc.as_ref()?;
+                Some(ChatDocument {
+                    message_id: *id,
+                    name: g
+                        .document_names
+                        .get(&(dialog, *id))
+                        .cloned()
+                        .unwrap_or_default(),
+                    size: bytes.len() as u64,
+                    mime_type: g.document_mime_types.get(&(dialog, *id)).cloned(),
+                    telefs_owned: crate::storage::is_telefs_caption(&m.text),
+                })
+            })
+            .collect();
+        Ok(ChatListing {
+            documents,
+            truncated: false,
+        })
+    }
+
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
         self.enter("delete_channel").await?;
         let mut g = self.g();

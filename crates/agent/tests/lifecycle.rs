@@ -9577,3 +9577,79 @@ async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
         }
     }
 }
+
+/// An imported chat is listed in full once; later passes, and a restart, only ask for what is
+/// newer than what is already known.
+#[tokio::test]
+async fn an_imported_chat_is_listed_in_full_only_once() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Big chat");
+    let seed = |name: &str| {
+        fx.transport
+            .seed_document_with_mime(dialog.id, name, "application/pdf", b"bytes".to_vec())
+    };
+    seed("first.pdf");
+    let path = |name: &str| format!("/Channels/Big chat ({})/Documents/{name}", dialog.id);
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the first file", || async {
+        volume.stat(&path("first.pdf")).is_ok()
+    })
+    .await;
+    let full = fx.transport.calls("list_documents");
+    seed("second.pdf");
+    eventually("the newer file", || async {
+        volume.stat(&path("second.pdf")).is_ok()
+    })
+    .await;
+    assert!(volume.stat(&path("first.pdf")).is_ok());
+    assert_eq!(fx.transport.calls("list_documents"), full);
+
+    drop(volume);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+    seed("third.pdf");
+    let (restarted, mounter) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    eventually("the file sent while the app was closed", || async {
+        volume.stat(&path("third.pdf")).is_ok()
+    })
+    .await;
+    assert!(volume.stat(&path("first.pdf")).is_ok());
+    assert_eq!(fx.transport.calls("list_documents"), full);
+    restarted.shutdown().await;
+}
+
+/// Asked to wait, the refresh leaves the chat alone until the wait is over.
+#[tokio::test]
+async fn a_flood_wait_pauses_the_imported_chat_refresh() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(50);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let dialog = fx.transport.seed_group("Busy chat");
+    fx.transport
+        .seed_document(dialog.id, "a.pdf", b"bytes".to_vec());
+    fx.transport.fail_next(
+        "list_documents",
+        100,
+        TgError::rpc(420, "FLOOD_WAIT", Some(600)),
+    );
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the listing", || async {
+        fx.transport.calls("list_documents") >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = fx.transport.calls("list_documents");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.transport.calls("list_documents"), asked);
+    fx.agent.shutdown().await;
+}
