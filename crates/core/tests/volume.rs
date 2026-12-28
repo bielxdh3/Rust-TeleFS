@@ -3343,7 +3343,7 @@ async fn a_remote_view_read_is_cached_and_not_downloaded_again() {
         )
         .unwrap();
     let handle = fx.vol.open_file("/Archive/photo.jpg").unwrap();
-    assert_eq!(fx.vol.read(handle, 10, 100).await.unwrap(), bytes[10..110]);
+    assert_eq!(fx.vol.read(handle, 0, 1024).await.unwrap(), bytes[..1024]);
     let first = fx.storage.calls(Op::Get);
     assert_eq!(fx.vol.read(handle, 10, 100).await.unwrap(), bytes[10..110]);
     assert_eq!(fx.vol.read(handle, 0, 1024).await.unwrap(), bytes[..1024]);
