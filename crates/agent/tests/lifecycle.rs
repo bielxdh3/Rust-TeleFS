@@ -10090,3 +10090,27 @@ async fn a_new_import_does_not_reuse_an_older_listing_of_the_chat() {
     assert!(volume.stat(&format!("{root}/Documents/old.pdf")).is_err());
     fx.agent.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_new_upload_part_size_reaches_a_mounted_drive() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Parts", "X:").await;
+    let set = |upload_part_size_mb| RequestBody::SetWriteMode {
+        mode: WriteMode::SaferPowerLoss,
+        buffer_limit_mb: 8,
+        upload_part_size_mb,
+    };
+    ok(&fx.agent, set(32)).await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    ok(&fx.agent, set(128)).await;
+
+    fx.transport.close_gate("send_document");
+    write_file(&volume, "/new.bin", b"new file").await;
+    let (files, _) = volume.upload_progress(0).unwrap();
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+
+    assert_eq!(files[0].part_size_bytes, 128 << 20);
+}

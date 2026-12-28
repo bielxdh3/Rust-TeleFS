@@ -21,7 +21,7 @@ use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -377,6 +377,8 @@ struct OpenHandle {
 }
 
 struct Inner<S> {
+    /// [`VolumeConfig::part_size`], which can change while the volume is open.
+    part_size: AtomicU64,
     db: Db,
     catalog: Catalog,
     cache: Cache,
@@ -556,7 +558,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bytes of the parts on the network at once.
 pub(super) struct UploadBytes {
     permits: Semaphore,
-    capacity: u32,
+    capacity: AtomicU32,
 }
 
 impl UploadBytes {
@@ -564,14 +566,22 @@ impl UploadBytes {
         let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
         Self {
             permits: Semaphore::new(capacity as usize),
-            capacity,
+            capacity: AtomicU32::new(capacity),
         }
+    }
+
+    /// Makes room for larger parts; it never shrinks, parts in flight keep their permits.
+    fn grow(&self, capacity: usize) {
+        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+        let old = self.capacity.fetch_max(capacity, Ordering::SeqCst);
+        self.permits
+            .add_permits(capacity.saturating_sub(old) as usize);
     }
 
     /// A part larger than the whole budget takes all of it and so goes alone: a dispatched part
     /// keeps its journaled size, whatever part size the volume was reopened with.
     fn weight(&self, remote_len: u64) -> u32 {
-        remote_len.clamp(1, u64::from(self.capacity)) as u32
+        remote_len.clamp(1, u64::from(self.capacity.load(Ordering::SeqCst))) as u32
     }
 }
 
@@ -749,6 +759,7 @@ impl<S: RemoteStorage> Volume<S> {
                 remote: Semaphore::new(max_remote_concurrency),
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
+                part_size: AtomicU64::new(cfg.part_size),
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
                 paused: tokio::sync::Notify::new(),

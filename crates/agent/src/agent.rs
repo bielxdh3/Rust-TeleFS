@@ -3317,13 +3317,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.drives.size(*saved);
             *saved
         };
-        if settings.mode != WriteMode::SaveSsd {
-            return;
-        }
         let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in &drives {
             let volume = drive.run.lock().await.volume.clone();
-            if let Some(volume) = volume {
+            let Some(volume) = volume else { continue };
+            volume.set_part_size(u64::from(settings.upload_part_size_mb) << 20);
+            if settings.mode == WriteMode::SaveSsd {
                 let mb = drive_buffer(drive, settings, drives.len());
                 volume.set_staging_limit(u64::from(mb) << 20);
             }

@@ -51,6 +51,16 @@ pub(super) enum Spilled {
 }
 
 impl<S: RemoteStorage> Volume<S> {
+    /// Changes the part size of the parts planned from now on.
+    pub fn set_part_size(&self, bytes: u64) {
+        let bytes = bytes.max(1);
+        self.inner.part_size.store(bytes, Ordering::Relaxed);
+        let (overhead, block_size, part) = self.part_geometry();
+        let remote = part.saturating_add(part.div_ceil(block_size).saturating_mul(overhead));
+        let budget = remote.saturating_mul(self.inner.max_upload_parts as u64);
+        self.inner.upload_bytes.grow(budget as usize);
+    }
+
     /// `(encryption overhead per block, plaintext block size, part size)` of new parts. With a
     /// staging limit the part size is capped at half of it and aligned to the residency block,
     /// so a part is a whole number of blocks and one part uploads while the next fills.
@@ -72,7 +82,8 @@ impl<S: RemoteStorage> Volume<S> {
             blocks if overhead > 0 => blocks * bs,
             _ => max_remote,
         };
-        let mut ps = self.inner.cfg.part_size.min(fit).max(1);
+        let wanted = self.inner.part_size.load(Ordering::Relaxed);
+        let mut ps = wanted.min(fit).max(1);
         if self.inner.cfg.staging_limit.is_some() {
             let limit = self.inner.cache.staging_limit();
             let r = self.inner.cfg.block_size.max(1);
