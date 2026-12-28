@@ -360,6 +360,7 @@ mod tests {
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
+            logs_cleared_at: None,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
