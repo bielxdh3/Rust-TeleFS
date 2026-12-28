@@ -646,3 +646,130 @@ async fn an_abandoned_import_can_be_discarded() {
     fx.vol.discard_import(ROOT_ID, "movie.bin").await.unwrap();
     assert_eq!(fx.storage.part_count(), 0);
 }
+
+/// Both ways a new import and a discard can meet over one part: the discard is already deleting
+/// it, or the import has picked it and not recorded it yet.
+#[tokio::test]
+async fn an_import_that_starts_during_a_discard_keeps_all_its_parts() {
+    let mut fx = one_part_at_a_time();
+    let src_dir = tempfile::tempdir().unwrap();
+    let data = pattern(5500);
+    let src = source(src_dir.path(), "movie.bin", &data);
+    fx.storage.fail_nth(Op::Put, 4, Fault::Permanent);
+    let first = fx.vol.import_file(&src, "/movie.bin", &resuming()).await;
+    assert!(first.is_err());
+
+    fx.storage.close_gate(Op::Delete);
+    let vol = fx.vol.clone();
+    let discard = tokio::spawn(async move { vol.discard_import(ROOT_ID, "movie.bin").await });
+    wait_until(|| fx.storage.calls(Op::Delete) > 0).await;
+    fx.vol
+        .import_file(&src, "/copy.bin", &resuming())
+        .await
+        .unwrap();
+    fx.storage.open_gate(Op::Delete);
+    discard.await.unwrap().unwrap();
+
+    fx.reopen_with_cold_cache();
+    assert_eq!(read_back(&fx, "/copy.bin", 5500).await, data);
+}
+
+/// Holds the answer of `check_part` until the test lets it go.
+struct HeldCheck {
+    inner: MemoryStorage,
+    checking: std::sync::atomic::AtomicBool,
+    go: tokio::sync::watch::Sender<bool>,
+}
+
+impl RemoteStorage for HeldCheck {
+    fn max_part_size(&self) -> u64 {
+        self.inner.max_part_size()
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.inner.put_part(len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.inner.put_part_with_id(id, len, data).await
+    }
+
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.inner.resolve_part_upload(id).await
+    }
+
+    async fn check_part(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        let found = self.inner.check_part(r).await;
+        self.checking
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.go.subscribe().wait_for(|go| *go).await;
+        found
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.inner.delete(r).await
+    }
+}
+
+/// Runs `cleanup` while an import holds a part it found but has not recorded.
+async fn cleanup_while_a_part_is_about_to_be_reused(cleanup: impl AsyncFnOnce(Volume<HeldCheck>)) {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let data = pattern(5500);
+    let src = source(src_dir.path(), "movie.bin", &data);
+    let storage = Arc::new(HeldCheck {
+        inner: MemoryStorage::new(),
+        checking: Default::default(),
+        go: tokio::sync::watch::Sender::new(false),
+    });
+    let mut one = config(1000, 1 << 20);
+    one.max_remote_concurrency = 1;
+    let vol = Volume::open(&dir.path().join("vol"), storage.clone(), one).unwrap();
+    storage.inner.fail_nth(Op::Put, 4, Fault::Permanent);
+    let first = vol.import_file(&src, "/movie.bin", &resuming()).await;
+    assert!(first.is_err());
+
+    let (v, s) = (vol.clone(), src.clone());
+    let again = tokio::spawn(async move { v.import_file(&s, "/copy.bin", &resuming()).await });
+    wait_until(|| storage.checking.load(std::sync::atomic::Ordering::SeqCst)).await;
+    cleanup(vol.clone()).await;
+    storage.go.send_replace(true);
+    again.await.unwrap().unwrap();
+
+    let h = vol.open_file("/copy.bin").unwrap();
+    assert_eq!(vol.read(h, 0, 5510).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_discard_spares_the_part_an_import_is_about_to_reuse() {
+    cleanup_while_a_part_is_about_to_be_reused(async |vol| {
+        vol.discard_import(ROOT_ID, "movie.bin").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deletion_pass_spares_the_part_an_import_is_about_to_reuse() {
+    cleanup_while_a_part_is_about_to_be_reused(async |vol| {
+        vol.process_deletions(100).await.unwrap();
+    })
+    .await;
+}

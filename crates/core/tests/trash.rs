@@ -157,3 +157,18 @@ async fn identical_content_is_not_uploaded_again_and_purging_one_copy_spares_the
     assert_eq!(fx.storage.calls(Op::Delete), 0);
     assert_eq!(content(&fx, "/copy").await, pattern(700));
 }
+
+#[tokio::test]
+async fn a_trash_folder_that_was_already_there_never_expires() {
+    let fx = fx().await;
+    fx.vol.mkdir("/.Trash").unwrap();
+    let h = fx.put_file("/.Trash/mine.txt", &pattern(50)).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    fx.vol.delete("/docs/a.txt").unwrap();
+
+    assert_eq!(fx.vol.expire_trash(now_ms()).unwrap(), 0);
+    assert_eq!(fx.vol.expire_trash(now_ms() + 31 * DAY_MS).unwrap(), 1);
+    assert_eq!(content(&fx, "/.Trash/mine.txt").await, pattern(50));
+    assert!(fx.vol.stat("/.Trash/docs/a.txt").is_err());
+}
