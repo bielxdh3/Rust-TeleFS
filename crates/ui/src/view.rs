@@ -2890,7 +2890,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                     let days = (model.unix_now - entry.deleted_ms / 1000).max(0) / 86_400;
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new(&entry.path).monospace());
-                                        widgets::small_muted(ui, tf!("{} · deleted {} days ago", format::bytes(entry.size), days));
+                                        // 0: deleted on another PC, at a time not known here.
+                                        if entry.deleted_ms == 0 {
+                                            widgets::small_muted(ui, format::bytes(entry.size));
+                                        } else {
+                                            widgets::small_muted(ui, tf!("{} · deleted {} days ago", format::bytes(entry.size), days));
+                                        }
                                         if widgets::button(ui, widgets::Kind::Secondary, Some(widgets::icon::HISTORY), "Restore", !busy).clicked() {
                                             actions.push(Action::RestoreTrash { drive: drive.clone(), id: entry.id });
                                         }
@@ -6125,6 +6130,30 @@ mod tests {
         open_advanced(&mut harness);
         harness.get_by_label("Enable read cache");
         harness.get_by_label("Cache folder");
+    }
+
+    #[test]
+    fn a_file_with_no_known_deletion_time_shows_no_age() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.unix_now = 1_800_000_000;
+        state.model.trash.insert(
+            "a".into(),
+            vec![telefs_ipc::protocol::TrashItem {
+                id: 7,
+                path: "/f.txt".into(),
+                size: 10,
+                deleted_ms: 0,
+            }],
+        );
+        state.model.dialog = Some(Dialog::Trash {
+            drive: "a".into(),
+            name: "Drive a".into(),
+            confirm_empty: false,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("/f.txt");
+        assert_eq!(harness.query_all_by_label_contains("days ago").count(), 0);
     }
 
     /// Opens the collapsed Advanced section of the screen or dialog on top.
