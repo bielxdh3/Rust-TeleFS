@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,7 +55,19 @@ fun TrashScreen(model: AppModel, state: AppState) {
                 TextButton(model::askEmptyTrash) { Text(stringResource(R.string.trash_empty)) }
             }
         }
-        if (files.isEmpty()) Note(stringResource(R.string.trash_nothing), Icons.trash)
+        if (state.catalogError) {
+            Problem(Icons.close, stringResource(R.string.catalog_error)) {
+                MainButton(stringResource(R.string.retry), model::retryCatalog)
+            }
+            return@Column
+        }
+        if (files.isEmpty()) {
+            if (state.trashRead) {
+                Note(stringResource(R.string.trash_nothing), Icons.trash)
+            } else {
+                CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(24.dp))
+            }
+        }
         LazyColumn(Modifier.weight(1f)) {
             items(files, key = Trashed::id) { file ->
                 ListRow(

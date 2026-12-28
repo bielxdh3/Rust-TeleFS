@@ -107,7 +107,7 @@ class AppModelTest {
     }
 
     @Test
-    fun foldersComeFirstAndSearchStaysInTheCurrentFolder() {
+    fun foldersComeFirstAndSearchNarrowsTheList() {
         signIn()
         val newest = state.visible()
         assertEquals(newest.sortedByDescending { it.isFolder }, newest)
