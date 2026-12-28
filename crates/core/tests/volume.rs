@@ -2431,15 +2431,29 @@ async fn a_copy_of_the_volume_taken_in_the_middle_of_an_upload_recovers() {
     let fx = Fx::new(1000, 1 << 20);
     let data = pattern(3500);
     fx.put_file("/f", &data).await;
-    fx.storage.set_latency(Duration::from_millis(5000));
+    fx.storage.hold_each(Op::Put);
     let vol = fx.vol.clone();
     let task = tokio::spawn(async move { vol.process_next().await });
-    wait_until(|| fx.storage.part_count() >= 2).await;
+    // All four parts on the way, two of them accepted and recorded, two still unanswered.
+    wait_until(|| fx.storage.calls(Op::Put) == 4).await;
+    fx.storage.let_through(Op::Put, 2);
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    wait_until(|| {
+        let sql = "SELECT COUNT(*) FROM parts WHERE state = 'staged'";
+        db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == 2
+    })
+    .await;
+    // A crash leaves no locks behind, a copy beside a running commit hits SQLite's write lock
+    // (Windows error 33): take that lock once, so the last commit has released it.
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+    drop(db);
+    assert_eq!(fx.storage.part_count(), 2, "the upload is half done");
     let crashed = fx.dir.path().join("crashed");
     copy_dir(&fx.root(), &crashed);
     task.abort();
     let _ = task.await;
-    fx.storage.set_latency(Duration::ZERO);
+    fx.storage.let_through(Op::Put, 100);
     let vol = Volume::open(&crashed, fx.storage.clone(), fx.cfg.clone()).unwrap();
     let state = vol.upload_state("/f").unwrap().unwrap().state;
     assert_eq!(
