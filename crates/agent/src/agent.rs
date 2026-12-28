@@ -32,7 +32,8 @@ use telefs_core::volume::{
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{
-    catalog_identity, has_stored_data, has_unconfirmed_local_data, sync_owner, try_holds_a_catalog,
+    catalog_identity, delete_encrypted_files, encrypted_files, has_stored_data,
+    has_unconfirmed_local_data, sync_owner, try_holds_a_catalog,
 };
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::SyncStatus;
@@ -4845,12 +4846,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let stats = volume.stats().map_err(core_err)?;
             let (core_files, confirmed_today) =
                 volume.upload_progress(day_start_ms).map_err(core_err)?;
-            let current_bytes = core_files
-                .iter()
-                .filter(|file| file.state != CoreUploadFileState::Confirmed)
-                .fold(stats.queue.confirmed_bytes, |total, file| {
-                    total.saturating_add(file.bytes_sent)
-                });
+            // the journal counts a part whole when it is sent: only a fallback for the rate
+            let current_bytes = volume.uploaded_bytes().unwrap_or_else(|| {
+                core_files
+                    .iter()
+                    .filter(|file| file.state != CoreUploadFileState::Confirmed)
+                    .fold(stats.queue.confirmed_bytes, |total, file| {
+                        total.saturating_add(file.bytes_sent)
+                    })
+            });
             let bytes_per_sec = {
                 let mut rates = lock(&self.upload_rates);
                 let previous = rates.insert(
@@ -5076,12 +5080,65 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Unverified { paths })
     }
 
+    /// Stop a mounted drive so that a setting read at mount can change; `true` when the caller
+    /// has to mount it again. Refused, with the drive untouched, while uploads live only in RAM.
+    async fn stop_for_change(&self, d: &Arc<Drive<T>>) -> Result<bool, ErrorBody> {
+        {
+            let run = d.run.lock().await;
+            if !run.active() {
+                return Ok(false);
+            }
+            if run.ram_buffer
+                && let Some(volume) = run.volume.as_ref()
+                && !matches!(volume.ram_only_uploads(), Ok((0, _)))
+            {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "Uploads are still running from memory; change this after they finish.",
+                ));
+            }
+        }
+        let id = lock(&d.rec).id.clone();
+        self.cancel_imports_of(&id);
+        let stop = Self::stop_drive(d, self.timings.shutdown_timeout).await;
+        self.emit_drive(d).await;
+        match stop {
+            Stop::InProgress => Err(err(
+                ErrorCode::Conflict,
+                "the unmount is still in progress (files may be open); unmount again to wait for it",
+            )),
+            Stop::Blocked(message) => Err(err(ErrorCode::Conflict, message)),
+            Stop::Done { .. } => Ok(true),
+        }
+    }
+
+    /// Change encryption, mounting a running drive again whether or not the change was accepted.
+    async fn change_encryption(
+        &self,
+        id: &str,
+        enabled: bool,
+        password: &Secret,
+        delete_encrypted: bool,
+    ) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        let mounted = self.stop_for_change(&d).await?;
+        let changed = self
+            .set_encryption(id, enabled, password, delete_encrypted)
+            .await;
+        if mounted {
+            self.do_mount(&d, true).await?;
+        }
+        changed?;
+        Ok(ResponseBody::Drive(self.info(&d).await))
+    }
+
     async fn set_encryption(
         &self,
         id: &str,
         enabled: bool,
         password: &Secret,
-    ) -> Result<ResponseBody, ErrorBody> {
+        delete_encrypted: bool,
+    ) -> Result<(), ErrorBody> {
         let d = self.need_drive(id)?;
         let _lifecycle = d.lifecycle.lock().await;
         let mut run = d.run.lock().await;
@@ -5144,10 +5201,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             if lock(&d.rec).encrypted_data && has_stored_data(&root).map_err(core_err)? {
                 // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
                 // make the files written so far unreadable.
-                return Err(err(
-                    ErrorCode::Conflict,
-                    "the drive already holds encrypted data that only its key can read; encryption cannot be turned off",
-                ));
+                let unknown = !try_holds_a_catalog(&root).map_err(core_err)?
+                    || has_unconfirmed_local_data(&root).map_err(core_err)?;
+                if unknown {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        "the drive already holds encrypted data that only its key can read; encryption cannot be turned off",
+                    ));
+                }
+                let files = encrypted_files(&root).map_err(core_err)?;
+                if !files.is_empty() {
+                    if !delete_encrypted {
+                        let bytes: u64 = files.iter().map(|(_, len)| len).sum();
+                        return Err(err(
+                            ErrorCode::Conflict,
+                            format!(
+                                "Files encrypted with this key: {} ({:.1} MB). Only this key can open them; delete them to turn encryption off.",
+                                files.len(),
+                                bytes as f64 / 1e6
+                            ),
+                        ));
+                    }
+                    delete_encrypted_files(&root).map_err(core_err)?;
+                }
             }
             run.key = None;
             // the key file stays, so turning encryption on again still opens old backups
@@ -5158,7 +5234,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drop(run);
         self.save()?;
         self.emit_drive(&d).await;
-        Ok(ResponseBody::Drive(self.info(&d).await))
+        Ok(())
     }
 
     async fn snapshot_now(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
@@ -5918,15 +5994,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
                 let d = self.need_drive(&drive)?;
+                let current = lock(&d.rec).options.clone();
+                // read when the drive is mounted; the size alone is applied to the running drive
+                let remount = current.cache_limit != cache_limit
+                    || current.read_cache != read_cache
+                    || current.cache_dir != cache_dir
+                    || current.cache_unlimited != cache_unlimited
+                    || current.cache_retention != cache_retention
+                    || preview_limit.is_some_and(|limit| limit != current.preview_limit);
+                let mounted = remount && self.stop_for_change(&d).await?;
+                let changed: Result<(), ErrorBody> = async {
                 let mut run = d.run.lock().await;
                 let old_options = lock(&d.rec).options.clone();
                 let location_changed = old_options.cache_dir != cache_dir;
-                if run.active() && (location_changed || old_options.read_cache != read_cache) {
-                    return Err(err(
-                        ErrorCode::Conflict,
-                        "Unmount the drive before changing read-cache settings.",
-                    ));
-                }
                 if location_changed {
                     let root = self.paths.drive_dir(&drive).join("vol");
                     let options = old_options.clone();
@@ -5958,14 +6038,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                         }
                     }
                     if let Some(limit) = preview_limit {
-                        rec.options.preview_limit = limit; // applies at the next mount
+                        rec.options.preview_limit = limit;
                     }
                 }
                 if let Err(error) = self.save() {
                     lock(&d.rec).options = old_options;
                     return Err(error);
                 }
-                Ok(ResponseBody::Ack)
+                Ok::<(), ErrorBody>(())
+                }
+                .await;
+                if mounted {
+                    self.do_mount(&d, true).await?;
+                }
+                changed.map(|()| ResponseBody::Ack)
             }
             SetDriveWriteBuffer {
                 drive,
@@ -6019,6 +6105,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                         "Upload part size must be 32, 64, or 128 MiB.",
                     ));
                 }
+                let old_mode = lock(&self.write_settings).mode;
                 store_write_mode(
                     &self.write_settings,
                     &self.drives,
@@ -6027,13 +6114,37 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     upload_part_size_mb,
                 );
                 self.resize_buffers().await;
+                if old_mode != mode {
+                    let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+                    for d in drives {
+                        let outcome = match self.stop_for_change(&d).await {
+                            Ok(true) => self.do_mount(&d, true).await,
+                            other => other.map(|_| ()),
+                        };
+                        // the setting is saved: a drive that could not restart takes it later
+                        if let Err(error) = outcome {
+                            let drive = Some(lock(&d.rec).id.clone());
+                            self.emit(Event::Notice {
+                                drive,
+                                message: error.message,
+                            });
+                        }
+                    }
+                }
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {
                 drive,
                 enabled,
                 password,
-            } => self.set_encryption(&drive, enabled, &password).await,
+            } => {
+                self.change_encryption(&drive, enabled, &password, false)
+                    .await
+            }
+            RemoveEncryptedFiles { drive } => {
+                self.change_encryption(&drive, false, &Secret::default(), true)
+                    .await
+            }
             ChangePassword { drive, old, new } => {
                 let d = self.need_drive(&drive)?;
                 let _run = d.run.lock().await;

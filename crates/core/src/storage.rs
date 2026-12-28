@@ -73,6 +73,12 @@ pub trait RemoteStorage: Send + Sync + 'static {
         u64::MAX
     }
 
+    /// Bytes of upload chunks the remote has acknowledged so far, counted as they are answered.
+    /// `None` when the backend only knows finished parts.
+    fn uploaded_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Maximum chunk requests one part upload starts in parallel. The volume uses this to keep
     /// enough ready parts available for backends that split each part into concurrent requests.
     fn upload_chunks_per_part(&self) -> usize {

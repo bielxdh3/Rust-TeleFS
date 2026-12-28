@@ -48,6 +48,11 @@ impl<S: RemoteStorage> Volume<S> {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// See [`RemoteStorage::uploaded_bytes`].
+    pub fn uploaded_bytes(&self) -> Option<u64> {
+        self.inner.storage.uploaded_bytes()
+    }
+
     /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {

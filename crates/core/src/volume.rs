@@ -3379,6 +3379,31 @@ pub fn has_stored_data(root: &Path) -> Result<bool> {
     })
 }
 
+/// `(node, stored bytes)` of each file with parts that only the drive's key can read.
+pub fn encrypted_files(root: &Path) -> Result<Vec<(NodeId, u64)>> {
+    Db::open(&root.join("catalog.db"))?.with(|c| {
+        let mut statement = c.prepare(
+            "SELECT n.id, SUM(p.len) FROM parts p JOIN nodes n ON n.id = p.node
+             WHERE n.deleted = 0 AND p.state IN ('live', 'staged') AND p.overhead > 0
+             GROUP BY n.id",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    })
+}
+
+/// Delete the [`encrypted_files`] of a drive that is not open.
+pub fn delete_encrypted_files(root: &Path) -> Result<()> {
+    let files = encrypted_files(root)?;
+    let catalog = Catalog::new(Db::open(&root.join("catalog.db"))?);
+    for (node, _) in files {
+        catalog.delete(node)?;
+    }
+    Ok(())
+}
+
 /// Identity of the catalog stored in `root`, as a snapshot of it would carry (see
 /// [`Volume::export_catalog_with_identities`]), computed while the volume is not open. Access
 /// times are left out: reading files is not a change worth saving.

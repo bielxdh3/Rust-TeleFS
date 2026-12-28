@@ -2862,19 +2862,14 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 gb_row(ui, label.id, preview_gb, 0..=forms::MAX_PREVIEW_GB);
                             });
                             ui.add_space(theme::space::S);
-                            ui.add_enabled_ui(!drive_settings_mounted, |ui| {
-                                ui.checkbox(read_cache, tr("Use cache"))
-                                    .on_disabled_hover_text(tr(
-                                        "The drive must be unmounted before changing read-cache settings.",
-                                    ));
-                            });
+                            ui.checkbox(read_cache, tr("Use cache"));
                             if !*read_cache {
                                 widgets::small_muted(
                                     ui,
                                     "Without the cache, opening files, even frequent ones, is slower.",
                                 );
                             }
-                            ui.add_enabled_ui(!drive_settings_mounted && *read_cache, |ui| {
+                            ui.add_enabled_ui(*read_cache, |ui| {
                                 widgets::field(
                                     ui,
                                     "Cache folder",
@@ -2885,7 +2880,6 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 );
                             });
                             if drive_settings_mounted {
-                                widgets::small_muted(ui, "Unmount the drive to change");
                                 ui.add_space(theme::space::S);
                                 if widgets::button(ui, widgets::Kind::Ghost, None, "Clear cache", !busy).clicked() {
                                     actions.push(Action::AskClearCache(drive.clone()));
@@ -2931,6 +2925,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     Dialog::DisableEncryption { .. } => {
                         widgets::muted(ui, "New uploads will no longer be encrypted. Existing encrypted blocks remain encrypted and are not rewritten.");
                         ui.add_space(theme::space::M);
+                        if let Some(note) = &model.encrypted_files_note {
+                            error_message(ui, note);
+                            if widgets::button(ui, widgets::Kind::Danger, Some(widgets::icon::DELETE), "Delete these files and turn encryption off", !busy).clicked() {
+                                actions.push(Action::ConfirmRemoveEncryptedFiles);
+                            }
+                            ui.add_space(theme::space::S);
+                        }
                         dialog_buttons(ui, actions, Action::ConfirmDisableEncryption, "Turn encryption off", busy, true);
                     }
                     Dialog::ChangePassword { old, new, confirm, error, .. } => {
@@ -5864,12 +5865,12 @@ mod tests {
     }
 
     #[test]
-    fn a_mounted_drive_says_why_its_cache_settings_are_disabled() {
+    fn a_mounted_drive_lets_its_cache_settings_change() {
         for (lang, hint) in [
             (Lang::EnUs, "Unmount the drive to change"),
             (Lang::PtBr, "Desmonte o drive para alterar"),
         ] {
-            for (drive_state, shown) in [(DriveState::Mounted, 1), (DriveState::Stopped, 0)] {
+            for (drive_state, shown) in [(DriveState::Mounted, 0), (DriveState::Stopped, 0)] {
                 let mut state = logged_in_ui();
                 state.model.page = Page::Settings;
                 state.model.prefs.lang = Some(lang);
