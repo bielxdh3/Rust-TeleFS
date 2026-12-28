@@ -32,7 +32,7 @@ use telefs_core::volume::{
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{
-    catalog_identity, has_unconfirmed_local_data, sync_owner, try_holds_a_catalog,
+    catalog_identity, has_stored_data, has_unconfirmed_local_data, sync_owner, try_holds_a_catalog,
 };
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::SyncStatus;
@@ -5108,7 +5108,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             run.key = Some(key);
             self.remember_password(&d, password);
         } else {
-            if lock(&d.rec).encrypted_data {
+            let root = self.paths.drive_dir(id).join("vol");
+            if lock(&d.rec).encrypted_data && has_stored_data(&root).map_err(core_err)? {
                 // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
                 // make the files written so far unreadable.
                 return Err(err(
@@ -5117,7 +5118,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 ));
             }
             run.key = None;
+            // the key file stays, so turning encryption on again still opens old backups
             self.forget_password(id)?;
+            lock(&d.rec).encrypted_data = false;
         }
         lock(&d.rec).encrypted = enabled;
         drop(run);

@@ -10145,3 +10145,33 @@ async fn the_imported_chats_folder_goes_away_with_the_last_import() {
     assert!(volume.stat("/Canais").is_err());
     fx.agent.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_emptied_drive_can_turn_encryption_off() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "emptied", "X:").await;
+    let set = |enabled, password: &str| RequestBody::SetEncryption {
+        drive: drive.id.clone(),
+        enabled,
+        password: Secret::new(password),
+    };
+    ok(&fx.agent, set(true, "password")).await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/secret.txt", b"encrypted remote data").await;
+    settled(&fx.agent, &drive.id).await;
+    volume.delete("/secret.txt").unwrap();
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    ok(&fx.agent, set(false, "")).await;
+    // and the drive still opens, without a password
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}

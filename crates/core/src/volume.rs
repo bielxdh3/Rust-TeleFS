@@ -3360,6 +3360,22 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
     })
 }
 
+/// Does the volume stored in `root` show any file with content, remote or still waiting to
+/// upload? Works while the volume is not open. Without a catalog nothing is known, so `true`.
+pub fn has_stored_data(root: &Path) -> Result<bool> {
+    if !try_holds_a_catalog(root)? || has_unconfirmed_local_data(root)? {
+        return Ok(true);
+    }
+    Db::open(&root.join("catalog.db"))?.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM parts p JOIN nodes n ON n.id = p.node
+              WHERE n.deleted = 0 AND p.state IN ('live', 'staged'))",
+            [],
+            |r| r.get(0),
+        )?)
+    })
+}
+
 /// Identity of the catalog stored in `root`, as a snapshot of it would carry (see
 /// [`Volume::export_catalog_with_identities`]), computed while the volume is not open. Access
 /// times are left out: reading files is not a change worth saving.
