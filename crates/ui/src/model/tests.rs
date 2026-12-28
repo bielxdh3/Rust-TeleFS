@@ -2336,7 +2336,12 @@ fn diagnostics_fetch_and_copy_the_log() {
 fn cleared_log_lines_stay_out_of_the_view_and_the_copy() {
     let old = "2000-01-01T00:00:00.000000Z  INFO old".to_owned();
     let new = "2999-01-01T00:00:00.000000Z  INFO new".to_owned();
-    let file = vec![old.clone(), "  trace of old".into(), new.clone(), "  trace of new".into()];
+    let file = vec![
+        old.clone(),
+        "  trace of old".into(),
+        new.clone(),
+        "  trace of new".into(),
+    ];
     let load = |r: &mut Rig, lines: &[String]| {
         r.act(Action::LoadLogs);
         r.reply(
