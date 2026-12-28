@@ -203,6 +203,15 @@ impl PrefsFile {
         }
     }
 
+    /// Whether uploads are read back to check them (on unless switched off).
+    pub fn verify_uploads(&self) -> bool {
+        false
+    }
+
+    pub fn set_verify_uploads(&self, _on: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn group_small_files_file(&self) -> PathBuf {
         self.path
             .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
@@ -565,6 +574,22 @@ mod tests {
             "an existing settings file is never overridden"
         );
         assert!(later.start_with_windows);
+    }
+
+    #[test]
+    fn checking_uploads_is_on_until_switched_off_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.verify_uploads());
+        file.set_verify_uploads(true).unwrap();
+
+        file.set_verify_uploads(false).unwrap();
+        file.save(&UiPrefs::default()).unwrap();
+
+        assert!(!PrefsFile::new(file.path()).verify_uploads());
+        assert!(file.path().with_file_name("skip-upload-check").is_file());
+        file.set_verify_uploads(true).unwrap();
+        assert!(file.verify_uploads());
     }
 
     #[test]

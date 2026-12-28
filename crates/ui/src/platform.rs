@@ -598,6 +598,7 @@ impl PlatformRuntime {
             Effect::EnableAutostartByDefault => self
                 .autostart_by_default()
                 .map(|env| env.map(PlatformOutput::Environment)),
+            Effect::SaveVerifyUploads(_) => Ok(None),
             Effect::SaveGroupSmallFiles(on) => self
                 .prefs_file
                 .as_ref()

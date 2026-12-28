@@ -922,6 +922,8 @@ impl<S: RemoteStorage> Volume<S> {
 
     // ----- namespace -----
 
+    pub fn set_verify_uploads(&self, _on: bool) {}
+
     /// Refuse (or accept again) every change to files and folders. Reads and uploads of what is
     /// already queued are not affected.
     pub fn set_write_blocked(&self, blocked: bool) {

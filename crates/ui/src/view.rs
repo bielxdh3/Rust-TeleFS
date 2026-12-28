@@ -3544,9 +3544,9 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
         crate::model::Effect::DisableAutostart => "turn off starting with Windows",
         crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",
-        crate::model::Effect::SaveSettings(_) | crate::model::Effect::SaveGroupSmallFiles(_) => {
-            "save window settings"
-        }
+        crate::model::Effect::SaveSettings(_)
+        | crate::model::Effect::SaveGroupSmallFiles(_)
+        | crate::model::Effect::SaveVerifyUploads(_) => "save window settings",
         crate::model::Effect::StartAgent => "start the background agent",
         crate::model::Effect::Reconnect => "reconnect to the agent",
         crate::model::Effect::CheckEnvironment => "check Windows components",
@@ -6322,6 +6322,43 @@ mod tests {
                 .query_all_by_role_and_label(
                     egui::accesskit::Role::Switch,
                     "Agrupar arquivos pequenos em um só envio"
+                )
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn checking_uploads_is_a_switch_that_starts_on_and_says_what_it_costs() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        open_advanced(&mut harness);
+        let english = "Check uploads (downloads each file again)";
+        assert!(harness.state().model.verify_uploads, "on by default");
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, english)
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(4);
+        assert!(!harness.state().model.verify_uploads);
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::SetVerifyUploads(false))
+        );
+
+        harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_role_and_label(
+                    egui::accesskit::Role::Switch,
+                    "Conferir envios (baixa cada arquivo de novo)"
                 )
                 .count(),
             1

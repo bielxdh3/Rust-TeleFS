@@ -9633,3 +9633,28 @@ async fn the_trash_is_listed_restored_and_emptied_on_request() {
     assert!(matches!(ok(&fx.agent, empty).await, ResponseBody::Ack));
     assert!(list().await.is_empty());
 }
+
+/// Uploads are read back unless the person switched it off; the next mount reads the choice.
+#[tokio::test]
+async fn uploads_are_read_back_unless_switched_off() {
+    for off in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "checked", "X:").await;
+        std::fs::create_dir_all(fx.paths.root()).unwrap();
+        if off {
+            std::fs::write(fx.paths.root().join("skip-upload-check"), []).unwrap();
+        }
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        let before = fx.transport.calls("get_file");
+        write_file(&volume, "/a.txt", b"checked after upload").await;
+        settled(&fx.agent, &drive.id).await;
+
+        assert_eq!(
+            fx.transport.calls("get_file") == before,
+            off,
+            "switched off: {off}"
+        );
+        fx.agent.shutdown().await;
+    }
+}
