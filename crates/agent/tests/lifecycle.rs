@@ -9576,10 +9576,9 @@ async fn a_password_that_cannot_be_deleted_keeps_being_remembered() {
         .unwrap()
     };
     let remembered = || {
-        let drives = std::fs::read_to_string(paths.drives_file()).unwrap();
-        drives
-            .replace(char::is_whitespace, "")
-            .contains(r#""remember_password":true"#)
+        telefs_agent::drive::load_drives(&paths.drives_file()).unwrap()[0]
+            .options
+            .remember_password
     };
     ok(&agent, remember(true)).await;
     ok(
