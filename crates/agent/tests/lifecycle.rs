@@ -10675,10 +10675,7 @@ async fn downgrade_keeps_the_newer_backup(old_vol: &str, old_cursor: &str, old_l
     // the folder as the old release leaves it
     let drive_dir = fx.paths.drive_dir(&drive.id);
     std::fs::rename(fx.paths.volume_dir(&drive.id), drive_dir.join(old_vol)).unwrap();
-    for (new, old) in [
-        (BACKUP_CURSOR, old_cursor),
-        (BACKUP_LEDGER, old_ledger),
-    ] {
+    for (new, old) in [(BACKUP_CURSOR, old_cursor), (BACKUP_LEDGER, old_ledger)] {
         if drive_dir.join(new).exists() {
             std::fs::rename(drive_dir.join(new), drive_dir.join(old)).unwrap();
         }
