@@ -45,6 +45,8 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check how a release tag becomes a version
+        run: bash android/release-version-test.sh
       - name: Install the NDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null'
       # API 29 (Android 10) is the oldest supported version.
