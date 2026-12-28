@@ -267,6 +267,31 @@ class TransferTest {
     }
 
     @Test
+    fun aFailedOpenSaysItCouldNotOpen() {
+        ExportHost.exporter = writing(fail = true)
+
+        model.openWith()
+        idle()
+
+        assertEquals(FileNote.OpenFailed, state.fileNote)
+        assertFalse(state.opening)
+    }
+
+    @Test
+    fun whileTheCopyToOpenIsBeingMadeTheScreenSaysSo() {
+        val gate = CompletableDeferred<Unit>()
+        ExportHost.exporter = FileExporter { _, _ -> gate.await() }
+
+        model.openWith()
+        idle()
+        assertTrue(state.opening)
+
+        gate.complete(Unit)
+        idle()
+        assertFalse(state.opening)
+    }
+
+    @Test
     fun oldCopiesAreRemovedAndSigningOutRemovesAll() {
         share()
         val old = copies.single()

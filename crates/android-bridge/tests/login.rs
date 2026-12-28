@@ -73,14 +73,15 @@ async fn qr_shown(login: &Login<FakeTransport>) -> String {
 }
 
 #[tokio::test]
-async fn a_requested_code_says_whether_it_went_to_the_phone() {
+async fn a_requested_code_says_how_it_was_delivered() {
     let (transport, _, login) = login();
     let cancel = Cancellation::new();
-    for (via, on_phone) in [
-        (CodeVia::App, true),
-        (CodeVia::Other, true),
-        (CodeVia::Email, false),
-        (CodeVia::EmailSetup, false),
+    for (via, delivery) in [
+        (CodeVia::App, ffi::CodeDelivery::Phone),
+        (CodeVia::Other, ffi::CodeDelivery::Phone),
+        (CodeVia::Email, ffi::CodeDelivery::Email),
+        (CodeVia::EmailSetupSent, ffi::CodeDelivery::EmailSetupSent),
+        (CodeVia::EmailSetup, ffi::CodeDelivery::EmailSetup),
     ] {
         transport.set_code_info(CodeInfo {
             via,
@@ -88,7 +89,7 @@ async fn a_requested_code_says_whether_it_went_to_the_phone() {
             wait_secs: 0,
         });
         let answer = login.request_code(PHONE.into(), &cancel).await.unwrap();
-        assert_eq!(answer, on_phone, "{via:?}");
+        assert_eq!(answer, delivery, "{via:?}");
     }
 }
 
