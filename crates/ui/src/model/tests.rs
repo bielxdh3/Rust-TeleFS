@@ -3265,3 +3265,47 @@ fn keep_offline_takes_an_explorer_path() {
     assert_eq!(drive_path("Trip").as_deref(), Some("/Trip"));
     assert_eq!(drive_path("  "), None);
 }
+
+#[test]
+fn keep_offline_keeps_the_typed_path_until_it_is_accepted() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowKeepOffline("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::ListKeepOffline { .. }),
+        Ok(ResponseBody::KeepOffline {
+            paths: vec![],
+            short_bytes: 0,
+        }),
+    );
+    let typed = |r: &Rig| match &r.m().dialog {
+        Some(Dialog::KeepOffline { path, .. }) => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    let add = |r: &mut Rig| {
+        if let Some(Dialog::KeepOffline { path, .. }) = &mut r.c.model.dialog {
+            *path = "Trpi".into();
+        }
+        r.mark();
+        r.act(Action::SetKeepOffline {
+            path: "Trpi".into(),
+            keep: true,
+        });
+    };
+    add(&mut r);
+    assert_eq!(typed(&r), "Trpi");
+    r.reply(
+        |b| matches!(b, RequestBody::SetKeepOffline { .. }),
+        server(ErrorCode::NotFound, "not found"),
+    );
+    assert_eq!(typed(&r), "Trpi");
+
+    add(&mut r);
+    r.reply(
+        |b| matches!(b, RequestBody::SetKeepOffline { .. }),
+        Ok(ResponseBody::KeepOffline {
+            paths: vec!["/Trpi".into()],
+            short_bytes: 0,
+        }),
+    );
+    assert_eq!(typed(&r), "");
+}
