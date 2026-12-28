@@ -874,7 +874,18 @@ pub static PT_B: &[(&str, &str)] = &[
         "A importação precisa de um caminho de origem e um destino iniciado por /",
     ),
     ("Enable read cache", "Ativar cache de leitura"),
-    ("Local cache size", "Tamanho do cache local"),
+    (
+        "Cache for opening files (on disk)",
+        "Cache para abrir arquivos (no disco)",
+    ),
+    (
+        "Not the RAM used to copy files to the drive.",
+        "Não é a memória RAM usada para copiar arquivos para o drive.",
+    ),
+    ("Written to SSD", "Gravado no SSD"),
+    ("Hours", "Horas"),
+    ("Days", "Dias"),
+    ("Weeks", "Semanas"),
     ("Cache folder", "Pasta do cache"),
     (
         "Unmount the drive to change",
@@ -893,8 +904,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Use a size limit", "Usar um limite de tamanho"),
     ("Don't use a size limit", "Não usar limite de tamanho"),
     (
-        "Delete what hasn't been opened in",
-        "Apagar o que não é aberto há",
+        "Remove from cache what has not been opened in",
+        "Tirar do cache o que não é aberto há",
     ),
     ("days", "dias"),
     ("weeks", "semanas"),

@@ -17,7 +17,9 @@ use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, 
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
 use telefs_ipc::protocol::SyncStatus;
-use telefs_ipc::protocol::{CacheRetention, MAX_RETENTION_AMOUNT, RetentionUnit};
+use telefs_ipc::protocol::{
+    CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, RetentionUnit,
+};
 use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState, FolderSyncState};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
@@ -1072,31 +1074,70 @@ fn advanced(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .show(ui, add);
 }
 
-/// Size mode and size slider, shared by the add-drive and drive settings dialogs.
+/// A number that is only typed: it never drags. `unit`, when there is one, stays beside it.
+/// Returns the box and the number it holds now.
+fn number_box(
+    ui: &mut egui::Ui,
+    value: f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    unit: &str,
+) -> (egui::Response, f64) {
+    let id = ui.next_auto_id();
+    // what is being typed; without focus the box shows the value
+    let draft = ui.data(|data| data.get_temp::<String>(id));
+    let mut text = draft.unwrap_or_else(|| format::localized(&format!("{value:.decimals$}")));
+    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(56.0));
+    let typed = text.trim().replace(',', ".").parse::<f64>().ok();
+    let new = match typed {
+        Some(typed) if response.lost_focus() => typed.clamp(*range.start(), *range.end()),
+        Some(typed) if response.changed() && range.contains(&typed) => typed,
+        _ => value,
+    };
+    ui.data_mut(|data| {
+        if response.has_focus() {
+            data.insert_temp(id, text);
+        } else {
+            data.remove_temp::<String>(id);
+        }
+    });
+    if !unit.is_empty() {
+        ui.label(unit);
+    }
+    (response, new)
+}
+
+/// A size in GB: a slider that drags and a box to type it, both named by `label`.
+fn gb_row(ui: &mut egui::Ui, label: egui::Id, gb: &mut u32, range: std::ops::RangeInclusive<u32>) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(gb, range.clone()).show_value(false))
+            .labelled_by(label);
+        let limits = f64::from(*range.start())..=f64::from(*range.end());
+        let (response, typed) = number_box(ui, f64::from(*gb), limits, 0, "GB");
+        response.labelled_by(label);
+        *gb = typed as u32;
+    });
+}
+
+/// Size mode and size, shared by the add-drive and drive settings dialogs.
 fn cache_limits(ui: &mut egui::Ui, gb: &mut u32, unlimited: &mut bool) {
+    let title = ui.label(tr("Cache for opening files (on disk)"));
+    widgets::small_muted(ui, "Not the RAM used to copy files to the drive.");
     ui.radio_value(unlimited, false, tr("Use a size limit"));
     ui.add_enabled_ui(!*unlimited, |ui| {
-        ui.horizontal(|ui| {
-            let label = ui.label(tr("Local cache size"));
-            ui.add(
-                egui::Slider::new(
-                    gb,
-                    *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
-                )
-                .suffix(" GB"),
-            )
-            .labelled_by(label.id);
-        });
+        gb_row(ui, title.id, gb, forms::CACHE_GB_RANGE);
     });
     ui.radio_value(unlimited, true, tr("Don't use a size limit"));
 }
 
 /// Age-based cleanup of the read cache.
 fn cache_age(ui: &mut egui::Ui, retention: &mut CacheRetention) {
+    let label = ui.label(tr("Remove from cache what has not been opened in"));
     ui.horizontal(|ui| {
-        let label = ui.label(tr("Delete what hasn't been opened in"));
-        ui.add(egui::DragValue::new(&mut retention.amount).range(1..=MAX_RETENTION_AMOUNT))
-            .labelled_by(label.id);
+        let range = 1.0..=f64::from(MAX_RETENTION_AMOUNT);
+        let (response, typed) = number_box(ui, f64::from(retention.amount), range, 0, "");
+        response.labelled_by(label.id);
+        retention.amount = typed as _;
         egui::ComboBox::from_id_salt("cache_retention_unit")
             .selected_text(tr(unit_name(retention.unit)))
             .show_ui(ui, |ui| {
@@ -1368,7 +1409,7 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         let id = drive.id.clone();
         let stats = model.transfers.get(&id).copied().unwrap_or_default();
         widgets::card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 widgets::title(ui, &drive.name, 18.0);
                 widgets::badge(
                     ui,
@@ -1379,72 +1420,22 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         widgets::Tone::Neutral
                     },
                 );
+                let written = stats.local_write_staging_bytes + stats.local_write_read_cache_bytes;
+                let mut numbers = vec![
+                    ("Confirmed", format::bytes(stats.confirmed_bytes)),
+                    ("Written to SSD", format::bytes(written)),
+                ];
+                if stats.failed > 0 {
+                    let failed =
+                        format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes));
+                    numbers.push(("Failed", failed));
+                }
+                for (name, value) in numbers {
+                    ui.add_space(theme::space::M);
+                    widgets::small_muted(ui, name);
+                    ui.label(value);
+                }
             });
-            ui.add_space(theme::space::M);
-            block(ui, "Uploads", |ui| {
-                metric_grid(
-                    ui,
-                    &[
-                        ("Staged", stats.staged.to_string()),
-                        ("Queued", stats.queued.to_string()),
-                        ("Uploading", stats.uploading.to_string()),
-                        ("Retry count", stats.retries.to_string()),
-                        ("Confirmed", format::bytes(stats.confirmed_bytes)),
-                        (
-                            "Failed",
-                            format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
-                        ),
-                    ],
-                );
-            });
-            ui.add_space(theme::space::M);
-            block(ui, "Disk writes", |ui| {
-                metric_grid(
-                    ui,
-                    &[
-                        (
-                            "Written to disk (estimate)",
-                            format::bytes(stats.local_write_staging_bytes),
-                        ),
-                        (
-                            "Written for the read cache (estimate)",
-                            format::bytes(stats.local_write_read_cache_bytes),
-                        ),
-                    ],
-                );
-                ui.add_space(theme::space::S);
-            });
-            if stats.uploading > 0 || stats.pending_bytes > 0 {
-                ui.add_space(theme::space::S);
-                ui.horizontal(|ui| {
-                    if stats.uploading > 0 {
-                        ui.add(egui::Spinner::new());
-                        widgets::muted(
-                            ui,
-                            tf!(
-                                "Uploading {} file{}",
-                                stats.uploading,
-                                if stats.uploading == 1 { "" } else { "s" }
-                            ),
-                        );
-                    } else if stats.paused > 0 && stats.paused >= stats.staged + stats.queued {
-                        widgets::muted(ui, "Uploads are paused");
-                    } else if stats.unverified > 0 && stats.staged + stats.queued == 0 {
-                        widgets::muted(ui, "Recovered files are waiting for your decision");
-                    } else {
-                        widgets::muted(ui, "Waiting for an upload slot");
-                    }
-                    widgets::small_muted(
-                        ui,
-                        tf!(
-                            "{} pending · {} dirty cache data",
-                            format::bytes(stats.pending_bytes),
-                            format::bytes(stats.cache_dirty_bytes)
-                        ),
-                    );
-                });
-            }
-            ui.add_space(theme::space::M);
             let paths = model.unverified.get(&id);
             if let Some(paths) = paths {
                 if paths.is_empty() {
@@ -1487,18 +1478,19 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         });
                     }
                 }
-            } else if widgets::button(
-                ui,
-                widgets::Kind::Secondary,
-                Some(widgets::icon::REFRESH),
-                if model.is_busy(&Busy::Unverified(id.clone())) {
-                    "Checking…"
-                } else {
-                    "Check recovered files"
-                },
-                !model.is_busy(&Busy::Unverified(id.clone())),
-            )
-            .clicked()
+            } else if stats.unverified > 0
+                && widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::REFRESH),
+                    if model.is_busy(&Busy::Unverified(id.clone())) {
+                        "Checking…"
+                    } else {
+                        "Check recovered files"
+                    },
+                    !model.is_busy(&Busy::Unverified(id.clone())),
+                )
+                .clicked()
             {
                 actions.push(Action::LoadUnverified(id.clone()));
             }
@@ -1518,56 +1510,6 @@ fn metric_inline(ui: &mut egui::Ui, label: &str, value: String) {
         widgets::title(ui, &value, 15.0);
     });
     ui.add_space(theme::space::M);
-}
-
-/// Minimum width of a metric tile; the grid fits as many equal columns as the width allows.
-const TILE_MIN_WIDTH: f32 = 150.0;
-
-/// A rounded block inside a card: raised fill, theme border, a small muted heading on top.
-fn block(ui: &mut egui::Ui, heading: &str, add: impl FnOnce(&mut egui::Ui)) {
-    let p = *theme::Palette::current(ui.ctx());
-    egui::Frame::new()
-        .fill(p.surface_alt)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
-        .inner_margin(egui::Margin::same(theme::space::M as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            widgets::small_muted(ui, heading);
-            ui.add_space(theme::space::S);
-            add(ui);
-        });
-}
-
-/// Metrics as equal-width tiles in a wrapping grid, so values never touch each other.
-fn metric_grid(ui: &mut egui::Ui, metrics: &[(&str, String)]) {
-    let gap = theme::space::S;
-    let width = ui.available_width();
-    let columns =
-        (((width + gap) / (TILE_MIN_WIDTH + gap)).floor() as usize).clamp(1, metrics.len().max(1));
-    let tile = (width - gap * (columns - 1) as f32) / columns as f32;
-    let p = *theme::Palette::current(ui.ctx());
-    let margin = theme::space::S;
-    ui.spacing_mut().item_spacing = vec2(gap, gap);
-    for row in metrics.chunks(columns) {
-        ui.horizontal(|ui| {
-            for (label, value) in row {
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(egui::CornerRadius::same(theme::RADIUS))
-                    .inner_margin(egui::Margin::same(margin as i8))
-                    .show(ui, |ui| {
-                        // the frame adds its margin and the 1 px border on both sides
-                        ui.set_width(tile - 2.0 * (margin + 1.0));
-                        ui.vertical(|ui| {
-                            widgets::small_muted(ui, *label);
-                            widgets::title(ui, value, 15.0);
-                        });
-                    });
-            }
-        });
-    }
 }
 
 fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
@@ -1851,16 +1793,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         });
                         return;
                     }
-                    egui::ComboBox::new(
-                        ("snapshot-interval", id.as_str()),
-                        tr("Automatic backup frequency"),
-                    )
-                    .selected_text(snapshot_interval_label(interval))
-                    .show_ui(ui, |ui| {
-                        for (seconds, label) in SNAPSHOT_INTERVALS {
-                            ui.selectable_value(&mut interval, seconds, tr(label));
-                        }
-                    });
+                    ui.end_row();
+                    interval = backup_every(ui, id.as_str(), interval);
                 });
                 if interval != drive.snapshot_interval_secs {
                     actions.push(Action::SetSnapshotInterval {
@@ -1879,8 +1813,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
             }
-            widgets::muted(ui, snapshot_backup_status(drive.last_snapshot_at_ms));
-            ui.add_space(theme::space::M);
+            if let Some(status) = snapshot_backup_status(drive.last_snapshot_at_ms) {
+                widgets::muted(ui, status);
+                ui.add_space(theme::space::M);
+            }
 
             ui.horizontal_wrapped(|ui| {
                 widgets::title(ui, "Folder destinations", 15.0);
@@ -2004,9 +1940,6 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     "Fix the issue with {} before restoring its backup.",
                     drive.name
                 )),
-                DriveState::Stopped if !snapshot_busy => {
-                    Some(tr("Mount the drive before making a backup.").into_owned())
-                }
                 DriveState::Stopped | DriveState::Mounted => None,
             };
             if let Some(hint) = hint {
@@ -2158,11 +2091,13 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
     ui.horizontal(|ui| {
         let (mut hour, mut minute) = (minute_of_day / 60, minute_of_day % 60);
         let label = ui.label(tr("Hour"));
-        ui.add(egui::DragValue::new(&mut hour).range(0..=23))
-            .labelled_by(label.id);
+        let (response, typed) = number_box(ui, f64::from(hour), 0.0..=23.0, 0, "");
+        response.labelled_by(label.id);
+        hour = typed as u16;
         let label = ui.label(tr("Minute"));
-        ui.add(egui::DragValue::new(&mut minute).range(0..=59))
-            .labelled_by(label.id);
+        let (response, typed) = number_box(ui, f64::from(minute), 0.0..=59.0, 0, "");
+        response.labelled_by(label.id);
+        minute = typed as u16;
         minute_of_day = hour * 60 + minute;
         if minute_of_day != saved
             && widgets::button(ui, widgets::Kind::Secondary, None, "Apply time", true).clicked()
@@ -2173,19 +2108,50 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
     ui.data_mut(|data| data.insert_temp(pending_id, (saved, minute_of_day)));
 }
 
-const SNAPSHOT_INTERVALS: [(u64, &str); 11] = [
-    (300, "Every 5 minutes"),
-    (600, "Every 10 minutes"),
-    (900, "Every 15 minutes"),
-    (1_800, "Every 30 minutes"),
-    (2_700, "Every 45 minutes"),
-    (3_600, "Every hour"),
-    (7_200, "Every 2 hours"),
-    (14_400, "Every 4 hours"),
-    (28_800, "Every 8 hours"),
-    (43_200, "Every 12 hours"),
-    (86_400, "Every 24 hours"),
-];
+const HOUR: u64 = 3_600;
+const INTERVAL_UNITS: [(u64, &str); 3] =
+    [(HOUR, "Hours"), (24 * HOUR, "Days"), (168 * HOUR, "Weeks")];
+
+/// The backup interval as a number and its unit. The number counts once it is typed whole.
+fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
+    let (day, week) = (INTERVAL_UNITS[1].0, INTERVAL_UNITS[2].0);
+    let mut unit = if saved % week == 0 {
+        week
+    } else if saved % day == 0 && saved > day {
+        day
+    } else {
+        HOUR
+    };
+    let mut interval = saved;
+    let label = ui.label(tr("Automatic backup frequency"));
+    let amount = saved.div_ceil(unit);
+    let range = 1.0..=(MAX_SNAPSHOT_INTERVAL_SECS / unit) as f64;
+    let (response, typed) = number_box(ui, amount as f64, range, 0, "");
+    if response.labelled_by(label.id).lost_focus() && typed as u64 != amount {
+        interval = typed as u64 * unit;
+    }
+    let before = unit;
+    egui::ComboBox::from_id_salt(("snapshot-unit", drive))
+        .selected_text(tr(unit_name_of(unit)))
+        .show_ui(ui, |ui| {
+            for (seconds, name) in INTERVAL_UNITS {
+                ui.selectable_value(&mut unit, seconds, tr(name));
+            }
+        })
+        .response
+        .labelled_by(label.id);
+    if unit != before {
+        interval = (amount * unit).min(MAX_SNAPSHOT_INTERVAL_SECS);
+    }
+    interval
+}
+
+fn unit_name_of(seconds: u64) -> &'static str {
+    INTERVAL_UNITS
+        .iter()
+        .find(|(value, _)| *value == seconds)
+        .map_or("Hours", |(_, name)| name)
+}
 
 fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
     match state {
@@ -2195,20 +2161,8 @@ fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
     }
 }
 
-fn snapshot_interval_label(seconds: u64) -> String {
-    if let Some((_, label)) = SNAPSHOT_INTERVALS
-        .iter()
-        .find(|(value, _)| *value == seconds)
-    {
-        return tr(label).into_owned();
-    }
-    tf!("Every {}", format::duration_secs(seconds))
-}
-
-fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> String {
-    let Some(last_snapshot_at_ms) = last_snapshot_at_ms.filter(|value| *value > 0) else {
-        return tr("The last backup time is not available yet.").into_owned();
-    };
+fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> Option<String> {
+    let last_snapshot_at_ms = last_snapshot_at_ms.filter(|value| *value > 0)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| {
@@ -2350,18 +2304,20 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         language_buttons(ui, model.lang(), actions);
         ui.add_space(theme::space::S);
         let mut zoom = model.prefs.zoom;
+        let range = crate::settings::ZOOM_RANGE;
         ui.horizontal(|ui| {
-            let response = ui.add(
-                egui::Slider::new(
-                    &mut zoom,
-                    *crate::settings::ZOOM_RANGE.start()..=*crate::settings::ZOOM_RANGE.end(),
-                )
-                .text(tr("Interface size"))
-                .custom_formatter(|value, _| format::localized(&format!("{value:.2}")))
-                .custom_parser(|text| text.replace(',', ".").parse().ok())
-                .suffix("×"),
-            );
-            if response.changed() {
+            let label = ui.label(tr("Interface size"));
+            let slider = ui
+                .add(egui::Slider::new(&mut zoom, range.clone()).show_value(false))
+                .labelled_by(label.id);
+            let limits = f64::from(*range.start())..=f64::from(*range.end());
+            let (response, typed) = number_box(ui, f64::from(zoom), limits, 2, "×");
+            let response = response.labelled_by(label.id);
+            // typing resizes the window only when it is done
+            if response.lost_focus() {
+                zoom = typed as f32;
+            }
+            if (slider.changed() || response.lost_focus()) && zoom != model.prefs.zoom {
                 actions.push(Action::SetZoom(zoom));
             }
         });
@@ -2876,11 +2832,8 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         advanced(ui, |ui| {
                             cache_age(ui, retention);
                             ui.add_space(theme::space::S);
-                            ui.add(
-                                egui::Slider::new(preview_gb, 0..=forms::MAX_PREVIEW_GB)
-                                    .text(tr("Thumbnail and icon cache"))
-                                    .suffix(" GB"),
-                            );
+                            let label = ui.label(tr("Thumbnail and icon cache"));
+                            gb_row(ui, label.id, preview_gb, 0..=forms::MAX_PREVIEW_GB);
                             ui.add_space(theme::space::S);
                             ui.add_enabled_ui(!drive_settings_mounted, |ui| {
                                 ui.checkbox(read_cache, tr("Enable read cache"))
@@ -3078,8 +3031,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
 fn drive_size_field(ui: &mut egui::Ui, size: &mut forms::DriveSize) {
     ui.horizontal(|ui| {
         let label = ui.label(tr("Drive size shown by Windows"));
-        ui.add(egui::DragValue::new(&mut size.value).range(1..=8 << 20))
-            .labelled_by(label.id);
+        let (response, typed) = number_box(ui, size.value as f64, 1.0..=f64::from(8 << 20), 0, "");
+        response.labelled_by(label.id);
+        size.value = typed as _;
         let unit = egui::ComboBox::from_id_salt("drive_size_unit")
             .width(64.0)
             .selected_text(size.unit.label())
@@ -4461,7 +4415,7 @@ mod tests {
             pending_bytes: 512,
             ..Default::default()
         });
-        quiet.get_by_label("2 pending");
+        assert!(quiet.query_all_by_label("2 pending").next().is_some());
         quiet.get_by_label("Written to SSD");
         for gone in [
             "Disk writes",
@@ -4491,7 +4445,7 @@ mod tests {
             egui::accesskit::Role::TextInput,
             "Cache for opening files (on disk)",
         );
-        harness.get_by_label("GB");
+        assert!(harness.query_all_by_label("GB").next().is_some());
         assert!(
             harness
                 .query_all_by_role(egui::accesskit::Role::SpinButton)
@@ -5372,7 +5326,7 @@ mod tests {
         let harness = harness_for(state, vec2(1_080.0, 900.0));
         let texts = harness
             .query_all_by_label("Interface size")
-            .filter(|node| node.accesskit_node().role() != egui::accesskit::Role::Slider)
+            .filter(|node| node.accesskit_node().role() == egui::accesskit::Role::Label)
             .count();
         assert_eq!(texts, 1, "the slider name is shown twice");
     }

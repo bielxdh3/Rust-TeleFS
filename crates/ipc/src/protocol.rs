@@ -32,9 +32,9 @@ pub const MAX_PREVIEW_BYTES: u64 = 10_000_000_000;
 pub const DEFAULT_PREVIEW_BYTES: u64 = 0;
 pub const MIN_CACHE_LIMIT_BYTES: u64 = 1_000_000_000;
 pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
-pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
-pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
-pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
+pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 3_600;
+pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 2_419_200;
+pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
 pub const MIN_WRITE_BUFFER_MB: u16 = 8;
 /// The wire's own bound; what a PC really allows is its physical memory (see `write_buffer`).
 pub const MAX_WRITE_BUFFER_MB: u16 = u16::MAX;

@@ -1687,7 +1687,7 @@ fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() 
 
     r.act(Action::SetSnapshotInterval {
         drive: "d1".into(),
-        interval_secs: 3_333,
+        interval_secs: 7_333,
         daily_at: None,
     });
 
@@ -1695,18 +1695,18 @@ fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() 
         r.take_sent(),
         vec![RequestBody::SetSnapshotInterval {
             drive: "d1".into(),
-            interval_secs: 3_333,
+            interval_secs: 7_333,
             daily_at: None,
         }]
     );
     assert!(r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
     let mut updated = drive("d1", DriveState::Stopped);
-    updated.snapshot_interval_secs = 3_333;
+    updated.snapshot_interval_secs = 7_333;
     r.reply(
         |body| matches!(body, RequestBody::SetSnapshotInterval { .. }),
         Ok(ResponseBody::Drive(updated)),
     );
-    assert_eq!(r.m().drive("d1").unwrap().snapshot_interval_secs, 3_333);
+    assert_eq!(r.m().drive("d1").unwrap().snapshot_interval_secs, 7_333);
     assert!(!r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
 }
 

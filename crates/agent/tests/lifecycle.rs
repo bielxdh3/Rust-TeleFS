@@ -2834,7 +2834,7 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
         &fx.agent,
         RequestBody::SetSnapshotInterval {
             drive: drive.id.clone(),
-            interval_secs: 300,
+            interval_secs: 7_200,
             daily_at: None,
         },
     )
@@ -2842,7 +2842,7 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
     assert!(matches!(
         updated,
         ResponseBody::Drive(DriveInfo {
-            snapshot_interval_secs: 300,
+            snapshot_interval_secs: 7_200,
             ..
         })
     ));
@@ -2868,7 +2868,7 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
     let ResponseBody::Drives { drives } = ok(&restarted, RequestBody::ListDrives).await else {
         panic!()
     };
-    assert_eq!(drives[0].snapshot_interval_secs, 300);
+    assert_eq!(drives[0].snapshot_interval_secs, 7_200);
     assert!(
         drives[0].last_snapshot_at_ms.is_some(),
         "the last backup time should survive an agent restart"
@@ -6377,7 +6377,7 @@ async fn a_daily_sync_runs_at_its_time_and_catches_up_after_a_missed_one() {
         &fx.agent,
         RequestBody::SetSnapshotInterval {
             drive: d.id.clone(),
-            interval_secs: 900,
+            interval_secs: 3_600,
             daily_at: Some(3 * 60),
         },
     )
@@ -6554,7 +6554,7 @@ async fn a_daily_sync_runs_once_when_the_local_hour_repeats() {
         &fx.agent,
         RequestBody::SetSnapshotInterval {
             drive: d.id.clone(),
-            interval_secs: 900,
+            interval_secs: 3_600,
             daily_at: Some(90),
         },
     )
@@ -6642,7 +6642,7 @@ async fn a_daily_time_that_cannot_be_saved_leaves_the_pending_run_due() {
     let d = add(&fx.agent, "v", "X:").await;
     let daily = |minute| RequestBody::SetSnapshotInterval {
         drive: d.id.clone(),
-        interval_secs: 900,
+        interval_secs: 3_600,
         daily_at: Some(minute),
     };
     ok(&fx.agent, daily(3 * 60)).await;
@@ -6681,7 +6681,7 @@ async fn a_daily_run_of_the_old_time_does_not_overwrite_the_new_times_marker() {
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     let daily = |minute| RequestBody::SetSnapshotInterval {
         drive: d.id.clone(),
-        interval_secs: 900,
+        interval_secs: 3_600,
         daily_at: Some(minute),
     };
     ok(&fx.agent, daily(18 * 60)).await;
@@ -7296,7 +7296,7 @@ async fn a_crash_between_saving_a_daily_time_and_its_marker_runs_nothing_retroac
         &fx.agent,
         RequestBody::SetSnapshotInterval {
             drive: d.id.clone(),
-            interval_secs: 900,
+            interval_secs: 3_600,
             daily_at: Some(18 * 60),
         },
     )
@@ -9048,7 +9048,7 @@ async fn a_daily_backup_of_a_synced_drive_is_made_after_pending_uploads() {
         &fx.agent,
         RequestBody::SetSnapshotInterval {
             drive: d.id.clone(),
-            interval_secs: 900,
+            interval_secs: 3_600,
             daily_at: Some(3 * 60),
         },
     )
