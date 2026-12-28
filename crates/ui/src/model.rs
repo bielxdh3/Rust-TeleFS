@@ -787,6 +787,9 @@ fn as_shown(mut d: DriveInfo) -> DriveInfo {
 }
 
 /// The agent's words in the window's language, including the sentences that carry a value.
+/// The agent's refusal to turn encryption off; the dialog recognizes it by its start.
+const ENCRYPTED_FILES: &str = "Files encrypted with this key: {}. Only this key can open them; delete them to turn encryption off.";
+
 pub(crate) fn localized_message(message: &str) -> String {
     // The detail after these may itself be a sentence of the agent.
     for template in [
@@ -805,7 +808,7 @@ pub(crate) fn localized_message(message: &str) -> String {
     for template in [
         "the mount point {} is a file, not a folder",
         "the mount folder {} is not empty; choose an empty folder",
-        "Files encrypted with this key: {}. Only this key can open them; delete them to turn encryption off.",
+        ENCRYPTED_FILES,
     ] {
         if let Some((before, after)) = template.split_once("{}")
             && let Some(value) = message
@@ -3296,7 +3299,9 @@ impl Model {
                 true
             }
             (Pending::SetEncryption(_, false), Some(Dialog::DisableEncryption { .. }))
-                if err.message().starts_with("Files encrypted with this key: ") =>
+                if ENCRYPTED_FILES
+                    .split_once("{}")
+                    .is_some_and(|(start, _)| err.message().starts_with(start)) =>
             {
                 self.encrypted_files_note = Some(localized_message(err.message()));
                 true
