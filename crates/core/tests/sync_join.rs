@@ -338,3 +338,30 @@ async fn enrolling_joins_once_and_keeps_what_this_pc_made_itself() {
         assert!(b.stat(name).is_ok(), "{name}");
     }
 }
+
+#[tokio::test]
+async fn a_file_trashed_on_another_pc_expires_here_too() {
+    const DAY_MS: i64 = 24 * 3600 * 1000;
+    let a = Fx::new(PART, 1 << 20);
+    let mut log = Vec::new();
+    a.vol.set_trash_days(30).unwrap();
+    write(&a.vol, "/f", &pattern(100)).await;
+    a.upload_all().await;
+    publish(&a.vol, &mut log);
+    let (_dir, b) = joining(&a);
+    b.sync_join("A").unwrap();
+
+    a.vol.delete("/f").unwrap();
+    publish(&a.vol, &mut log);
+    for (revision, record) in &log {
+        b.sync_merge(record, *revision, "A", "B").unwrap();
+    }
+    assert_eq!(b.trash().unwrap().len(), 1);
+
+    let seen = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert_eq!(b.expire_trash(seen).unwrap(), 0);
+    assert_eq!(b.expire_trash(seen + 31 * DAY_MS).unwrap(), 1);
+}
