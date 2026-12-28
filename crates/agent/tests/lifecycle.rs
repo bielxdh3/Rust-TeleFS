@@ -1921,7 +1921,7 @@ async fn damaged_latest_snapshot_records_the_fallback_head_as_the_restore_cursor
     mount(&agent, &adopted.id).await;
 
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(paths.drive_dir(&adopted.id).join("snapshot-state.json")).unwrap(),
+        &std::fs::read(paths.drive_dir(&adopted.id).join("backup-cursor.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -3381,7 +3381,7 @@ async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
     let hash = blake3::hash(&published_bytes).to_hex().to_string();
     let drive_root = fx.paths.drive_dir(&drive.id);
     std::fs::write(
-        drive_root.join("snapshot-state.json"),
+        drive_root.join("backup-cursor.json"),
         serde_json::to_vec(&serde_json::json!({
             "head_message_id": base_head_id,
             "catalog_hash": base_catalog_hash,
@@ -3393,7 +3393,7 @@ async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
     )
     .unwrap();
     std::fs::write(
-        drive_root.join("snapshot-publish.pending.json"),
+        drive_root.join("backup-pending.json"),
         serde_json::to_vec(&serde_json::json!({
             "version": 1,
             "base_head_id": base_head_id,
@@ -3465,7 +3465,7 @@ async fn a_head_fork_after_pin_keeps_its_snapshot_parts_protected() {
         "the forked snapshot still needs the previous file parts"
     );
     let ledger = telefs_agent::snapshots::Ledger::load(
-        &fx.paths.drive_dir(&drive.id).join("snapshots.json"),
+        &fx.paths.drive_dir(&drive.id).join("backup-ledger.json"),
     );
     assert!(ledger.pending.is_some(), "the head fork is not reconciled");
     fx.agent.shutdown().await;
@@ -4598,7 +4598,7 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
         .unwrap()
         .unwrap()
         .0;
-    std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap();
+    std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap();
 
     let (restored, _mounter) = build(&fx.paths, &fx.transport, fast());
     restored.start().await;
@@ -4633,7 +4633,7 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
         }]
     );
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap(),
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -4756,7 +4756,7 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
     telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
 
     let root = fx.paths.volume_dir(&drive.id);
-    let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("snapshot-state.json"));
+    let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("backup-cursor.json"));
     std::fs::copy(&staged, root.join("catalog.db.restore-pending")).unwrap();
     let journal = serde_json::json!({
         "version": 1,
@@ -4787,7 +4787,7 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
     );
     recovered_vol.close(h).unwrap();
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap(),
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(cursor["head_message_id"].as_i64(), Some(i64::from(head_id)));
@@ -6341,7 +6341,7 @@ async fn removing_a_drive_with_a_missing_or_damaged_snapshot_ledger_deletes_noth
         let d = add(&fx.agent, "v", "X:").await;
         mount(&fx.agent, &d.id).await;
         snapshot_then_unmount(&fx, &d.id).await;
-        let ledger = fx.paths.drive_dir(&d.id).join("snapshots.json");
+        let ledger = fx.paths.drive_dir(&d.id).join("backup-ledger.json");
         assert!(ledger.exists(), "a published snapshot leaves a ledger");
         if damage {
             std::fs::write(&ledger, b"{not json").unwrap();
@@ -9156,7 +9156,7 @@ async fn a_daily_backup_of_a_synced_drive_is_made_after_pending_uploads() {
     said.expect("the window is told why there is no backup");
     assert_eq!(remote_head(&fx.transport, channel).await, None);
     // a postponed backup must not go on holding back the deletion of replaced parts
-    let ledger = std::fs::read(fx.paths.drive_dir(&d.id).join("snapshots.json")).unwrap();
+    let ledger = std::fs::read(fx.paths.drive_dir(&d.id).join("backup-ledger.json")).unwrap();
     let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
     assert!(
         ledger["pending"].is_null(),

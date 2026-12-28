@@ -27,7 +27,9 @@ use telefs_core::crypto::{
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
-use telefs_core::upgrade::{changed_by_older_release, upgrade_volume};
+use telefs_core::upgrade::{
+    BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING, changed_by_older_release, upgrade_volume,
+};
 use telefs_core::volume::{
     ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
@@ -1175,7 +1177,7 @@ fn recover_pending_restores(
             return errors;
         }
         for (id, root, cursor) in recovered {
-            let cursor_path = paths.drive_dir(&id).join("snapshot-state.json");
+            let cursor_path = paths.drive_dir(&id).join(BACKUP_CURSOR);
             if let Err(error) = save_snapshot_cursor(&cursor_path, &cursor) {
                 errors.insert(
                     id,
@@ -3160,7 +3162,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     fn ledger_path(&self, id: &str) -> PathBuf {
-        self.paths.drive_dir(id).join("snapshots.json")
+        self.paths.drive_dir(id).join(BACKUP_LEDGER)
     }
 
     fn snap_ctx(&self, d: &Drive<T>, run: &Running<T>) -> Option<SnapCtx<T>> {
@@ -3174,11 +3176,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             key_envelope: None,
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
-            cursor_file: self.paths.drive_dir(&id).join("snapshot-state.json"),
-            pending_publish_file: self
-                .paths
-                .drive_dir(&id)
-                .join("snapshot-publish.pending.json"),
+            cursor_file: self.paths.drive_dir(&id).join(BACKUP_CURSOR),
+            pending_publish_file: self.paths.drive_dir(&id).join(BACKUP_PENDING),
             conflicts: self.paths.drive_dir(&id).join("conflicts"),
             lock: d.snap.clone(),
             routing: d.routing.clone(),
@@ -3509,11 +3508,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let id = lock(&d.rec).id.clone();
         // held so that no route change is saved between the new routes and putting them back
         let persist = lock(&self.persist);
-        save_snapshot_cursor(
-            &self.paths.drive_dir(&id).join("snapshot-state.json"),
-            cursor,
-        )
-        .map_err(|e| err(ErrorCode::Internal, e))?;
+        save_snapshot_cursor(&self.paths.drive_dir(&id).join(BACKUP_CURSOR), cursor)
+            .map_err(|e| err(ErrorCode::Internal, e))?;
         Self::failing_save()?;
         let set_routes = |current: &mut DriveRecord| {
             current.folder_channels = routing.folder_channels.clone();
@@ -3775,11 +3771,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             key_envelope,
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&rec.id),
-            cursor_file: self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
-            pending_publish_file: self
-                .paths
-                .drive_dir(&rec.id)
-                .join("snapshot-publish.pending.json"),
+            cursor_file: self.paths.drive_dir(&rec.id).join(BACKUP_CURSOR),
+            pending_publish_file: self.paths.drive_dir(&rec.id).join(BACKUP_PENDING),
             conflicts: self.paths.drive_dir(&rec.id).join("conflicts"),
             lock: d.snap.clone(),
             routing: d.routing.clone(),
@@ -5604,7 +5597,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         set_routes(&mut lock(&d.rec));
         install_routes(&d, None);
         save_snapshot_cursor(
-            &self.paths.drive_dir(id).join("snapshot-state.json"),
+            &self.paths.drive_dir(id).join(BACKUP_CURSOR),
             &SnapshotCursor {
                 head_message_id: Some(restored_head_id),
                 catalog_hash: Some(hash_hex(&snapshot_bytes)),

@@ -10,6 +10,11 @@ use crate::volume::try_holds_a_catalog;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
+/// Where this release keeps what it knows about the remote backups, in the drive's folder.
+pub const BACKUP_CURSOR: &str = "backup-cursor.json";
+pub const BACKUP_PENDING: &str = "backup-pending.json";
+pub const BACKUP_LEDGER: &str = "backup-ledger.json";
+
 /// Newest catalog schema of a released version that works in `vol` itself.
 const LAST_IN_PLACE: i64 = 16;
 /// Kept free on top of what the copy takes.
@@ -36,6 +41,41 @@ pub fn custom_cache_dir(custom: &Path) -> PathBuf {
 /// drive's folder under a custom cache location and `free` the bytes free for the copy. The new
 /// folder appears in one rename, so an interrupted or failed upgrade is simply started over.
 pub fn upgrade_volume(drive_dir: &Path, custom: Option<&Path>, free: Option<u64>) -> Result<()> {
+    upgrade_catalog(drive_dir, custom, free)?;
+    adopt_backup_state(drive_dir)?;
+    Ok(())
+}
+
+/// Take over the older release's backup state under names it does not read. Releases up to 1.0.2
+/// publish over any head their `snapshot-state.json` names, so this one must never write there.
+fn adopt_backup_state(drive_dir: &Path) -> std::io::Result<()> {
+    if !volume_dir(drive_dir).exists() {
+        return Ok(());
+    }
+    // moved: without its ledger the older release deletes no remote part
+    for (old, new) in [
+        ("snapshot-publish.pending.json", BACKUP_PENDING),
+        ("snapshots.json", BACKUP_LEDGER),
+    ] {
+        let (old, new) = (drive_dir.join(old), drive_dir.join(new));
+        if old.exists() && !new.exists() {
+            std::fs::rename(old, new)?;
+        }
+    }
+    // copied: the older release keeps the head it saw, so a newer one stops its backups
+    let (old, new) = (
+        drive_dir.join("snapshot-state.json"),
+        drive_dir.join(BACKUP_CURSOR),
+    );
+    if old.exists() && !new.exists() {
+        let tmp = new.with_extension("json.tmp");
+        crate::write_synced(&tmp, &std::fs::read(old)?)?;
+        std::fs::rename(tmp, new)?;
+    }
+    Ok(())
+}
+
+fn upgrade_catalog(drive_dir: &Path, custom: Option<&Path>, free: Option<u64>) -> Result<()> {
     let target = volume_dir(drive_dir);
     if target.exists() {
         return Ok(());
