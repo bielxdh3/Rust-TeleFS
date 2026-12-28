@@ -2767,7 +2767,8 @@ async fn a_verified_upload_that_never_reads_back_is_never_reported_done() {
             .all(|r| r.outcome != UploadOutcome::Confirmed),
         "{reports:?}"
     );
-    assert_eq!(v.stats().unwrap().queue.pending_bytes, 500);
+    let queue = v.stats().unwrap().queue;
+    assert_eq!((queue.failed, queue.failed_bytes), (1, 500), "kept, not dropped");
 }
 
 #[tokio::test]
