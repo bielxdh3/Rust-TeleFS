@@ -121,6 +121,7 @@ class PickerTest {
     private fun pick(result: Int, vararg ids: Int) {
         Robolectric.buildContentProvider(PickedProvider::class.java).create("picked")
         signIn()
+        model.select(Tab.Files)
         var shown by mutableStateOf(model.state)
         model.onChange = { shown = it }
         rule.setContent { TeleFsTheme(false) { App(model, shown) } }

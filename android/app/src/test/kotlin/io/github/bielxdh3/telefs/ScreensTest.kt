@@ -85,6 +85,7 @@ class ScreensTest {
     @Test
     fun aFileOpensItsDetailAndBackClosesIt() {
         signIn()
+        model.select(Tab.Files)
         val file = entry("Contrato aluguel.pdf")
         model.openFile(file.id)
         assertEquals(file, state.file)

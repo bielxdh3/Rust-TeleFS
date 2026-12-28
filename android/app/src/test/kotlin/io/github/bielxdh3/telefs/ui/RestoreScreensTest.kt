@@ -48,6 +48,7 @@ class RestoreScreensTest {
     fun eachFolderKeepsItsOwnScrollPosition() {
         model.qrScanned()
         model.openDrive(model.state.drives.first().id)
+        model.select(Tab.Files)
         show { App(model, it) }
         rule.onNodeWithText("Fotos").performClick()
         list.performScrollToIndex(5)

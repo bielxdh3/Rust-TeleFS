@@ -86,7 +86,7 @@ class RestoreTest {
         restored.openDrive(locked)
         restored.unlockDrive(FakeRepository.DRIVE_PASSWORD)
 
-        assertEquals(Tab.Files, restored.state.tab)
+        assertEquals(Tab.Home, restored.state.tab)
         assertNull(restored.state.folderId)
     }
 
