@@ -10,6 +10,7 @@ use crate::drive::{
     is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, save_drives,
     volume_config,
 };
+use crate::listing::Listings;
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
 use crate::schedule::{Clock, latest_occurrence_day};
@@ -318,19 +319,13 @@ fn remote_name_with_suffix(name: &str, suffix: &str) -> String {
 }
 
 async fn fetch_remote_tree<T: Transport>(
+    listings: &Listings,
     transport: &T,
     dialog: i64,
+    every: Duration,
 ) -> Result<(Vec<String>, Vec<RemoteViewFile>), String> {
-    let listing = transport
-        .list_documents(dialog, usize::MAX)
-        .await
-        .map_err(|error| error.to_string())?;
-    if listing.truncated {
-        return Err(
-            "Telegram did not finish listing this chat; the previous folder was kept".into(),
-        );
-    }
-    Ok(remote_tree_entries(dialog, &listing.documents))
+    let documents = listings.documents(transport, dialog, every).await?;
+    Ok(remote_tree_entries(dialog, &documents))
 }
 
 fn apply_remote_tree<T: Transport>(
@@ -1553,6 +1548,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     session_pending: std::sync::atomic::AtomicBool,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
     imported_chats: Arc<Mutex<BTreeMap<i64, ImportedChatInfo>>>,
+    listings: Arc<Listings>,
     remote_view_changes: watch::Sender<u64>,
     /// Held from reading the registry to renaming the file into place, so a slower writer can
     /// never replace a newer drives.json with an older view (all writers share one temp file).
@@ -2051,6 +2047,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drives.size(write_settings);
         let imported_chats = load_imported_chats(&paths.imported_chats_file())?;
         let (remote_view_changes, _) = watch::channel(0u64);
+        let listings = Arc::new(Listings::new(
+            paths
+                .imported_chats_file()
+                .parent()
+                .unwrap_or(Path::new(".")),
+        ));
         let agent = Arc::new(Self {
             transport,
             auth,
@@ -2062,6 +2064,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             events,
             drives,
             imported_chats: Arc::new(Mutex::new(imported_chats)),
+            listings,
             remote_view_changes,
             persist: Mutex::new(()),
             reserved_channels: Mutex::new(BTreeSet::new()),
@@ -2707,6 +2710,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn import_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         if let Some(chat) = lock(&self.imported_chats).get(&chat_id).cloned() {
+            // importing it again is how the person asks for a full check
+            self.listings.forget(chat_id);
             self.notify_remote_views_changed();
             return Ok(ResponseBody::ImportedChat(chat));
         }
@@ -2821,6 +2826,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Err(error) = self.save() {
             tracing::warn!("imported chat {chat_id} removed, cleanup not cleared: {error:?}");
         }
+        self.listings.forget(chat_id);
         self.notify_remote_views_changed();
         self.configure_imported_dialogs().await;
         Ok(ResponseBody::Ack)
@@ -3932,6 +3938,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 id.to_owned(),
             );
             let ui_settings = self.paths.ui_settings_file();
+            let listings = self.listings.clone();
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
                 loop {
@@ -3947,7 +3954,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(transport.as_ref(), chat.id) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every) => tree.map(Arc::new),
                                 };
                                 fetched.insert(chat.id, tree.clone());
                                 tree
@@ -4002,7 +4009,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(transport.as_ref(), route.dialog_id) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), route.dialog_id, remote_check_every) => tree.map(Arc::new),
                                 };
                                 fetched.insert(route.dialog_id, tree.clone());
                                 tree

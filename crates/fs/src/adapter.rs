@@ -170,11 +170,21 @@ unsafe fn pwstr(p: PWSTR) -> String {
     }
 }
 
-fn info_of(n: &Node) -> FileInfo {
+fn attributes_of<S: RemoteStorage>(vol: &Volume<S>, n: &Node) -> u32 {
+    let attributes = translate::attributes(n.kind, n.readonly);
+    let remote = n.kind == NodeKind::File && n.readonly;
+    if remote && vol.is_remote_view(n).unwrap_or(false) {
+        translate::remote_view(attributes)
+    } else {
+        attributes
+    }
+}
+
+fn info_of<S: RemoteStorage>(vol: &Volume<S>, n: &Node) -> FileInfo {
     let t = translate::ms_to_filetime;
     let dir = n.kind == NodeKind::Dir;
     FileInfo {
-        FileAttributes: translate::attributes(n.kind, n.readonly),
+        FileAttributes: attributes_of(vol, n),
         AllocationSize: if dir {
             0
         } else {
@@ -237,7 +247,7 @@ fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInf
     } else {
         sh.vol.fstat(c.handle)?
     };
-    Ok(info_of(&node))
+    Ok(info_of(&sh.vol, &node))
 }
 
 fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(), NTSTATUS> {
@@ -304,7 +314,7 @@ unsafe extern "C" fn get_security_by_name<S: RemoteStorage>(
             Err(e) => return st(&e),
         };
         if !attrs.is_null() {
-            *attrs = translate::attributes(node.kind, node.readonly);
+            *attrs = attributes_of(&sh.vol, &node);
         }
         copy_sd(sh, sd, sd_len)
     })
@@ -337,7 +347,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
             match sh.vol.mkdir(&path) {
                 Ok(n) => match sh.vol.open_dir(&path) {
                     Ok(h) => {
-                        *fi = info_of(&n);
+                        *fi = info_of(&sh.vol, &n);
                         *out_ctx = new_ctx(sh, h, true);
                         w::STATUS_SUCCESS
                     }
@@ -372,7 +382,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                             return st(&e);
                         }
                     };
-                    *fi = info_of(&n);
+                    *fi = info_of(&sh.vol, &n);
                     *out_ctx = new_ctx(sh, h, false);
                     w::STATUS_SUCCESS
                 }
@@ -413,7 +423,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
                     return st(&e);
                 }
             };
-            *fi = info_of(&node);
+            *fi = info_of(&sh.vol, &node);
             *out_ctx = new_ctx(sh, h, true);
             return w::STATUS_SUCCESS;
         }
@@ -431,7 +441,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
             },
         ) {
             Ok((h, n)) => {
-                *fi = info_of(&n);
+                *fi = info_of(&sh.vol, &n);
                 *out_ctx = new_ctx(sh, h, false);
                 w::STATUS_SUCCESS
             }
@@ -801,15 +811,21 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
                     if let Some(parent_id) = dir.parent {
                         match sh.vol.stat_id(parent_id) {
                             Ok(parent) => {
-                                fill_entry(sh, dirbuf, ".", &info_of(&dir), &mut status);
-                                fill_entry(sh, dirbuf, "..", &info_of(&parent), &mut status);
+                                fill_entry(sh, dirbuf, ".", &info_of(&sh.vol, &dir), &mut status);
+                                fill_entry(
+                                    sh,
+                                    dirbuf,
+                                    "..",
+                                    &info_of(&sh.vol, &parent),
+                                    &mut status,
+                                );
                             }
                             Err(e) => status = st(&e),
                         }
                     }
                     if status >= 0 {
                         for n in &children {
-                            if !fill_entry(sh, dirbuf, &n.name, &info_of(n), &mut status) {
+                            if !fill_entry(sh, dirbuf, &n.name, &info_of(&sh.vol, n), &mut status) {
                                 break;
                             }
                         }
