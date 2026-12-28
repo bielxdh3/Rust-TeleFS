@@ -1136,3 +1136,21 @@ async fn an_encrypted_drive_with_no_head_gets_one_encrypted_as_the_pc_does() {
     let again = next.open("aa", unlock, &none).unwrap();
     assert_eq!(names(&again), ["phone.txt"]);
 }
+
+#[test]
+fn a_drive_is_renamed_here_and_in_its_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let cancel = Cancellation::new();
+
+    registry.rename("aa", "  Photos ", &cancel).unwrap();
+
+    assert_eq!(registry.drives().unwrap()[0].name, "Photos");
+    assert_eq!(registry.discover(&cancel).unwrap()[0].name, "Photos");
+    let blank = registry.rename("aa", " ", &cancel);
+    assert_eq!(code(blank), ErrorCode::InvalidName);
+    let missing = registry.rename("zz", "Music", &cancel);
+    assert_eq!(code(missing), ErrorCode::NotFound);
+}
