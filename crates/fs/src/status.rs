@@ -85,6 +85,20 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
     }
 }
 
+/// Failures of the drive itself (not ordinary answers like "not found"): each one Windows gets
+/// is logged with its reason, or an "I/O device error" in Explorer cannot be traced.
+pub fn is_fault(kind: ErrorKind) -> bool {
+    matches!(
+        status_of(kind),
+        DISK_FULL
+            | DEVICE_NOT_READY
+            | IO_DEVICE_ERROR
+            | UNEXPECTED_IO_ERROR
+            | FILE_CORRUPT_ERROR
+            | UNSUCCESSFUL
+    )
+}
+
 /// Like [`status_of`] for an operation whose *parent* path may be what is missing.
 pub fn status_of_for_create(kind: ErrorKind) -> NtStatus {
     match kind {
@@ -124,6 +138,22 @@ mod tests {
             status_of_for_create(ErrorKind::NoSpace),
             status_of(ErrorKind::NoSpace)
         );
+    }
+
+    #[test]
+    fn failures_of_the_drive_are_logged_and_ordinary_answers_are_not() {
+        for k in [
+            ErrorKind::StorageTransient,
+            ErrorKind::StoragePermanent,
+            ErrorKind::Io,
+            ErrorKind::Db,
+            ErrorKind::Integrity,
+            ErrorKind::NoSpace,
+        ] {
+            assert!(is_fault(k), "{k:?}");
+        }
+        assert!(!is_fault(ErrorKind::NotFound));
+        assert!(!is_fault(ErrorKind::AlreadyExists));
     }
 
     #[test]

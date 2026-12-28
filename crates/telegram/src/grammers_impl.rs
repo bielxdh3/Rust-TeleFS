@@ -1964,7 +1964,7 @@ impl Transport for GrammersTransport {
             }
         };
         ok.then_some(())
-            .ok_or_else(|| other("the server refused a file part"))
+            .ok_or_else(|| other(crate::error::REFUSED_PART))
     }
 
     async fn send_document(&self, up: DocumentUpload<'_>) -> TgResult<Message> {
