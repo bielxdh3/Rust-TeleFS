@@ -654,8 +654,10 @@ class AppModel(
         }
     }
 
-    fun createDrive() {
-        if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, "TeleFS")))
+    fun createDrive(name: String = NEW_DRIVE_NAME) {
+        val wanted = name.trim()
+        if (wanted.isEmpty()) return
+        if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, wanted)))
         if (state.screen != Screen.Drives || state.offline || state.adding != null) return
         // The button stays while the channel is made; a second tap must not make a second drive.
         if (asking) return
@@ -663,7 +665,7 @@ class AppModel(
         val mine = session0
         set(state.copy(addNote = null))
         scope.launch {
-            val result = attempt { repository.create() }
+            val result = attempt { repository.create(wanted) }
             asking = false
             if (session0 !== mine) return@launch
             result.fold(
