@@ -212,13 +212,11 @@ impl PrefsFile {
         language: Lang,
         start_with_windows: bool,
         write_mode: WriteMode,
-        write_buffer_mb: u16,
     ) -> std::io::Result<()> {
         let mut prefs = self.try_load()?;
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         prefs.write_mode = write_mode;
-        prefs.write_buffer_mb = write_buffer_mb;
         self.save(&prefs.sanitized())
     }
 
@@ -487,15 +485,16 @@ mod tests {
     }
 
     #[test]
-    fn installer_write_choice_and_ram_limit_share_the_ui_settings_file() {
+    fn installer_write_choice_keeps_the_ram_limit_the_user_set() {
         let (_d, f) = file();
         f.save(&UiPrefs {
             theme: ThemeChoice::Dark,
+            write_buffer_mb: 96,
             ..UiPrefs::default()
         })
         .unwrap();
 
-        f.set_installer_preferences(Lang::PtBr, false, WriteMode::SaveSsd, 96)
+        f.set_installer_preferences(Lang::PtBr, false, WriteMode::SaveSsd)
             .unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
@@ -504,6 +503,20 @@ mod tests {
         assert_eq!(saved["write_buffer_mb"], 96);
         assert_eq!(saved["theme"], "dark");
         assert!(!saved["start_with_windows"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn installer_choices_on_a_fresh_install_leave_the_apps_default_ram_limit() {
+        let (_d, f) = file();
+
+        f.set_installer_preferences(Lang::PtBr, false, WriteMode::SaveSsd)
+            .unwrap();
+
+        let cap_mb = telefs_ipc::write_buffer::machine_cap_mb();
+        assert_eq!(
+            f.load().write_buffer_mb,
+            telefs_ipc::write_buffer::default_mb(cap_mb, 1)
+        );
     }
 
     #[test]

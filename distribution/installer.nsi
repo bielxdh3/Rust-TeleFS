@@ -36,8 +36,6 @@ VIProductVersion "${VERSION}.0"
 Var UiSettingsFile
 Var WriteMode
 Var WriteBufferMb
-Var WriteBufferInput
-Var PcMemoryMb
 Var WriteModeNextButton
 Var WriteModeSaveRadio
 Var WriteModeSaferRadio
@@ -61,7 +59,6 @@ Var WinFspInstalled
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${__FILEDIR__}\..\LICENSE"
 Page custom WriteModePageCreate WriteModePageLeave
-Page custom BufferPageCreate BufferPageLeave
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -110,18 +107,8 @@ LangString WM_SAVE_POWER_WARNING ${LANG_ENGLISH} "If power goes out during a cop
 LangString WM_SAVE_POWER_WARNING ${LANG_PORTUGUESEBR} "Se faltar luz durante uma cópia, você precisa copiá-la de novo."
 LangString WM_SAVE_RAM_PREFIX ${LANG_ENGLISH} "Uses up to"
 LangString WM_SAVE_RAM_PREFIX ${LANG_PORTUGUESEBR} "Usa até"
-LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory per drive (change it on the next page or in the app), plus 1 MB per upload."
-LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória por drive (muda na próxima página ou no app), mais 1 MB por envio."
-LangString BUF_TITLE ${LANG_ENGLISH} "Memory used to copy files"
-LangString BUF_TITLE ${LANG_PORTUGUESEBR} "Memória usada para copiar arquivos"
-LangString BUF_LABEL ${LANG_ENGLISH} "Memory buffer per drive, in MB:"
-LangString BUF_LABEL ${LANG_PORTUGUESEBR} "Memória de cópia por drive, em MB:"
-LangString BUF_NOTE ${LANG_ENGLISH} "Each drive has its own. Above 20% of this PC memory the computer may get slow or freeze."
-LangString BUF_NOTE ${LANG_PORTUGUESEBR} "Cada drive tem a sua. Acima de 20% da memória deste PC o computador pode ficar lento ou travar."
-LangString BUF_WARNING ${LANG_ENGLISH} "That is above 20% of this PC memory: the computer may get slow or freeze."
-LangString BUF_WARNING ${LANG_PORTUGUESEBR} "Isso passa de 20% da memória deste PC: o computador pode ficar lento ou travar."
-LangString BUF_INVALID ${LANG_ENGLISH} "Type a number of MB, from 8 up to the memory of this PC."
-LangString BUF_INVALID ${LANG_PORTUGUESEBR} "Digite um número em MB, de 8 até a memória deste PC."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory per drive (change it in the app's Settings), plus 1 MB per upload."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória por drive (muda nas Configurações do app), mais 1 MB por envio."
 LangString WM_SAFE_TITLE ${LANG_ENGLISH} "Safer if power fails"
 LangString WM_SAFE_TITLE ${LANG_PORTUGUESEBR} "Mais seguro contra queda de luz"
 LangString WM_SAFE_DETAILS ${LANG_ENGLISH} "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy."
@@ -260,7 +247,7 @@ Function SaveInstallerPreferences
     StrCpy $1 "pt-BR"
   ${EndIf}
   ClearErrors
-  ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode" "$WriteBufferMb"' $3
+  ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode"' $3
   IfErrors installer_preferences_failed
   StrCmp $3 0 installer_preferences_saved installer_preferences_failed
 installer_preferences_failed:
@@ -343,50 +330,6 @@ Function WriteModePageLeave
     StrCpy $WriteMode ""
     Call WriteModeRecheckNext
     Abort
-  ${EndIf}
-FunctionEnd
-
-; The buffer is a choice of the RAM mode only. Above 20% of the memory it warns and goes on.
-Function BufferPageCreate
-  StrCmp $WriteMode "save_ssd" +2
-  Abort
-  System::Call 'kernel32::GetPhysicallyInstalledSystemMemory(*l .r0) i .r1'
-  ; it fails on bad SMBIOS data (some VMs): skip the page and keep the effective buffer
-  ${If} $1 = 0
-    Abort
-  ${EndIf}
-  IntOp $PcMemoryMb $0 / 1024
-  ${If} $PcMemoryMb > 65535
-    StrCpy $PcMemoryMb 65535
-  ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "$(BUF_TITLE)" " "
-  nsDialogs::Create 1018
-  Pop $0
-  ${If} $0 == error
-    Abort
-  ${EndIf}
-  ${NSD_CreateLabel} 0u 0u 100% 12u "$(BUF_LABEL)"
-  Pop $0
-  ${NSD_CreateNumber} 0u 14u 30% 13u "$WriteBufferMb"
-  Pop $WriteBufferInput
-  ${NSD_CreateLabel} 0u 32u 100% 30u "$(BUF_NOTE)"
-  Pop $0
-  ${NSD_SetFocus} $WriteBufferInput
-  nsDialogs::Show
-FunctionEnd
-
-Function BufferPageLeave
-  ${NSD_GetText} $WriteBufferInput $1
-  IntOp $1 $1 + 0
-  ${If} $1 < 8
-  ${OrIf} $1 > $PcMemoryMb
-    MessageBox MB_ICONEXCLAMATION|MB_OK "$(BUF_INVALID)"
-    Abort
-  ${EndIf}
-  StrCpy $WriteBufferMb $1
-  IntOp $2 $PcMemoryMb / 5
-  ${If} $1 > $2
-    MessageBox MB_ICONEXCLAMATION|MB_OK "$(BUF_WARNING)"
   ${EndIf}
 FunctionEnd
 
