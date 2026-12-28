@@ -577,11 +577,14 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
         widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
     }
     let delivery = model.login.code_delivery.map(|(d, _)| d);
-    match delivery.map(|d| d.via) {
-        Some(CodeVia::App) => widgets::small_muted(ui, "Sent to your Telegram app."),
-        Some(CodeVia::Sms) => widgets::small_muted(ui, "Sent by SMS."),
-        Some(CodeVia::Call) => widgets::small_muted(ui, "Told in a phone call."),
-        Some(CodeVia::Other) | None => {}
+    let sent = delivery.and_then(|d| match d.via {
+        CodeVia::App => Some("Sent to your Telegram app."),
+        CodeVia::Sms => Some("Sent by SMS."),
+        CodeVia::Call => Some("Told in a phone call."),
+        CodeVia::Other => None,
+    });
+    if let Some(sent) = sent {
+        widgets::small_muted(ui, sent);
     }
     if let Some(wait) = model.resend_wait_secs() {
         let label = tr(match delivery.and_then(|d| d.next) {
