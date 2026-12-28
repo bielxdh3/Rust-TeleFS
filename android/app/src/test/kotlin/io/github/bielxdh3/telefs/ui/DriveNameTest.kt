@@ -12,6 +12,7 @@ import androidx.compose.ui.test.performTextReplacement
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.FakeRepository
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.Repository
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -19,6 +20,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import uniffi.telefs_android_bridge.FoundDrive
 
 /** A new drive is named by the person who makes it. */
 @RunWith(RobolectricTestRunner::class)
@@ -28,7 +30,12 @@ class DriveNameTest {
     @get:Rule
     val rule = createAndroidComposeRule<ComponentActivity>()
 
-    private val model = AppModel(FakeRepository(drives = emptyList()))
+    // With a drive to find in the account, the screen offers that and not a new one.
+    private val model = AppModel(
+        object : Repository by FakeRepository(drives = emptyList()) {
+            override fun discover() = emptyList<FoundDrive>()
+        },
+    )
 
     private fun text(id: Int) = rule.activity.getString(id)
 
