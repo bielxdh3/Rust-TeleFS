@@ -3393,7 +3393,9 @@ impl Model {
                             // saved by its own request, which may have been refused
                             let write_buffer_mb = d.options.write_buffer_mb;
                             let remember = d.options.remember_password;
+                            let label = std::mem::take(&mut d.options.label);
                             d.options = *options;
+                            d.options.label = label;
                             d.options.write_buffer_mb = write_buffer_mb;
                             d.options.remember_password = remember;
                         }
