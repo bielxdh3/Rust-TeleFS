@@ -160,6 +160,10 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
 
     override fun forget() = records.clear()
 
+    override fun rename(id: String, name: String, cancel: Cancellation) {
+        records.replaceAll { if (it.id == id) it.copy(name = name) else it }
+    }
+
     override fun discover(cancel: Cancellation) = emptyList<FoundDrive>()
 
     var synced = SyncState.UP_TO_DATE

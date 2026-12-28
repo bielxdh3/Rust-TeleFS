@@ -261,4 +261,6 @@
     <string name="page_number">Página %1$d</string>
     <string name="play_media">Reproduzir</string>
     <string name="pause_media">Pausar</string>
+    <string name="rename_drive">Renomear drive</string>
+    <string name="rename_drive_failed">Não foi possível renomear o drive. Confira a conexão e tente de novo.</string>
 </resources>

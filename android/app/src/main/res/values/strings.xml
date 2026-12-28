@@ -261,4 +261,6 @@
     <string name="page_number">Page %1$d</string>
     <string name="play_media">Play</string>
     <string name="pause_media">Pause</string>
+    <string name="rename_drive">Rename drive</string>
+    <string name="rename_drive_failed">The drive could not be renamed. Check the connection and try again.</string>
 </resources>

@@ -787,6 +787,7 @@ trait DriveRegistryOps: Send + Sync {
     fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
     fn add(&self, record: drives::DriveRecord) -> Result<()>;
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
+    fn rename(&self, id: &str, name: &str, cancel: &runtime::Cancellation) -> Result<()>;
     fn forget(&self) -> Result<()>;
     fn sync(&self, id: &str, cancel: &runtime::Cancellation) -> Result<drives::SyncState>;
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
@@ -811,6 +812,10 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
 
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord> {
         Ok(drives::Registry::create(self, name, cancel)?)
+    }
+
+    fn rename(&self, id: &str, name: &str, cancel: &runtime::Cancellation) -> Result<()> {
+        Ok(drives::Registry::rename(self, id, name, cancel)?)
     }
 
     fn forget(&self) -> Result<()> {
@@ -868,6 +873,11 @@ impl DriveRegistry {
     /// A new, unencrypted drive, made in the account and added to this phone.
     pub fn create(&self, name: String, cancel: Arc<Cancellation>) -> Result<drives::DriveRecord> {
         self.0.create(&name, &cancel.0)
+    }
+
+    /// Rename a drive and its channel; see `Registry::rename`.
+    pub fn rename(&self, id: String, name: String, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.rename(&id, &name, &cancel.0)
     }
 
     /// Forget which drives this phone has; see `Registry::forget`.

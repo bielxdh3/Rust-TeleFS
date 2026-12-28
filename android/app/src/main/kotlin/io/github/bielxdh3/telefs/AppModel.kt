@@ -155,6 +155,7 @@ data class AppState(
     // So do looking for drives and adding one.
     val addNote: DriveNote? = null,
     val searchFailed: Boolean = false,
+    val renameFailed: Boolean = false,
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
@@ -681,6 +682,25 @@ class AppModel(
                 },
                 { set(state.copy(addNote = DriveNote.AddFailed)) },
             )
+        }
+    }
+
+    /** Renames the open drive, on the phone and in its channel. */
+    fun renameDrive(name: String) {
+        val drive = state.drive ?: return
+        val wanted = name.trim()
+        if (wanted.isEmpty() || wanted == drive.name) return
+        fun Drive.renamed() = if (id == drive.id) copy(name = wanted) else this
+        fun done() = set(
+            state.copy(drive = state.drive?.renamed(), drives = state.drives.map { it.renamed() }, renameFailed = false),
+        )
+        if (login == null) return done()
+        val mine = session0
+        set(state.copy(renameFailed = false))
+        scope.launch {
+            val result = attempt { repository.renameDrive(drive.id, wanted) }
+            if (session0 !== mine) return@launch
+            result.fold({ done() }, { set(state.copy(renameFailed = true)) })
         }
     }
 

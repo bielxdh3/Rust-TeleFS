@@ -61,6 +61,9 @@ class BridgeRepository(
 
     override fun create(name: String): Drive = added(Cancellation().use { registry.create(name, it) })
 
+    override fun renameDrive(id: Int, name: String) =
+        Cancellation().use { registry.rename(registry.drives()[id - 1].id, name, it) }
+
     override fun open(drive: Drive, password: String?) {
         val id = registry.drives()[drive.id - 1].id
         val secret = password ?: passwords?.get(id)
