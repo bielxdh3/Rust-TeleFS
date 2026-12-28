@@ -2509,3 +2509,25 @@ async fn a_write_without_room_does_not_hold_back_the_queued_file() {
     assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
     v.close(b).unwrap();
 }
+
+/// Every write rotates the remote publication id, but the window holds the one it last listed.
+#[tokio::test]
+async fn cancel_and_pause_take_the_identity_listed_while_the_same_copy_is_writing() {
+    let fx = Fx::new(64 * MIB);
+    let v = fx.open("A");
+    let h = v.create("/a.bin").unwrap();
+    v.write(h, 0, b"first").await.unwrap();
+    let listed = v.upload_progress(0).unwrap().0.remove(0);
+    v.write(h, 5, b"more").await.unwrap();
+
+    assert!(
+        v.set_upload_paused("/a.bin", listed.node, listed.publication_id, true)
+            .unwrap(),
+        "the pause was refused while the same copy went on"
+    );
+    assert!(
+        v.cancel_upload("/a.bin", listed.node, listed.publication_id)
+            .unwrap(),
+        "the cancel was refused while the same copy went on"
+    );
+}

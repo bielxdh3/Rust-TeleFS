@@ -40,6 +40,14 @@ pub struct UploadFileProgress {
 }
 
 impl<S: RemoteStorage> Volume<S> {
+    /// The identity of this upload as the window knows it, given the job's `current` one.
+    fn listed_id(&self, node: u64, current: UploadId) -> UploadId {
+        lock(&self.inner.listed_ids)
+            .get(&node)
+            .copied()
+            .unwrap_or(current)
+    }
+
     /// Part streams currently inside the remote storage call, including dirty parts being
     /// streamed while a drive write is still open.
     pub fn active_upload_parts(&self) -> u64 {
@@ -158,6 +166,7 @@ impl<S: RemoteStorage> Volume<S> {
                     "remote_confirmed" => UploadFileState::Confirmed,
                     _ => UploadFileState::Failed,
                 };
+                let publication_id = self.listed_id(node, publication_id);
                 let total_parts = size.div_ceil(part_size).min(u64::from(u32::MAX)) as u32;
                 files.push(UploadFileProgress {
                     node,
@@ -219,7 +228,7 @@ impl<S: RemoteStorage> Volume<S> {
         ) {
             return Ok(false);
         }
-        if self.inner.queue.upload_id(node)? != expected {
+        if self.listed_id(node, self.inner.queue.upload_id(node)?) != expected {
             return Ok(false);
         }
         self.inner.catalog.delete(node)?;
@@ -259,7 +268,14 @@ impl<S: RemoteStorage> Volume<S> {
         if resolved.id != node {
             return Ok(false);
         }
-        let changed = self.inner.queue.set_paused(node, expected, paused)?;
+        if self.inner.queue.job(node)?.is_none() {
+            return Ok(false);
+        }
+        let current = self.inner.queue.upload_id(node)?;
+        if self.listed_id(node, current) != expected {
+            return Ok(false);
+        }
+        let changed = self.inner.queue.set_paused(node, current, paused)?;
         if changed && paused {
             self.inner.paused.notify_waiters();
             self.pause_node(node);

@@ -131,6 +131,10 @@ fn st(e: &CoreError) -> NTSTATUS {
     logged(e, status::status_of(e.kind()))
 }
 
+fn st_on_open_file(e: &CoreError) -> NTSTATUS {
+    logged(e, status::status_of_open_file(e.kind()))
+}
+
 fn st_for_create(e: &CoreError) -> NTSTATUS {
     logged(e, status::status_of_for_create(e.kind()))
 }
@@ -259,7 +263,7 @@ fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(
     match sh.vol.fstat(c.handle) {
         Ok(node) if node.readonly => Err(w::STATUS_ACCESS_DENIED),
         Ok(_) => Ok(()),
-        Err(e) => Err(st(&e)),
+        Err(e) => Err(st_on_open_file(&e)),
     }
 }
 
@@ -576,14 +580,14 @@ unsafe extern "C" fn write<S: RemoteStorage>(
         };
         match append::write(&sh.vol, &sh.rt, &sh.append_locks, c.handle, data, req) {
             Ok(n) => *done = n as u32,
-            Err(e) => return st(&e),
+            Err(e) => return st_on_open_file(&e),
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
@@ -602,14 +606,14 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
         if !c.is_dir()
             && let Err(e) = sh.vol.flush(c.handle)
         {
-            return st(&e);
+            return st_on_open_file(&e);
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
@@ -688,7 +692,7 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
         let target = if set_allocation != 0 {
             match sh.vol.fstat(c.handle) {
                 Ok(n) => translate::allocation_truncates(new_size, n.size),
-                Err(e) => return st(&e),
+                Err(e) => return st_on_open_file(&e),
             }
         } else {
             Some(new_size)
@@ -696,14 +700,14 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
         if let Some(t) = target
             && let Err(e) = sh.rt.block_on(sh.vol.truncate(c.handle, t))
         {
-            return st(&e);
+            return st_on_open_file(&e);
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
