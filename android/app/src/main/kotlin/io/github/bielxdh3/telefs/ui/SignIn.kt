@@ -321,7 +321,8 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     // Not saveable: a sign-in code stays out of the saved instance state.
     var code by remember { mutableStateOf("") }
     val send = { model.submitCode(code) }
-    Heading(R.string.code_title, R.string.code_text)
+    Title(stringResource(R.string.code_title))
+    if (state.codeOnPhone) Text(stringResource(R.string.code_text), color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (state.demo) Fine(stringResource(R.string.demo_code, FakeRepository.CODE))
     val type = { value: String ->
         code = value.filter(Char::isDigit).take(5)

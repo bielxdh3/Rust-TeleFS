@@ -39,8 +39,11 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
 
     override suspend fun check(cancel: Cancellation) = stored
 
-    override suspend fun requestCode(phone: String, cancel: Cancellation) {
+    var onPhone = true
+
+    override suspend fun requestCode(phone: String, cancel: Cancellation): Boolean {
         calls += "code to $phone"
+        return onPhone
     }
 
     override suspend fun submitCode(code: String, cancel: Cancellation): LoginState {
@@ -321,6 +324,20 @@ class RealAccountTest {
         model.sendCode("00 81 90 1234 5678", "+55")
 
         assertEquals(listOf("code to +49301234567", "code to +819012345678"), login.calls)
+    }
+
+    @Test
+    fun aCodeSentByEmailIsNotSaidToBeOnThePhone() {
+        login.onPhone = false
+        model.start()
+        model.sendCode("11 91234-5678", "+55")
+        assertEquals(Screen.Code, state.screen)
+        assertEquals(false, state.codeOnPhone)
+
+        login.onPhone = true
+        model.usePhone()
+        model.sendCode("11 91234-5678", "+55")
+        assertEquals(true, state.codeOnPhone)
     }
 
     @Test

@@ -572,11 +572,19 @@ fn render_phone_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Act
 }
 
 fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
-    widgets::title(ui, "Enter the Telegram code", 18.0);
-    if let Some(phone) = model.login.code_sent_to.as_ref() {
-        widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
-    }
     let delivery = model.login.code_delivery.map(|(d, _)| d);
+    let by_email = delivery.is_some_and(|d| {
+        matches!(
+            d.via,
+            CodeVia::Email | CodeVia::EmailSetup | CodeVia::EmailSetupSent
+        )
+    });
+    if !by_email {
+        widgets::title(ui, "Enter the Telegram code", 18.0);
+        if let Some(phone) = model.login.code_sent_to.as_ref() {
+            widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
+        }
+    }
     let sent = delivery.and_then(|d| match d.via {
         CodeVia::App => Some("Sent to your Telegram app."),
         CodeVia::Sms => Some("Sent by SMS."),
@@ -3669,6 +3677,49 @@ mod tests {
             model,
             cache: ViewCache::default(),
             actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_phone_is_named_only_when_the_code_went_to_it() {
+        use telefs_ipc::protocol::{CodeDelivery, CodeVia};
+        for (via, on_phone) in [
+            (None, true),
+            (Some(CodeVia::App), true),
+            (Some(CodeVia::Sms), true),
+            (Some(CodeVia::Call), true),
+            (Some(CodeVia::Other), true),
+            (Some(CodeVia::Email), false),
+            (Some(CodeVia::EmailSetup), false),
+            (Some(CodeVia::EmailSetupSent), false),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(Lang::EnUs);
+            state.model.auth = Some(AuthInfo::CodeSent);
+            state.model.login.code_sent_to =
+                Some(crate::model::SecretText("+5511912345678".into()));
+            state.model.login.code_delivery = via.map(|via| {
+                let delivery = CodeDelivery {
+                    via,
+                    next: None,
+                    wait_secs: 0,
+                };
+                (delivery, std::time::Instant::now())
+            });
+            let harness = harness_for(state, vec2(860.0, 620.0));
+            harness.get_by_label("Start over");
+            assert_eq!(
+                harness.query_by_label("Enter the Telegram code").is_some(),
+                on_phone,
+                "title for {via:?}"
+            );
+            assert_eq!(
+                harness
+                    .query_by_label_contains("We sent a code to")
+                    .is_some(),
+                on_phone,
+                "phone line for {via:?}"
+            );
         }
     }
 
