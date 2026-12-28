@@ -209,3 +209,48 @@ async fn room_that_the_read_cache_can_give_up_is_not_reported_as_short() {
 
     assert_eq!(fx.vol.set_keep_offline("/big.bin", true).unwrap(), 0);
 }
+
+#[tokio::test]
+async fn a_marked_file_with_no_disk_room_is_not_downloaded_again_on_the_next_pass() {
+    let mut cfg = config(PART, 1 << 20);
+    cfg.free_space = Some(FreeSpace::new(|| Some((1000, 1_000_000))));
+    let mut fx = Fx::with_config(cfg);
+    uploaded(&fx, "/big.bin", &vec![3u8; 3000]).await;
+    fx.reopen_with_cold_cache();
+    fx.vol.set_keep_offline("/big.bin", true).unwrap();
+
+    assert!(fx.vol.fetch_offline().await.is_err());
+    let asked = fx.storage.calls(Op::Get);
+    fx.vol.fetch_offline().await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Get), asked);
+}
+
+#[tokio::test]
+async fn a_marked_remote_view_with_no_disk_room_is_not_downloaded_again_on_the_next_pass() {
+    let mut cfg = config(PART, 1 << 20);
+    cfg.free_space = Some(FreeSpace::new(|| Some((1000, 1_000_000))));
+    let fx = Fx::with_config(cfg);
+    let data = pattern(3000);
+    let remote = fx
+        .storage
+        .put_part(data.len() as u64, std::io::Cursor::new(data.clone()))
+        .await
+        .unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "photo.jpg".into(),
+                size: data.len() as u64,
+                remote,
+            }],
+        )
+        .unwrap();
+    fx.vol.set_keep_offline("/Archive", true).unwrap();
+
+    assert!(fx.vol.fetch_offline().await.is_err());
+    let asked = fx.storage.calls(Op::Get);
+    fx.vol.fetch_offline().await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Get), asked);
+}
