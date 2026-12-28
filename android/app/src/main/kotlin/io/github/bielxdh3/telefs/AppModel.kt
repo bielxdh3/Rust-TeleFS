@@ -153,6 +153,7 @@ data class AppState(
     /** The recycle bin, while it is on screen. */
     val trash: List<Trashed>? = null,
     val emptyingTrash: Boolean = false,
+    val downloads: List<Download> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -835,7 +836,7 @@ class AppModel(
     }
 
     /** Fills the place picked for file [id]; [write] leaves nothing behind when it throws. */
-    fun saving(id: Int, write: suspend () -> Unit) {
+    fun saving(id: Int, document: String = "", write: suspend () -> Unit) {
         val mine = session0
         val drive = listedDrive
         scope.launch {
@@ -854,6 +855,13 @@ class AppModel(
             set(state.copy(entries = entries, saveNote = if (state.fileId == id && !hides) note else state.saveNote))
         }
     }
+
+    fun toggleDownload(key: Int) = Unit
+
+    /** Opens a finished download in another app. */
+    var onOpenDownload: (Download) -> Unit = {}
+
+    fun openDownload(key: Int) = Unit
 
     /** The name a copy of [name] is offered under. A placeholder must not pass for the user's file. */
     fun offeredName(name: String) = if (state.demo) "DEMO-$name.txt" else name
