@@ -21,8 +21,9 @@ android {
         applicationId = "io.github.bielxdh3.telefs"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "2.0.0-dev"
+        // A release passes both, made from its tag (.github/workflows/android-release.yml).
+        versionCode = providers.gradleProperty("releaseCode").getOrElse("1").toInt()
+        versionName = providers.gradleProperty("releaseName").getOrElse("2.0.0-dev")
         testInstrumentationRunner = "io.github.bielxdh3.telefs.Smoke"
     }
 

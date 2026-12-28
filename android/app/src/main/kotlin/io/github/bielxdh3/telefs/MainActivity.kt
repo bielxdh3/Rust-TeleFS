@@ -79,6 +79,12 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
 
     private var appLock: AppLock? = null
 
+    private var updater: Updater? = null
+
+    /** Looks for a newer release once, when the screens first appear. */
+    fun updater(context: Context): Updater =
+        updater ?: Updater(context.applicationContext, viewModelScope).also { updater = it; it.check() }
+
     /** Who is waiting for Android 10's screen lock screen to answer. */
     var asked: ((Boolean) -> Unit)? = null
 
@@ -177,7 +183,8 @@ class MainActivity : ComponentActivity() {
             deleteShares(app, 0)
         }
         deleteShares(app, SHARE_KEPT_MS)
-        setContent { App(viewModel.model, viewModel.state, lock, ::ask) }
+        val updater = viewModel.updater(this)
+        setContent { App(viewModel.model, viewModel.state, lock, ::ask, updater) }
         // Once: not again when the activity is recreated or reopened from the recent apps.
         val old = savedInstanceState != null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         if (!old) takeShared(intent)

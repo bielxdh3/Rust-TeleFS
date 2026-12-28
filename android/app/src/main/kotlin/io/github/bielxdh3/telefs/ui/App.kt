@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +34,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,6 +42,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -50,6 +55,7 @@ import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.Screen
 import io.github.bielxdh3.telefs.Tab
+import io.github.bielxdh3.telefs.Updater
 import kotlinx.coroutines.delay
 
 @Composable
@@ -58,6 +64,7 @@ fun App(
     state: AppState,
     lock: AppLock = remember { AppLock(false, { false }, { 0 }) {} },
     ask: Ask = { _, _ -> {} },
+    updater: Updater? = null,
 ) {
     val activity = LocalActivity.current as ComponentActivity
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }
@@ -84,8 +91,11 @@ fun App(
         Surface(Modifier.fillMaxSize()) {
             Column {
             if (state.demo) DemoNotice()
+            // A development build never has an update, so the two notices do not meet.
+            val update = updater?.available?.takeUnless { lock.locked }
+            if (update != null) UpdateNotice(update.version, updater.busy, updater::update)
             // The notice has taken the status bar's place, so what is under it does not leave it again.
-            val below = if (state.demo) {
+            val below = if (state.demo || update != null) {
                 Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             } else {
                 Modifier
@@ -105,6 +115,23 @@ fun App(
                 }
             } }
             }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateNotice(version: String, busy: Boolean, onUpdate: () -> Unit) {
+    Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceVariant) {
+        Row(
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.new_version, version), Modifier.weight(1f))
+            TextButton(onUpdate, enabled = !busy) {
+                if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                else Text(stringResource(R.string.update))
             }
         }
     }

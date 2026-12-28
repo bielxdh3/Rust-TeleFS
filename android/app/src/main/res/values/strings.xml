@@ -256,4 +256,7 @@
     <string name="grid_size">Size: %1$s</string>
     <string name="gallery_empty">Nothing here</string>
     <string name="open_file">Open</string>
+    <string name="new_version">New version %1$s</string>
+    <string name="update">Update</string>
+    <string name="update_failed">Couldn’t update. Try again.</string>
 </resources>
