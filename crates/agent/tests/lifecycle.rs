@@ -12,6 +12,7 @@ use telefs_agent::{Agent, AgentDeps, Timings};
 use telefs_core::crypto::{KdfParams, create_key};
 use telefs_core::db::CURRENT_SCHEMA_VERSION;
 use telefs_core::storage::MemoryStorage;
+use telefs_core::upgrade::{BACKUP_CURSOR, BACKUP_LEDGER};
 use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
@@ -10651,29 +10652,39 @@ async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
     assert!(!drives[0].files.is_empty());
 }
 
-/// 1.0.1 publishes over any head its `snapshot-state.json` names, so this release must never
-/// write there: after a downgrade the old release has to see a head it does not know.
+/// An older release publishes over any head its own cursor names, so this release must never write
+/// there: after a downgrade the old release has to see a head it does not know.
 #[tokio::test]
 async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
+    downgrade_keeps_the_newer_backup("vol", "snapshot-state.json", "snapshots.json").await;
+}
+
+/// 1.2 keeps its state under other names than 1.0.x.
+#[tokio::test]
+async fn a_downgrade_to_1_2_does_not_take_the_newer_backup_as_its_own() {
+    downgrade_keeps_the_newer_backup("vol-v28", "backup-cursor.json", "backup-ledger.json").await;
+}
+
+async fn downgrade_keeps_the_newer_backup(old_vol: &str, old_cursor: &str, old_ledger: &str) {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "d", "X:").await;
     mount(&fx.agent, &drive.id).await;
     snapshot_then_unmount(&fx, &drive.id).await;
     fx.agent.shutdown().await;
 
-    // the folder as 1.0.1 leaves it
+    // the folder as the old release leaves it
     let drive_dir = fx.paths.drive_dir(&drive.id);
-    std::fs::rename(fx.paths.volume_dir(&drive.id), drive_dir.join("vol")).unwrap();
+    std::fs::rename(fx.paths.volume_dir(&drive.id), drive_dir.join(old_vol)).unwrap();
     for (new, old) in [
-        ("backup-cursor.json", "snapshot-state.json"),
-        ("backup-ledger.json", "snapshots.json"),
+        (BACKUP_CURSOR, old_cursor),
+        (BACKUP_LEDGER, old_ledger),
     ] {
         if drive_dir.join(new).exists() {
             std::fs::rename(drive_dir.join(new), drive_dir.join(old)).unwrap();
         }
     }
     let seen_by_old = |drive_dir: &std::path::Path| {
-        let bytes = std::fs::read(drive_dir.join("snapshot-state.json")).unwrap();
+        let bytes = std::fs::read(drive_dir.join(old_cursor)).unwrap();
         let cursor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         cursor["head_message_id"].as_i64().unwrap()
     };
@@ -10715,6 +10726,6 @@ async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
         "this release published a newer head"
     );
     assert_eq!(seen_by_old(&drive_dir), before);
-    assert!(!drive_dir.join("snapshots.json").exists());
+    assert!(!drive_dir.join(old_ledger).exists());
     upgraded.shutdown().await;
 }
