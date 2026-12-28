@@ -49,6 +49,20 @@ class ViewerTest {
         }
     }
 
+    @Test
+    fun aVideoAndASongPlayInTheApp() {
+        open(temp("clip.mp4").apply { writeText("x") })
+        rule.onNodeWithContentDescription("Play").assertExists()
+        assertEquals(emptyList<File>(), handedOut)
+        rule.runOnUiThread { model.back() }
+        rule.runOnUiThread {
+            model.openWith()
+            model.sharing(model.state.file!!) { temp("song.mp3").apply { writeText("x") } }
+        }
+        rule.onNodeWithContentDescription("Play").assertExists()
+        assertEquals(emptyList<File>(), handedOut)
+    }
+
     private fun temp(name: String) = File(rule.activity.cacheDir, "shared/one/$name").apply { parentFile!!.mkdirs() }
 
     @Test
