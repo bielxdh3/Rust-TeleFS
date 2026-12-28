@@ -3,10 +3,12 @@
 mod common;
 
 use common::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use telefs_core::cache::FreeSpace;
 use telefs_core::storage::{Fault, Op, RemoteStorage};
-use telefs_core::volume::RemoteViewFile;
+use telefs_core::volume::{RemoteViewFile, VolumeConfig};
 
 const PART: u64 = 1024;
 
@@ -210,14 +212,26 @@ async fn room_that_the_read_cache_can_give_up_is_not_reported_as_short() {
     assert_eq!(fx.vol.set_keep_offline("/big.bin", true).unwrap(), 0);
 }
 
+/// A disk with a 1% reserve (10_000 bytes) whose free space the test sets; roomy at first.
+fn disk_with_reserve() -> (Arc<AtomicU64>, VolumeConfig) {
+    let free = Arc::new(AtomicU64::new(500_000));
+    let seen = free.clone();
+    let mut cfg = config(PART, 1 << 20);
+    cfg.disk_free_reserve_percent = 1;
+    cfg.free_space = Some(FreeSpace::new(move || {
+        Some((seen.load(Ordering::Relaxed), 1_000_000))
+    }));
+    (free, cfg)
+}
+
 #[tokio::test]
 async fn a_marked_file_with_no_disk_room_is_not_downloaded_again_on_the_next_pass() {
-    let mut cfg = config(PART, 1 << 20);
-    cfg.free_space = Some(FreeSpace::new(|| Some((1000, 1_000_000))));
+    let (free, cfg) = disk_with_reserve();
     let mut fx = Fx::with_config(cfg);
     uploaded(&fx, "/big.bin", &vec![3u8; 3000]).await;
     fx.reopen_with_cold_cache();
     fx.vol.set_keep_offline("/big.bin", true).unwrap();
+    free.store(1000, Ordering::Relaxed); // the disk fills up: below the reserve
 
     assert!(fx.vol.fetch_offline().await.is_err());
     let asked = fx.storage.calls(Op::Get);
@@ -227,8 +241,7 @@ async fn a_marked_file_with_no_disk_room_is_not_downloaded_again_on_the_next_pas
 
 #[tokio::test]
 async fn a_marked_remote_view_with_no_disk_room_is_not_downloaded_again_on_the_next_pass() {
-    let mut cfg = config(PART, 1 << 20);
-    cfg.free_space = Some(FreeSpace::new(|| Some((1000, 1_000_000))));
+    let (free, cfg) = disk_with_reserve();
     let fx = Fx::with_config(cfg);
     let data = pattern(3000);
     let remote = fx
@@ -248,6 +261,7 @@ async fn a_marked_remote_view_with_no_disk_room_is_not_downloaded_again_on_the_n
         )
         .unwrap();
     fx.vol.set_keep_offline("/Archive", true).unwrap();
+    free.store(1000, Ordering::Relaxed); // the disk fills up: below the reserve
 
     assert!(fx.vol.fetch_offline().await.is_err());
     let asked = fx.storage.calls(Op::Get);
