@@ -666,13 +666,25 @@ fn short_error(message: &str) -> String {
 }
 
 fn error_message(ui: &mut egui::Ui, message: &str) {
+    error_banner(ui, message, |_| {});
+}
+
+fn closable_error(ui: &mut egui::Ui, drive: &str, message: &str, actions: &mut Vec<Action>) {
+    error_banner(ui, message, |ui| {
+        if widgets::icon_button(ui, widgets::icon::CLOSE, "Dismiss notification", true).clicked() {
+            actions.push(Action::DismissCardError(drive.into()));
+        }
+    });
+}
+
+fn error_banner(ui: &mut egui::Ui, message: &str, actions: impl FnOnce(&mut egui::Ui)) {
     widgets::banner(
         ui,
         widgets::Tone::Danger,
         widgets::icon::ERROR,
         "There was a problem",
         &short_error(&crate::model::localized_message(message)),
-        |_| {},
+        actions,
     );
 }
 
@@ -1225,13 +1237,13 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             ui.add_space(theme::space::XS);
             partly_unmounted_notice(ui);
         }
-        if let Some(error) = drive
-            .last_error
-            .as_deref()
-            .or_else(|| model.card_errors.get(&id).map(String::as_str))
-        {
+        // the drive's own error is its state and stays; a reported one can be closed
+        if let Some(error) = &drive.last_error {
             ui.add_space(theme::space::XS);
             error_message(ui, error);
+        } else if let Some(error) = model.card_errors.get(&id) {
+            ui.add_space(theme::space::XS);
+            closable_error(ui, &id, error, actions);
         }
         ui.add_space(theme::space::M);
         ui.horizontal(|ui| {
@@ -1898,7 +1910,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
             }
             if let Some(error) = model.card_errors.get(&id) {
-                error_message(ui, error);
+                closable_error(ui, &id, error, actions);
             }
             ui.add_space(theme::space::M);
             ui.horizontal_wrapped(|ui| {

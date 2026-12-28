@@ -1172,6 +1172,11 @@ pub enum Event {
         drive: Option<DriveId>,
         message: String,
     },
+    /// What an earlier `Notice` of this drive reported is over.
+    NoticeCleared {
+        drive: DriveId,
+        message: String,
+    },
     /// A backup of this drive was published: what said one was postponed or had failed is over.
     BackupPublished {
         drive: DriveId,
