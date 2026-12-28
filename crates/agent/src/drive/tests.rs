@@ -178,7 +178,7 @@ fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
     assert!(!cfg.read_cache);
     assert_eq!(
         cfg.cache_dir,
-        Some(PathBuf::from(r"E:\TeleFS-cache\drive-1"))
+        Some(PathBuf::from(r"E:\TeleFS-cache\drive-1-v28"))
     );
 }
 
