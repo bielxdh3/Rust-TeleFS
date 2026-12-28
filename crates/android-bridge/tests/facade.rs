@@ -361,10 +361,16 @@ async fn emptying_the_recycle_bin_deletes_for_good() {
 }
 
 #[tokio::test]
-async fn a_file_leaves_the_recycle_bin_after_thirty_days() {
+async fn a_file_leaves_the_recycle_bin_after_thirty_days_once_it_was_sent() {
     let (_dir, drive, _) = opened_with_a_deleted_file().await;
     let deleted = drive.trash().unwrap()[0].deleted_ms;
     const DAY: i64 = 24 * 3600 * 1000;
+    // Never sent, it is the only copy: it stays however old.
+    assert_eq!(drive.expire_trash(deleted + 31 * DAY).unwrap(), 0);
+    drive
+        .run_uploads(|| true, &Cancellation::new())
+        .await
+        .unwrap();
 
     assert_eq!(drive.expire_trash(deleted + 29 * DAY).unwrap(), 0);
     assert_eq!(drive.expire_trash(deleted + 31 * DAY).unwrap(), 1);

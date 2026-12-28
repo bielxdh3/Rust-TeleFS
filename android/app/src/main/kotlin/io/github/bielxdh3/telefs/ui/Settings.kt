@@ -81,6 +81,14 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
             HorizontalDivider()
         }
+        if (!state.demo && state.drive != null && !state.readOnly) {
+            Text(
+                stringResource(R.string.trash_title),
+                Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::openTrash)
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
+            HorizontalDivider()
+        }
         Section(stringResource(R.string.theme))
         Choices(
             listOf("" to R.string.follow_phone, "light" to R.string.theme_light, "dark" to R.string.theme_dark),

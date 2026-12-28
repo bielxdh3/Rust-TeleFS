@@ -174,7 +174,8 @@ private fun Main(
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
-            when (state.tab) {
+            if (state.trash != null) TrashScreen(model, state)
+            else when (state.tab) {
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)

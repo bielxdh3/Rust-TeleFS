@@ -120,6 +120,16 @@ class BridgeRepository(
 
     override fun deleteFolder(id: Int) = Cancellation().use { drive().deleteTree(id.toULong(), it) }
 
+    override fun trash() = drive().trash().map { Trashed(it.id.toInt(), it.path, it.size.toLong()) }
+
+    override fun restore(id: Int) {
+        drive().restore(id.toULong())
+    }
+
+    override fun emptyTrash() {
+        drive().emptyTrash()
+    }
+
     override fun destination(): Destination {
         val drive = drive()
         return object : Destination {

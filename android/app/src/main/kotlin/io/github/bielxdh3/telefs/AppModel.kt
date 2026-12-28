@@ -740,10 +740,13 @@ class AppModel(
             // Out of reach, it is tried again after the next change.
             val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
             val read = attempt { repository.entries }
+            val bin = if (state.trash == null) null else attempt { repository.trash() }.getOrNull()
             if (session0 !== mine || state.drive != drive) return@launch
             val entries = read.getOrDefault(state.entries)
             val failed = done.isFailure || read.isFailure
-            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed))
+            // Closed meanwhile, it stays closed.
+            val trash = state.trash?.let { bin ?: it }
+            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed, trash = trash))
         }
     }
 
@@ -761,6 +764,8 @@ class AppModel(
                 cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
                 screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = entries,
                 readOnly = false,
+                trash = null,
+                emptyingTrash = false,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
@@ -769,15 +774,22 @@ class AppModel(
         refresh()
     }
 
-    fun openTrash() = Unit
+    fun openTrash() {
+        if (state.screen != Screen.Main) return
+        set(state.copy(trash = emptyList()))
+        change()
+    }
 
-    fun restoreTrashed(id: Int) = Unit
+    fun restoreTrashed(id: Int) = change { repository.restore(id) }
 
-    fun askEmptyTrash() = Unit
+    fun askEmptyTrash() = set(state.copy(emptyingTrash = true))
 
-    fun keepTrash() = Unit
+    fun keepTrash() = set(state.copy(emptyingTrash = false))
 
-    fun emptyTrash() = Unit
+    fun emptyTrash() {
+        keepTrash()
+        change { repository.emptyTrash() }
+    }
 
     /** Back to the list of drives, still signed in: the queue is left alone. */
     fun switchDrive() {
@@ -986,7 +998,7 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
 
@@ -1006,7 +1018,8 @@ class AppModel(
         get() = state.connectionFailed || when (state.screen) {
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
-            Screen.Main -> state.tab != Tab.Files || state.folderId != null || state.fileId != null
+            Screen.Main ->
+                state.tab != Tab.Files || state.folderId != null || state.fileId != null || state.trash != null
             else -> true
         }
 
@@ -1023,6 +1036,7 @@ class AppModel(
             state.screen == Screen.Drives ->
                 set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
             state.screen != Screen.Main -> show(Screen.Phone)
+            state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
             state.tab != Tab.Files -> select(Tab.Files)
             state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
             else -> set(state.copy(folderId = state.folder?.parent, query = ""))
