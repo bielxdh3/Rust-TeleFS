@@ -10335,13 +10335,25 @@ async fn an_emptied_drive_can_turn_encryption_off() {
     settled(&fx.agent, &drive.id).await;
     volume.delete("/secret.txt").unwrap();
     settled(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    ok(&fx.agent, unmount()).await;
+
+    // the file waits in the trash, and only the key can bring it back
+    let refused = fx.agent.handle(set(false, "")).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+
+    mount(&fx.agent, &drive.id).await;
     ok(
         &fx.agent,
-        RequestBody::Unmount {
+        RequestBody::EmptyTrash {
             drive: drive.id.clone(),
         },
     )
     .await;
+    settled(&fx.agent, &drive.id).await;
+    ok(&fx.agent, unmount()).await;
 
     ok(&fx.agent, set(false, "")).await;
     // and the drive still opens, without a password
