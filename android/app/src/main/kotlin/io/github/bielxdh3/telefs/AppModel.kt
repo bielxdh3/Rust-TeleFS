@@ -28,7 +28,7 @@ import uniffi.telefs_android_bridge.UploadState
 
 enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
 
-enum class Tab { Files, Uploads, Settings }
+enum class Tab { Home, Files, Gallery, Uploads, Settings }
 
 enum class SignInError {
     PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, DrivePasswordWrong,
@@ -79,6 +79,7 @@ data class Entry(
 private const val PART = 8L * 1024 * 1024
 private const val MAX_MARKS = 40
 private const val SAMPLE_SECONDS = 5
+private const val MOST_OPENED = 100
 
 /** A file in the recycle bin; [path] is where it was. */
 data class Trashed(val id: Int, val path: String, val size: Long)
@@ -157,6 +158,9 @@ data class AppState(
     val trashRead: Boolean = false,
     val emptyingTrash: Boolean = false,
     val downloads: List<Download> = emptyList(),
+    /** The open drive's starred files and folders, and the files opened on it. */
+    val stars: List<Int> = emptyList(),
+    val opened: List<Pair<Int, LocalDate>> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -227,6 +231,7 @@ class AppModel(
     private val phone: PhoneFolders = PhoneFolders { emptyList() },
     /** Whether the Wi-Fi and battery rules let a send in parts start now. */
     private val maySend: () -> Boolean = { true },
+    private val marks: MarkStore = MemoryMarks(),
 ) {
     var state = signedOut()
         private set
@@ -649,8 +654,10 @@ class AppModel(
         }
     }
 
-    fun createDrive() {
-        if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, "TeleFS")))
+    fun createDrive(name: String = NEW_DRIVE_NAME) {
+        val wanted = name.trim()
+        if (wanted.isEmpty()) return
+        if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, wanted)))
         if (state.screen != Screen.Drives || state.offline || state.adding != null) return
         // The button stays while the channel is made; a second tap must not make a second drive.
         if (asking) return
@@ -658,7 +665,7 @@ class AppModel(
         val mine = session0
         set(state.copy(addNote = null))
         scope.launch {
-            val result = attempt { repository.create() }
+            val result = attempt { repository.create(wanted) }
             asking = false
             if (session0 !== mine) return@launch
             result.fold(
@@ -778,6 +785,7 @@ class AppModel(
                 byName = kept?.getOrNull(6) == "true",
             ),
         )
+        set(marked(state))
         refresh()
     }
 
@@ -813,7 +821,42 @@ class AppModel(
 
     private fun folderOf(upload: Int) = (executor as? FakeUploadExecutor)?.folderOf(upload)
 
-    fun openFile(id: Int) = set(state.copy(fileId = id, saveNote = null, shareFailed = false))
+    fun openFile(id: Int) {
+        val prefix = markPrefix()
+        val rest = marks.opened.filterNot { it.startsWith("$prefix$id/") }
+        marks.opened = listOf("$prefix$id/${LocalDate.now().toEpochDay()}") + rest.take(MOST_OPENED)
+        set(marked(state.copy(fileId = id, saveNote = null, shareFailed = false)))
+    }
+
+    /** A file is shown in its folder, so that back leads there. */
+    fun openFromHome(id: Int) {
+        val entry = state.entries.find { it.id == id } ?: return
+        val folder = if (entry.isFolder) entry.id else entry.parent
+        set(state.copy(tab = Tab.Files, folderId = folder, fileId = null, query = ""))
+        if (!entry.isFolder) openFile(id)
+    }
+
+    fun toggleStar(id: Int) {
+        val mark = "${markPrefix()}$id"
+        marks.stars = if (mark in marks.stars) marks.stars - mark else marks.stars + mark
+        set(marked(state))
+    }
+
+    private fun markPrefix() = "${repository.openDrive ?: state.drive?.id}/"
+
+    /** [state] with the open drive's stars and opened files. */
+    private fun marked(state: AppState): AppState {
+        val prefix = markPrefix()
+        fun mine(all: List<String>) = all.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }
+        return state.copy(
+            stars = mine(marks.stars).mapNotNull(String::toIntOrNull),
+            opened = mine(marks.opened).mapNotNull {
+                val id = it.substringBefore('/').toIntOrNull() ?: return@mapNotNull null
+                val day = it.substringAfter('/').toLongOrNull() ?: return@mapNotNull null
+                id to LocalDate.ofEpochDay(day)
+            },
+        )
+    }
 
     /** Asks the system where to save this file. */
     var onSave: (Entry) -> Unit = {}
@@ -900,9 +943,19 @@ class AppModel(
     /** The name a copy of [name] is offered under. A placeholder must not pass for the user's file. */
     fun offeredName(name: String) = if (state.demo) "DEMO-$name.txt" else name
 
-    fun share() {
+    /** True when the copy asked for is to be looked at here, not sent to someone. */
+    var viewing = false
+        private set
+
+    fun share() = handOut(view = false)
+
+    /** Opens the open file in the app the person uses for its kind. */
+    fun openWith() = handOut(view = true)
+
+    private fun handOut(view: Boolean) {
         val file = reachable() ?: return
         if (preparing != null) return
+        viewing = view
         set(state.copy(shareFailed = false))
         onShare(file)
     }

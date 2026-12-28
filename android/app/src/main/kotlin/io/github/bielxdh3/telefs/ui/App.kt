@@ -151,8 +151,12 @@ private fun Main(
                 NavigationBar {
                     for (tab in Tab.entries) {
                         val (label, icon) = when (tab) {
+                            Tab.Home -> R.string.tab_home to
+                                if (state.tab == tab) Icons.homeBold else Icons.home
                             Tab.Files -> R.string.tab_files to
                                 if (state.tab == tab) Icons.folderBold else Icons.folder
+                            Tab.Gallery -> R.string.tab_gallery to
+                                if (state.tab == tab) Icons.galleryBold else Icons.gallery
                             Tab.Uploads -> R.string.tab_uploads to
                                 if (state.tab == tab) Icons.uploadBold else Icons.upload
                             Tab.Settings -> R.string.tab_settings to
@@ -176,7 +180,9 @@ private fun Main(
         Box(Modifier.padding(padding).fillMaxSize()) {
             if (state.trash != null) TrashScreen(model, state)
             else when (state.tab) {
+                Tab.Home -> HomeScreen(model, state)
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
+                Tab.Gallery -> GalleryScreen(model, state)
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }

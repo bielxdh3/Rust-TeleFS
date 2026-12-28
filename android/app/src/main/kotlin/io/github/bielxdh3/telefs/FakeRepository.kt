@@ -40,7 +40,7 @@ interface Repository {
 
     // The rest is for a real drive only: the demonstration keeps its files in the screen's state.
 
-    fun create(): Drive = throw UnsupportedOperationException()
+    fun create(name: String): Drive = throw UnsupportedOperationException()
 
     fun open(drive: Drive, password: String?) = Unit
 

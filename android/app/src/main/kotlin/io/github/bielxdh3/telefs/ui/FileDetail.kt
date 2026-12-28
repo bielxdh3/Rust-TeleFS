@@ -174,6 +174,7 @@ fun FileScreen(model: AppModel, state: AppState) {
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
+            StarButton(model, state, file.id)
             IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
             IconButton({ deleting = true }) { Icon(Icons.trash, stringResource(R.string.delete_file)) }
         }
@@ -185,6 +186,11 @@ fun FileScreen(model: AppModel, state: AppState) {
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             if (scrolls) name(below)
+            if (!state.demo) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    MainButton(stringResource(R.string.open_file), model::openWith)
+                }
+            }
             // Both are samples: the app reads no picture or page from a real file yet.
             if (state.demo) Preview(file)
             listOfNotNull(state.saveNote, FileNote.ShareFailed.takeIf { state.shareFailed }).forEach {

@@ -59,7 +59,7 @@ class BridgeRepository(
         throw failure
     }
 
-    override fun create(): Drive = added(Cancellation().use { registry.create(NEW_DRIVE_NAME, it) })
+    override fun create(name: String): Drive = added(Cancellation().use { registry.create(name, it) })
 
     override fun open(drive: Drive, password: String?) {
         val id = registry.drives()[drive.id - 1].id
