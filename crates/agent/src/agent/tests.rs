@@ -1008,7 +1008,7 @@ fn assert_routes_of_before_the_recovery(fx: &Routed) {
 #[tokio::test(flavor = "current_thread")]
 async fn a_mount_that_cannot_save_the_recovered_cursor_keeps_the_saved_routes() {
     let fx = about_to_recover_the_catalog_on_mount().await;
-    let cursor = fx.agent.paths.drive_dir("d1").join("snapshot-state.json");
+    let cursor = fx.agent.paths.drive_dir("d1").join("backup-cursor.json");
     let _ = std::fs::remove_file(&cursor);
     std::fs::create_dir(&cursor).unwrap();
 
@@ -1272,7 +1272,7 @@ async fn a_backup_that_cannot_note_its_publication_puts_the_ledger_back() {
         .agent
         .paths
         .drive_dir("d1")
-        .join("snapshot-publish.pending.json.tmp");
+        .join("backup-pending.json.tmp");
     std::fs::create_dir_all(note).unwrap();
 
     assert!(fx.agent.snapshot_now("d1").await.is_err());
