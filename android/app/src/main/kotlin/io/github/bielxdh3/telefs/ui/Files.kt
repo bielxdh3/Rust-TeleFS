@@ -198,7 +198,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     val entries = state.visible()
     val firstFile = entries.firstOrNull { !it.isFolder }?.id
     val folder = state.folder
-    // An empty folder has nothing to search or to total, as in the mockup.
+    // An empty folder has nothing to total, as in the mockup.
     val emptyFolder = folder != null && state.entries.none { it.parent == folder.id }
     val resolver = LocalContext.current.contentResolver
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -259,7 +259,8 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     val search: @Composable () -> Unit = {
         OfflineBanner(state.offline)
         if (state.readOnly) Text(stringResource(R.string.drive_read_only), Modifier.padding(horizontal = 16.dp))
-        if (!emptyFolder) TextField(
+        // The search looks through the whole drive, so an empty folder keeps it.
+        if (state.entries.isNotEmpty()) TextField(
             state.query,
             model::search,
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
