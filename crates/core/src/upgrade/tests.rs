@@ -204,9 +204,9 @@ fn backup_state_is_not_shared_with_the_old_release() {
     upgrade_volume(drive.path(), None, None).unwrap();
 
     let read = |name: &str| std::fs::read(legacy(name)).ok();
-    assert_eq!(read("backup-cursor.json"), Some(b"cursor".to_vec()));
-    assert_eq!(read("backup-pending.json"), Some(b"pending".to_vec()));
-    assert_eq!(read("backup-ledger.json"), Some(b"ledger".to_vec()));
+    assert_eq!(read(BACKUP_CURSOR), Some(b"cursor".to_vec()));
+    assert_eq!(read(BACKUP_PENDING), Some(b"pending".to_vec()));
+    assert_eq!(read(BACKUP_LEDGER), Some(b"ledger".to_vec()));
     // the old release still knows the head it saw; without a ledger it deletes no remote part
     assert_eq!(read("snapshot-state.json"), Some(b"cursor".to_vec()));
     assert_eq!(read("snapshots.json"), None);
@@ -214,5 +214,35 @@ fn backup_state_is_not_shared_with_the_old_release() {
     // what this release saved since is not replaced by what the old one writes later
     std::fs::write(legacy("snapshot-state.json"), b"older release").unwrap();
     upgrade_volume(drive.path(), None, None).unwrap();
+    assert_eq!(read(BACKUP_CURSOR), Some(b"cursor".to_vec()));
+}
+
+/// 1.2 keeps its state under unnumbered names, newer than what 1.0.x left.
+#[test]
+fn backup_state_is_taken_from_1_2_and_left_usable_by_it() {
+    let drive = tempfile::tempdir().unwrap();
+    let old = drive.path().join("vol-v28");
+    let _writer = old_volume(&old, &old.join("cache"));
+    let file = |name: &str| drive.path().join(name);
+    std::fs::write(file("backup-cursor.json"), b"cursor").unwrap();
+    std::fs::write(file("backup-ledger.json"), b"ledger").unwrap();
+    std::fs::write(file("snapshot-state.json"), b"stale").unwrap();
+    std::fs::write(file("snapshot-publish.pending.json"), b"stale").unwrap();
+
+    upgrade_volume(drive.path(), None, None).unwrap();
+
+    let read = |name: &str| std::fs::read(file(name)).ok();
+    assert!(BACKUP_CURSOR.ends_with(&format!("-v{CURRENT_SCHEMA_VERSION}.json")));
+    assert!(BACKUP_PENDING.ends_with(&format!("-v{CURRENT_SCHEMA_VERSION}.json")));
+    assert!(BACKUP_LEDGER.ends_with(&format!("-v{CURRENT_SCHEMA_VERSION}.json")));
+    assert_eq!(read(BACKUP_CURSOR), Some(b"cursor".to_vec()));
+    assert_eq!(read(BACKUP_LEDGER), Some(b"ledger".to_vec()));
+    assert_eq!(read(BACKUP_PENDING), None);
     assert_eq!(read("backup-cursor.json"), Some(b"cursor".to_vec()));
+    assert_eq!(read("backup-ledger.json"), None);
+
+    // an interrupted publish of 1.2 after a downgrade is not this release's to finish
+    std::fs::write(file("backup-pending.json"), b"older release").unwrap();
+    upgrade_volume(drive.path(), None, None).unwrap();
+    assert_eq!(read(BACKUP_PENDING), None);
 }
