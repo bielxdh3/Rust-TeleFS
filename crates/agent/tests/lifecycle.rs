@@ -2851,7 +2851,7 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
         })
     ));
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(299)).await;
+    tokio::time::advance(Duration::from_secs(7_199)).await;
     tokio::task::yield_now().await;
     assert_eq!(fx.transport.calls("send_text"), baseline);
     tokio::time::advance(Duration::from_secs(1)).await;
