@@ -4,7 +4,7 @@
 use crate::error::TgError;
 use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
-use grammers_client::client::{LoginToken as CodeToken, PasswordToken};
+use grammers_client::client::PasswordToken;
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle};
 use grammers_session::types::{
@@ -279,12 +279,53 @@ fn other(msg: &str) -> TgError {
     TgError::Other(msg.to_owned())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn code_info(_sent: &tl::types::auth::SentCode) -> CodeInfo {
+/// The code asked for and not yet used. grammers keeps the hash of its own login token private
+/// and can neither send a code again nor name how it was sent, so the calls are made here.
+struct PendingCode {
+    phone: String,
+    hash: String,
+    info: CodeInfo,
+}
+
+fn code_info(sent: &tl::types::auth::SentCode) -> CodeInfo {
+    use tl::enums::auth::{CodeType, SentCodeType};
+    let via = match &sent.r#type {
+        SentCodeType::App(_) => CodeVia::App,
+        SentCodeType::Sms(_)
+        | SentCodeType::FragmentSms(_)
+        | SentCodeType::FirebaseSms(_)
+        | SentCodeType::SmsWord(_)
+        | SentCodeType::SmsPhrase(_) => CodeVia::Sms,
+        SentCodeType::Call(_) | SentCodeType::FlashCall(_) | SentCodeType::MissedCall(_) => {
+            CodeVia::Call
+        }
+        SentCodeType::EmailCode(_) | SentCodeType::SetUpEmailRequired(_) => CodeVia::Other,
+    };
+    let next = sent.next_type.as_ref().map(|next| match next {
+        CodeType::Sms | CodeType::FragmentSms => CodeVia::Sms,
+        CodeType::Call | CodeType::FlashCall | CodeType::MissedCall => CodeVia::Call,
+    });
     CodeInfo {
-        via: CodeVia::Other,
-        next: None,
-        wait_secs: 0,
+        via,
+        next,
+        wait_secs: sent
+            .timeout
+            .and_then(|t| u32::try_from(t).ok())
+            .unwrap_or(0),
+    }
+}
+
+fn pending_code(phone: String, answer: tl::enums::auth::SentCode) -> TgResult<PendingCode> {
+    match answer {
+        tl::enums::auth::SentCode::Code(sent) => Ok(PendingCode {
+            phone,
+            info: code_info(&sent),
+            hash: sent.phone_code_hash,
+        }),
+        tl::enums::auth::SentCode::Success(_) => Err(other("Telegram signed in without a code")),
+        tl::enums::auth::SentCode::PaymentRequired(_) => {
+            Err(other("Telegram asks for a payment to send this code"))
+        }
     }
 }
 
@@ -872,7 +913,7 @@ pub struct GrammersTransport {
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
-    code: tokio::sync::Mutex<Option<CodeToken>>,
+    code: tokio::sync::Mutex<Option<PendingCode>>,
     password: tokio::sync::Mutex<Option<PasswordToken>>,
     login_update: Arc<Notify>,
 }
@@ -1444,35 +1485,88 @@ impl Transport for GrammersTransport {
     }
 
     async fn request_code(&self, phone: &str, api_hash: &str) -> TgResult<()> {
-        let t = self
+        let request = tl::functions::auth::SendCode {
+            phone_number: phone.to_owned(),
+            api_id: self.api_id,
+            api_hash: api_hash.to_owned(),
+            settings: tl::types::CodeSettings {
+                allow_flashcall: false,
+                current_number: false,
+                allow_app_hash: false,
+                allow_missed_call: false,
+                allow_firebase: false,
+                logout_tokens: None,
+                token: None,
+                app_sandbox: None,
+                unknown_number: false,
+            }
+            .into(),
+        };
+        let answer = match self.client().invoke(&request).await {
+            // PHONE_MIGRATE: the account lives on another data centre
+            Err(InvocationError::Rpc(e)) if e.code == 303 => {
+                if let Some(dc) = e.value {
+                    let _ = self.session.set_home_dc_id(dc as i32).await;
+                }
+                self.client().invoke(&request).await
+            }
+            answer => answer,
+        };
+        let pending = pending_code(phone.to_owned(), answer.map_err(map_err)?)?;
+        *self.code.lock().await = Some(pending);
+        Ok(())
+    }
+
+    async fn code_info(&self) -> Option<CodeInfo> {
+        self.code.lock().await.as_ref().map(|pending| pending.info)
+    }
+
+    async fn resend_code(&self) -> TgResult<()> {
+        let mut guard = self.code.lock().await;
+        let pending = guard
+            .as_ref()
+            .ok_or_else(|| other("no login code was requested"))?;
+        let phone = pending.phone.clone();
+        let answer = self
             .client()
-            .request_login_code(phone, api_hash)
+            .invoke(&tl::functions::auth::ResendCode {
+                phone_number: phone.clone(),
+                phone_code_hash: pending.hash.clone(),
+                reason: None,
+            })
             .await
             .map_err(map_err)?;
-        *self.code.lock().await = Some(t);
+        *guard = Some(pending_code(phone, answer)?);
         Ok(())
     }
 
     async fn sign_in(&self, code: &str) -> TgResult<SignIn> {
         let guard = self.code.lock().await;
-        let token = guard
+        let pending = guard
             .as_ref()
             .ok_or_else(|| other("no login code was requested"))?;
-        match self.client().sign_in(token, code).await {
-            Ok(_) => Ok(SignIn::Done),
-            Err(SignInError::PasswordRequired(t)) => {
+        let answer = self
+            .client()
+            .invoke(&tl::functions::auth::SignIn {
+                phone_number: pending.phone.clone(),
+                phone_code_hash: pending.hash.clone(),
+                phone_code: Some(code.to_owned()),
+                email_verification: None,
+            })
+            .await
+            .map_err(map_err);
+        match answer {
+            Ok(tl::enums::auth::Authorization::Authorization(_)) => Ok(SignIn::Done),
+            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+                Err(other("this phone number has no Telegram account"))
+            }
+            Err(e) if e.name() == Some("SESSION_PASSWORD_NEEDED") => {
+                let t = PasswordToken::new(self.fetch_password_info().await?);
                 let hint = t.hint().map(str::to_owned);
                 *self.password.lock().await = Some(t);
                 Ok(SignIn::PasswordRequired { hint })
             }
-            Err(SignInError::InvalidCode) => Err(TgError::rpc(400, "PHONE_CODE_INVALID", None)),
-            Err(SignInError::SignUpRequired) => {
-                Err(other("this phone number has no Telegram account"))
-            }
-            Err(SignInError::InvalidPassword(_)) => {
-                Err(TgError::rpc(400, "PASSWORD_HASH_INVALID", None))
-            }
-            Err(SignInError::Other(e)) => Err(map_err(e)),
+            Err(e) => Err(e),
         }
     }
 

@@ -277,11 +277,18 @@ impl<T: Transport> Auth<T> {
 
     /// How the code being waited for was sent.
     pub async fn code_info(&self) -> Option<CodeInfo> {
-        None
+        if self.state() != AuthState::CodeSent {
+            return None;
+        }
+        self.transport.code_info().await
     }
 
+    /// Send the pending code again, the next way Telegram offers (SMS, phone call).
     pub async fn resend_code(&self) -> Result<(), AuthError> {
-        Err(AuthError::WrongState("not built yet"))
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport.resend_code().await.map_err(map_err)
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<AuthState, AuthError> {

@@ -537,6 +537,7 @@ enum Pending {
     PauseAllUploads(Option<DriveId>),
     AuthStatus,
     Login,
+    CodeDelivery,
     StartQr,
     AddDrive,
     Mount(DriveId),
@@ -1472,7 +1473,14 @@ impl Model {
                     Pending::Login,
                 );
             }
-            Action::ResendCode => {}
+            Action::ResendCode => {
+                if self.is_busy(&Busy::Login) || self.resend_wait_secs() != Some(0) {
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                self.request(RequestBody::AuthResendCode, Pending::Login);
+            }
             Action::SubmitPassword => {
                 if self.is_busy(&Busy::Login) {
                     return;
@@ -2726,7 +2734,10 @@ impl Model {
                 self.maybe_start_qr();
             }
             AuthInfo::QrPending { .. } => self.login.qr_requested_at = None,
-            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
+            AuthInfo::CodeSent => {
+                self.request(RequestBody::AuthCodeInfo, Pending::CodeDelivery);
+            }
+            AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
         }
         self.load_upload_progress();
     }
@@ -2740,6 +2751,18 @@ impl Model {
         {
             self.start_qr();
         }
+    }
+
+    fn set_code_delivery(&mut self, delivery: Option<CodeDelivery>) {
+        self.login.code_delivery = delivery.map(|d| (d, self.now));
+    }
+
+    /// Seconds until the code may be sent again; `None` when there is no way to.
+    pub fn resend_wait_secs(&self) -> Option<u64> {
+        let (delivery, at) = self.login.code_delivery?;
+        delivery.next?;
+        let waited = self.now.saturating_duration_since(at).as_secs();
+        Some(u64::from(delivery.wait_secs).saturating_sub(waited))
     }
 
     fn start_qr(&mut self) {
@@ -2757,6 +2780,7 @@ impl Model {
             Ok(n) => {
                 self.login.error = None;
                 self.login.code_sent_to = Some(SecretText(n.clone()));
+                self.login.code_delivery = None;
                 self.busy.insert(Busy::Login);
                 self.request(
                     RequestBody::AuthRequestCode {
@@ -2943,9 +2967,15 @@ impl Model {
                 self.login.error = Some(login_error(&e));
                 self.login.qr_started = false;
             }
+            (Pending::CodeDelivery, Ok(ResponseBody::CodeDelivery { delivery })) => {
+                self.set_code_delivery(delivery);
+            }
             (Pending::Login, r) => {
                 self.busy.remove(&Busy::Login);
                 match r {
+                    Ok(ResponseBody::CodeDelivery { delivery }) => {
+                        self.set_code_delivery(delivery);
+                    }
                     Ok(ResponseBody::Auth(a)) => {
                         self.login.error = None;
                         self.set_auth(a);

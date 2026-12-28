@@ -23,7 +23,7 @@ use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, RetentionUnit,
 };
-use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState, FolderSyncState};
+use telefs_ipc::protocol::{ChatKind, CodeVia, DriveInfo, DriveState, FolderSyncState};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
 /// rendered texture remain while the token is current. Clearing the login step drops the texture.
@@ -575,6 +575,31 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
     widgets::title(ui, "Enter the Telegram code", 18.0);
     if let Some(phone) = model.login.code_sent_to.as_ref() {
         widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
+    }
+    let delivery = model.login.code_delivery.map(|(d, _)| d);
+    match delivery.map(|d| d.via) {
+        Some(CodeVia::App) => widgets::small_muted(ui, "Sent to your Telegram app."),
+        Some(CodeVia::Sms) => widgets::small_muted(ui, "Sent by SMS."),
+        Some(CodeVia::Call) => widgets::small_muted(ui, "Told in a phone call."),
+        Some(CodeVia::Other) | None => {}
+    }
+    if let Some(wait) = model.resend_wait_secs() {
+        let label = tr(match delivery.and_then(|d| d.next) {
+            Some(CodeVia::Call) => "Call me",
+            Some(CodeVia::Sms) => "Send by SMS",
+            _ => "Send again",
+        });
+        let label = if wait > 0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+            format!("{label} ({wait} s)")
+        } else {
+            label.into_owned()
+        };
+        let enabled = wait == 0 && !model.is_busy(&Busy::Login);
+        if widgets::button(ui, widgets::Kind::Ghost, None, &label, enabled).clicked() {
+            actions.push(Action::ResendCode);
+        }
     }
     ui.add_space(theme::space::M);
     widgets::field(
