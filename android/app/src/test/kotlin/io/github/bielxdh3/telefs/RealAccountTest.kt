@@ -181,10 +181,10 @@ private class FakeBackups : BackupStore {
     override var folders = emptyList<BackupFolder>()
     private val kept = mutableMapOf<String, String>()
 
-    override fun sent(folder: BackupFolder, path: String) = kept[path]
+    override fun sent(folder: BackupFolder, path: String) = kept["${folder.tree}/$path"]
 
     override fun mark(folder: BackupFolder, path: String, stamp: String) {
-        kept[path] = stamp
+        kept["${folder.tree}/$path"] = stamp
     }
 }
 
