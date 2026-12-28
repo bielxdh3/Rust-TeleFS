@@ -28,7 +28,7 @@ import uniffi.telefs_android_bridge.UploadState
 
 enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
 
-enum class Tab { Home, Files, Uploads, Settings }
+enum class Tab { Home, Files, Gallery, Uploads, Settings }
 
 enum class SignInError {
     PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, DrivePasswordWrong,

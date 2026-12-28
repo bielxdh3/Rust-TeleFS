@@ -40,10 +40,10 @@ data class Recent(val entry: Entry, val day: LocalDate, val opened: Boolean)
 private const val RECENT = 5
 
 fun AppState.used(): Used {
-    val sizes = entries.filter { !it.isFolder }.groupBy { fileKind(it.name) }
+    val sizes = entries.filter { !it.isFolder }.groupBy { category(it.name) }
         .mapValues { (_, files) -> files.sumOf { it.size } }
-    val photos = sizes[FileKind.Image] ?: 0
-    val videos = sizes[FileKind.Video] ?: 0
+    val photos = sizes[Category.Photos] ?: 0
+    val videos = sizes[Category.Videos] ?: 0
     return Used(photos, videos, sizes.values.sum() - photos - videos)
 }
 

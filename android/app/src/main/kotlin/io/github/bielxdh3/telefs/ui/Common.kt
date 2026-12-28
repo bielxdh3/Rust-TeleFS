@@ -69,6 +69,8 @@ object Icons {
     val homeBold = icon("M4 11l8-7 8 7M6.5 9.5V20h11V9.5", 2f)
     val star = icon("M12 4l2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z")
     val starBold = icon("M12 4l2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z", 2.5f)
+    val gallery = icon("M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4")
+    val galleryBold = icon("M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4", 2f)
     val folder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z")
     val file = icon("M6.5 3.5h7l4.5 4.5v12.5h-11.5zM13.5 3.5v4.5h4.5")
     val upload = icon("M12 16V4.5M7 9l5-5 5 5M5 19.5h14")

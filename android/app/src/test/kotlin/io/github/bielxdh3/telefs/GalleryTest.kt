@@ -32,6 +32,6 @@ class GalleryTest {
     @Test
     fun albumsAreTheFoldersWithHowManyFilesEachHolds() {
         val albums = state.albums().map { it.first.name to it.second }
-        assertEquals(listOf("Documentos" to 1, "Fotos" to 12), albums)
+        assertEquals(listOf("Documentos" to 1, "Fotos" to 13), albums)
     }
 }

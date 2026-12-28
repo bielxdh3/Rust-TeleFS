@@ -239,4 +239,20 @@
     <string name="home_empty">Files you send or open appear here. Star a file or folder to keep it here.</string>
     <string name="star_add">Add to favorites</string>
     <string name="star_remove">Remove from favorites</string>
+    <string name="tab_gallery">Gallery</string>
+    <string name="category_all">All</string>
+    <string name="category_photos">Photos</string>
+    <string name="category_videos">Videos</string>
+    <string name="category_albums">Albums</string>
+    <string name="category_audio">Audio</string>
+    <string name="category_documents">Documents</string>
+    <string name="category_apps">Apps</string>
+    <string name="category_archives">Archives</string>
+    <string name="category_books">Books</string>
+    <string name="category_other">Other</string>
+    <string name="size_small">Small</string>
+    <string name="size_medium">Medium</string>
+    <string name="size_large">Large</string>
+    <string name="grid_size">Size: %1$s</string>
+    <string name="gallery_empty">Nothing here</string>
 </resources>

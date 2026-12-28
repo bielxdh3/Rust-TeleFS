@@ -1,0 +1,27 @@
+package io.github.bielxdh3.telefs
+
+enum class Category { All, Photos, Videos, Albums, Audio, Documents, Apps, Archives, Books, Other }
+
+private val extensions = mapOf(
+    Category.Photos to "jpg jpeg png gif webp heic heif bmp",
+    Category.Videos to "mp4 mkv mov webm avi 3gp m4v",
+    Category.Audio to "mp3 flac m4a aac ogg opus wav",
+    Category.Documents to "pdf txt md doc docx xls xlsx ppt pptx odt ods odp csv rtf",
+    Category.Apps to "apk apks xapk exe msi",
+    Category.Archives to "zip rar 7z tar gz bz2 xz",
+    Category.Books to "epub mobi azw3 cbz cbr",
+).flatMap { (category, all) -> all.split(' ').map { it to category } }.toMap()
+
+fun category(name: String) = extensions[name.substringAfterLast('.', "").lowercase()] ?: Category.Other
+
+/** The whole drive's files of one kind, newest first. */
+fun AppState.gallery(of: Category): List<Entry> =
+    entries.filter { !it.isFolder && (of == Category.All || category(it.name) == of) }
+        .sortedByDescending { it.modified }
+
+/** The folders that hold files, with how many, by name. */
+fun AppState.albums(): List<Pair<Entry, Int>> {
+    val counts = entries.filter { !it.isFolder }.groupingBy { it.parent }.eachCount()
+    return entries.filter { it.isFolder }.mapNotNull { folder -> counts[folder.id]?.let { folder to it } }
+        .sortedBy { it.first.name.lowercase() }
+}

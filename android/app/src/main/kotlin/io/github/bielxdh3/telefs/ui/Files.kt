@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.pickedFiles
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.Category
+import io.github.bielxdh3.telefs.category
 import io.github.bielxdh3.telefs.DriveNote
 import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.FileKind
@@ -408,7 +410,7 @@ private fun LazyListScope.photos(model: AppModel, state: AppState, locale: Local
         item(key = month.toString()) { Section(monthLabel(month, locale, LocalDate.now().year)) }
         items(photos.chunked(COLUMNS), key = { it.first().id }) { row ->
             Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                for (photo in row) PhotoTile(photo, state.offline, Modifier.weight(1f)) { model.openFile(photo.id) }
+                for (photo in row) PhotoTile(photo, state, Modifier.weight(1f)) { model.openFile(photo.id) }
                 repeat(COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
@@ -419,7 +421,8 @@ private const val COLUMNS = 3
 
 /** TalkBack reads the file's name, and offline whether it can be opened. */
 @Composable
-private fun PhotoTile(photo: Entry, offline: Boolean, modifier: Modifier, onClick: () -> Unit) {
+fun PhotoTile(photo: Entry, state: AppState, modifier: Modifier, onClick: () -> Unit) {
+    val offline = state.offline
     var label = photo.name
     if (photo.notSent) label += ", " + stringResource(R.string.demo_not_sent)
     else if (offline) label += ", " + stringResource(if (photo.onPhone) R.string.on_phone else R.string.cloud_only)
@@ -429,11 +432,17 @@ private fun PhotoTile(photo: Entry, offline: Boolean, modifier: Modifier, onClic
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        if (fileKind(photo.name) == FileKind.Image) {
+        val kind = category(photo.name)
+        // A real file has no thumbnail yet: its page with the extension stands for it.
+        if (kind == Category.Photos && state.demo) {
             Picture(photo.id, Modifier.fillMaxSize())
         } else {
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant))
-            Icon(Icons.play, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (kind == Category.Videos) {
+                Icon(Icons.play, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                Thumbnail(photo.id, photo.name, state.demo)
+            }
         }
     }
 }
