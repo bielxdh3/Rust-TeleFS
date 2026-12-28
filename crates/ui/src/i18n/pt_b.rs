@@ -173,6 +173,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "Os arquivos que já estão no Telegram saem deste computador e são baixados de novo quando abertos. Os arquivos que ainda vão subir ficam guardados.",
     ),
     ("Freed {}", "Liberado {}"),
+    ("Keep offline", "Manter offline"),
+    ("File or folder on the drive", "Arquivo ou pasta no disco"),
+    (
+        "Not enough room on the cache disk: {} more needed.",
+        "Falta espaço no disco do cache: faltam {}.",
+    ),
     (
         "files are still waiting to upload; mount the drive and let them finish first",
         "Ainda há arquivos esperando para subir. Monte o disco e deixe terminar primeiro.",

@@ -2932,6 +2932,20 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
                         dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
                     }
+                    Dialog::KeepOffline { drive, path, .. } => {
+                        widgets::field(ui, "File or folder on the drive", path, "/Photos", false, 4096);
+                        ui.add_space(theme::space::S);
+                        if widgets::button(ui, widgets::Kind::Primary, None, "Keep offline", !path.trim().is_empty()).clicked() {
+                            actions.push(Action::SetKeepOffline { path: path.clone(), keep: true });
+                        }
+                        ui.add_space(theme::space::M);
+                        for kept in model.keep_offline.get(drive.as_str()).into_iter().flatten() {
+                            let mut on = true;
+                            if widgets::toggle(ui, &mut on, kept, None).changed() {
+                                actions.push(Action::SetKeepOffline { path: kept.clone(), keep: false });
+                            }
+                        }
+                    }
                     Dialog::Trash { drive, confirm_empty, .. } => {
                         let entries = model.trash.get(drive.as_str());
                         match entries {
@@ -3003,6 +3017,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             }
                         }
                         ui.add_space(theme::space::S);
+                        if drive_settings_mounted && widgets::button(ui, widgets::Kind::Secondary, None, "Keep offline", !busy).clicked() {
+                            actions.push(Action::ShowKeepOffline(drive.clone()));
+                        }
                         advanced(ui, |ui| {
                             cache_age(ui, retention);
                             ui.add_space(theme::space::S);
@@ -3367,6 +3384,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::RemoveDrive { .. } => "Remove drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
+        Dialog::KeepOffline { .. } => "Keep offline",
         Dialog::DriveSettings { .. } => "Drive settings",
         Dialog::Unlock { .. } => "Unlock drive",
         Dialog::EnableEncryption { .. } => "Enable encryption",
@@ -3391,7 +3409,8 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::Unlock { drive, .. }
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
-        | Dialog::ChangePassword { drive, .. } => Busy::Drive(drive.clone()),
+        | Dialog::ChangePassword { drive, .. }
+        | Dialog::KeepOffline { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),

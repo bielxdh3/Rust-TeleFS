@@ -449,6 +449,15 @@ pub enum RequestBody {
     ClearCache {
         drive: DriveId,
     },
+    /// Mark (or unmark) a file or folder of a mounted drive to stay downloaded.
+    SetKeepOffline {
+        drive: DriveId,
+        path: String,
+        keep: bool,
+    },
+    ListKeepOffline {
+        drive: DriveId,
+    },
     SetCacheOptions {
         drive: DriveId,
         cache_limit: u64,
@@ -634,6 +643,7 @@ impl RequestBody {
             | EmptyTrash { drive }
             | GetCacheOptions { drive }
             | ClearCache { drive }
+            | ListKeepOffline { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
             ImportChat { options, .. } if !(options.photos || options.videos || options.other) => {
@@ -697,6 +707,10 @@ impl RequestBody {
                 } else {
                     Ok(())
                 }
+            }
+            SetKeepOffline { drive, path, .. } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)
             }
             SetCacheOptions { drive, cache_limit } => {
                 d(drive)?;
@@ -1225,6 +1239,11 @@ pub enum ResponseBody {
     Cache(CacheInfo),
     CacheCleared {
         freed_bytes: u64,
+    },
+    /// The marked paths, and how many bytes the cache disk is short of holding them all.
+    KeepOffline {
+        paths: Vec<String>,
+        short_bytes: u64,
     },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),
