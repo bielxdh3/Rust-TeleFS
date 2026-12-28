@@ -3581,7 +3581,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // deleted files wait 30 days in /.Trash unless the person chose otherwise
         volume.default_trash_days(30).map_err(core_err)?;
         let skip = telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE;
-        volume.set_verify_uploads(!self.paths.root().join(skip).is_file());
+        volume.set_upload_check_off_file(self.paths.root().join(skip));
+        volume.set_verify_uploads(true);
         volume.set_bundle_limit(bundle_limit);
         if bundle_limit > 0 {
             volume.set_bundle_wait(BUNDLE_WAIT);

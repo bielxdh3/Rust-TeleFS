@@ -9711,7 +9711,7 @@ async fn the_trash_is_listed_restored_and_emptied_on_request() {
     assert!(list().await.is_empty());
 }
 
-/// Uploads are read back unless the person switched it off; the next mount reads the choice.
+/// Uploads are read back unless the person switched it off before the drive was mounted.
 #[tokio::test]
 async fn uploads_are_read_back_unless_switched_off() {
     for off in [false, true] {
@@ -9734,6 +9734,34 @@ async fn uploads_are_read_back_unless_switched_off() {
         );
         fx.agent.shutdown().await;
     }
+}
+
+/// The switch also reaches a drive that is already mounted, both ways.
+#[tokio::test]
+async fn the_upload_check_switch_applies_to_a_mounted_drive() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "switched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let marker = fx.paths.root().join("skip-upload-check");
+
+    for (path, off) in [("/a.txt", false), ("/b.txt", true), ("/c.txt", false)] {
+        if off {
+            std::fs::write(&marker, []).unwrap();
+        } else if marker.is_file() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+        let before = fx.transport.calls("get_file");
+        write_file(&volume, path, path.as_bytes()).await;
+        settled(&fx.agent, &drive.id).await;
+
+        assert_eq!(
+            fx.transport.calls("get_file") == before,
+            off,
+            "switched off: {off}, {path}"
+        );
+    }
+    fx.agent.shutdown().await;
 }
 
 /// An imported chat is listed in full once; later passes, and a restart, only ask for what is
