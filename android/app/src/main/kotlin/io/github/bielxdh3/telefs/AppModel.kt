@@ -153,6 +153,8 @@ data class AppState(
     val switchingFrom: Drive? = null,
     /** The recycle bin, while it is on screen. */
     val trash: List<Trashed>? = null,
+    /** False until the bin was read once: only then is an empty list really empty. */
+    val trashRead: Boolean = false,
     val emptyingTrash: Boolean = false,
     val downloads: List<Download> = emptyList(),
 ) {
@@ -742,13 +744,14 @@ class AppModel(
             // Out of reach, it is tried again after the next change.
             val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
             val read = attempt { repository.entries }
-            val bin = if (state.trash == null) null else attempt { repository.trash() }.getOrNull()
+            val bin = if (state.trash == null) null else attempt { repository.trash() }
             if (session0 !== mine || state.drive != drive) return@launch
             val entries = read.getOrDefault(state.entries)
-            val failed = done.isFailure || read.isFailure
+            val failed = done.isFailure || read.isFailure || bin?.isFailure == true
             // Closed meanwhile, it stays closed.
-            val trash = state.trash?.let { bin ?: it }
-            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed, trash = trash))
+            val trash = state.trash?.let { bin?.getOrNull() ?: it }
+            val trashRead = state.trashRead || bin?.isSuccess == true
+            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
         }
     }
 
@@ -778,7 +781,7 @@ class AppModel(
 
     fun openTrash() {
         if (state.screen != Screen.Main) return
-        set(state.copy(trash = emptyList()))
+        set(state.copy(trash = emptyList(), trashRead = false))
         change()
     }
 
