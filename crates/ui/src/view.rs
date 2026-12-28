@@ -6304,6 +6304,68 @@ mod tests {
     }
 
     #[test]
+    fn screens_have_no_fixed_paragraphs_and_advanced_starts_collapsed() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        for gone in [
+            "Choose how TeleFS starts and how the window looks and behaves.",
+            "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
+            "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
+        ] {
+            assert!(
+                harness.query_by_label(gone).is_none(),
+                "still shown: {gone}"
+            );
+        }
+        assert!(harness.query_by_label("RAM buffer limit").is_none());
+        assert!(harness.query_by_label("Upload part size").is_none());
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        for gone in [
+            "This is only what Windows shows: your storage has no total limit.",
+            "Choose the maximum local cache size for this drive.",
+            "Dirty data waiting for remote confirmation is never evicted silently.",
+        ] {
+            assert!(
+                harness.query_by_label(gone).is_none(),
+                "still shown: {gone}"
+            );
+        }
+        for hidden in [
+            "Enable read cache",
+            "Cache folder",
+            "Thumbnail and icon cache",
+            "Delete what hasn't been opened in",
+            "RAM buffer for this drive",
+        ] {
+            assert!(
+                harness.query_by_label(hidden).is_none(),
+                "not collapsed: {hidden}"
+            );
+        }
+        open_advanced(&mut harness);
+        harness.get_by_label("Enable read cache");
+        harness.get_by_label("Cache folder");
+    }
+
+    /// Opens the collapsed Advanced section of the screen or dialog on top.
+    fn open_advanced(harness: &mut Harness<'_, TestUi>) {
+        harness
+            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Advanced")
+            .last()
+            .expect("an Advanced section")
+            .click();
+        harness.run_steps(8);
+    }
+
+    #[test]
     fn drive_settings_expose_read_cache_toggle_size_and_location() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
