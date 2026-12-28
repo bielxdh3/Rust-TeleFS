@@ -291,3 +291,27 @@ fn a_folder_delete_spares_what_was_moved_out_of_it_meanwhile() {
         }
     }
 }
+
+/// Deleting on the phone is the same as on the PC: the file waits in the recycle bin.
+#[tokio::test]
+async fn a_file_deleted_on_an_opened_drive_waits_in_the_recycle_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = VolumeConfig {
+        disk_free_reserve_percent: 0,
+        ..VolumeConfig::default()
+    };
+    let drive =
+        Drive::open_drive(dir.path(), Arc::new(MemoryStorage::new()), config, None).unwrap();
+    let file = drive.create_file(ROOT_ID, "doc.txt").unwrap();
+    let id = file.stat().unwrap().id;
+    file.write_at(0, b"keep me".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+
+    drive.delete(id).unwrap();
+
+    let root = drive.list_children(ROOT_ID, 0, 10).unwrap();
+    let names: Vec<_> = root.into_iter().map(|n| n.name).collect();
+    assert_eq!(names, [".Trash"]);
+}
