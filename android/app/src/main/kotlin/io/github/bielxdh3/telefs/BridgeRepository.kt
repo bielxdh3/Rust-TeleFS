@@ -162,7 +162,7 @@ class BridgeRepository(
             // Half a copy is not the file the user picked.
             if (!complete) {
                 runCatching { file.closeFile() }
-                runCatching { drive.delete(file.stat().id) }
+                runCatching { drive.purge(file.stat().id) }
             }
             file.close()
         }

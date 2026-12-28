@@ -10,7 +10,7 @@ use telefs_core::catalog::{Node, NodeId, NodeKind, ROOT_ID};
 use telefs_core::crypto::MasterKey;
 use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
-use telefs_core::volume::{Handle, Volume, VolumeConfig};
+use telefs_core::volume::{Handle, TrashEntry, Volume, VolumeConfig};
 use tokio_util::sync::CancellationToken;
 
 /// Largest single [`OpenFile::read_at`]: the core allocates the requested length.
@@ -59,6 +59,8 @@ impl<S: RemoteStorage> Drive<S> {
             Some(key) => Volume::open_encrypted(root, storage, config, key)?,
             None => Volume::open(root, storage, config)?,
         };
+        // Deleted files wait in the recycle bin, as on the PC, unless the drive says otherwise.
+        volume.default_trash_days(30)?;
         Ok(Self::new(volume))
     }
 
@@ -99,6 +101,39 @@ impl<S: RemoteStorage> Drive<S> {
     pub fn delete(&self, id: NodeId) -> Result<()> {
         self.writable()?;
         Ok(self.volume.delete_id(id)?)
+    }
+
+    /// The files in the recycle bin.
+    pub fn trash(&self) -> Result<Vec<TrashEntry>> {
+        Ok(self.volume.trash()?)
+    }
+
+    /// Put a file of the recycle bin back where it was, under a free name.
+    pub fn restore(&self, id: NodeId) -> Result<Node> {
+        self.writable()?;
+        Ok(self.volume.restore(id)?)
+    }
+
+    /// Delete everything in the recycle bin for good. Returns the files deleted.
+    pub fn empty_trash(&self) -> Result<u64> {
+        self.writable()?;
+        Ok(self.volume.empty_trash()?)
+    }
+
+    /// Delete for good what has been in the recycle bin longer than it is kept, as of `now_ms`.
+    pub fn expire_trash(&self, now_ms: i64) -> Result<u64> {
+        self.writable()?;
+        Ok(self.volume.expire_trash(now_ms)?)
+    }
+
+    /// Delete a file without keeping it, for one the person never had, such as half a copy.
+    pub fn purge(&self, id: NodeId) -> Result<()> {
+        self.delete(id)?;
+        // The first delete only moved it to the recycle bin; inside it a delete is for good.
+        match self.delete(id) {
+            Err(error) if error.code == ErrorCode::NotFound => Ok(()),
+            done => done,
+        }
     }
 
     /// Delete a file, or a folder with everything in it, as Explorer does on the PC: one node at a

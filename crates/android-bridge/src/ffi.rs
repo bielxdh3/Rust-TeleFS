@@ -150,6 +150,15 @@ impl From<uploads::Upload> for Upload {
     }
 }
 
+/// One file in the recycle bin. `path` is where it was, relative to the drive.
+#[derive(uniffi::Record)]
+pub struct TrashItem {
+    pub id: u64,
+    pub path: String,
+    pub size: u64,
+    pub deleted_ms: i64,
+}
+
 /// The app's own conditions for sending, such as the network or the battery.
 #[uniffi::export(with_foreign)]
 pub trait UploadGate: Send + Sync {
@@ -173,6 +182,10 @@ trait DriveOps: transfer::TransferOps {
     fn rename(&self, id: u64, new_parent: u64, new_name: &str) -> Result<Node>;
     fn delete(&self, id: u64) -> Result<()>;
     fn delete_tree(&self, id: u64, cancel: &runtime::Cancellation) -> Result<()>;
+    fn trash(&self) -> Result<Vec<TrashItem>>;
+    fn restore(&self, id: u64) -> Result<Node>;
+    fn empty_trash(&self) -> Result<u64>;
+    fn purge(&self, id: u64) -> Result<()>;
     fn open(&self, id: u64) -> Result<Arc<OpenFile>>;
     fn create_file(&self, parent: u64, name: &str) -> Result<Arc<OpenFile>>;
     fn uploads(&self, day_start_ms: i64) -> Result<Vec<Upload>>;
@@ -225,6 +238,30 @@ impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
 
     fn delete_tree(&self, id: u64, cancel: &runtime::Cancellation) -> Result<()> {
         Ok(self.delete_tree(id, cancel)?)
+    }
+
+    fn trash(&self) -> Result<Vec<TrashItem>> {
+        let entries = self.trash()?.into_iter();
+        Ok(entries
+            .map(|entry| TrashItem {
+                id: entry.id,
+                path: entry.path,
+                size: entry.size,
+                deleted_ms: entry.deleted_ms,
+            })
+            .collect())
+    }
+
+    fn restore(&self, id: u64) -> Result<Node> {
+        Ok(self.restore(id)?.into())
+    }
+
+    fn empty_trash(&self) -> Result<u64> {
+        Ok(self.empty_trash()?)
+    }
+
+    fn purge(&self, id: u64) -> Result<()> {
+        Ok(self.purge(id)?)
     }
 
     fn open(&self, id: u64) -> Result<Arc<OpenFile>> {
@@ -338,6 +375,26 @@ impl Drive {
     /// cancellation, leaving what it had not deleted yet.
     pub fn delete_tree(&self, id: u64, cancel: Arc<Cancellation>) -> Result<()> {
         self.0.delete_tree(id, &cancel.0)
+    }
+
+    /// The files in the recycle bin.
+    pub fn trash(&self) -> Result<Vec<TrashItem>> {
+        self.0.trash()
+    }
+
+    /// Put a file of the recycle bin back where it was, under a free name.
+    pub fn restore(&self, id: u64) -> Result<Node> {
+        self.0.restore(id)
+    }
+
+    /// Delete everything in the recycle bin for good: ask the user first.
+    pub fn empty_trash(&self) -> Result<u64> {
+        self.0.empty_trash()
+    }
+
+    /// Delete a file without keeping it, for one the user never had, such as half a copy.
+    pub fn purge(&self, id: u64) -> Result<()> {
+        self.0.purge(id)
     }
 
     pub fn open(&self, id: u64) -> Result<Arc<OpenFile>> {

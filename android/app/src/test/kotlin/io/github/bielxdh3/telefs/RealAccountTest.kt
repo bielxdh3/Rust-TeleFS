@@ -96,6 +96,10 @@ private class FakeDrive : RemoteDrive(NoHandle) {
         nodes.remove(id)
     }
 
+    override fun purge(id: ULong) {
+        nodes.remove(id)
+    }
+
     override fun createFile(parent: ULong, name: String): OpenFile =
         FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
 
