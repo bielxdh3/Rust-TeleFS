@@ -2475,6 +2475,10 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
+        // SQLite's wal-index: byte-range locked while in use, and rebuilt on open after a crash
+        if e.file_name().to_string_lossy().ends_with("-shm") {
+            continue;
+        }
         let dest = to.join(e.file_name());
         if e.file_type().unwrap().is_dir() {
             copy_dir(&e.path(), &dest);
