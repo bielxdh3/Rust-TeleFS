@@ -5617,6 +5617,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 })
                 .await
             }
+            AuthCodeInfo | AuthResendCode => Err(err(ErrorCode::Unsupported, "not built yet")),
             AuthLogout => {
                 self.cancel_auth_transitions();
                 let _auth_reset = AuthCancellationReset {

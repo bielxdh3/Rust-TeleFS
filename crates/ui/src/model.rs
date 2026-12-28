@@ -15,10 +15,10 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, DriveId, DriveInfo,
-    DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
-    MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
-    TransferInfo, TrashItem, UploadFileState, WriteMode,
+    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
+    DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
+    MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret,
+    SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState, WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -123,6 +123,8 @@ pub struct LoginForm {
     pub error: Option<String>,
     /// The normalised number the code was requested for (shown on the code step).
     pub code_sent_to: Option<SecretText>,
+    /// How the code was sent, and when that answer arrived.
+    pub code_delivery: Option<(CodeDelivery, Instant)>,
     qr_started: bool,
     qr_requested_at: Option<Instant>,
 }
@@ -376,6 +378,7 @@ pub enum Action {
     SetLoginMethod(LoginMethod),
     SubmitPhone,
     SubmitCode,
+    ResendCode,
     SubmitPassword,
     RestartLogin,
     RefreshQr,
@@ -1469,6 +1472,7 @@ impl Model {
                     Pending::Login,
                 );
             }
+            Action::ResendCode => {}
             Action::SubmitPassword => {
                 if self.is_busy(&Busy::Login) {
                     return;

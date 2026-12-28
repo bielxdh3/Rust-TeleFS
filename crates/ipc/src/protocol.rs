@@ -378,6 +378,10 @@ pub enum RequestBody {
         password: Secret,
     },
     AuthLogout,
+    /// How the login code being waited for was sent.
+    AuthCodeInfo,
+    /// Send the login code again, the next way Telegram offers.
+    AuthResendCode,
     Transfers {
         drive: Option<DriveId>,
     },
@@ -864,6 +868,8 @@ impl RequestBody {
             | AuthStatus
             | AuthStartQr
             | AuthLogout
+            | AuthCodeInfo
+            | AuthResendCode
             | ListAvailableChats
             | ListImportedChats
             | Diagnostics { .. }
@@ -960,6 +966,25 @@ pub struct DriveInfo {
     /// Turning sync off removes the file.
     #[serde(default)]
     pub sync_setting_damaged: bool,
+}
+
+/// Where Telegram sends a login code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeVia {
+    App,
+    Sms,
+    Call,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeDelivery {
+    pub via: CodeVia,
+    /// What sending it again would use; `None` when it cannot be sent again.
+    pub next: Option<CodeVia>,
+    /// Seconds after sending before it may be sent again.
+    pub wait_secs: u32,
 }
 
 /// Login state. The QR url carries a login token: it is a `Secret`.
@@ -1165,6 +1190,9 @@ pub enum ResponseBody {
     },
     Drive(DriveInfo),
     Auth(AuthInfo),
+    CodeDelivery {
+        delivery: Option<CodeDelivery>,
+    },
     Transfers {
         transfers: Vec<DriveTransfers>,
     },

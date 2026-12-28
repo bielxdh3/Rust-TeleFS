@@ -279,6 +279,15 @@ fn other(msg: &str) -> TgError {
     TgError::Other(msg.to_owned())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn code_info(_sent: &tl::types::auth::SentCode) -> CodeInfo {
+    CodeInfo {
+        via: CodeVia::Other,
+        next: None,
+        wait_secs: 0,
+    }
+}
+
 fn input_channel(c: ChannelRef) -> tl::enums::InputChannel {
     tl::types::InputChannel {
         channel_id: c.id,
@@ -2256,6 +2265,24 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    #[test]
+    fn a_sent_code_says_how_it_came_and_what_comes_next() {
+        let sent = tl::types::auth::SentCode {
+            r#type: tl::types::auth::SentCodeTypeApp { length: 5 }.into(),
+            phone_code_hash: "hash".into(),
+            next_type: Some(tl::enums::auth::CodeType::Call),
+            timeout: Some(90),
+        };
+        assert_eq!(
+            code_info(&sent),
+            CodeInfo {
+                via: CodeVia::App,
+                next: Some(CodeVia::Call),
+                wait_secs: 90,
+            }
+        );
+    }
 
     #[test]
     fn secondary_flood_wait_does_not_hide_terminal_or_rebuild_errors() {

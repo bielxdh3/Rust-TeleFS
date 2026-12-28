@@ -4,7 +4,7 @@
 use crate::error::{Action, TgError, classify};
 use crate::secrets::ApiCreds;
 use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
-use crate::transport::{LoginToken, SignIn, Transport};
+use crate::transport::{CodeInfo, LoginToken, SignIn, Transport};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -273,6 +273,15 @@ impl<T: Transport> Auth<T> {
             .map_err(map_err)?;
         self.set(AuthState::CodeSent);
         Ok(())
+    }
+
+    /// How the code being waited for was sent.
+    pub async fn code_info(&self) -> Option<CodeInfo> {
+        None
+    }
+
+    pub async fn resend_code(&self) -> Result<(), AuthError> {
+        Err(AuthError::WrongState("not built yet"))
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<AuthState, AuthError> {

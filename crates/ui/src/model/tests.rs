@@ -891,6 +891,43 @@ fn drive_settings_change_the_cache_limit() {
 }
 
 #[test]
+fn a_code_can_be_asked_for_another_way_after_the_wait() {
+    use telefs_ipc::protocol::{CodeDelivery, CodeVia};
+    let delivery = |via, next, wait_secs| {
+        Ok(ResponseBody::CodeDelivery {
+            delivery: Some(CodeDelivery {
+                via,
+                next,
+                wait_secs,
+            }),
+        })
+    };
+    let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+    r.reply(
+        |b| *b == RequestBody::AuthCodeInfo,
+        delivery(CodeVia::App, Some(CodeVia::Sms), 60),
+    );
+    r.mark();
+    r.act(Action::ResendCode);
+    assert!(r.sent().is_empty(), "Telegram's wait is not over");
+    r.advance(61.0);
+    r.mark();
+    r.act(Action::ResendCode);
+    assert_eq!(r.sent(), vec![RequestBody::AuthResendCode]);
+    r.reply(
+        |b| *b == RequestBody::AuthResendCode,
+        delivery(CodeVia::Sms, None, 0),
+    );
+    assert_eq!(
+        r.m().login.code_delivery.map(|(d, _)| d.via),
+        Some(CodeVia::Sms)
+    );
+    r.mark();
+    r.act(Action::ResendCode);
+    assert!(r.sent().is_empty(), "there is no other way left");
+}
+
+#[test]
 fn drive_settings_rename_the_drive() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     let renames = |r: &Rig| -> Vec<RequestBody> {

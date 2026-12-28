@@ -24,6 +24,7 @@ struct Inner {
     export: VecDeque<TgResult<LoginToken>>,
     import: VecDeque<TgResult<LoginToken>>,
     code: VecDeque<TgResult<()>>,
+    code_info: Option<CodeInfo>,
     sign_in: VecDeque<TgResult<SignIn>>,
     password: VecDeque<TgResult<()>>,
     authorized: bool,
@@ -219,6 +220,10 @@ impl FakeTransport {
     }
     pub fn push_code(&self, r: TgResult<()>) {
         self.g().code.push_back(r);
+    }
+    /// How the next requested code was sent.
+    pub fn set_code_info(&self, info: CodeInfo) {
+        self.g().code_info = Some(info);
     }
     pub fn push_sign_in(&self, r: TgResult<SignIn>) {
         self.g().sign_in.push_back(r);
@@ -975,6 +980,22 @@ impl Transport for FakeTransport {
             g.authorized = true;
         }
         r
+    }
+
+    async fn code_info(&self) -> Option<CodeInfo> {
+        self.g().code_info
+    }
+
+    async fn resend_code(&self) -> TgResult<()> {
+        self.enter("resend_code").await?;
+        let mut g = self.g();
+        if let Some(info) = &mut g.code_info
+            && let Some(next) = info.next.take()
+        {
+            info.via = next;
+            info.wait_secs = 0;
+        }
+        Ok(())
     }
 
     async fn login_token_update(&self) {

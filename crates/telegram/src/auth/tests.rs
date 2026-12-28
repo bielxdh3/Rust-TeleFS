@@ -32,6 +32,33 @@ fn token(n: u8, expires: i64) -> TgResult {
 }
 type TgResult = Result<LoginToken, TgError>;
 
+#[tokio::test]
+async fn a_login_code_can_be_sent_again_another_way() {
+    use crate::transport::{CodeInfo, CodeVia};
+
+    let f = fx();
+    f.t.set_code_info(CodeInfo {
+        via: CodeVia::App,
+        next: Some(CodeVia::Sms),
+        wait_secs: 60,
+    });
+    assert!(f.auth.resend_code().await.is_err(), "no code was asked for");
+    assert_eq!(f.auth.code_info().await, None);
+    f.auth.request_code("+5511999999999").await.unwrap();
+    assert_eq!(f.auth.code_info().await.map(|i| i.via), Some(CodeVia::App));
+    f.auth.resend_code().await.unwrap();
+    assert_eq!(
+        f.auth.code_info().await,
+        Some(CodeInfo {
+            via: CodeVia::Sms,
+            next: None,
+            wait_secs: 0,
+        })
+    );
+    assert_eq!(f.t.calls("resend_code"), 1);
+    assert_eq!(f.auth.state(), AuthState::CodeSent);
+}
+
 fn rpc(code: i32, name: &str, v: Option<u32>) -> TgError {
     TgError::rpc(code, name, v)
 }
