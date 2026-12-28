@@ -395,6 +395,16 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
     if !present {
         tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")?;
     }
+    // `listed_id`: the upload identity the window is given, kept for a whole writing session
+    // while `upload_id` rotates with every change. NULL: `upload_id` itself.
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'listed_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN listed_id BLOB")?;
+    }
     // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
     // file whose empty node is not its content (1: bytes lost or discarded, 2: being created,
     // 3: being saved over after 1, 4: being imported).
@@ -431,7 +441,12 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS upload_jobs_due
              ON upload_jobs(state, next_attempt_at, node);
          CREATE INDEX IF NOT EXISTS upload_jobs_claim
-             ON upload_jobs(state, blocked, next_attempt_at, node);",
+             ON upload_jobs(state, blocked, next_attempt_at, node);
+         -- a file's rows are looked up by node in every state, which `parts_current` (partial)
+         -- cannot serve: without these, each file and each progress row read the whole table
+         CREATE INDEX IF NOT EXISTS parts_node ON parts(node, version, idx);
+         CREATE INDEX IF NOT EXISTS bundle_members_node ON bundle_members(node);
+         CREATE INDEX IF NOT EXISTS parts_staged ON parts(len) WHERE state = 'staged';",
     )?;
     tx.commit()?;
     Ok(())
@@ -605,6 +620,43 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Regression: one file's rows were found by reading every part of the drive, so uploading
+    /// and listing a queue of small files cost files x parts.
+    #[test]
+    fn a_files_rows_are_found_without_reading_every_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("c.db")).unwrap();
+        for query in [
+            "SELECT 1 FROM parts WHERE node = 1 AND state = 'staged'",
+            "SELECT SUM(len) FROM parts WHERE node = 1 AND version = 1 AND state = 'live'",
+            "UPDATE parts SET state = 'obsolete' WHERE node = 1 AND state = 'live'",
+            "SELECT COUNT(*) FROM bundle_members WHERE node = 1",
+        ] {
+            let plan: Vec<String> = db
+                .with(|c| {
+                    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+                    let rows = st.query_map([], |r| r.get::<_, String>(3))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{query}: {plan:?}"
+            );
+        }
+        // read on every tick: only the staged rows, not all of them
+        let plan: String = db
+            .with(|c| {
+                Ok(c.query_row(
+                    "EXPLAIN QUERY PLAN SELECT SUM(len) FROM parts WHERE state = 'staged'",
+                    [],
+                    |r| r.get(3),
+                )?)
+            })
+            .unwrap();
+        assert!(plan.contains("parts_staged"), "{plan}");
     }
 
     #[test]

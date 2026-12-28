@@ -26,6 +26,7 @@ pub const UNSUCCESSFUL: NtStatus = 0xC000_0001u32 as i32;
 pub const NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 pub const WRONG_PASSWORD: NtStatus = 0xC000_006Au32 as i32;
 pub const FILE_TOO_LARGE: NtStatus = 0xC000_0904u32 as i32;
+pub const REQUEST_ABORTED: NtStatus = 0xC000_0240u32 as i32;
 
 /// Every `ErrorKind`, so tests can prove the table is total.
 pub const ALL_KINDS: [ErrorKind; 22] = [
@@ -85,6 +86,30 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
     }
 }
 
+/// Like [`status_of`] for a write through an open handle. There "not found" means the file was
+/// deleted under it (cancelled in the app): the application is told the request was aborted,
+/// which ends its copy instead of starting it again.
+pub fn status_of_open_file(kind: ErrorKind) -> NtStatus {
+    match kind {
+        ErrorKind::NotFound => REQUEST_ABORTED,
+        other => status_of(other),
+    }
+}
+
+/// Failures of the drive itself (not ordinary answers like "not found"): each one Windows gets
+/// is logged with its reason, or an "I/O device error" in Explorer cannot be traced.
+pub fn is_fault(kind: ErrorKind) -> bool {
+    matches!(
+        status_of(kind),
+        DISK_FULL
+            | DEVICE_NOT_READY
+            | IO_DEVICE_ERROR
+            | UNEXPECTED_IO_ERROR
+            | FILE_CORRUPT_ERROR
+            | UNSUCCESSFUL
+    )
+}
+
 /// Like [`status_of`] for an operation whose *parent* path may be what is missing.
 pub fn status_of_for_create(kind: ErrorKind) -> NtStatus {
     match kind {
@@ -103,6 +128,16 @@ mod tests {
             let s = status_of(k);
             assert_ne!(s, SUCCESS, "{k:?}");
         }
+    }
+
+    /// A file deleted under an open copy (cancelled in the app) must end that copy.
+    #[test]
+    fn a_write_to_a_cancelled_file_aborts_the_request() {
+        assert_eq!(
+            status_of_open_file(ErrorKind::NotFound),
+            0xC000_0240u32 as i32
+        );
+        assert_eq!(status_of_open_file(ErrorKind::NoSpace), DISK_FULL);
     }
 
     #[test]
@@ -124,6 +159,22 @@ mod tests {
             status_of_for_create(ErrorKind::NoSpace),
             status_of(ErrorKind::NoSpace)
         );
+    }
+
+    #[test]
+    fn failures_of_the_drive_are_logged_and_ordinary_answers_are_not() {
+        for k in [
+            ErrorKind::StorageTransient,
+            ErrorKind::StoragePermanent,
+            ErrorKind::Io,
+            ErrorKind::Db,
+            ErrorKind::Integrity,
+            ErrorKind::NoSpace,
+        ] {
+            assert!(is_fault(k), "{k:?}");
+        }
+        assert!(!is_fault(ErrorKind::NotFound));
+        assert!(!is_fault(ErrorKind::AlreadyExists));
     }
 
     #[test]

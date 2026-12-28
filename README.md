@@ -74,11 +74,10 @@ An upload remains pending until Telegram confirms it. The background agent can k
 ## Get started
 
 1. Install [WinFsp](https://winfsp.dev/), which provides the Windows virtual drive.
-2. Create your own `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org) under **API development tools**.
-3. Open TeleFS, sign in with a QR code or phone number, and complete two-step verification if Telegram asks for it.
-4. Create a drive, choose its storage and encryption settings, then copy files through File Explorer.
+2. Open TeleFS, sign in with a QR code or phone number, and complete two-step verification if Telegram asks for it.
+3. Create a drive, choose its storage and encryption settings, then copy files through File Explorer.
 
-> Use your own Telegram API credentials. Do not use credentials that belong to an official Telegram application.
+> The official installer already includes the API key: just sign in with your own Telegram account. If you build from source, use your own `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org), never the ones from an official Telegram app.
 
 ## Requirements
 
@@ -87,7 +86,6 @@ An upload remains pending until Telegram confirms it. The background agent can k
 | System | Windows 10 or 11, 64-bit |
 | Virtual drive | [WinFsp](https://winfsp.dev/) installed |
 | Account | A Telegram account |
-| API credentials | Your own `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org) |
 
 ## Data safety and privacy
 

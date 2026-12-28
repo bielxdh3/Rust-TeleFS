@@ -2727,3 +2727,46 @@ fn the_uploads_tones_follow_the_chosen_accent() {
         assert_eq!(tones.focus, palette.focus, "{theme:?}");
     }
 }
+
+#[test]
+fn no_estimate_is_shown_while_the_speed_is_still_ramping_up() {
+    let mut state = UploadsState::default();
+    let mut moving = file(UploadFileState::Sending);
+    moving.size = 3_500_000_000;
+    moving.bytes_sent = 0;
+    state.files.insert(("d1".into(), moving.node), moving);
+    state.selected = Some(("d1".into(), 7));
+    for second in 0..=40_u64 {
+        let at = second as i64 * 1_000;
+        state.history.push(sample(at, second * 250_000), 40_000);
+    }
+    let mut harness = timed_uploads_harness(state, 40_000);
+    assert_eq!(
+        harness.query_all_by_label_contains("min left").count(),
+        0,
+        "a speed still climbing says nothing about the time left"
+    );
+
+    for second in 41..=80_i64 {
+        let history = &mut harness.state_mut().uploads.history;
+        history.push(sample(second * 1_000, 10_000_000), second * 1_000);
+    }
+    harness.state_mut().now_ms = 80_000;
+    harness.run();
+    assert!(harness.query_all_by_label("About 6 min left").count() > 0);
+}
+
+/// Cancelled or deleted in Explorer: the agent stops listing it, so the window must too.
+#[test]
+fn a_file_no_longer_listed_keeps_no_active_row() {
+    for active in [
+        UploadFileState::Queued,
+        UploadFileState::Sending,
+        UploadFileState::Paused,
+    ] {
+        let mut state = UploadsState::default();
+        state.update(vec![drive("d1", vec![file(active)])], 0);
+        state.update(vec![drive("d1", Vec::new())], 1_000);
+        assert!(state.files.is_empty(), "{active:?} stayed listed");
+    }
+}

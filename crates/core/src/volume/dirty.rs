@@ -188,6 +188,9 @@ impl<S: RemoteStorage> Volume<S> {
             self.inner.db.tx(|c| Queue::stage_tx(c, node.id))?;
             st.staged = true;
         }
+        if !self.being_written(node.id, None) {
+            self.inner.queue.list_current_id(node.id)?;
+        }
         Ok(was_dirty)
     }
 

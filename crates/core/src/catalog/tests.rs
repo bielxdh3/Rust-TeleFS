@@ -11,6 +11,65 @@ fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
 }
 
+/// Regression: every refresh rewrote every entry of an imported chat, holding the catalog's
+/// writer for as long as that took.
+#[test]
+fn applying_an_unchanged_remote_tree_writes_nothing() {
+    let (_d, cat, db) = setup();
+    let files = [RemoteViewFile {
+        path: "Documents/a.pdf".into(),
+        size: 3,
+        remote: RemoteRef("r1".into()),
+    }];
+    let apply = || {
+        cat.replace_readonly_remote_tree("/Channels/c", &["Documents".into()], &files)
+            .unwrap();
+    };
+    let changes = || {
+        db.with(|c| Ok(c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    apply();
+    let before = changes();
+    apply();
+    assert_eq!(changes(), before);
+}
+
+/// Regression: Explorer asks this for every entry it lists, and waited behind a refresh.
+#[test]
+fn a_remote_view_is_recognised_while_a_write_is_in_progress() {
+    let (_d, cat, db) = setup();
+    cat.replace_readonly_remote_tree("/Channels/c", &[], &[])
+        .unwrap();
+    let node = cat
+        .lookup(cat.lookup(ROOT_ID, "Channels").unwrap().id, "c")
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    db.tx(|_| {
+        let cat = cat.clone();
+        std::thread::spawn(move || tx.send(cat.in_remote_view(&node).unwrap()));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_used_size_is_answered_while_a_write_is_in_progress() {
+    let (_d, cat, db) = setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    db.tx(|_| {
+        let cat = cat.clone();
+        std::thread::spawn(move || tx.send(cat.used_bytes().unwrap()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(0));
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn mkdir_create_lookup_list_stat() {
     let (_d, cat, _) = setup();

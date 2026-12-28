@@ -55,6 +55,9 @@ impl TgError {
     }
 }
 
+/// `saveFilePart` answered `false`: the server did not keep the part, which is sent again.
+pub const REFUSED_PART: &str = "the server refused a file part";
+
 /// What the transfer layer must do about an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -100,6 +103,7 @@ pub fn classify(e: &TgError) -> Action {
         // INTERNAL (500), -503 Timeout and the other server-side answers: the request may succeed later
         TgError::Rpc { code, .. } if *code >= 500 || *code == -503 => Action::RetryNow,
         TgError::Io(_) => Action::RetryNow,
+        TgError::Other(m) if m == REFUSED_PART => Action::RetryNow,
         _ => Action::Fatal,
     }
 }
