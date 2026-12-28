@@ -1,18 +1,28 @@
 package io.github.bielxdh3.telefs
 
 import android.content.Intent
+import androidx.core.content.FileProvider
 import java.io.File
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class AppUpdateInstallTest {
+    // FileProvider remembers the first test's folders for the whole run, and each test has its own.
+    @Before
+    @After
+    fun forgetProviderRoots() =
+        ReflectionHelpers.getStaticField<HashMap<*, *>>(FileProvider::class.java, "sCache").clear()
+
     @Test
     fun theApkIsHandedToTheInstallerWithAReadGrant() {
         val app = RuntimeEnvironment.getApplication()
