@@ -131,14 +131,14 @@ async fn a_read_reaching_a_chunk_on_its_way_waits_for_it() {
     fx.file.close().unwrap();
 }
 
-/// Three reads in order where nothing is cached: one download each, none ahead.
-async fn assert_downloads_only_what_is_read(fx: &Fx) {
+/// Three reads in order with no read-ahead: only the `gets` downloads the reads themselves need.
+async fn assert_downloads_only_what_is_read(fx: &Fx, gets: u64) {
     let before = fx.storage.calls(Op::Get);
     for offset in [0, u64::from(HALF), CHUNK] {
         read(fx, offset).await;
         settle().await;
     }
-    assert_eq!(fx.storage.calls(Op::Get) - before, 3);
+    assert_eq!(fx.storage.calls(Op::Get) - before, gets);
 }
 
 #[tokio::test]
@@ -148,7 +148,7 @@ async fn a_dirty_file_is_not_read_ahead() {
         .write_at(3 * CHUNK - 1, vec![0], &Cancellation::new())
         .await
         .unwrap();
-    assert_downloads_only_what_is_read(&fx).await;
+    assert_downloads_only_what_is_read(&fx, 3).await;
     fx.file.close().unwrap();
 }
 
@@ -172,7 +172,8 @@ async fn a_remote_view_is_not_read_ahead() {
         .unwrap();
     let id = volume.stat("/Channels/view/f").unwrap().id;
     fx.file = Arc::new(Drive::new(volume).open(id).unwrap());
-    assert_downloads_only_what_is_read(&fx).await;
+    // the first two reads share a block, which the read cache keeps
+    assert_downloads_only_what_is_read(&fx, 2).await;
 }
 
 #[tokio::test]
