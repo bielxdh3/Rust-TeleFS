@@ -495,6 +495,10 @@ pub enum RequestBody {
         enabled: bool,
         password: Secret,
     },
+    /// Delete the files only the drive's key can read, then turn encryption off.
+    RemoveEncryptedFiles {
+        drive: DriveId,
+    },
     ChangePassword {
         drive: DriveId,
         old: Secret,
@@ -850,6 +854,7 @@ impl RequestBody {
                 d(drive)?;
                 s("password", password.expose(), MAX_SECRET)
             }
+            RemoveEncryptedFiles { drive } => d(drive),
             ChangePassword { drive, old, new } => {
                 d(drive)?;
                 s("old", old.expose(), MAX_SECRET)?;
