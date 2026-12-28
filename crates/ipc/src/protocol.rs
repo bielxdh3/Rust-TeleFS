@@ -132,7 +132,6 @@ pub enum RetentionUnit {
 
 /// Cached files not opened for this long are dropped from the read cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CacheRetention {
     pub amount: u16,
     pub unit: RetentionUnit,
@@ -204,7 +203,6 @@ fn default_upload_part_size_mb() -> u16 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DriveOptions {
     /// `"X:"` or an empty directory path.
     pub mount_point: String,
@@ -267,7 +265,6 @@ pub struct ChatInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ImportedChatInfo {
     pub id: i64,
     pub title: String,
@@ -279,7 +276,6 @@ pub struct ImportedChatInfo {
 
 /// Which files of a chat are brought in, and from when.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChatImportOptions {
     pub photos: bool,
     pub videos: bool,

@@ -7,8 +7,8 @@ use crate::config::Paths;
 use crate::distribution;
 use crate::drive::{
     DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes,
-    is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, save_drives,
-    volume_config,
+    is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, read_sidecar,
+    save_drives, volume_config, write_file_atomically,
 };
 use crate::listing::Listings;
 use crate::logging;
@@ -84,13 +84,33 @@ fn agent_version() -> String {
 fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
     match std::fs::read(path) {
         Ok(bytes) => {
-            let file: ImportedChatsFile =
+            let mut value: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let sidecar = read_sidecar(&path.with_file_name("imported-chat-options.json"));
+            let mut wide = false;
+            for chat in value["chats"].as_array_mut().into_iter().flatten() {
+                let extra = chat["id"]
+                    .as_i64()
+                    .and_then(|id| sidecar.get(&id.to_string()));
+                let Some(chat) = chat.as_object_mut() else {
+                    continue;
+                };
+                if chat.contains_key("options") {
+                    wide = true;
+                } else if let Some(options) = extra {
+                    chat.insert("options".into(), options.clone());
+                }
+            }
+            let file: ImportedChatsFile =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
             if file.version != 1 {
                 return Err(format!(
                     "imported chats have unsupported version {}",
                     file.version
                 ));
+            }
+            if wide {
+                save_imported_chats(path, &file.chats)?;
             }
             Ok(file.chats.into_iter().map(|chat| (chat.id, chat)).collect())
         }
@@ -102,14 +122,24 @@ fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, S
 fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), String> {
     let dir = path.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let bytes = serde_json::to_vec(&ImportedChatsFile {
+    let mut value = serde_json::to_value(ImportedChatsFile {
         version: 1,
         chats: chats.to_vec(),
     })
     .map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let sidecar_path = path.with_file_name("imported-chat-options.json");
+    let mut sidecar = read_sidecar(&sidecar_path);
+    for chat in value["chats"].as_array_mut().into_iter().flatten() {
+        let id = chat["id"].as_i64();
+        let options = chat.as_object_mut().and_then(|chat| chat.remove("options"));
+        if let (Some(id), Some(options)) = (id, options) {
+            sidecar.insert(id.to_string(), options);
+        }
+    }
+    let extra = serde_json::to_vec(&sidecar).map_err(|e| e.to_string())?;
+    write_file_atomically(&sidecar_path, &extra)?;
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    write_file_atomically(path, &bytes)
 }
 
 /// How long renaming a mapped channel may take: the folder sync waits for it.
