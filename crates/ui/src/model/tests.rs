@@ -2908,3 +2908,35 @@ fn the_accent_colour_is_chosen_and_saved() {
         matches!(&r.effects()[..], [Effect::SaveSettings(p)] if p.accent == AccentChoice::Purple)
     );
 }
+
+#[test]
+fn a_newly_failed_upload_notifies_once_unless_switched_off() {
+    let failed = |drive: &str, failed: u64| {
+        Event::Transfers(DriveTransfers {
+            drive: drive.into(),
+            stats: TransferInfo {
+                failed,
+                ..TransferInfo::default()
+            },
+        })
+    };
+    let notices = |r: &mut Rig| {
+        r.effects()
+            .into_iter()
+            .filter(|e| matches!(e, Effect::NotifyUploadFailed(_)))
+            .collect::<Vec<_>>()
+    };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    // what had failed before this window opened is not news
+    r.event(failed("d1", 1));
+    assert_eq!(notices(&mut r), vec![]);
+    r.event(failed("d1", 3));
+    assert_eq!(notices(&mut r), vec![Effect::NotifyUploadFailed(2)]);
+    r.event(failed("d1", 3));
+    assert_eq!(notices(&mut r), vec![]);
+
+    r.act(Action::SetNotifyUploadFailures(false));
+    assert!(!r.m().prefs.notify_upload_failures);
+    r.event(failed("d1", 4));
+    assert_eq!(notices(&mut r), vec![]);
+}

@@ -459,6 +459,7 @@ pub enum Action {
     SetAccent(AccentChoice),
     SetZoom(f32),
     SetCloseToTray(bool),
+    SetNotifyUploadFailures(bool),
     SetStartAgent(bool),
     /// Turn start-with-Windows on (an explicit yes) or off (an opt-out that is remembered).
     SetAutostart(bool),
@@ -495,6 +496,8 @@ pub enum Action {
 /// Work for the platform layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// This many uploads just gave up.
+    NotifyUploadFailed(u64),
     OpenPath(String),
     OpenUrl(String),
     PickMountFolder,
@@ -2049,6 +2052,7 @@ impl Model {
                     .sanitized_with_cap(self.write_buffer_cap_mb());
                 self.zoom_save_at = Some(self.now + ZOOM_SAVE_DELAY);
             }
+            Action::SetNotifyUploadFailures(_) => {}
             Action::SetCloseToTray(b) => {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();

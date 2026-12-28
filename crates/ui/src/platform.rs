@@ -622,6 +622,7 @@ impl PlatformRuntime {
                 .set_group_small_files(on)
                 .map(|()| None)
                 .map_err(|e| e.to_string()),
+            Effect::NotifyUploadFailed(_) => Ok(None),
             Effect::SaveSettings(prefs) => {
                 #[cfg(windows)]
                 if let Some(lang) = prefs.lang {
