@@ -2416,6 +2416,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             actions.push(Action::SetCloseToTray(close_to_tray));
         }
         ui.add_space(theme::space::S);
+        let mut notify = model.prefs.notify_upload_failures;
+        if widgets::toggle(ui, &mut notify, "Notify me when an upload fails", None).changed() {
+            actions.push(Action::SetNotifyUploadFailures(notify));
+        }
+        ui.add_space(theme::space::S);
         let mut auto_start_agent = model.prefs.start_agent;
         if widgets::toggle(
             ui,
