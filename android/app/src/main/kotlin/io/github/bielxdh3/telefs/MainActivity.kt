@@ -72,6 +72,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         backups = Backend.backups,
         phone = Backend.phone,
         maySend = Backend.maySend,
+        marks = Backend.marks,
     )
     var state by mutableStateOf(model.state)
         private set

@@ -32,6 +32,8 @@ object Backend {
         private set
     var maySend: () -> Boolean = { true }
         private set
+    var marks: MarkStore = MemoryMarks()
+        private set
     private var tried = false
 
     /**
@@ -47,6 +49,7 @@ object Backend {
         room = { private.usableSpace }
         sends = PrefSends(app)
         backups = PrefBackups(app)
+        marks = PrefMarks(app)
         phone = TreeFolders(app)
         maySend = { PhoneRules(app, UploadHost.policy).maySend() }
         val memory = ActivityManager.MemoryInfo()

@@ -228,4 +228,15 @@
     <string name="download_failed">Failed</string>
     <string name="download_open">Open</string>
     <string name="download_no_app">No app can open this file.</string>
+    <string name="tab_home">Home</string>
+    <string name="used_drive">Used on this drive: %1$s</string>
+    <string name="used_split">Photos %1$s · Videos %2$s · Others %3$s</string>
+    <string name="favorites">Favorites</string>
+    <string name="recent">Recent</string>
+    <string name="folder">Folder</string>
+    <string name="opened_on">Opened %1$s</string>
+    <string name="changed_on">Changed %1$s</string>
+    <string name="home_empty">Files you send or open appear here. Star a file or folder to keep it here.</string>
+    <string name="star_add">Add to favorites</string>
+    <string name="star_remove">Remove from favorites</string>
 </resources>

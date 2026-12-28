@@ -228,4 +228,15 @@
     <string name="download_failed">Falhou</string>
     <string name="download_open">Abrir</string>
     <string name="download_no_app">Nenhum app abre este arquivo.</string>
+    <string name="tab_home">Início</string>
+    <string name="used_drive">Usado neste drive: %1$s</string>
+    <string name="used_split">Fotos %1$s · Vídeos %2$s · Outros %3$s</string>
+    <string name="favorites">Favoritos</string>
+    <string name="recent">Recentes</string>
+    <string name="folder">Pasta</string>
+    <string name="opened_on">Aberto: %1$s</string>
+    <string name="changed_on">Alterado: %1$s</string>
+    <string name="home_empty">Os arquivos enviados ou abertos aparecem aqui. Marque com estrela para fixar.</string>
+    <string name="star_add">Adicionar aos favoritos</string>
+    <string name="star_remove">Remover dos favoritos</string>
 </resources>
