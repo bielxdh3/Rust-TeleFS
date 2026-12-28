@@ -256,4 +256,7 @@
     <string name="grid_size">Tamanho: %1$s</string>
     <string name="gallery_empty">Nada aqui</string>
     <string name="open_file">Abrir</string>
+    <string name="open_elsewhere">Abrir com outro app</string>
+    <string name="cannot_show">Este arquivo não pode ser mostrado aqui.</string>
+    <string name="page_number">Página %1$d</string>
 </resources>

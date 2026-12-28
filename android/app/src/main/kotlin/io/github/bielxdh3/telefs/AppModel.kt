@@ -81,6 +81,9 @@ private const val MAX_MARKS = 40
 private const val SAMPLE_SECONDS = 5
 private const val MOST_OPENED = 100
 
+/** What the app shows without another app. */
+private val VIEWABLE = setOf("jpg", "jpeg", "png", "webp", "gif", "pdf", "zip")
+
 /** A file in the recycle bin; [path] is where it was. */
 data class Trashed(val id: Int, val path: String, val size: Long)
 
@@ -117,6 +120,8 @@ data class AppState(
     val tab: Tab = Tab.Home,
     val entries: List<Entry> = emptyList(),
     val folderId: Int? = null,
+    /** The copy of the open file the app is showing itself. */
+    val viewer: File? = null,
     val query: String = "",
     val byName: Boolean = false,
     val offline: Boolean = false,
@@ -973,7 +978,8 @@ class AppModel(
                 result.fold(
                     {
                         handedOut = true
-                        onShareReady(it)
+                        // Kept until the next share, start or sign-out removes old copies.
+                        if (viewing && it.extension.lowercase() in VIEWABLE) set(state.copy(viewer = it)) else onShareReady(it)
                     },
                     { set(state.copy(shareFailed = true)) },
                 )
@@ -1095,7 +1101,7 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false, trash = null, emptyingTrash = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
 
@@ -1133,6 +1139,7 @@ class AppModel(
             state.screen == Screen.Drives ->
                 set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
             state.screen != Screen.Main -> show(Screen.Phone)
+            state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
             state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
             state.tab == Tab.Files && state.folderId != null -> set(state.copy(folderId = state.folder?.parent, query = ""))

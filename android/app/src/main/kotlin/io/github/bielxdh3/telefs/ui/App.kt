@@ -178,7 +178,8 @@ private fun Main(
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
-            if (state.trash != null) TrashScreen(model, state)
+            if (state.viewer != null) ViewerScreen(model, state.viewer)
+            else if (state.trash != null) TrashScreen(model, state)
             else when (state.tab) {
                 Tab.Home -> HomeScreen(model, state)
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
