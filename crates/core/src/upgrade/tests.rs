@@ -211,3 +211,47 @@ fn backup_state_is_not_shared_with_the_old_release() {
     upgrade_volume(drive.path(), None, None).unwrap();
     assert_eq!(read("backup-cursor.json"), Some(b"cursor".to_vec()));
 }
+
+/// [`old_volume`] with node 2 still in the upload queue, then upgraded.
+fn upgraded_with_a_pending_upload(drive: &Path) -> Connection {
+    let old = drive.join("vol");
+    let writer = old_volume(&old, &old.join("cache"));
+    writer
+        .execute_batch(
+            "INSERT INTO upload_jobs(node, state, updated_at, upload_id)
+             VALUES (2, 'queued', 0, x'01')",
+        )
+        .unwrap();
+    upgrade_volume(drive, None, None).unwrap();
+    writer
+}
+
+/// The old folder keeps saying "pending" forever; this release has its own copy to upload.
+#[test]
+fn what_was_pending_when_copied_does_not_keep_the_old_folder() {
+    let drive = tempfile::tempdir().unwrap();
+    let _writer = upgraded_with_a_pending_upload(drive.path());
+
+    assert_eq!(only_copy_elsewhere(drive.path()).unwrap(), None);
+}
+
+#[test]
+fn what_the_old_release_changes_after_the_copy_keeps_its_folder() {
+    for change in [
+        // the pending file written again: same node and version, new upload id
+        "UPDATE upload_jobs SET upload_id = x'02' WHERE node = 2",
+        "UPDATE cache_entries SET dirty = 1 WHERE node = 3;
+         INSERT INTO upload_jobs(node, state, updated_at, upload_id)
+         VALUES (3, 'queued', 0, x'03')",
+        "INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime, deleted)
+         VALUES (1, 'later', 'LATER', 1, 0, 0, 0, 0)",
+    ] {
+        let drive = tempfile::tempdir().unwrap();
+        let writer = upgraded_with_a_pending_upload(drive.path());
+
+        writer.execute_batch(change).unwrap();
+
+        let kept = only_copy_elsewhere(drive.path()).unwrap();
+        assert_eq!(kept, Some(drive.path().join("vol")), "{change}");
+    }
+}
