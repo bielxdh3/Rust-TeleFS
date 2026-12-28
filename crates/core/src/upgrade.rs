@@ -24,6 +24,8 @@ const SPARE_BYTES: u64 = 16 * 1024 * 1024;
 const MARKER: &str = "upgraded-from";
 const NEWEST_NODE: &str = "SELECT COALESCE(MAX(id), 0) FROM nodes";
 const NEWEST_PART: &str = "SELECT COALESCE(MAX(id), 0) FROM parts";
+const PENDING: &str = "SELECT (SELECT COUNT(*) FROM upload_jobs WHERE state <> 'remote_confirmed')
+                             + (SELECT COUNT(*) FROM cache_entries WHERE dirty = 1)";
 
 /// The volume folder this release works in.
 pub fn volume_dir(drive_dir: &Path) -> PathBuf {
@@ -224,24 +226,20 @@ fn upgrade_catalog(drive_dir: &Path, custom: Option<&Path>, free: Option<u64>) -
 }
 
 /// Delete every older volume but `keep`, so copies never pile up. One that still holds
-/// unconfirmed data stays: it is never dropped silently.
+/// unconfirmed data, or changed since `keep` was copied from it, stays: it is never dropped
+/// silently.
 fn remove_older_than(drive_dir: &Path, custom: Option<&Path>, keep: &Path) {
     let Ok(older) = older_volumes(drive_dir) else {
         return;
     };
     for (schema, dir) in older {
-        if dir == keep {
+        // `keep` still carries the note of what it was copied from
+        if dir == keep || changed_since_copy(drive_dir, keep).as_ref() == Some(&dir) {
             continue;
         }
         let confirmed = !matches!(try_holds_a_catalog(&dir), Ok(true))
             || read_only(&dir.join("catalog.db"))
-                .and_then(|c| {
-                    number(
-                        &c,
-                        "SELECT (SELECT COUNT(*) FROM upload_jobs WHERE state <> 'remote_confirmed')
-                              + (SELECT COUNT(*) FROM cache_entries WHERE dirty = 1)",
-                    )
-                })
+                .and_then(|c| number(&c, PENDING))
                 .is_ok_and(|pending| pending == 0);
         if !confirmed {
             tracing::warn!("{} still holds pending data and is kept", dir.display());
@@ -258,8 +256,15 @@ fn remove_older_than(drive_dir: &Path, custom: Option<&Path>, keep: &Path) {
     }
 }
 
-/// Volume folders of older releases, oldest first: `vol` (schema 0 here) and `vol-vN`.
-pub fn older_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
+/// Volume folders of older releases, oldest first.
+fn older_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
+    let mut found = other_volumes(drive_dir)?;
+    found.retain(|(schema, _)| *schema < CURRENT_SCHEMA_VERSION);
+    Ok(found)
+}
+
+/// Volume folders of other releases, older or newer, by schema: `vol` (0 here) and `vol-vN`.
+fn other_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
     let items = match std::fs::read_dir(drive_dir) {
         Ok(items) => items,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -275,7 +280,7 @@ pub fn older_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
             name.strip_prefix("vol-v").and_then(|n| n.parse().ok())
         };
         if let Some(schema) = schema
-            && schema < CURRENT_SCHEMA_VERSION
+            && schema != CURRENT_SCHEMA_VERSION
             && item.file_type()?.is_dir()
         {
             found.push((schema, item.path()));
@@ -305,9 +310,50 @@ fn number(c: &Connection, sql: &str) -> Result<i64> {
     Ok(c.query_row(sql, [], |r| r.get(0))?)
 }
 
+/// Whether this release has yet to copy the drive's data from an older volume.
+pub fn not_upgraded(drive_dir: &Path) -> std::io::Result<bool> {
+    if volume_dir(drive_dir).exists() {
+        return Ok(false);
+    }
+    for (_, dir) in older_volumes(drive_dir)? {
+        if try_holds_a_catalog(&dir)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Another release's volume folder that may be the only list of some files: it has unconfirmed
+/// data, it changed since this release copied it, or this release never copied it. A folder
+/// whose catalog cannot be read counts too.
+pub fn only_copy_elsewhere(drive_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let marker = std::fs::read_to_string(volume_dir(drive_dir).join(MARKER)).unwrap_or_default();
+    let source = marker.lines().next().map(|name| drive_dir.join(name));
+    let changed = changed_by_older_release(drive_dir);
+    for (_, dir) in other_volumes(drive_dir)? {
+        if !try_holds_a_catalog(&dir)? {
+            continue;
+        }
+        let copied = source.as_ref() == Some(&dir);
+        let needed = read_only(&dir.join("catalog.db")).and_then(|c| {
+            Ok(number(&c, PENDING)? > 0
+                || (!copied && number(&c, "SELECT COUNT(*) FROM nodes WHERE id <> 1")? > 0))
+        });
+        if changed.as_ref() == Some(&dir) || needed.unwrap_or(true) {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
+}
+
 /// The folder of the older release when it has added files or content since the copy was made.
 pub fn changed_by_older_release(drive_dir: &Path) -> Option<PathBuf> {
-    let marker = std::fs::read_to_string(volume_dir(drive_dir).join(MARKER)).ok()?;
+    changed_since_copy(drive_dir, &volume_dir(drive_dir))
+}
+
+/// The folder `copy` was made from, when files or content were added to it since.
+fn changed_since_copy(drive_dir: &Path, copy: &Path) -> Option<PathBuf> {
+    let marker = std::fs::read_to_string(copy.join(MARKER)).ok()?;
     let mut lines = marker.lines();
     let source = drive_dir.join(lines.next()?);
     let node: i64 = lines.next()?.parse().ok()?;

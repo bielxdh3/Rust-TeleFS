@@ -28,8 +28,8 @@ use telefs_core::crypto::{
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
 use telefs_core::upgrade::{
-    BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING, changed_by_older_release, older_volumes,
-    upgrade_volume,
+    BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING, changed_by_older_release, not_upgraded,
+    only_copy_elsewhere, upgrade_volume,
 };
 use telefs_core::volume::{
     ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
@@ -3634,9 +3634,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         if let Some(error) = lock(&d.restore_error).clone() {
+            // a drive that was not upgraded has nothing to restore
+            let upgraded = not_upgraded(&self.paths.drive_dir(&rec.id)).is_ok_and(|yet| !yet);
             return Err(err(
                 ErrorCode::Conflict,
-                format!("catalog restore needs recovery before mounting: {error}"),
+                if upgraded {
+                    format!("catalog restore needs recovery before mounting: {error}")
+                } else {
+                    error
+                },
             ));
         }
         if rec.encrypted && run.key.is_none() {
@@ -4868,6 +4874,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Drive(info))
     }
 
+    fn ensure_upgraded(&self, id: &str, refusal: &str) -> Result<(), ErrorBody> {
+        if not_upgraded(&self.paths.drive_dir(id))
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        {
+            return Err(err(ErrorCode::Conflict, refusal));
+        }
+        Ok(())
+    }
+
     async fn remove_drive(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
         let _lifecycle = d.lifecycle.lock().await;
@@ -4892,13 +4907,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map_err(|m| err(ErrorCode::Internal, m))?;
         let drive_dir = self.paths.drive_dir(id);
         let root = self.paths.volume_dir(id);
-        // its data is still in the older folder, which none of the checks below look at
-        let older =
-            older_volumes(&drive_dir).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        if !root.exists() && older.iter().any(|(_, dir)| dir.join("catalog.db").exists()) {
+        self.ensure_upgraded(
+            id,
+            "the drive is not upgraded yet; free disk space and restart TeleFS to remove it",
+        )?;
+        // the whole drive folder goes, the other releases' volumes with it
+        if let Some(folder) =
+            only_copy_elsewhere(&drive_dir).map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        {
             return Err(err(
                 ErrorCode::Conflict,
-                "the drive is not upgraded yet; free disk space and restart TeleFS to remove it",
+                format!(
+                    "the drive was kept: it has files that exist only in the folder of an older \
+                     TeleFS version. Copy what you need with that version, then delete the folder \
+                     and remove the drive again: {}",
+                    folder.display()
+                ),
             ));
         }
         let mut incomplete_dirs = vec![root.clone()];
@@ -5500,6 +5524,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if rec.encrypted && run.key.is_none() {
             return Err(err(ErrorCode::Locked, "unlock the drive first"));
         }
+        // a restore would make this release's folder, and the older data would never be copied
+        self.ensure_upgraded(
+            id,
+            "the drive is not upgraded yet; free disk space and restart TeleFS to restore it",
+        )?;
         let root = self.paths.volume_dir(id);
         if pending_restore_path(&root).exists() {
             return Err(err(
@@ -6235,6 +6264,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let old_options = lock(&d.rec).options.clone();
                 let location_changed = old_options.cache_dir != cache_dir;
                 if location_changed {
+                    // the upgrade finds the unconfirmed files through the old location
+                    self.ensure_upgraded(
+                        &drive,
+                        "the drive is not upgraded yet; free disk space and restart TeleFS to change its cache folder",
+                    )?;
                     let root = self.paths.volume_dir(&drive);
                     let options = old_options.clone();
                     let id = drive.clone();
