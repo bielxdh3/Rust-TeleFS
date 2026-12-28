@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs.ui
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
 import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -47,6 +48,7 @@ import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.PLAYABLE
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.formatSize
+import io.github.bielxdh3.telefs.upright
 import java.io.File
 import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
@@ -85,15 +87,18 @@ private fun <T> read(key: Any, work: () -> T): Result<T>? =
 @Composable
 private fun Unreadable() = Text(stringResource(R.string.cannot_show), Modifier.padding(16.dp))
 
+internal fun decodePhoto(file: File): Bitmap {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.path, bounds)
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_SIDE) sample *= 2
+    val pixels = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })!!
+    return upright(pixels, ExifInterface(file.path))
+}
+
 @Composable
 private fun Photo(file: File) {
-    val bitmap = read(file) {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, bounds)
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_SIDE) sample *= 2
-        BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })!!.asImageBitmap()
-    } ?: return
+    val bitmap = read(file) { decodePhoto(file).asImageBitmap() } ?: return
     bitmap.fold(
         { Image(it, file.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) },
         { Unreadable() },

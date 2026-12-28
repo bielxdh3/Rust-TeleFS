@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.ExifInterface
 import java.io.ByteArrayInputStream
 
@@ -13,7 +14,8 @@ private const val TILE_SIDE = 320
 
 /** [bytes] as a small picture: the camera's own thumbnail, or else the whole picture scaled down. */
 fun decodeThumbnail(bytes: ByteArray): Bitmap? {
-    ExifInterface(ByteArrayInputStream(bytes)).thumbnailBitmap?.let { return it }
+    val exif = ExifInterface(ByteArrayInputStream(bytes))
+    exif.thumbnailBitmap?.let { return upright(it, exif) }
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     var sample = 1
@@ -21,5 +23,27 @@ fun decodeThumbnail(bytes: ByteArray): Bitmap? {
     options.inJustDecodeBounds = false
     options.inSampleSize = sample
     options.inPreferredConfig = Bitmap.Config.RGB_565
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.let { upright(it, exif) }
+}
+
+/** [pixels] turned as the picture's EXIF orientation asks: BitmapFactory leaves them as stored. */
+internal fun upright(pixels: Bitmap, exif: ExifInterface): Bitmap {
+    val turn = Matrix()
+    when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> turn.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> turn.setRotate(180f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> turn.setScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            turn.setRotate(90f)
+            turn.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_90 -> turn.setRotate(90f)
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            turn.setRotate(270f)
+            turn.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_270 -> turn.setRotate(270f)
+        else -> return pixels
+    }
+    return Bitmap.createBitmap(pixels, 0, 0, pixels.width, pixels.height, turn, true)
 }
