@@ -67,13 +67,60 @@ struct DrivesFile {
     drives: Vec<DriveRecord>,
 }
 
+/// The drive options 1.0.x knows. It refuses a file with any other, so the rest is kept in a
+/// sidecar file it never opens.
+const FIRST_RELEASE_OPTIONS: [&str; 6] = [
+    "mount_point",
+    "label",
+    "cache_limit",
+    "read_cache",
+    "cache_dir",
+    "auto_mount",
+];
+
+pub(crate) type Sidecar = serde_json::Map<String, serde_json::Value>;
+
+pub(crate) fn read_sidecar(path: &Path) -> Sidecar {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    telefs_core::write_synced(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 pub fn load_drives(path: &Path) -> Result<Vec<DriveRecord>, String> {
     match std::fs::read(path) {
         Ok(b) => {
-            let f: DrivesFile =
-                serde_json::from_slice(&b).map_err(|e| format!("drives.json is damaged: {e}"))?;
+            let damaged = |e: serde_json::Error| format!("drives.json is damaged: {e}");
+            let mut value: serde_json::Value = serde_json::from_slice(&b).map_err(damaged)?;
+            let sidecar = read_sidecar(&path.with_file_name("drive-options.json"));
+            // written by an earlier 1.2 with everything in one place
+            let mut wide = false;
+            for drive in value["drives"].as_array_mut().into_iter().flatten() {
+                let extra = drive["id"].as_str().and_then(|id| sidecar.get(id)).cloned();
+                let Some(options) = drive["options"].as_object_mut() else {
+                    continue;
+                };
+                if options
+                    .keys()
+                    .any(|key| !FIRST_RELEASE_OPTIONS.contains(&key.as_str()))
+                {
+                    wide = true;
+                } else if let Some(serde_json::Value::Object(extra)) = extra {
+                    options.extend(extra);
+                }
+            }
+            let f: DrivesFile = serde_json::from_value(value).map_err(damaged)?;
             if f.version != 1 {
                 return Err(format!("drives.json has unsupported version {}", f.version));
+            }
+            if wide {
+                save_drives(path, &f.drives)?;
             }
             Ok(f.drives)
         }
@@ -86,14 +133,35 @@ pub fn load_drives(path: &Path) -> Result<Vec<DriveRecord>, String> {
 pub fn save_drives(path: &Path, drives: &[DriveRecord]) -> Result<(), String> {
     let dir = path.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let json = serde_json::to_vec_pretty(&DrivesFile {
+    let mut value = serde_json::to_value(DrivesFile {
         version: 1,
         drives: drives.to_vec(),
     })
     .map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    telefs_core::write_synced(&tmp, &json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let sidecar_path = path.with_file_name("drive-options.json");
+    // merged, so a failure between the two writes loses no drive's options
+    let mut sidecar = read_sidecar(&sidecar_path);
+    for drive in value["drives"].as_array_mut().into_iter().flatten() {
+        let Some(id) = drive["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(options) = drive["options"].as_object_mut() else {
+            continue;
+        };
+        let mut extra = Sidecar::new();
+        options.retain(|key, value| {
+            let known = FIRST_RELEASE_OPTIONS.contains(&key.as_str());
+            if !known {
+                extra.insert(key.clone(), value.take());
+            }
+            known
+        });
+        sidecar.insert(id, extra.into());
+    }
+    let extra = serde_json::to_vec_pretty(&sidecar).map_err(|e| e.to_string())?;
+    write_file_atomically(&sidecar_path, &extra)?;
+    let json = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    write_file_atomically(path, &json)
 }
 
 /// Config every mounted volume is opened with. `boot_id` lets core notice a reboot and mark

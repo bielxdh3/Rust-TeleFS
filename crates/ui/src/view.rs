@@ -1964,7 +1964,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
-/// "What to bring" and "From when" of the next import.
+/// "What to bring" and the period of the next import.
 fn import_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     let mut choice = model.import_choice.clone();
     ui.horizontal_wrapped(|ui| {
@@ -1974,12 +1974,12 @@ fn import_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.checkbox(&mut choice.other, tr("Other files"));
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(tr("From when"));
+        ui.label(tr("From:"));
         for (period, label) in [
-            (ImportPeriod::All, "Everything"),
+            (ImportPeriod::All, "Always"),
             (ImportPeriod::LastMonth, "Last 30 days"),
             (ImportPeriod::LastYear, "Last year"),
-            (ImportPeriod::FromDate, "From a date"),
+            (ImportPeriod::FromDate, "A date"),
         ] {
             ui.radio_value(&mut choice.period, period, tr(label));
         }
@@ -2841,7 +2841,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     } => {
                         drive_size_field(ui, size);
                         ui.add_space(theme::space::M);
-                        cache_limits(ui, cache_gb, unlimited);
+                        ui.add_enabled_ui(*read_cache, |ui| cache_limits(ui, cache_gb, unlimited));
                         if encrypted {
                             ui.add_space(theme::space::S);
                             ui.checkbox(remember_password, tr("Remember the password on this PC"));
@@ -2855,16 +2855,26 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         }
                         ui.add_space(theme::space::S);
                         advanced(ui, |ui| {
-                            cache_age(ui, retention);
-                            ui.add_space(theme::space::S);
-                            let label = ui.label(tr("Thumbnail and icon cache"));
-                            gb_row(ui, label.id, preview_gb, 0..=forms::MAX_PREVIEW_GB);
+                            ui.add_enabled_ui(*read_cache, |ui| {
+                                cache_age(ui, retention);
+                                ui.add_space(theme::space::S);
+                                let label = ui.label(tr("Thumbnail and icon cache"));
+                                gb_row(ui, label.id, preview_gb, 0..=forms::MAX_PREVIEW_GB);
+                            });
                             ui.add_space(theme::space::S);
                             ui.add_enabled_ui(!drive_settings_mounted, |ui| {
-                                ui.checkbox(read_cache, tr("Enable read cache"))
+                                ui.checkbox(read_cache, tr("Use cache"))
                                     .on_disabled_hover_text(tr(
                                         "The drive must be unmounted before changing read-cache settings.",
                                     ));
+                            });
+                            if !*read_cache {
+                                widgets::small_muted(
+                                    ui,
+                                    "Without the cache, opening files, even frequent ones, is slower.",
+                                );
+                            }
+                            ui.add_enabled_ui(!drive_settings_mounted && *read_cache, |ui| {
                                 widgets::field(
                                     ui,
                                     "Cache folder",
@@ -5137,6 +5147,50 @@ mod tests {
     }
 
     #[test]
+    fn the_import_period_row_says_from_when_in_both_languages() {
+        for (lang, labels) in [
+            (
+                Lang::EnUs,
+                ["From:", "Always", "Last 30 days", "Last year", "A date"],
+            ),
+            (
+                Lang::PtBr,
+                [
+                    "A partir de:",
+                    "Sempre",
+                    "Últimos 30 dias",
+                    "Último ano",
+                    "Uma data",
+                ],
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.available_chats = vec![ChatInfo {
+                id: -1001,
+                title: "Archive channel".into(),
+                kind: ChatKind::Channel,
+            }];
+            let mut harness = Harness::builder()
+                .with_size(vec2(1_080.0, 1_600.0))
+                .with_context_setup(|ctx| {
+                    crate::fonts::install(ctx);
+                })
+                .build_ui_state(
+                    |ui, state: &mut TestUi| {
+                        render(ui, &mut state.model, &mut state.cache);
+                    },
+                    state,
+                );
+            harness.run();
+            for label in labels {
+                harness.get_by_label(label);
+            }
+        }
+    }
+
+    #[test]
     fn conversation_list_error_has_an_accessible_retry_action() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
@@ -6011,7 +6065,7 @@ mod tests {
             );
         }
         for hidden in [
-            "Enable read cache",
+            "Use cache",
             "Cache folder",
             "Thumbnail and icon cache",
             "Remove from cache what has not been opened in",
@@ -6023,7 +6077,7 @@ mod tests {
             );
         }
         open_advanced(&mut harness);
-        harness.get_by_label("Enable read cache");
+        harness.get_by_label("Use cache");
         harness.get_by_label("Cache folder");
     }
 
@@ -6038,6 +6092,43 @@ mod tests {
     }
 
     #[test]
+    fn turning_the_cache_off_greys_its_fields_and_says_what_it_costs() {
+        const WARNING: &str = "Without the cache, opening files, even frequent ones, is slower.";
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        open_advanced(&mut harness);
+        assert!(harness.query_by_label(WARNING).is_none());
+        harness.get_by_label("Use cache").click();
+        harness.run_steps(4);
+        harness.get_by_label(WARNING);
+        for field in ["Use a size limit", "Don't use a size limit", "Cache folder"] {
+            assert!(
+                harness.get_by_label(field).accesskit_node().is_disabled(),
+                "still editable: {field}"
+            );
+        }
+        for slider in [
+            "Cache for opening files (on disk)",
+            "Thumbnail and icon cache",
+        ] {
+            assert!(
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::Slider, slider)
+                    .accesskit_node()
+                    .is_disabled(),
+                "still editable: {slider}"
+            );
+        }
+    }
+
+    #[test]
     fn drive_settings_expose_read_cache_toggle_size_and_location() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
@@ -6049,7 +6140,7 @@ mod tests {
             .click();
         harness.run_steps(4);
         open_advanced(&mut harness);
-        harness.get_by_label("Enable read cache");
+        harness.get_by_label("Use cache");
         harness.get_by_role_and_label(
             egui::accesskit::Role::Slider,
             "Cache for opening files (on disk)",
@@ -6396,7 +6487,7 @@ mod tests {
             .click();
         harness.run_steps(4);
         open_advanced(&mut harness);
-        harness.get_by_label("Enable read cache");
+        harness.get_by_label("Use cache");
         assert_eq!(
             harness
                 .query_all_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")

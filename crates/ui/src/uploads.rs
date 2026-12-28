@@ -128,6 +128,26 @@ impl SpeedHistory {
         (count > 0).then(|| (sum / count) as u64)
     }
 
+    /// Whether the two halves of the last thirty seconds agree within a quarter: a speed still
+    /// ramping up (or collapsing) gives no estimate worth showing.
+    fn is_steady(&self, now_ms: i64) -> bool {
+        let cutoff = now_ms.saturating_sub(2 * SMOOTHING_MS);
+        let recent: Vec<_> = self
+            .samples
+            .iter()
+            .filter(|sample| sample.sampled_at_ms > cutoff && sample.sampled_at_ms <= now_ms)
+            .collect();
+        let (older, newer) = recent.split_at(recent.len() / 2);
+        let mean = |half: &[&UploadThroughputSample]| {
+            half.iter()
+                .map(|sample| u128::from(sample.bytes_per_sec))
+                .sum::<u128>()
+                / half.len().max(1) as u128
+        };
+        let (older, newer) = (mean(older), mean(newer));
+        older.abs_diff(newer) * 4 <= older
+    }
+
     /// How much history exists, from the oldest sample to `now_ms`.
     pub fn span_ms(&self, now_ms: i64) -> i64 {
         self.samples.front().map_or(0, |oldest| {
@@ -854,7 +874,10 @@ fn page(
         None => &state.history,
     };
     let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
-    let eta_sample_at = (history.span_ms(now_ms) >= MIN_ETA_HISTORY_MS)
+    // only the first estimate waits for a steady speed; later ones are damped
+    let ready = state.batch_eta.seconds.is_some()
+        || (history.span_ms(now_ms) >= MIN_ETA_HISTORY_MS && history.is_steady(now_ms));
+    let eta_sample_at = ready
         .then(|| history.samples().back().map(|sample| sample.sampled_at_ms))
         .flatten();
     let eta = match ring {

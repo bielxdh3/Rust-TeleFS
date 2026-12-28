@@ -873,7 +873,11 @@ pub static PT_B: &[(&str, &str)] = &[
         "an import needs a source path and a destination starting with /",
         "A importação precisa de um caminho de origem e um destino iniciado por /",
     ),
-    ("Enable read cache", "Ativar cache de leitura"),
+    ("Use cache", "Usar cache"),
+    (
+        "Without the cache, opening files, even frequent ones, is slower.",
+        "Sem o cache, abrir arquivos, mesmo os usados com frequência, fica mais lento.",
+    ),
     (
         "Cache for opening files (on disk)",
         "Cache para abrir arquivos (no disco)",
@@ -1154,11 +1158,11 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Photos", "Fotos"),
     ("Videos", "Vídeos"),
     ("Other files", "Outros arquivos"),
-    ("From when", "De quando"),
-    ("Everything", "Tudo"),
+    ("From:", "A partir de:"),
+    ("Always", "Sempre"),
     ("Last 30 days", "Últimos 30 dias"),
     ("Last year", "Último ano"),
-    ("From a date", "A partir de uma data"),
+    ("A date", "Uma data"),
     ("Date", "Data"),
     ("yyyy-mm-dd", "dd/mm/aaaa"),
 ];

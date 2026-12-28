@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{NonNull, null_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telefs_core::storage::RemoteStorage;
@@ -353,7 +353,7 @@ impl<S: RemoteStorage> Mount<S> {
             api,
             sd: security::volume_descriptor().map_err(MountError::Security)?,
             created_filetime: translate::ms_to_filetime(now_ms),
-            capacity: opts.capacity,
+            capacity: AtomicU64::new(opts.capacity),
             label,
             open_count: AtomicUsize::new(0),
             contexts: adapter::ContextRegistry::default(),
@@ -452,6 +452,11 @@ impl<S: RemoteStorage> Mount<S> {
     }
 
     /// The mount point actually used (`"Y:"`, or the directory).
+    /// Changes the drive size Windows is told, at its next volume query.
+    pub fn set_capacity(&self, bytes: u64) {
+        self.shared.capacity.store(bytes, Ordering::Relaxed);
+    }
+
     pub fn mount_point(&self) -> &str {
         &self.mount_point
     }

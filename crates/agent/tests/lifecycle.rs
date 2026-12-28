@@ -32,9 +32,12 @@ struct FakeMounter {
     /// How long each unmount blocks (a real unmount waits for open handles).
     unmount_delay: Arc<Mutex<Duration>>,
     per_mount_unmount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
+    /// Sizes applied to drives that were already mounted.
+    resized: Arc<Mutex<Vec<u64>>>,
 }
 
 struct FakeHandle {
+    resized: Arc<Mutex<Vec<u64>>>,
     point: String,
     unmounted: Arc<AtomicBool>,
     delay: Arc<Mutex<Duration>>,
@@ -58,6 +61,10 @@ impl MountHandle for FakeHandle {
         self.unmounted.store(true, Ordering::SeqCst);
         true
     }
+
+    fn set_capacity(&mut self, bytes: u64) {
+        self.resized.lock().unwrap().push(bytes);
+    }
 }
 
 impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
@@ -68,6 +75,7 @@ impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
             .unwrap()
             .push((o.mount_point.clone(), volume, flag.clone()));
         Ok(Box::new(FakeHandle {
+            resized: self.resized.clone(),
             point: o.mount_point.clone(),
             unmounted: flag,
             delay: self.unmount_delay.clone(),
@@ -5288,6 +5296,8 @@ async fn a_new_drive_size_is_saved_even_while_mounted() {
     fx.agent.handle(set(None)).await.unwrap();
     let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
     assert_eq!(saved[0].options.size_bytes, 2 << 50);
+    // the drive Windows already shows takes it too, without a remount
+    assert_eq!(fx.mounter.resized.lock().unwrap().last(), Some(&(2 << 50)));
     fx.agent.shutdown().await;
 }
 
@@ -9566,10 +9576,9 @@ async fn a_password_that_cannot_be_deleted_keeps_being_remembered() {
         .unwrap()
     };
     let remembered = || {
-        let drives = std::fs::read_to_string(paths.drives_file()).unwrap();
-        drives
-            .replace(char::is_whitespace, "")
-            .contains(r#""remember_password":true"#)
+        telefs_agent::drive::load_drives(&paths.drives_file()).unwrap()[0]
+            .options
+            .remember_password
     };
     ok(&agent, remember(true)).await;
     ok(
@@ -9829,6 +9838,88 @@ async fn an_imported_chat_that_keeps_failing_is_reported_until_it_works() {
     fx.agent.shutdown().await;
 }
 
+/// Regression: the listing of a removed chat ran on, and every other chat waited behind it.
+#[tokio::test]
+async fn removing_an_import_stops_its_listing() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let big = fx.transport.seed_group("Big chat");
+    let other = fx.transport.seed_group("Other chat");
+    fx.transport
+        .seed_document_with_mime(other.id, "a.pdf", "application/pdf", b"bytes".to_vec());
+    let (reached, _release) = fx.transport.pause_next_call("list_documents");
+    let import = |chat_id| RequestBody::ImportChat {
+        chat_id,
+        options: Default::default(),
+    };
+    ok(&fx.agent, import(big.id)).await;
+    reached.notified().await;
+    ok(
+        &fx.agent,
+        RequestBody::RemoveImportedChat { chat_id: big.id },
+    )
+    .await;
+    ok(&fx.agent, import(other.id)).await;
+    let file = format!("/Channels/Other chat ({})/Documents/a.pdf", other.id);
+    eventually("the other chat", || async { volume.stat(&file).is_ok() }).await;
+    fx.agent.shutdown().await;
+}
+
+async fn next_notice(events: &mut tokio::sync::broadcast::Receiver<Event>, title: &str) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message.contains(title)
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no notice about {title}"));
+}
+
+/// The window keeps one box per drive: when one chat's box is taken back, another chat still
+/// failing is said again, and a failure that lasts is repeated for a window opened later.
+#[tokio::test]
+async fn a_chat_that_keeps_failing_is_said_again() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(20);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let first = fx.transport.seed_group("First chat");
+    let second = fx.transport.seed_group("Second chat");
+    fx.transport.fail_next(
+        "list_documents",
+        100_000,
+        TgError::rpc(500, "RPC_CALL_FAIL", None),
+    );
+    let mut events = fx.agent.subscribe();
+    for chat_id in [first.id, second.id] {
+        ok(
+            &fx.agent,
+            RequestBody::ImportChat {
+                chat_id,
+                options: Default::default(),
+            },
+        )
+        .await;
+    }
+    next_notice(&mut events, "First chat").await;
+    // still failing: said again without anything else happening
+    next_notice(&mut events, "First chat").await;
+    ok(
+        &fx.agent,
+        RequestBody::RemoveImportedChat { chat_id: first.id },
+    )
+    .await;
+    next_notice(&mut events, "Second chat").await;
+    fx.agent.shutdown().await;
+}
+
 /// What was chosen at import time is what arrives: the kinds, and nothing older than the start
 /// date; a later restart and newer messages keep to the same choice.
 #[tokio::test]
@@ -9997,4 +10088,191 @@ async fn a_new_import_does_not_reuse_an_older_listing_of_the_chat() {
     .await;
     assert!(volume.stat(&format!("{root}/Documents/old.pdf")).is_err());
     fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_upload_part_size_reaches_a_mounted_drive() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Parts", "X:").await;
+    let set = |upload_part_size_mb| RequestBody::SetWriteMode {
+        mode: WriteMode::SaferPowerLoss,
+        buffer_limit_mb: 8,
+        upload_part_size_mb,
+    };
+    ok(&fx.agent, set(32)).await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    ok(&fx.agent, set(128)).await;
+
+    fx.transport.close_gate("send_document");
+    write_file(&volume, "/new.bin", b"new file").await;
+    let (files, _) = volume.upload_progress(0).unwrap();
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+
+    assert_eq!(files[0].part_size_bytes, 128 << 20);
+}
+
+#[tokio::test]
+async fn the_imported_chats_folder_goes_away_with_the_last_import() {
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Reference group");
+    let root = format!("/Canais/Reference group ({})", dialog.id);
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
+    eventually("the imported folder", || async {
+        volume.stat(&root).is_ok()
+    })
+    .await;
+
+    ok(
+        &fx.agent,
+        RequestBody::RemoveImportedChat { chat_id: dialog.id },
+    )
+    .await;
+
+    assert!(volume.stat("/Canais").is_err());
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_emptied_drive_can_turn_encryption_off() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "emptied", "X:").await;
+    let set = |enabled, password: &str| RequestBody::SetEncryption {
+        drive: drive.id.clone(),
+        enabled,
+        password: Secret::new(password),
+    };
+    ok(&fx.agent, set(true, "password")).await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/secret.txt", b"encrypted remote data").await;
+    settled(&fx.agent, &drive.id).await;
+    volume.delete("/secret.txt").unwrap();
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    ok(&fx.agent, set(false, "")).await;
+    // and the drive still opens, without a password
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_chosen_upload_part_size_is_used_in_ram_mode() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Parts", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 1024,
+            upload_part_size_mb: 128,
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    fx.transport.close_gate("send_document");
+    write_file(&volume, "/disc.iso", b"new file").await;
+    let (files, _) = volume.upload_progress(0).unwrap();
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+
+    assert_eq!(files[0].part_size_bytes, 128 << 20);
+}
+
+/// 1.0.x refuses fields it does not know, so the files it reads must keep its shape.
+#[tokio::test]
+async fn saved_files_stay_readable_by_the_first_release() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldOptions {
+        mount_point: String,
+        label: String,
+        cache_limit: u64,
+        read_cache: bool,
+        cache_dir: Option<String>,
+        auto_mount: bool,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OldChat {
+        id: i64,
+        title: String,
+        kind: serde_json::Value,
+    }
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "old", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetStorageOptions {
+            drive: drive.id.clone(),
+            cache_limit: drive.options.cache_limit,
+            read_cache: drive.options.read_cache,
+            cache_dir: None,
+            cache_unlimited: true,
+            cache_retention: Default::default(),
+            size_bytes: Some(2 << 50),
+            preview_limit: None,
+        },
+    )
+    .await;
+    let dialog = fx.transport.seed_group("Reference group");
+    let options = telefs_ipc::protocol::ChatImportOptions {
+        photos: false,
+        ..Default::default()
+    };
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options,
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+
+    let read = |path: std::path::PathBuf| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let drives = read(fx.paths.drives_file());
+    serde_json::from_value::<OldOptions>(drives["drives"][0]["options"].clone()).unwrap();
+    let chats = read(fx.paths.imported_chats_file());
+    serde_json::from_value::<OldChat>(chats["chats"][0].clone()).unwrap();
+    // nothing chosen is lost on the way
+    let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].options.size_bytes, 2 << 50);
+    assert!(saved[0].options.cache_unlimited);
+
+    // a file an earlier 1.2 wrote is rewritten in the old shape, unknown fields and all
+    let mut wide = drives.clone();
+    wide["drives"][0]["options"]["size_bytes"] = serde_json::json!(3_u64 << 50);
+    wide["drives"][0]["options"]["from_the_future"] = serde_json::json!(1);
+    std::fs::write(fx.paths.drives_file(), serde_json::to_vec(&wide).unwrap()).unwrap();
+    let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].options.size_bytes, 3 << 50);
+    let drives = read(fx.paths.drives_file());
+    serde_json::from_value::<OldOptions>(drives["drives"][0]["options"].clone()).unwrap();
 }

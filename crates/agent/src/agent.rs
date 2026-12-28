@@ -7,8 +7,8 @@ use crate::config::Paths;
 use crate::distribution;
 use crate::drive::{
     DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes,
-    is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, save_drives,
-    volume_config,
+    is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, read_sidecar,
+    save_drives, volume_config, write_file_atomically,
 };
 use crate::listing::Listings;
 use crate::logging;
@@ -32,7 +32,7 @@ use telefs_core::volume::{
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{
-    catalog_identity, has_unconfirmed_local_data, sync_owner, try_holds_a_catalog,
+    catalog_identity, has_stored_data, has_unconfirmed_local_data, sync_owner, try_holds_a_catalog,
 };
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::SyncStatus;
@@ -84,13 +84,33 @@ fn agent_version() -> String {
 fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
     match std::fs::read(path) {
         Ok(bytes) => {
-            let file: ImportedChatsFile =
+            let mut value: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let sidecar = read_sidecar(&path.with_file_name("imported-chat-options.json"));
+            let mut wide = false;
+            for chat in value["chats"].as_array_mut().into_iter().flatten() {
+                let extra = chat["id"]
+                    .as_i64()
+                    .and_then(|id| sidecar.get(&id.to_string()));
+                let Some(chat) = chat.as_object_mut() else {
+                    continue;
+                };
+                if chat.contains_key("options") {
+                    wide = true;
+                } else if let Some(options) = extra {
+                    chat.insert("options".into(), options.clone());
+                }
+            }
+            let file: ImportedChatsFile =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
             if file.version != 1 {
                 return Err(format!(
                     "imported chats have unsupported version {}",
                     file.version
                 ));
+            }
+            if wide {
+                save_imported_chats(path, &file.chats)?;
             }
             Ok(file.chats.into_iter().map(|chat| (chat.id, chat)).collect())
         }
@@ -102,14 +122,24 @@ fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, S
 fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), String> {
     let dir = path.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let bytes = serde_json::to_vec(&ImportedChatsFile {
+    let mut value = serde_json::to_value(ImportedChatsFile {
         version: 1,
         chats: chats.to_vec(),
     })
     .map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    let sidecar_path = path.with_file_name("imported-chat-options.json");
+    let mut sidecar = read_sidecar(&sidecar_path);
+    for chat in value["chats"].as_array_mut().into_iter().flatten() {
+        let id = chat["id"].as_i64();
+        let options = chat.as_object_mut().and_then(|chat| chat.remove("options"));
+        if let (Some(id), Some(options)) = (id, options) {
+            sidecar.insert(id.to_string(), options);
+        }
+    }
+    let extra = serde_json::to_vec(&sidecar).map_err(|e| e.to_string())?;
+    write_file_atomically(&sidecar_path, &extra)?;
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    write_file_atomically(path, &bytes)
 }
 
 /// How long renaming a mapped channel may take: the folder sync waits for it.
@@ -158,6 +188,9 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
 /// Refreshes of an imported chat that must fail in a row before the window is told: one passing
 /// server error is retried on the next pass without a word.
 const FAILED_REFRESHES_BEFORE_NOTICE: u32 = 3;
+/// A failure that lasts is said again every this many passes: the window keeps one box per drive
+/// and is not told what happened before it connected.
+const FAILED_REFRESHES_BETWEEN_NOTICES: u32 = 10;
 
 /// The folder of imported chats: in Portuguese and in English.
 const IMPORT_FOLDERS: [&str; 2] = ["Canais", "Channels"];
@@ -187,6 +220,20 @@ fn imported_folder<S: telefs_core::storage::RemoteStorage>(
         .find(holds_imports)
         .or_else(|| IMPORT_FOLDERS.into_iter().find(is_dir))
         .unwrap_or_else(|| IMPORT_FOLDERS[usize::from(!is_portuguese(ui_settings))])
+}
+
+/// Removes the folder of imported chats once it holds nothing. A folder the person made
+/// themselves is left alone by the catalog.
+fn drop_empty_import_folders<S: telefs_core::storage::RemoteStorage>(
+    volume: &Volume<S>,
+) -> telefs_core::error::Result<()> {
+    for folder in IMPORT_FOLDERS {
+        let path = format!("/{folder}");
+        if volume.list(&path).is_ok_and(|children| children.is_empty()) {
+            volume.remove_readonly_remote_tree(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every place the folder of `chat` may be on a drive.
@@ -2750,14 +2797,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let run = drive.run.lock().await;
             held.push((run, drive.remote_views.lock.lock().await));
         }
+        // taken out first: the lock guards must not be borrowed across the await below
+        let mounted: Vec<_> = drives
+            .iter()
+            .zip(&held)
+            .filter_map(|(drive, (run, _))| Some((drive, run.volume.clone()?)))
+            .collect();
+        let last = lock(&self.imported_chats).len() == 1;
         let mut removed = Vec::new();
-        for (drive, (run, _)) in drives.iter().zip(&held) {
-            if let Some(volume) = &run.volume {
-                for root in &roots {
-                    volume.remove_readonly_remote_tree(root).map_err(core_err)?;
+        for (drive, volume) in mounted {
+            let roots = roots.clone();
+            tokio::task::spawn_blocking(move || {
+                roots
+                    .iter()
+                    .try_for_each(|root| volume.remove_readonly_remote_tree(root))?;
+                if last {
+                    drop_empty_import_folders(&volume)?;
                 }
-                removed.push(drive);
-            }
+                Ok(())
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(core_err)?;
+            removed.push(drive);
         }
         {
             let _persist = lock(&self.persist);
@@ -3304,13 +3366,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.drives.size(*saved);
             *saved
         };
-        if settings.mode != WriteMode::SaveSsd {
-            return;
-        }
         let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in &drives {
             let volume = drive.run.lock().await.volume.clone();
-            if let Some(volume) = volume {
+            let Some(volume) = volume else { continue };
+            volume.set_part_size(u64::from(settings.upload_part_size_mb) << 20);
+            if settings.mode == WriteMode::SaveSsd {
                 let mb = drive_buffer(drive, settings, drives.len());
                 volume.set_staging_limit(u64::from(mb) << 20);
             }
@@ -3569,6 +3630,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .retain(|view| !due.contains(view));
             self.save()?;
         }
+        // also a folder left by a removal made while the drive was stopped, or by an older version
+        if lock(&self.imported_chats).is_empty() {
+            drop_empty_import_folders(&volume).map_err(core_err)?;
+        }
         // before anything can process deletions: parts retained snapshots reference must stay
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
@@ -3582,6 +3647,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         {
             bundle_limit = bundle_limit.max(BUNDLE_MAX_FILE);
         }
+        // the person's choice, which RAM staging would otherwise cap
+        volume.set_part_size(u64::from(settings.upload_part_size_mb) << 20);
         volume.set_bundle_limit(bundle_limit);
         if bundle_limit > 0 {
             volume.set_bundle_wait(BUNDLE_WAIT);
@@ -3915,9 +3982,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         let tree = match fetched.get(&key) {
                             Some(tree) => tree.clone(),
                             None => {
+                                let mut registry = changes.clone();
+                                let removed = async {
+                                    while lock(&chats).contains_key(&chat.id) {
+                                        if registry.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                };
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
+                                    () = removed => continue,
                                     tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every, key.1) => tree.map(Arc::new),
                                 };
                                 fetched.insert(key, tree.clone());
@@ -3934,18 +4010,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                     () = c.cancelled() => return,
                                     guard = sync_lock.lock() => guard,
                                 };
-                                if lock(&chats).contains_key(&chat.id)
-                                    && let Err(error) = apply_remote_tree(
-                                        &vol,
-                                        &imported_chat_root(
-                                            imported_folder(&vol, &ui_settings),
-                                            &chat,
-                                        ),
-                                        &tree.0,
-                                        &tree.1,
-                                    )
-                                {
-                                    tracing::warn!("imported chat {} on {id_s}: {error}", chat.id);
+                                if lock(&chats).contains_key(&chat.id) {
+                                    let (vol, ui, id) = (vol.clone(), ui_settings.clone(), chat.id);
+                                    // a big chat takes seconds to write: not on a runtime thread
+                                    let applied = tokio::task::spawn_blocking(move || {
+                                        let folder = imported_folder(&vol, &ui);
+                                        let root = imported_chat_root(folder, &chat);
+                                        apply_remote_tree(&vol, &root, &tree.0, &tree.1)
+                                    })
+                                    .await
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|applied| applied);
+                                    if let Err(error) = applied {
+                                        tracing::warn!("imported chat {id} on {id_s}: {error}");
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -3956,7 +4034,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                         (0, format!("Could not refresh imported chat {title}"))
                                     });
                                 *count = count.saturating_add(1);
-                                if *count == FAILED_REFRESHES_BEFORE_NOTICE {
+                                if count
+                                    .checked_sub(FAILED_REFRESHES_BEFORE_NOTICE)
+                                    .is_some_and(|n| n % FAILED_REFRESHES_BETWEEN_NOTICES == 0)
+                                {
                                     let _ = events.send(Event::Notice {
                                         drive: Some(id_s.clone()),
                                         message: message.clone(),
@@ -4057,12 +4138,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             continue;
                         };
                         // by node: the person may rename the folder while this runs
-                        let current_name = match vol.replace_readonly_remote_view(
-                            folder_node,
-                            "Telegram",
-                            &tree.0,
-                            &tree.1,
-                        ) {
+                        let (view, files) = (vol.clone(), tree.clone());
+                        let applied = tokio::task::spawn_blocking(move || {
+                            view.replace_readonly_remote_view(
+                                folder_node,
+                                "Telegram",
+                                &files.0,
+                                &files.1,
+                            )
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|applied| applied.map_err(|error| error.to_string()));
+                        let current_name = match applied {
                             Ok(name) => name,
                             Err(error) => {
                                 set_folder_view_status(
@@ -5052,7 +5140,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             run.key = Some(key);
             self.remember_password(&d, password);
         } else {
-            if lock(&d.rec).encrypted_data {
+            let root = self.paths.drive_dir(id).join("vol");
+            if lock(&d.rec).encrypted_data && has_stored_data(&root).map_err(core_err)? {
                 // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
                 // make the files written so far unreadable.
                 return Err(err(
@@ -5061,7 +5150,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 ));
             }
             run.key = None;
+            // the key file stays, so turning encryption on again still opens old backups
             self.forget_password(id)?;
+            lock(&d.rec).encrypted_data = false;
         }
         lock(&d.rec).encrypted = enabled;
         drop(run);
@@ -5827,7 +5918,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
                 let d = self.need_drive(&drive)?;
-                let run = d.run.lock().await;
+                let mut run = d.run.lock().await;
                 let old_options = lock(&d.rec).options.clone();
                 let location_changed = old_options.cache_dir != cache_dir;
                 if run.active() && (location_changed || old_options.read_cache != read_cache) {
@@ -5861,7 +5952,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     rec.options.cache_unlimited = cache_unlimited;
                     rec.options.cache_retention = cache_retention;
                     if let Some(size) = size_bytes {
-                        rec.options.size_bytes = size; // applies at the next mount
+                        rec.options.size_bytes = size;
+                        if let Some(mount) = run.mount.as_mut() {
+                            mount.set_capacity(size);
+                        }
                     }
                     if let Some(limit) = preview_limit {
                         rec.options.preview_limit = limit; // applies at the next mount

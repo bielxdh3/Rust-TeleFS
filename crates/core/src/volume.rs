@@ -21,7 +21,7 @@ use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -377,6 +377,10 @@ struct OpenHandle {
 }
 
 struct Inner<S> {
+    /// [`VolumeConfig::part_size`], which can change while the volume is open.
+    part_size: AtomicU64,
+    /// Largest part uploaded from RAM; a part size a person chose raises or lowers it.
+    memory_part_cap: AtomicU64,
     db: Db,
     catalog: Catalog,
     cache: Cache,
@@ -556,7 +560,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bytes of the parts on the network at once.
 pub(super) struct UploadBytes {
     permits: Semaphore,
-    capacity: u32,
+    capacity: AtomicU32,
 }
 
 impl UploadBytes {
@@ -564,14 +568,22 @@ impl UploadBytes {
         let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
         Self {
             permits: Semaphore::new(capacity as usize),
-            capacity,
+            capacity: AtomicU32::new(capacity),
         }
+    }
+
+    /// Makes room for larger parts; it never shrinks, parts in flight keep their permits.
+    fn grow(&self, capacity: usize) {
+        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+        let old = self.capacity.fetch_max(capacity, Ordering::SeqCst);
+        self.permits
+            .add_permits(capacity.saturating_sub(old) as usize);
     }
 
     /// A part larger than the whole budget takes all of it and so goes alone: a dispatched part
     /// keeps its journaled size, whatever part size the volume was reopened with.
     fn weight(&self, remote_len: u64) -> u32 {
-        remote_len.clamp(1, u64::from(self.capacity)) as u32
+        remote_len.clamp(1, u64::from(self.capacity.load(Ordering::SeqCst))) as u32
     }
 }
 
@@ -749,6 +761,8 @@ impl<S: RemoteStorage> Volume<S> {
                 remote: Semaphore::new(max_remote_concurrency),
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
+                part_size: AtomicU64::new(cfg.part_size),
+                memory_part_cap: AtomicU64::new(spill::MEMORY_STAGING_PART_CAP),
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
                 paused: tokio::sync::Notify::new(),
@@ -3346,6 +3360,22 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
             |r| r.get(0),
         )?;
         Ok(pending > 0)
+    })
+}
+
+/// Does the volume stored in `root` show any file with content, remote or still waiting to
+/// upload? Works while the volume is not open. Without a catalog nothing is known, so `true`.
+pub fn has_stored_data(root: &Path) -> Result<bool> {
+    if !try_holds_a_catalog(root)? || has_unconfirmed_local_data(root)? {
+        return Ok(true);
+    }
+    Db::open(&root.join("catalog.db"))?.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM parts p JOIN nodes n ON n.id = p.node
+              WHERE n.deleted = 0 AND p.state IN ('live', 'staged'))",
+            [],
+            |r| r.get(0),
+        )?)
     })
 }
 
