@@ -876,6 +876,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Enable read cache", "Ativar cache de leitura"),
     ("Local cache size", "Tamanho do cache local"),
     ("Cache folder", "Pasta do cache"),
+    (
+        "Unmount the drive to change",
+        "Desmonte o drive para alterar",
+    ),
     ("Every so often", "De tempos em tempos"),
     ("Once a day at a set time", "Uma vez por dia em um horário"),
     ("Hour", "Hora"),
