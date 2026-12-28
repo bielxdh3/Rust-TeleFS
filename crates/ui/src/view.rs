@@ -2115,9 +2115,9 @@ const INTERVAL_UNITS: [(u64, &str); 3] =
 /// The backup interval as a number and its unit. The number counts once it is typed whole.
 fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
     let (day, week) = (INTERVAL_UNITS[1].0, INTERVAL_UNITS[2].0);
-    let mut unit = if saved % week == 0 {
+    let mut unit = if saved.is_multiple_of(week) {
         week
-    } else if saved % day == 0 && saved > day {
+    } else if saved.is_multiple_of(day) && saved > day {
         day
     } else {
         HOUR

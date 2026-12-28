@@ -1988,6 +1988,7 @@ async fn a_chat_listing_telegram_refuses_is_explained_in_plain_words() {
         &fx.agent,
         RequestBody::ImportChat {
             chat_id: chat.channel.id,
+            options: Default::default(),
         },
     )
     .await;
@@ -2065,6 +2066,7 @@ async fn a_chat_with_more_files_than_the_limit_lists_the_newest_and_says_so() {
         &fx.agent,
         RequestBody::ImportChat {
             chat_id: chat.channel.id,
+            options: Default::default(),
         },
     )
     .await;
@@ -2098,6 +2100,7 @@ async fn a_chat_with_more_files_than_the_limit_lists_the_newest_and_says_so() {
         &fx.agent,
         RequestBody::ImportChat {
             chat_id: small.channel.id,
+            options: Default::default(),
         },
     )
     .await;
@@ -2160,6 +2163,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
             &fx.agent,
             RequestBody::ImportChat {
                 chat_id: chat.channel.id,
+                options: Default::default(),
             }
         )
         .await,
