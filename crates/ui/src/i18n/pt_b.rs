@@ -1126,6 +1126,18 @@ pub static PT_B: &[(&str, &str)] = &[
         "a pasta de montagem {} não está vazia; escolha uma pasta vazia",
     ),
     (
+        "the drive is not upgraded yet; free disk space and restart TeleFS to remove it",
+        "a unidade ainda não foi atualizada; libere espaço em disco e reinicie o TeleFS para removê-la",
+    ),
+    (
+        "the drive could not be upgraded, nothing was changed: {}",
+        "não foi possível atualizar a unidade, nada foi alterado: {}",
+    ),
+    (
+        "an older TeleFS version added files after the upgrade; they are not shown here and stay in {}",
+        "uma versão antiga do TeleFS adicionou arquivos depois da atualização; eles não aparecem aqui e continuam em {}",
+    ),
+    (
         "catalog restore needs recovery before mounting: {}",
         "A restauração do catálogo precisa ser recuperada antes de montar: {}",
     ),

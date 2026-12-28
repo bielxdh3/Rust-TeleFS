@@ -149,3 +149,38 @@ fn files_added_by_the_old_release_are_reported() {
 
     assert_eq!(changed_by_older_release(drive.path()), Some(old));
 }
+
+fn bytes_under(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|item| {
+            let path = item.unwrap().path();
+            if path.is_dir() {
+                bytes_under(&path)
+            } else {
+                std::fs::metadata(path).unwrap().len()
+            }
+        })
+        .sum()
+}
+
+/// What stays for the older release is its catalog and the unconfirmed files, not its cache.
+#[test]
+fn the_kept_volume_takes_only_the_catalog_and_pending_files() {
+    let drive = tempfile::tempdir().unwrap();
+    let old = drive.path().join("vol");
+    let _writer = old_volume(&old, &old.join("cache"));
+    std::fs::write(
+        old.join("cache").join("0000000000000003.dat"),
+        vec![0; 8 << 20],
+    )
+    .unwrap();
+    let catalog: u64 = ["catalog.db", "catalog.db-wal", "catalog.db-shm"]
+        .iter()
+        .map(|name| std::fs::metadata(old.join(name)).map_or(0, |m| m.len()))
+        .sum();
+
+    upgrade_volume(drive.path(), None, None).unwrap();
+
+    assert!(bytes_under(&old) <= catalog + "dirty".len() as u64);
+}
