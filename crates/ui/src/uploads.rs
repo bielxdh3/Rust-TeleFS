@@ -232,6 +232,10 @@ pub struct UploadsState {
     pub speed_by_drive: BTreeMap<DriveId, u64>,
     pub confirmed_today: u64,
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
+    /// Totals of the rows each drive's last reply had no room for.
+    omitted: BTreeMap<DriveId, UploadTotals>,
+    /// Rows kept here that such a reply left out: its totals may already count them.
+    unlisted: BTreeSet<(DriveId, u64)>,
     pub canceling: BTreeSet<(DriveId, u64)>,
     pub pausing: BTreeSet<(DriveId, u64)>,
     /// Uploads seen in progress while this window was open. They stay listed once finished.
@@ -251,6 +255,8 @@ impl UploadsState {
     pub fn update(&mut self, drives: Vec<DriveUploadProgress>, now_ms: i64) {
         self.speed_by_drive.clear();
         self.confirmed_today_by_drive.clear();
+        self.omitted.clear();
+        self.unlisted.clear();
         self.current_speed_bytes_per_sec = 0;
         self.confirmed_today = 0;
         let mut total_speed = 0_u64;
@@ -278,6 +284,14 @@ impl UploadsState {
             self.files.retain(|(of, node), file| {
                 *of != id || listed.contains(node) || !is_active(file.state)
             });
+            if drive.omitted.files > 0 {
+                let kept = self.files.keys();
+                self.unlisted.extend(
+                    kept.filter(|(of, node)| *of == id && !listed.contains(node))
+                        .cloned(),
+                );
+                self.omitted.insert(id.clone(), drive.omitted);
+            }
             for mut file in drive.files {
                 let key = (id.clone(), file.node);
                 let previous = self.files.get(&key).cloned();
@@ -338,14 +352,16 @@ impl UploadsState {
 
     /// The overall figures for the drives shown.
     pub fn totals(&self, now_ms: i64) -> UploadTotals {
+        let shown = |drive: &DriveId| self.drive_filter.as_ref().is_none_or(|id| id == drive);
         let mut totals = UploadTotals::default();
-        for ((drive, _), file) in &self.files {
-            if self
-                .drive_filter
-                .as_ref()
-                .is_none_or(|shown| shown == drive)
-            {
+        for (key, file) in &self.files {
+            if shown(&key.0) && !self.unlisted.contains(key) {
                 totals.add(file, now_ms);
+            }
+        }
+        for (drive, omitted) in &self.omitted {
+            if shown(drive) {
+                totals.merge(omitted);
             }
         }
         totals
@@ -1022,6 +1038,12 @@ fn page(
         Layout::left_to_right(Align::Center),
         |ui| {
             widgets::title(ui, "Files", 16.0);
+            // every row not drawn here is still counted in the figures above
+            let listed = visible_files.len() as u64;
+            let hidden = totals.files.saturating_sub(listed);
+            if hidden > 0 {
+                widgets::muted(ui, trf("{} more not listed", &[hidden.to_string()]));
+            }
         },
     );
     ui.add_space(ui.spacing().item_spacing.y);
