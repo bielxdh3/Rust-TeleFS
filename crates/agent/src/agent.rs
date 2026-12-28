@@ -2753,20 +2753,24 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let run = drive.run.lock().await;
             held.push((run, drive.remote_views.lock.lock().await));
         }
+        // taken out first: the lock guards must not be borrowed across the await below
+        let mounted: Vec<_> = drives
+            .iter()
+            .zip(&held)
+            .filter_map(|(drive, (run, _))| Some((drive, run.volume.clone()?)))
+            .collect();
         let mut removed = Vec::new();
-        for (drive, (run, _)) in drives.iter().zip(&held) {
-            if let Some(volume) = &run.volume {
-                let (volume, roots) = (volume.clone(), roots.clone());
-                tokio::task::spawn_blocking(move || {
-                    roots
-                        .iter()
-                        .try_for_each(|root| volume.remove_readonly_remote_tree(root))
-                })
-                .await
-                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
-                .map_err(core_err)?;
-                removed.push(drive);
-            }
+        for (drive, volume) in mounted {
+            let roots = roots.clone();
+            tokio::task::spawn_blocking(move || {
+                roots
+                    .iter()
+                    .try_for_each(|root| volume.remove_readonly_remote_tree(root))
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(core_err)?;
+            removed.push(drive);
         }
         {
             let _persist = lock(&self.persist);
