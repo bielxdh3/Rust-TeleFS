@@ -3688,7 +3688,8 @@ mod tests {
             let mut state = logged_in_ui();
             state.model.prefs.lang = Some(Lang::EnUs);
             state.model.auth = Some(AuthInfo::CodeSent);
-            state.model.login.code_sent_to = Some(crate::model::SecretText("+5511912345678".into()));
+            state.model.login.code_sent_to =
+                Some(crate::model::SecretText("+5511912345678".into()));
             state.model.login.code_delivery = via.map(|via| {
                 let delivery = CodeDelivery {
                     via,
@@ -3700,9 +3701,7 @@ mod tests {
             let harness = harness_for(state, vec2(860.0, 620.0));
             harness.get_by_label("Start over");
             assert_eq!(
-                harness
-                    .query_by_label("Enter the Telegram code")
-                    .is_some(),
+                harness.query_by_label("Enter the Telegram code").is_some(),
                 on_phone,
                 "title for {via:?}"
             );
