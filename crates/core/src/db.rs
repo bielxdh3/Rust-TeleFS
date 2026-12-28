@@ -433,7 +433,8 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
          -- a file's rows are looked up by node in every state, which `parts_current` (partial)
          -- cannot serve: without these, each file and each progress row read the whole table
          CREATE INDEX IF NOT EXISTS parts_node ON parts(node, version, idx);
-         CREATE INDEX IF NOT EXISTS bundle_members_node ON bundle_members(node);",
+         CREATE INDEX IF NOT EXISTS bundle_members_node ON bundle_members(node);
+         CREATE INDEX IF NOT EXISTS parts_staged ON parts(len) WHERE state = 'staged';",
     )?;
     tx.commit()?;
     Ok(())
@@ -633,6 +634,17 @@ mod tests {
                 "{query}: {plan:?}"
             );
         }
+        // read on every tick: only the staged rows, not all of them
+        let plan: String = db
+            .with(|c| {
+                Ok(c.query_row(
+                    "EXPLAIN QUERY PLAN SELECT SUM(len) FROM parts WHERE state = 'staged'",
+                    [],
+                    |r| r.get(3),
+                )?)
+            })
+            .unwrap();
+        assert!(plan.contains("parts_staged"), "{plan}");
     }
 
     #[test]
