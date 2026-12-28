@@ -12,7 +12,7 @@ use telefs_telegram::secrets::{
     ApiCreds, KEY_SESSION, MemorySecretStore, SecretError, SecretStore,
 };
 use telefs_telegram::testing::FakeTransport;
-use telefs_telegram::transport::{LoginToken, SignIn};
+use telefs_telegram::transport::{CodeInfo, CodeVia, LoginToken, SignIn};
 
 const PHONE: &str = "+10000000000";
 const CODE: &str = "24680";
@@ -69,6 +69,26 @@ async fn qr_shown(login: &Login<FakeTransport>) -> String {
     match state {
         AuthState::QrPending { url, .. } => url,
         _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_requested_code_says_whether_it_went_to_the_phone() {
+    let (transport, _, login) = login();
+    let cancel = Cancellation::new();
+    for (via, on_phone) in [
+        (CodeVia::App, true),
+        (CodeVia::Other, true),
+        (CodeVia::Email, false),
+        (CodeVia::EmailSetup, false),
+    ] {
+        transport.set_code_info(CodeInfo {
+            via,
+            next: None,
+            wait_secs: 0,
+        });
+        let answer = login.request_code(PHONE.into(), &cancel).await.unwrap();
+        assert_eq!(answer, on_phone, "{via:?}");
     }
 }
 

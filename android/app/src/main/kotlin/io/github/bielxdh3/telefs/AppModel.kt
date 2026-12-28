@@ -465,7 +465,8 @@ class AppModel(
     val session: ArrayList<String>?
         get() = when (state.screen) {
             Screen.Phone -> null
-            Screen.Qr, Screen.Code, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
+            Screen.Code -> arrayListOf(state.screen.name, state.codeOnPhone.toString())
+            Screen.Qr, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
             Screen.DrivePassword -> ArrayList(place ?: listOf(Screen.Main.name, "${state.drive?.id}"))
             Screen.Main -> arrayListOf(
                 Screen.Main.name,
@@ -482,6 +483,7 @@ class AppModel(
     /** Back where [session] was taken. An encrypted drive asks for its password first. */
     fun restore(session: List<String>?) {
         val screen = Screen.valueOf(session?.firstOrNull() ?: return)
+        if (screen == Screen.Code) set(state.copy(codeOnPhone = session.getOrNull(1) != "false"))
         if (screen != Screen.Drives && screen != Screen.DrivePassword && screen != Screen.Main) return show(screen)
         signedIn()
         if (screen != Screen.Main) return
@@ -575,7 +577,10 @@ class AppModel(
                 // A sign-in from nothing, also after Telegram ended the old session by itself.
                 repository.forget()
                 login.requestCode((if (own) "+" else prefix) + number, cancel)
-            }) { show(Screen.Code) }
+            }) { onPhone ->
+                set(state.copy(codeOnPhone = onPhone))
+                show(Screen.Code)
+            }
         }
     }
 

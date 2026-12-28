@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telefs_telegram::auth::{Auth, AuthError, AuthState, Clock};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::transport::Transport;
+use telefs_telegram::transport::{CodeVia, Transport};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -58,12 +58,19 @@ impl<T: Transport> Login<T> {
         self.step(cancel, async move { auth.check().await }).await
     }
 
+    /// Returns whether the code went to the phone rather than to an e-mail.
     pub async fn request_code(&self, phone: String, cancel: &Cancellation) -> Result<bool> {
         let phone = Zeroizing::new(phone);
         let auth = self.auth.clone();
-        self.step(cancel, async move { auth.request_code(&phone).await })
-            .await?;
-        Ok(true)
+        self.step(cancel, async move {
+            auth.request_code(&phone).await?;
+            let via = auth.code_info().await.map(|info| info.via);
+            Ok(!matches!(
+                via,
+                Some(CodeVia::Email | CodeVia::EmailSetup | CodeVia::EmailSetupSent)
+            ))
+        })
+        .await
     }
 
     pub async fn submit_code(&self, code: String, cancel: &Cancellation) -> Result<AuthState> {

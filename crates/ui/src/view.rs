@@ -572,11 +572,19 @@ fn render_phone_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Act
 }
 
 fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
-    widgets::title(ui, "Enter the Telegram code", 18.0);
-    if let Some(phone) = model.login.code_sent_to.as_ref() {
-        widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
-    }
     let delivery = model.login.code_delivery.map(|(d, _)| d);
+    let by_email = delivery.is_some_and(|d| {
+        matches!(
+            d.via,
+            CodeVia::Email | CodeVia::EmailSetup | CodeVia::EmailSetupSent
+        )
+    });
+    if !by_email {
+        widgets::title(ui, "Enter the Telegram code", 18.0);
+        if let Some(phone) = model.login.code_sent_to.as_ref() {
+            widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
+        }
+    }
     let sent = delivery.and_then(|d| match d.via {
         CodeVia::App => Some("Sent to your Telegram app."),
         CodeVia::Sms => Some("Sent by SMS."),
