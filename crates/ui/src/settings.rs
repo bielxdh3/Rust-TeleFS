@@ -193,6 +193,20 @@ impl PrefsFile {
         set_marker(&self.group_small_files_file(), on)
     }
 
+    /// Whether uploads are read back to check them (on unless switched off).
+    pub fn verify_uploads(&self) -> bool {
+        !self
+            .marker(telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE)
+            .is_file()
+    }
+
+    pub fn set_verify_uploads(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE),
+            !on,
+        )
+    }
+
     fn group_small_files_file(&self) -> PathBuf {
         self.marker(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
     }
