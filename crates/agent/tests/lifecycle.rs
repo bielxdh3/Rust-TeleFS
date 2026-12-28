@@ -10453,3 +10453,67 @@ async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
     };
     assert!(!drives[0].files.is_empty());
 }
+
+/// 1.0.1 publishes over any head its `snapshot-state.json` names, so this release must never
+/// write there: after a downgrade the old release has to see a head it does not know.
+#[tokio::test]
+async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "d", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    snapshot_then_unmount(&fx, &drive.id).await;
+    fx.agent.shutdown().await;
+
+    // the folder as 1.0.1 leaves it
+    let drive_dir = fx.paths.drive_dir(&drive.id);
+    std::fs::rename(fx.paths.volume_dir(&drive.id), drive_dir.join("vol")).unwrap();
+    for (new, old) in [
+        ("backup-cursor.json", "snapshot-state.json"),
+        ("backup-ledger.json", "snapshots.json"),
+    ] {
+        if drive_dir.join(new).exists() {
+            std::fs::rename(drive_dir.join(new), drive_dir.join(old)).unwrap();
+        }
+    }
+    let seen_by_old = |drive_dir: &std::path::Path| {
+        let bytes = std::fs::read(drive_dir.join("snapshot-state.json")).unwrap();
+        let cursor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        cursor["head_message_id"].as_i64().unwrap()
+    };
+    let before = seen_by_old(&drive_dir);
+
+    let (upgraded, mounter) = build(&fx.paths, &fx.transport, fast());
+    upgraded.start().await;
+    mount(&upgraded, &drive.id).await;
+    let vol = mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/new.bin", &vec![4u8; 64 << 10]).await;
+    settled(&upgraded, &drive.id).await;
+    ok(
+        &upgraded,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    let record = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].clone();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let head = telefs_telegram::snapshot::SnapshotStore::new(storage, None)
+        .latest()
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_ne!(i64::from(head), before, "this release published a newer head");
+    assert_eq!(seen_by_old(&drive_dir), before);
+    assert!(!drive_dir.join("snapshots.json").exists());
+    upgraded.shutdown().await;
+}
