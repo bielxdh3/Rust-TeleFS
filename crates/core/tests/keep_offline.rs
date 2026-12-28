@@ -5,8 +5,8 @@ mod common;
 use common::*;
 use std::time::Duration;
 use telefs_core::cache::FreeSpace;
-use telefs_core::catalog::RemoteViewFile;
 use telefs_core::storage::{Fault, Op, RemoteStorage};
+use telefs_core::volume::RemoteViewFile;
 
 const PART: u64 = 1024;
 
