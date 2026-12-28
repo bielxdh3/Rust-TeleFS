@@ -79,6 +79,9 @@ private const val PART = 8L * 1024 * 1024
 private const val MAX_MARKS = 40
 private const val SAMPLE_SECONDS = 5
 
+/** A file in the recycle bin; [path] is where it was. */
+data class Trashed(val id: Int, val path: String, val size: Long)
+
 data class Upload(
     val id: Int,
     val name: String,
@@ -147,6 +150,9 @@ data class AppState(
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
+    /** The recycle bin, while it is on screen. */
+    val trash: List<Trashed>? = null,
+    val emptyingTrash: Boolean = false,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -762,6 +768,16 @@ class AppModel(
         )
         refresh()
     }
+
+    fun openTrash() = Unit
+
+    fun restoreTrashed(id: Int) = Unit
+
+    fun askEmptyTrash() = Unit
+
+    fun keepTrash() = Unit
+
+    fun emptyTrash() = Unit
 
     /** Back to the list of drives, still signed in: the queue is left alone. */
     fun switchDrive() {

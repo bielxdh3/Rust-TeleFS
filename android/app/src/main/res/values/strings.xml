@@ -216,4 +216,11 @@
     <string name="backup_stop_text">What is already on the drive stays there, and nothing on the phone is touched.</string>
     <string name="backup_stop">Stop backing up</string>
     <string name="backup_keep">Keep it</string>
+    <string name="trash_title">Recycle bin</string>
+    <string name="trash_restore">Restore</string>
+    <string name="trash_empty">Empty</string>
+    <string name="trash_empty_title">Empty the recycle bin?</string>
+    <string name="trash_empty_text">These files will be deleted for good.</string>
+    <string name="trash_nothing">The recycle bin is empty.</string>
+    <string name="trash_keep">Keep files</string>
 </resources>

@@ -216,4 +216,11 @@
     <string name="backup_stop_text">O que já está no drive continua lá, e nada no celular é alterado.</string>
     <string name="backup_stop">Parar backup</string>
     <string name="backup_keep">Manter</string>
+    <string name="trash_title">Lixeira</string>
+    <string name="trash_restore">Restaurar</string>
+    <string name="trash_empty">Esvaziar</string>
+    <string name="trash_empty_title">Esvaziar a lixeira?</string>
+    <string name="trash_empty_text">Estes arquivos serão apagados de vez.</string>
+    <string name="trash_nothing">A lixeira está vazia.</string>
+    <string name="trash_keep">Manter arquivos</string>
 </resources>

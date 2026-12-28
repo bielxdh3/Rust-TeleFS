@@ -29,6 +29,7 @@ import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.OpenFile
 import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.TransferProgress
+import uniffi.telefs_android_bridge.TrashItem
 import uniffi.telefs_android_bridge.UploadState
 import uniffi.telefs_android_bridge.Upload as Queued
 
@@ -94,6 +95,22 @@ private class FakeDrive : RemoteDrive(NoHandle) {
 
     override fun delete(id: ULong) {
         nodes.remove(id)
+    }
+
+    val binned = mutableListOf<TrashItem>()
+
+    override fun trash() = binned.toList()
+
+    override fun restore(id: ULong): Node {
+        val item = binned.first { it.id == id }
+        binned -= item
+        return Node(id, 1uL, item.path.removePrefix("/"), NodeKind.FILE, item.size, 0L).also { nodes[id] = it }
+    }
+
+    override fun emptyTrash(): ULong {
+        val count = binned.size.toULong()
+        binned.clear()
+        return count
     }
 
     override fun purge(id: ULong) {
@@ -253,6 +270,47 @@ class RealAccountTest {
         login.stored = LoginState.LoggedIn
         model.start()
         model.createDrive()
+    }
+
+    private fun withADeletedFile() {
+        onTheDrive()
+        drive.binned += TrashItem(50uL, "/old.txt", 7uL, 0L)
+        model.openTrash()
+    }
+
+    @Test
+    fun theRecycleBinListsWhatWasDeletedAndBackClosesIt() {
+        withADeletedFile()
+
+        assertEquals(listOf(Trashed(50, "/old.txt", 7)), state.trash)
+        model.back()
+        assertEquals(null, state.trash)
+    }
+
+    @Test
+    fun aRestoredFileLeavesTheRecycleBinForTheDrive() {
+        withADeletedFile()
+
+        model.restoreTrashed(50)
+
+        assertEquals(emptyList<Trashed>(), state.trash)
+        assertEquals(listOf("old.txt"), names())
+    }
+
+    @Test
+    fun theRecycleBinIsEmptiedOnlyAfterTheQuestion() {
+        withADeletedFile()
+
+        model.askEmptyTrash()
+        assertEquals(true, state.emptyingTrash)
+        model.keepTrash()
+        assertEquals(1, drive.binned.size)
+        model.askEmptyTrash()
+        model.emptyTrash()
+
+        assertEquals(0, drive.binned.size)
+        assertEquals(false, state.emptyingTrash)
+        assertEquals(emptyList<Trashed>(), state.trash)
     }
 
     @Test
