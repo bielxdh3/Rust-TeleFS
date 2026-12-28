@@ -10175,3 +10175,29 @@ async fn an_emptied_drive_can_turn_encryption_off() {
     mount(&fx.agent, &drive.id).await;
     fx.agent.shutdown().await;
 }
+
+#[tokio::test]
+async fn the_chosen_upload_part_size_is_used_in_ram_mode() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Parts", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 1024,
+            upload_part_size_mb: 128,
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    fx.transport.close_gate("send_document");
+    write_file(&volume, "/disc.iso", b"new file").await;
+    let (files, _) = volume.upload_progress(0).unwrap();
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+
+    assert_eq!(files[0].part_size_bytes, 128 << 20);
+}
