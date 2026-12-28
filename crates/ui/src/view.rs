@@ -1734,10 +1734,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     });
     ui.add_space(theme::space::M);
 
-    if model.imported_chats.is_empty() {
-        if model.is_busy(&Busy::ImportedChats) {
-            widgets::small_muted(ui, "Loading imported chat listings…");
-        }
+    if model.imported_chats.is_empty() && model.is_busy(&Busy::ImportedChats) {
+        widgets::small_muted(ui, "Loading imported chat listings…");
     }
     for chat in &model.imported_chats {
         let id = chat.id;
