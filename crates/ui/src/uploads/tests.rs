@@ -2711,3 +2711,19 @@ fn sizes_use_one_decimal_mark_per_language() {
     crate::i18n::set_lang(Lang::EnUs);
     assert_eq!(crate::format::bytes(52_000_000_000), "52.0 GB");
 }
+
+#[test]
+fn the_uploads_tones_follow_the_chosen_accent() {
+    use crate::settings::AccentChoice;
+    let ctx = egui::Context::default();
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.set_theme(theme);
+        crate::theme::set_accent(&ctx, AccentChoice::Green);
+        let tones = Tones::current(&ctx);
+        let palette = crate::theme::Palette::current(&ctx);
+        assert_eq!(tones.accent, palette.accent, "{theme:?}");
+        assert_eq!(tones.accent_soft, palette.accent_soft, "{theme:?}");
+        assert_eq!(tones.selected_fill, palette.accent_soft, "{theme:?}");
+        assert_eq!(tones.focus, palette.focus, "{theme:?}");
+    }
+}
