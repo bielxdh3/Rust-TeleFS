@@ -1090,7 +1090,10 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
 
 /// Technical settings, closed until asked for.
 fn advanced(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::CollapsingHeader::new(tr("Advanced").into_owned()).show(ui, add);
+    // a fixed id: a change of language must not close an open section
+    egui::CollapsingHeader::new(tr("Advanced").into_owned())
+        .id_salt("advanced")
+        .show(ui, add);
 }
 
 /// Size mode and size slider, shared by the add-drive and drive settings dialogs.
