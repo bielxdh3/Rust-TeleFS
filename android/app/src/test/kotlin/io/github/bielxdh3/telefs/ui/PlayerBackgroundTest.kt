@@ -24,6 +24,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowMediaPlayer
+import org.robolectric.shadows.util.DataSource
 
 /** Leaving the app destroys the video surface, so the player must remember where it was. */
 @RunWith(RobolectricTestRunner::class)
@@ -74,7 +76,13 @@ class PlayerBackgroundTest {
 
         rule.onNodeWithContentDescription("Play").assertExists()
         rule.runOnUiThread {
-            shadowOf(player).onPreparedListener.onPrepared(MediaPlayer())
+            // the platform hands the listener a prepared player, which has a duration
+            ShadowMediaPlayer.addMediaInfo(DataSource.toDataSource(clip.path), ShadowMediaPlayer.MediaInfo(60_000, 0))
+            val prepared = MediaPlayer().apply {
+                setDataSource(clip.path)
+                prepare()
+            }
+            shadowOf(player).onPreparedListener.onPrepared(prepared)
             assertEquals(12_000, player.currentPosition)
         }
     }
