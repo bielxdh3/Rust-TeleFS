@@ -723,7 +723,7 @@ impl Catalog {
     }
 
     pub fn remote_view_file(&self, id: NodeId) -> Result<Option<RemoteRef>> {
-        self.db.with(|c| {
+        self.db.read(|c| {
             Ok(c.query_row(
                 "SELECT remote_ref FROM remote_view_files WHERE node = ?1",
                 [id as i64],
@@ -735,7 +735,7 @@ impl Catalog {
     }
 
     pub fn in_remote_view(&self, node: &Node) -> Result<bool> {
-        self.db.with(|c| in_remote_view(c, node))
+        self.db.read(|c| in_remote_view(c, node))
     }
 
     /// Reconcile a subtree backed by existing remote documents. Stale local entries are

@@ -35,6 +35,28 @@ fn applying_an_unchanged_remote_tree_writes_nothing() {
     assert_eq!(changes(), before);
 }
 
+/// Regression: Explorer asks this for every entry it lists, and waited behind a refresh.
+#[test]
+fn a_remote_view_is_recognised_while_a_write_is_in_progress() {
+    let (_d, cat, db) = setup();
+    cat.replace_readonly_remote_tree("/Channels/c", &[], &[])
+        .unwrap();
+    let node = cat
+        .lookup(cat.lookup(ROOT_ID, "Channels").unwrap().id, "c")
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    db.tx(|_| {
+        let cat = cat.clone();
+        std::thread::spawn(move || tx.send(cat.in_remote_view(&node).unwrap()));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn mkdir_create_lookup_list_stat() {
     let (_d, cat, _) = setup();
