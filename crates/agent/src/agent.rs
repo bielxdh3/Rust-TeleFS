@@ -130,8 +130,8 @@ const UPLOAD_PARALLELISM: usize = 32;
 /// the totals and the envelope.
 const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
 
-/// Leave out the rows that do not fit one frame. A row the window does not get keeps what it last
-/// showed, so the ones that change go first and the queued ones, which do not, go last.
+/// Leave out the rows that do not fit one frame. The window drops an active row it is not sent, so
+/// the queued ones, which show no progress, are the first left out.
 fn fit_one_frame(drives: &mut [DriveUploadProgress]) {
     let size = |file: &UploadFileProgress| serde_json::to_vec(file).map_or(0, |row| row.len() + 1);
     let total: usize = drives.iter().flat_map(|d| &d.files).map(size).sum();
