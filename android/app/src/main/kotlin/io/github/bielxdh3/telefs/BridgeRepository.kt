@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.time.Instant
 import java.time.ZoneId
+import kotlinx.coroutines.currentCoroutineContext
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
@@ -190,6 +191,7 @@ class BridgeRepository(
                     if (bytes.isEmpty()) break
                     out.write(bytes)
                     offset += bytes.size.toULong()
+                    currentCoroutineContext()[SaveControl]?.step(offset.toLong())
                 }
             }
             file.closeFile()

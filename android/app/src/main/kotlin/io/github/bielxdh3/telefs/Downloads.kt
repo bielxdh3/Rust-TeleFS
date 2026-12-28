@@ -2,6 +2,8 @@ package io.github.bielxdh3.telefs
 
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 
 enum class DownloadStatus { Active, Paused, Done, Failed }
 
@@ -16,9 +18,14 @@ data class Download(
 )
 
 /** What the copy of a download reports to and waits on, found in its coroutine context. */
-class SaveControl : AbstractCoroutineContextElement(Key) {
+class SaveControl(private val report: (Long) -> Unit) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<SaveControl>
 
+    val paused = MutableStateFlow(false)
+
     /** [done] bytes are written; returns when the download may go on. */
-    suspend fun step(done: Long) = Unit
+    suspend fun step(done: Long) {
+        report(done)
+        paused.first { !it }
+    }
 }

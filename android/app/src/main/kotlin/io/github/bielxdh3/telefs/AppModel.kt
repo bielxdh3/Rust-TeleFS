@@ -12,6 +12,7 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -839,8 +840,19 @@ class AppModel(
     fun saving(id: Int, document: String = "", write: suspend () -> Unit) {
         val mine = session0
         val drive = listedDrive
-        scope.launch {
-            val result = attempt { write() }
+        val key = nextDownload++
+        val control = SaveControl { done -> scope.launch { download(key) { it.copy(done = done) } } }
+        // Listed once there is a document to fill; without one the save only reports its failure.
+        val file = state.entries.find { it.id == id }
+        if (file != null && document.isNotEmpty()) {
+            set(state.copy(downloads = state.downloads + Download(key, file.name, file.size, document)))
+        }
+        val job = scope.launch {
+            val result = attempt { withContext(control) { write() } }
+            downloading -= key
+            download(key) {
+                it.copy(status = if (result.isSuccess) DownloadStatus.Done else DownloadStatus.Failed)
+            }
             // Signed out, or the files listed now are another drive's: the ids mean other files.
             if (session0 !== mine || listedDrive != drive) return@launch
             val saved = result.isSuccess
@@ -854,14 +866,31 @@ class AppModel(
             val hides = saved && state.saveNote.let { it != null && it != FileNote.Downloaded }
             set(state.copy(entries = entries, saveNote = if (state.fileId == id && !hides) note else state.saveNote))
         }
+        if (job.isActive) downloading[key] = control to job
     }
 
-    fun toggleDownload(key: Int) = Unit
+    /** The downloads still running, to pause them or to stop them on sign out. */
+    private val downloading = mutableMapOf<Int, Pair<SaveControl, Job?>>()
+    private var nextDownload = 1
+
+    private fun download(key: Int, change: (Download) -> Download) {
+        if (state.downloads.none { it.key == key }) return
+        set(state.copy(downloads = state.downloads.map { if (it.key == key) change(it) else it }))
+    }
+
+    fun toggleDownload(key: Int) {
+        val control = downloading[key]?.first ?: return
+        val pause = !control.paused.value
+        download(key) { it.copy(status = if (pause) DownloadStatus.Paused else DownloadStatus.Active) }
+        control.paused.value = pause
+    }
 
     /** Opens a finished download in another app. */
     var onOpenDownload: (Download) -> Unit = {}
 
-    fun openDownload(key: Int) = Unit
+    fun openDownload(key: Int) {
+        state.downloads.find { it.key == key && it.status == DownloadStatus.Done }?.let(onOpenDownload)
+    }
 
     /** The name a copy of [name] is offered under. A placeholder must not pass for the user's file. */
     fun offeredName(name: String) = if (state.demo) "DEMO-$name.txt" else name
@@ -989,6 +1018,8 @@ class AppModel(
     fun staySignedIn() = set(state.copy(askingSignOut = false))
 
     fun signOut() {
+        downloading.values.toList().forEach { it.second?.cancel() }
+        downloading.clear()
         place = null
         preparing = null
         search = null

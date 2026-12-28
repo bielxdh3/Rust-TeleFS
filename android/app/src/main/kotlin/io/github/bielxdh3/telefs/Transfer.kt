@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
@@ -56,6 +57,18 @@ fun createDocument(name: String) = Intent(Intent.ACTION_CREATE_DOCUMENT)
     .addCategory(Intent.CATEGORY_OPENABLE)
     .setType(mimeType(name))
     .putExtra(Intent.EXTRA_TITLE, name)
+
+/** Opens a saved file in the app the person picks for its kind. */
+fun openDocument(context: Context, document: String, name: String) {
+    val view = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(Uri.parse(document), mimeType(name))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    try {
+        context.startActivity(view)
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, R.string.download_no_app, Toast.LENGTH_LONG).show()
+    }
+}
 
 /** The picked document already has something in it. */
 class DocumentOccupied : IOException("The document is not empty")

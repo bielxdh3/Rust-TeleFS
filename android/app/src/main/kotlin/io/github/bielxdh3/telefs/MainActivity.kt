@@ -119,7 +119,7 @@ class MainActivity : ComponentActivity() {
         }
         val app = applicationContext
         val from = viewModel.savingFrom
-        viewModel.model.saving(id) { saveDocument(app, id, document, from) }
+        viewModel.model.saving(id, document.toString()) { saveDocument(app, id, document, from) }
     }
 
     // Android 10's way to ask for the screen lock. With no one waiting, the activity that asked was
@@ -157,6 +157,7 @@ class MainActivity : ComponentActivity() {
                 viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
             }
         }
+        viewModel.model.onOpenDownload = { openDocument(this, it.document, it.name) }
         viewModel.model.onShareReady = {
             viewModel.ready = it
             handOut()
