@@ -5,8 +5,8 @@
 
 use crate::i18n::{tr, trf};
 use crate::model::{
-    Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
-    ToastKind, TrayEntry, WinFsp,
+    Action, Busy, Connection, Controller, Dialog, ImportPeriod, LoginMethod, LoginStep, Model,
+    Page, Screen, ToastKind, TrayEntry, WinFsp,
 };
 use crate::tf;
 use crate::{
@@ -20,7 +20,9 @@ use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, 
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
 use telefs_ipc::protocol::SyncStatus;
-use telefs_ipc::protocol::{CacheRetention, MAX_RETENTION_AMOUNT, RetentionUnit};
+use telefs_ipc::protocol::{
+    CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, RetentionUnit,
+};
 use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState, FolderSyncState};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
@@ -724,30 +726,6 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                         match model.page {
                                             Page::Drives => drives_page(ui, model, actions),
                                             Page::Uploads => {
-                                                if !model.prefs.upload_notice_dismissed {
-                                                    widgets::banner(
-                                                        ui,
-                                                        widgets::Tone::Warning,
-                                                        widgets::icon::INFO,
-                                                        "A local save is not yet a remote copy",
-                                                        "",
-                                                        |ui| {
-                                                            if widgets::icon_button(
-                                                                ui,
-                                                                widgets::icon::CLOSE,
-                                                                "Dismiss upload notice",
-                                                                true,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                actions.push(
-                                                                    Action::DismissUploadNotice,
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                    ui.add_space(theme::space::L);
-                                                }
                                                 let totals = model.total_transfers();
                                                 let asked = crate::uploads::render(
                                                     ui,
@@ -1105,31 +1083,72 @@ fn advanced(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .show(ui, add);
 }
 
-/// Size mode and size slider, shared by the add-drive and drive settings dialogs.
+/// A number that is only typed: it never drags. `unit`, when there is one, stays beside it.
+/// Returns the box and the number it holds now.
+fn number_box(
+    ui: &mut egui::Ui,
+    value: f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    unit: &str,
+) -> (egui::Response, f64) {
+    let id = ui.next_auto_id();
+    // what is being typed; without focus the box shows the value
+    let draft = ui.data(|data| data.get_temp::<String>(id));
+    let mut text = draft.unwrap_or_else(|| format::localized(&format!("{value:.decimals$}")));
+    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(56.0));
+    let typed = text.trim().replace(',', ".").parse::<f64>().ok();
+    let new = match typed {
+        Some(typed) if response.lost_focus() => typed.clamp(*range.start(), *range.end()),
+        Some(typed) if response.changed() && range.contains(&typed) => typed,
+        _ => value,
+    };
+    // asked outside the closure: both take the context's lock
+    let focused = response.has_focus();
+    ui.data_mut(|data| {
+        if focused {
+            data.insert_temp(id, text);
+        } else {
+            data.remove_temp::<String>(id);
+        }
+    });
+    if !unit.is_empty() {
+        ui.label(unit);
+    }
+    (response, new)
+}
+
+/// A size in GB: a slider that drags and a box to type it, both named by `label`.
+fn gb_row(ui: &mut egui::Ui, label: egui::Id, gb: &mut u32, range: std::ops::RangeInclusive<u32>) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Slider::new(gb, range.clone()).show_value(false))
+            .labelled_by(label);
+        let limits = f64::from(*range.start())..=f64::from(*range.end());
+        let (response, typed) = number_box(ui, f64::from(*gb), limits, 0, "GB");
+        response.labelled_by(label);
+        *gb = typed as u32;
+    });
+}
+
+/// Size mode and size, shared by the add-drive and drive settings dialogs.
 fn cache_limits(ui: &mut egui::Ui, gb: &mut u32, unlimited: &mut bool) {
+    let title = ui.label(tr("Cache for opening files (on disk)"));
+    widgets::small_muted(ui, "Not the RAM used to copy files to the drive.");
     ui.radio_value(unlimited, false, tr("Use a size limit"));
     ui.add_enabled_ui(!*unlimited, |ui| {
-        ui.horizontal(|ui| {
-            let label = ui.label(tr("Local cache size"));
-            ui.add(
-                egui::Slider::new(
-                    gb,
-                    *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
-                )
-                .suffix(" GB"),
-            )
-            .labelled_by(label.id);
-        });
+        gb_row(ui, title.id, gb, forms::CACHE_GB_RANGE);
     });
     ui.radio_value(unlimited, true, tr("Don't use a size limit"));
 }
 
 /// Age-based cleanup of the read cache.
 fn cache_age(ui: &mut egui::Ui, retention: &mut CacheRetention) {
+    let label = ui.label(tr("Remove from cache what has not been opened in"));
     ui.horizontal(|ui| {
-        let label = ui.label(tr("Delete what hasn't been opened in"));
-        ui.add(egui::DragValue::new(&mut retention.amount).range(1..=MAX_RETENTION_AMOUNT))
-            .labelled_by(label.id);
+        let range = 1.0..=f64::from(MAX_RETENTION_AMOUNT);
+        let (response, typed) = number_box(ui, f64::from(retention.amount), range, 0, "");
+        response.labelled_by(label.id);
+        retention.amount = typed as _;
         egui::ComboBox::from_id_salt("cache_retention_unit")
             .selected_text(tr(unit_name(retention.unit)))
             .show_ui(ui, |ui| {
@@ -1413,7 +1432,7 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         let id = drive.id.clone();
         let stats = model.transfers.get(&id).copied().unwrap_or_default();
         widgets::card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 widgets::title(ui, &drive.name, 18.0);
                 widgets::badge(
                     ui,
@@ -1424,72 +1443,22 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         widgets::Tone::Neutral
                     },
                 );
+                let written = stats.local_write_staging_bytes + stats.local_write_read_cache_bytes;
+                let mut numbers = vec![
+                    ("Confirmed", format::bytes(stats.confirmed_bytes)),
+                    ("Written to SSD", format::bytes(written)),
+                ];
+                if stats.failed > 0 {
+                    let failed =
+                        format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes));
+                    numbers.push(("Failed", failed));
+                }
+                for (name, value) in numbers {
+                    ui.add_space(theme::space::M);
+                    widgets::small_muted(ui, name);
+                    ui.label(value);
+                }
             });
-            ui.add_space(theme::space::M);
-            block(ui, "Uploads", |ui| {
-                metric_grid(
-                    ui,
-                    &[
-                        ("Staged", stats.staged.to_string()),
-                        ("Queued", stats.queued.to_string()),
-                        ("Uploading", stats.uploading.to_string()),
-                        ("Retry count", stats.retries.to_string()),
-                        ("Confirmed", format::bytes(stats.confirmed_bytes)),
-                        (
-                            "Failed",
-                            format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
-                        ),
-                    ],
-                );
-            });
-            ui.add_space(theme::space::M);
-            block(ui, "Disk writes", |ui| {
-                metric_grid(
-                    ui,
-                    &[
-                        (
-                            "Written to disk (estimate)",
-                            format::bytes(stats.local_write_staging_bytes),
-                        ),
-                        (
-                            "Written for the read cache (estimate)",
-                            format::bytes(stats.local_write_read_cache_bytes),
-                        ),
-                    ],
-                );
-                ui.add_space(theme::space::S);
-            });
-            if stats.uploading > 0 || stats.pending_bytes > 0 {
-                ui.add_space(theme::space::S);
-                ui.horizontal(|ui| {
-                    if stats.uploading > 0 {
-                        ui.add(egui::Spinner::new());
-                        widgets::muted(
-                            ui,
-                            tf!(
-                                "Uploading {} file{}",
-                                stats.uploading,
-                                if stats.uploading == 1 { "" } else { "s" }
-                            ),
-                        );
-                    } else if stats.paused > 0 && stats.paused >= stats.staged + stats.queued {
-                        widgets::muted(ui, "Uploads are paused");
-                    } else if stats.unverified > 0 && stats.staged + stats.queued == 0 {
-                        widgets::muted(ui, "Recovered files are waiting for your decision");
-                    } else {
-                        widgets::muted(ui, "Waiting for an upload slot");
-                    }
-                    widgets::small_muted(
-                        ui,
-                        tf!(
-                            "{} pending · {} dirty cache data",
-                            format::bytes(stats.pending_bytes),
-                            format::bytes(stats.cache_dirty_bytes)
-                        ),
-                    );
-                });
-            }
-            ui.add_space(theme::space::M);
             let paths = model.unverified.get(&id);
             if let Some(paths) = paths {
                 if paths.is_empty() {
@@ -1532,18 +1501,19 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         });
                     }
                 }
-            } else if widgets::button(
-                ui,
-                widgets::Kind::Secondary,
-                Some(widgets::icon::REFRESH),
-                if model.is_busy(&Busy::Unverified(id.clone())) {
-                    "Checking…"
-                } else {
-                    "Check recovered files"
-                },
-                !model.is_busy(&Busy::Unverified(id.clone())),
-            )
-            .clicked()
+            } else if stats.unverified > 0
+                && widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::REFRESH),
+                    if model.is_busy(&Busy::Unverified(id.clone())) {
+                        "Checking…"
+                    } else {
+                        "Check recovered files"
+                    },
+                    !model.is_busy(&Busy::Unverified(id.clone())),
+                )
+                .clicked()
             {
                 actions.push(Action::LoadUnverified(id.clone()));
             }
@@ -1563,56 +1533,6 @@ fn metric_inline(ui: &mut egui::Ui, label: &str, value: String) {
         widgets::title(ui, &value, 15.0);
     });
     ui.add_space(theme::space::M);
-}
-
-/// Minimum width of a metric tile; the grid fits as many equal columns as the width allows.
-const TILE_MIN_WIDTH: f32 = 150.0;
-
-/// A rounded block inside a card: raised fill, theme border, a small muted heading on top.
-fn block(ui: &mut egui::Ui, heading: &str, add: impl FnOnce(&mut egui::Ui)) {
-    let p = *theme::Palette::current(ui.ctx());
-    egui::Frame::new()
-        .fill(p.surface_alt)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
-        .inner_margin(egui::Margin::same(theme::space::M as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            widgets::small_muted(ui, heading);
-            ui.add_space(theme::space::S);
-            add(ui);
-        });
-}
-
-/// Metrics as equal-width tiles in a wrapping grid, so values never touch each other.
-fn metric_grid(ui: &mut egui::Ui, metrics: &[(&str, String)]) {
-    let gap = theme::space::S;
-    let width = ui.available_width();
-    let columns =
-        (((width + gap) / (TILE_MIN_WIDTH + gap)).floor() as usize).clamp(1, metrics.len().max(1));
-    let tile = (width - gap * (columns - 1) as f32) / columns as f32;
-    let p = *theme::Palette::current(ui.ctx());
-    let margin = theme::space::S;
-    ui.spacing_mut().item_spacing = vec2(gap, gap);
-    for row in metrics.chunks(columns) {
-        ui.horizontal(|ui| {
-            for (label, value) in row {
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(egui::CornerRadius::same(theme::RADIUS))
-                    .inner_margin(egui::Margin::same(margin as i8))
-                    .show(ui, |ui| {
-                        // the frame adds its margin and the 1 px border on both sides
-                        ui.set_width(tile - 2.0 * (margin + 1.0));
-                        ui.vertical(|ui| {
-                            widgets::small_muted(ui, *label);
-                            widgets::title(ui, value, 15.0);
-                        });
-                    });
-            }
-        });
-    }
 }
 
 fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
@@ -1730,6 +1650,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     }
                 });
             ui.add_space(theme::space::S);
+            import_choice(ui, model, actions);
             let importable: Vec<_> = model
                 .selected_import_chats
                 .iter()
@@ -1748,7 +1669,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 } else {
                     "Import selected chats"
                 },
-                !importable.is_empty() && !import_busy,
+                !importable.is_empty() && !import_busy && model.import_options().is_some(),
             )
             .clicked()
             {
@@ -1895,16 +1816,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         });
                         return;
                     }
-                    egui::ComboBox::new(
-                        ("snapshot-interval", id.as_str()),
-                        tr("Automatic backup frequency"),
-                    )
-                    .selected_text(snapshot_interval_label(interval))
-                    .show_ui(ui, |ui| {
-                        for (seconds, label) in SNAPSHOT_INTERVALS {
-                            ui.selectable_value(&mut interval, seconds, tr(label));
-                        }
-                    });
+                    ui.end_row();
+                    interval = backup_every(ui, id.as_str(), interval);
                 });
                 if interval != drive.snapshot_interval_secs {
                     actions.push(Action::SetSnapshotInterval {
@@ -1923,8 +1836,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
             }
-            widgets::muted(ui, snapshot_backup_status(drive.last_snapshot_at_ms));
-            ui.add_space(theme::space::M);
+            if let Some(status) = snapshot_backup_status(drive.last_snapshot_at_ms) {
+                widgets::muted(ui, status);
+                ui.add_space(theme::space::M);
+            }
 
             ui.horizontal_wrapped(|ui| {
                 widgets::title(ui, "Folder destinations", 15.0);
@@ -2048,9 +1963,6 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     "Fix the issue with {} before restoring its backup.",
                     drive.name
                 )),
-                DriveState::Stopped if !snapshot_busy => {
-                    Some(tr("Mount the drive before making a backup.").into_owned())
-                }
                 DriveState::Stopped | DriveState::Mounted => None,
             };
             if let Some(hint) = hint {
@@ -2059,6 +1971,35 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         });
         ui.add_space(theme::space::M);
     }
+}
+
+/// "What to bring" and "From when" of the next import.
+fn import_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    let mut choice = model.import_choice.clone();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("What to bring"));
+        ui.checkbox(&mut choice.photos, tr("Photos"));
+        ui.checkbox(&mut choice.videos, tr("Videos"));
+        ui.checkbox(&mut choice.other, tr("Other files"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("From when"));
+        for (period, label) in [
+            (ImportPeriod::All, "Everything"),
+            (ImportPeriod::LastMonth, "Last 30 days"),
+            (ImportPeriod::LastYear, "Last year"),
+            (ImportPeriod::FromDate, "From a date"),
+        ] {
+            ui.radio_value(&mut choice.period, period, tr(label));
+        }
+    });
+    if choice.period == ImportPeriod::FromDate {
+        widgets::field(ui, "Date", &mut choice.date, "yyyy-mm-dd", false, 10);
+    }
+    if choice != model.import_choice {
+        actions.push(Action::SetImportChoice(choice));
+    }
+    ui.add_space(theme::space::S);
 }
 
 fn chat_kind_label(kind: ChatKind) -> &'static str {
@@ -2173,11 +2114,13 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
     ui.horizontal(|ui| {
         let (mut hour, mut minute) = (minute_of_day / 60, minute_of_day % 60);
         let label = ui.label(tr("Hour"));
-        ui.add(egui::DragValue::new(&mut hour).range(0..=23))
-            .labelled_by(label.id);
+        let (response, typed) = number_box(ui, f64::from(hour), 0.0..=23.0, 0, "");
+        response.labelled_by(label.id);
+        hour = typed as u16;
         let label = ui.label(tr("Minute"));
-        ui.add(egui::DragValue::new(&mut minute).range(0..=59))
-            .labelled_by(label.id);
+        let (response, typed) = number_box(ui, f64::from(minute), 0.0..=59.0, 0, "");
+        response.labelled_by(label.id);
+        minute = typed as u16;
         minute_of_day = hour * 60 + minute;
         if minute_of_day != saved
             && widgets::button(ui, widgets::Kind::Secondary, None, "Apply time", true).clicked()
@@ -2188,19 +2131,50 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
     ui.data_mut(|data| data.insert_temp(pending_id, (saved, minute_of_day)));
 }
 
-const SNAPSHOT_INTERVALS: [(u64, &str); 11] = [
-    (300, "Every 5 minutes"),
-    (600, "Every 10 minutes"),
-    (900, "Every 15 minutes"),
-    (1_800, "Every 30 minutes"),
-    (2_700, "Every 45 minutes"),
-    (3_600, "Every hour"),
-    (7_200, "Every 2 hours"),
-    (14_400, "Every 4 hours"),
-    (28_800, "Every 8 hours"),
-    (43_200, "Every 12 hours"),
-    (86_400, "Every 24 hours"),
-];
+const HOUR: u64 = 3_600;
+const INTERVAL_UNITS: [(u64, &str); 3] =
+    [(HOUR, "Hours"), (24 * HOUR, "Days"), (168 * HOUR, "Weeks")];
+
+/// The backup interval as a number and its unit. The number counts once it is typed whole.
+fn backup_every(ui: &mut egui::Ui, drive: &str, saved: u64) -> u64 {
+    let (day, week) = (INTERVAL_UNITS[1].0, INTERVAL_UNITS[2].0);
+    let mut unit = if saved.is_multiple_of(week) {
+        week
+    } else if saved.is_multiple_of(day) && saved > day {
+        day
+    } else {
+        HOUR
+    };
+    let mut interval = saved;
+    let label = ui.label(tr("Automatic backup frequency"));
+    let amount = saved.div_ceil(unit);
+    let range = 1.0..=(MAX_SNAPSHOT_INTERVAL_SECS / unit) as f64;
+    let (response, typed) = number_box(ui, amount as f64, range, 0, "");
+    if response.labelled_by(label.id).lost_focus() && typed as u64 != amount {
+        interval = typed as u64 * unit;
+    }
+    let before = unit;
+    egui::ComboBox::from_id_salt(("snapshot-unit", drive))
+        .selected_text(tr(unit_name_of(unit)))
+        .show_ui(ui, |ui| {
+            for (seconds, name) in INTERVAL_UNITS {
+                ui.selectable_value(&mut unit, seconds, tr(name));
+            }
+        })
+        .response
+        .labelled_by(label.id);
+    if unit != before {
+        interval = (amount * unit).min(MAX_SNAPSHOT_INTERVAL_SECS);
+    }
+    interval
+}
+
+fn unit_name_of(seconds: u64) -> &'static str {
+    INTERVAL_UNITS
+        .iter()
+        .find(|(value, _)| *value == seconds)
+        .map_or("Hours", |(_, name)| name)
+}
 
 fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
     match state {
@@ -2210,20 +2184,8 @@ fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
     }
 }
 
-fn snapshot_interval_label(seconds: u64) -> String {
-    if let Some((_, label)) = SNAPSHOT_INTERVALS
-        .iter()
-        .find(|(value, _)| *value == seconds)
-    {
-        return tr(label).into_owned();
-    }
-    tf!("Every {}", format::duration_secs(seconds))
-}
-
-fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> String {
-    let Some(last_snapshot_at_ms) = last_snapshot_at_ms.filter(|value| *value > 0) else {
-        return tr("The last backup time is not available yet.").into_owned();
-    };
+fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> Option<String> {
+    let last_snapshot_at_ms = last_snapshot_at_ms.filter(|value| *value > 0)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| {
@@ -2254,7 +2216,7 @@ fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> String {
             tf!("{} days ago", days)
         }
     };
-    tf!("Last backup: {} · saved to Telegram", age)
+    Some(tf!("Last backup: {} · saved to Telegram", age))
 }
 
 fn drive_state_label(state: DriveState) -> &'static str {
@@ -2383,18 +2345,20 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         language_buttons(ui, model.lang(), actions);
         ui.add_space(theme::space::S);
         let mut zoom = model.prefs.zoom;
+        let range = crate::settings::ZOOM_RANGE;
         ui.horizontal(|ui| {
-            let response = ui.add(
-                egui::Slider::new(
-                    &mut zoom,
-                    *crate::settings::ZOOM_RANGE.start()..=*crate::settings::ZOOM_RANGE.end(),
-                )
-                .text(tr("Interface size"))
-                .custom_formatter(|value, _| format::localized(&format!("{value:.2}")))
-                .custom_parser(|text| text.replace(',', ".").parse().ok())
-                .suffix("×"),
-            );
-            if response.changed() {
+            let label = ui.label(tr("Interface size"));
+            let slider = ui
+                .add(egui::Slider::new(&mut zoom, range.clone()).show_value(false))
+                .labelled_by(label.id);
+            let limits = f64::from(*range.start())..=f64::from(*range.end());
+            let (response, typed) = number_box(ui, f64::from(zoom), limits, 2, "×");
+            let response = response.labelled_by(label.id);
+            // typing resizes the window only when it is done
+            if response.lost_focus() {
+                zoom = typed as f32;
+            }
+            if (slider.changed() || response.lost_focus()) && zoom != model.prefs.zoom {
                 actions.push(Action::SetZoom(zoom));
             }
         });
@@ -2414,6 +2378,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         .changed()
         {
             actions.push(Action::SetCloseToTray(close_to_tray));
+        }
+        ui.add_space(theme::space::S);
+        let mut notify = model.prefs.notify_upload_failures;
+        if widgets::toggle(ui, &mut notify, "Notify me when an upload fails", None).changed() {
+            actions.push(Action::SetNotifyUploadFailures(notify));
         }
         ui.add_space(theme::space::S);
         let mut auto_start_agent = model.prefs.start_agent;
@@ -2768,6 +2737,17 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 if model.log_copy_confirmation_visible() {
                     widgets::small_muted(ui, "Copied");
                 }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Ghost,
+                    Some(widgets::icon::DELETE),
+                    "Clear logs",
+                    !model.logs.is_empty(),
+                )
+                .clicked()
+                {
+                    actions.push(Action::ClearLogs);
+                }
             });
         });
         ui.add_space(theme::space::S);
@@ -2950,11 +2930,8 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         advanced(ui, |ui| {
                             cache_age(ui, retention);
                             ui.add_space(theme::space::S);
-                            ui.add(
-                                egui::Slider::new(preview_gb, 0..=forms::MAX_PREVIEW_GB)
-                                    .text(tr("Thumbnail and icon cache"))
-                                    .suffix(" GB"),
-                            );
+                            let label = ui.label(tr("Thumbnail and icon cache"));
+                            gb_row(ui, label.id, preview_gb, 0..=forms::MAX_PREVIEW_GB);
                             ui.add_space(theme::space::S);
                             ui.add_enabled_ui(!drive_settings_mounted, |ui| {
                                 ui.checkbox(read_cache, tr("Enable read cache"))
@@ -2971,6 +2948,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 );
                             });
                             if drive_settings_mounted {
+                                widgets::small_muted(ui, "Unmount the drive to change");
                                 ui.add_space(theme::space::S);
                                 if widgets::button(ui, widgets::Kind::Ghost, None, "Clear cache", !busy).clicked() {
                                     actions.push(Action::AskClearCache(drive.clone()));
@@ -3151,8 +3129,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
 fn drive_size_field(ui: &mut egui::Ui, size: &mut forms::DriveSize) {
     ui.horizontal(|ui| {
         let label = ui.label(tr("Drive size shown by Windows"));
-        ui.add(egui::DragValue::new(&mut size.value).range(1..=8 << 20))
-            .labelled_by(label.id);
+        let (response, typed) = number_box(ui, size.value as f64, 1.0..=f64::from(8 << 20), 0, "");
+        response.labelled_by(label.id);
+        size.value = typed as _;
         let unit = egui::ComboBox::from_id_salt("drive_size_unit")
             .width(64.0)
             .selected_text(size.unit.label())
@@ -3552,7 +3531,8 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",
         crate::model::Effect::SaveSettings(_)
         | crate::model::Effect::SaveGroupSmallFiles(_)
-        | crate::model::Effect::SaveVerifyUploads(_) => "save window settings",
+        | crate::model::Effect::SaveVerifyUploads(_)
+        | crate::model::Effect::NotifyUploadFailed(_) => "save window settings",
         crate::model::Effect::StartAgent => "start the background agent",
         crate::model::Effect::Reconnect => "reconnect to the agent",
         crate::model::Effect::CheckEnvironment => "check Windows components",
@@ -4239,6 +4219,7 @@ mod tests {
             id: -1002,
             title: "Imported notes".into(),
             kind: ChatKind::Group,
+            options: Default::default(),
         }];
         state.model.chat_documents.insert(
             -1002,
@@ -4521,59 +4502,75 @@ mod tests {
     }
 
     #[test]
-    fn a_drive_with_every_pending_file_paused_does_not_say_it_waits_for_a_slot() {
-        for (paused_files, expected, absent) in [
-            (2, "Uploads are paused", "Waiting for an upload slot"),
-            (1, "Waiting for an upload slot", "Uploads are paused"),
-        ] {
+    fn a_drive_card_on_uploads_is_one_row_and_shows_trouble_only_when_there_is_some() {
+        let show = |info: TransferInfo| {
             let mut state = logged_in_ui();
             state.model.page = Page::Uploads;
             state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
             state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-            state.model.transfers.insert(
-                "a".into(),
-                TransferInfo {
-                    queued: 2,
-                    paused: paused_files,
-                    pending_bytes: 512,
-                    ..Default::default()
-                },
-            );
-            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
-            assert!(harness.query_all_by_label(expected).next().is_some());
-            assert!(harness.query_all_by_label(absent).next().is_none());
+            state.model.transfers.insert("a".into(), info);
+            harness_for(state, vec2(1_080.0, 3_000.0))
+        };
+        let quiet = show(TransferInfo {
+            queued: 2,
+            pending_bytes: 512,
+            ..Default::default()
+        });
+        assert!(quiet.query_all_by_label("2 pending").next().is_some());
+        quiet.get_by_label("Written to SSD");
+        for gone in [
+            "Disk writes",
+            "Retry count",
+            "Waiting for an upload slot",
+            "Check recovered files",
+        ] {
+            assert!(quiet.query_by_label(gone).is_none(), "still shown: {gone}");
         }
+        let trouble = show(TransferInfo {
+            failed: 1,
+            unverified: 2,
+            ..Default::default()
+        });
+        trouble.get_by_label("Check recovered files");
     }
 
     #[test]
-    fn a_drive_with_only_unverified_files_asks_for_a_decision_in_either_language() {
-        for (lang, expected, absent) in [
-            (
-                crate::i18n::Lang::EnUs,
-                "Recovered files are waiting for your decision",
-                "Waiting for an upload slot",
-            ),
-            (
-                crate::i18n::Lang::PtBr,
-                "Arquivos recuperados aguardam sua decisão",
-                "Esperando uma vaga de envio",
-            ),
+    fn the_read_cache_is_told_apart_from_ram_and_numbers_keep_their_unit() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.env.free_letters = vec!['D'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&['D'])));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("Not the RAM used to copy files to the drive.");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::TextInput,
+            "Cache for opening files (on disk)",
+        );
+        assert!(harness.query_all_by_label("GB").next().is_some());
+        assert!(
+            harness
+                .query_all_by_role(egui::accesskit::Role::SpinButton)
+                .next()
+                .is_none(),
+            "a number that drags"
+        );
+    }
+
+    #[test]
+    fn the_backup_screen_has_no_grey_lines() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        for gone in [
+            "The last backup time is not available yet.",
+            "Mount the drive before making a backup.",
         ] {
-            let mut state = logged_in_ui();
-            state.model.page = Page::Uploads;
-            state.model.prefs.lang = Some(lang);
-            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-            state.model.transfers.insert(
-                "a".into(),
-                TransferInfo {
-                    unverified: 2,
-                    pending_bytes: 512,
-                    ..Default::default()
-                },
+            assert!(
+                harness.query_by_label(gone).is_none(),
+                "still shown: {gone}"
             );
-            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
-            assert!(harness.query_all_by_label(expected).next().is_some());
-            assert!(harness.query_all_by_label(absent).next().is_none());
         }
     }
 
@@ -4742,8 +4739,10 @@ mod tests {
             harness
                 .query_all_by_label("The last backup time is not available yet.")
                 .count(),
-            1
+            0
         );
+        // a day is shown in hours, the smallest unit offered
+        assert!(harness.query_all_by_value("24").count() > 0);
         harness
             .get_by_role_and_label(
                 egui::accesskit::Role::ComboBox,
@@ -4751,8 +4750,8 @@ mod tests {
             )
             .click();
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("Every 15 minutes").count(), 1);
-        assert_eq!(harness.query_all_by_label("900").count(), 0);
+        assert_eq!(harness.query_all_by_label("Days").count(), 1);
+        assert_eq!(harness.query_all_by_label_contains("inute").count(), 0);
         harness.key_press(egui::Key::Escape);
         harness.run();
         harness.state_mut().model.prefs.lang = Some(Lang::PtBr);
@@ -4770,7 +4769,7 @@ mod tests {
             )
             .click();
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("A cada 15 minutos").count(), 1);
+        assert_eq!(harness.query_all_by_label("Dias").count(), 1);
     }
 
     #[test]
@@ -4933,14 +4932,21 @@ mod tests {
             );
         harness.run();
 
+        let field = harness.get_by_role_and_label(
+            egui::accesskit::Role::TextInput,
+            "Automatic backup frequency",
+        );
+        field.click();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         harness
             .get_by_role_and_label(
-                egui::accesskit::Role::ComboBox,
+                egui::accesskit::Role::TextInput,
                 "Automatic backup frequency",
             )
-            .click();
+            .type_text("48");
         harness.run_steps(2);
-        harness.get_by_label("Every 30 minutes").click();
+        harness.key_press(egui::Key::Enter);
         harness.run_steps(2);
         let sent: Vec<_> = harness
             .state()
@@ -4953,8 +4959,8 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            vec![1_800],
-            "exactly one request with the selected value"
+            vec![48 * 3_600],
+            "exactly one request with the typed value"
         );
         assert!(
             harness
@@ -5204,6 +5210,7 @@ mod tests {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         }];
         state.model.chat_documents_error.insert(
             -1001,
@@ -5225,6 +5232,7 @@ mod tests {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         }];
         state.model.chat_documents.insert(
             -1001,
@@ -5468,127 +5476,23 @@ mod tests {
             },
         );
         let harness = harness_for(state, vec2(1_280.0, 900.0));
-        harness.get_by_label_contains("Gravado no disco (estimativa)");
-        harness.get_by_label_contains("2,5 GB");
-        harness.get_by_label_contains("700,0 MB");
+        harness.get_by_label("Gravado no SSD");
+        harness.get_by_label("3,2 GB");
     }
 
-    /// Rounded rectangles of the theme radius painted with `fill`.
-    fn tile_rects(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> Vec<egui::Rect> {
-        fn walk(shape: &egui::epaint::Shape, fill: Color32, out: &mut Vec<egui::Rect>) {
-            match shape {
-                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, fill, out)),
-                egui::epaint::Shape::Rect(r)
-                    if r.fill == fill
-                        && r.corner_radius == egui::CornerRadius::same(theme::RADIUS) =>
-                {
-                    out.push(r.rect)
-                }
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        shapes.iter().for_each(|c| walk(&c.shape, fill, &mut out));
-        out
-    }
-
-    fn transfer_card_harness(width: f32) -> Harness<'static, TestUi> {
-        let mut state = pt(logged_in_ui());
-        state.model.page = Page::Uploads;
-        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-        // The uploads screen sits above the transfer cards, so the window is taller than before.
-        harness_for(state, vec2(width, 2_200.0))
-    }
-
-    /// The per-drive transfer card is divided into two blocks (uploads, disk writes), each with
-    /// its heading, a gap between them.
+    /// The per-drive card is one row that stays inside the window.
     #[test]
-    fn the_transfer_card_is_divided_into_separate_blocks() {
+    fn the_transfer_card_is_one_row_inside_the_window() {
         for width in [860.0, 1_280.0] {
-            let harness = transfer_card_harness(width);
-            let palette = *theme::Palette::current(&harness.ctx);
-            // The uploads screen above the card has its own tiles, so the two transfer blocks are
-            // the ones that hold their headings.
-            let shapes = tile_rects(&harness.output().shapes, palette.surface_alt);
-            let disk_heading = harness.get_by_label("Gravação no disco").rect();
-            let retries = harness.get_by_label_contains("Tentativas").rect();
-            let disk = *shapes
-                .iter()
-                .find(|block| block.contains_rect(disk_heading))
-                .expect("the disk-writes block");
-            let up = *shapes
-                .iter()
-                .find(|block| block.contains_rect(retries))
-                .expect("the uploads block");
-            let blocks = [up, disk];
-            assert!(
-                disk.top() - up.bottom() >= theme::space::M,
-                "{width}: the blocks touch: {up:?} {disk:?}"
-            );
-            assert!(
-                harness
-                    .query_all_by_label("Envios")
-                    .any(|node| up.contains_rect(node.rect())),
-                "{width}: the uploads heading is not in its block"
-            );
-            assert!(disk.contains_rect(disk_heading));
-            let written = harness
-                .get_by_label_contains("Gravado no disco (estimativa)")
-                .rect();
-            assert!(disk.contains_rect(written), "{width}: {written:?} {disk:?}");
-            for block in blocks {
-                assert!(block.right() <= width, "{width}: overflow {block:?}");
+            let mut state = pt(logged_in_ui());
+            state.model.page = Page::Uploads;
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            let harness = harness_for(state, vec2(width, 2_200.0));
+            let written = harness.get_by_label("Gravado no SSD").rect();
+            assert!(written.right() <= width, "{width}: {written:?}");
+            for gone in ["Gravação no disco", "Tentativas"] {
+                assert!(harness.query_by_label(gone).is_none(), "{width}: {gone}");
             }
-        }
-    }
-
-    /// Every metric sits in its own tile; tiles never overlap or touch.
-    #[test]
-    fn every_transfer_metric_has_its_own_tile() {
-        for width in [860.0, 1_280.0] {
-            let harness = transfer_card_harness(width);
-            let palette = *theme::Palette::current(&harness.ctx);
-            // the sidebar and the left-aligned recovery button have their own rounded buttons
-            let tiles: Vec<_> = tile_rects(&harness.output().shapes, palette.surface)
-                .into_iter()
-                .filter(|t| t.left() > 270.0)
-                .collect();
-            assert_eq!(tiles.len(), 8, "{width}: {tiles:?}");
-            for (n, a) in tiles.iter().enumerate() {
-                assert!(a.right() <= width, "{width}: overflow {a:?}");
-                for b in &tiles[n + 1..] {
-                    assert!(
-                        !a.expand(1.0).intersects(*b),
-                        "{width}: tiles touch or overlap: {a:?} {b:?}"
-                    );
-                }
-            }
-            for label in [
-                "Em espera",
-                "Na fila",
-                "Enviando",
-                "Tentativas",
-                "Confirmados",
-                "Com falha",
-                "Gravado no disco (estimativa)",
-                "Gravado para o cache de leitura (estimativa)",
-            ] {
-                // "Na fila" also labels the activity card above, so only the label inside a
-                // transfer tile is checked.
-                let inside: Vec<_> = harness
-                    .query_all_by_label_contains(label)
-                    .map(|node| node.rect())
-                    .filter(|rect| tiles.iter().any(|t| t.contains_rect(*rect)))
-                    .collect();
-                assert_eq!(inside.len(), 1, "{width}: {label} inside tiles: {inside:?}");
-                let holders = tiles.iter().filter(|t| t.contains_rect(inside[0])).count();
-                assert_eq!(holders, 1, "{width}: {label} {inside:?} in {holders} tiles");
-            }
-            let widths: Vec<f32> = tiles[..6].iter().map(|t| t.width().round()).collect();
-            assert!(
-                widths.windows(2).all(|w| (w[0] - w[1]).abs() <= 1.0),
-                "{width}: upload tiles differ in width: {widths:?}"
-            );
         }
     }
 
@@ -5919,47 +5823,61 @@ mod tests {
     }
 
     #[test]
-    fn the_upload_warning_starts_at_the_top_and_dismissal_is_saved() {
-        let mut state = logged_in_ui();
-        state.model.page = Page::Uploads;
-        let mut harness = harness_for(state, vec2(1_080.0, 1_400.0));
-
-        let warning = harness
-            .get_by_role_and_label(
-                egui::accesskit::Role::Status,
+    fn the_uploads_page_has_no_standing_local_save_banner() {
+        for lang in [Lang::EnUs, Lang::PtBr] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Uploads;
+            state.model.prefs.lang = Some(lang);
+            let harness = harness_for(state, vec2(1_080.0, 1_400.0));
+            for gone in [
                 "A local save is not yet a remote copy",
-            )
-            .rect();
-        let title = harness
-            .get_by_role_and_label(egui::accesskit::Role::Label, "Uploads")
-            .rect();
-        assert!(
-            warning.top() < title.top(),
-            "warning {warning:?}, title {title:?}"
-        );
+                "Salvar no PC ainda não é uma cópia remota",
+                "Dismiss upload notice",
+                "Dispensar aviso de envio",
+            ] {
+                assert_eq!(
+                    harness.query_all_by_label(gone).count(),
+                    0,
+                    "still shown: {gone}"
+                );
+            }
+        }
+    }
 
-        harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss upload notice")
-            .click();
-        harness.run_steps(4);
-
-        assert_eq!(
-            harness
-                .query_all_by_label("A local save is not yet a remote copy")
-                .count(),
-            0,
-            "the dismissed warning remains visible"
-        );
-        let prefs = serde_json::to_value(&harness.state().model.prefs).unwrap();
-        assert_eq!(prefs["upload_notice_dismissed"], true);
-        assert!(
-            harness
-                .state_mut()
-                .model
-                .take_effects()
-                .iter()
-                .any(|effect| matches!(effect, crate::model::Effect::SaveSettings(_)))
-        );
+    #[test]
+    fn a_mounted_drive_says_why_its_cache_settings_are_disabled() {
+        for (lang, hint) in [
+            (Lang::EnUs, "Unmount the drive to change"),
+            (Lang::PtBr, "Desmonte o drive para alterar"),
+        ] {
+            for (drive_state, shown) in [(DriveState::Mounted, 1), (DriveState::Stopped, 0)] {
+                let mut state = logged_in_ui();
+                state.model.page = Page::Settings;
+                state.model.prefs.lang = Some(lang);
+                state.model.drives = vec![sample_drive("a", drive_state)];
+                let drive = state.model.drives[0].clone();
+                state.model.act(Action::OpenDriveSettings(drive.id));
+                let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+                harness
+                    .query_all_by_role_and_label(
+                        egui::accesskit::Role::DisclosureTriangle,
+                        if lang == Lang::EnUs {
+                            "Advanced"
+                        } else {
+                            "Avançado"
+                        },
+                    )
+                    .last()
+                    .expect("an Advanced section")
+                    .click();
+                harness.run_steps(8);
+                assert_eq!(
+                    harness.query_all_by_label(hint).count(),
+                    shown,
+                    "{lang:?} {drive_state:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5972,12 +5890,18 @@ mod tests {
         let harness = harness_for(state, vec2(1_080.0, 1_100.0));
         assert_eq!(
             harness
-                .query_all_by_role_and_label(egui::accesskit::Role::Label, "Tamanho do cache local")
+                .query_all_by_role_and_label(
+                    egui::accesskit::Role::Label,
+                    "Cache para abrir arquivos (no disco)"
+                )
                 .count(),
             1,
             "the cache size label is shown twice"
         );
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Tamanho do cache local");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            "Cache para abrir arquivos (no disco)",
+        );
     }
 
     #[test]
@@ -6125,7 +6049,7 @@ mod tests {
             "Enable read cache",
             "Cache folder",
             "Thumbnail and icon cache",
-            "Delete what hasn't been opened in",
+            "Remove from cache what has not been opened in",
             "RAM buffer for this drive",
         ] {
             assert!(
@@ -6204,7 +6128,10 @@ mod tests {
         harness.run_steps(4);
         open_advanced(&mut harness);
         harness.get_by_label("Enable read cache");
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            "Cache for opening files (on disk)",
+        );
         harness.get_by_label("Cache folder");
     }
 
@@ -6221,14 +6148,17 @@ mod tests {
         harness.run_steps(4);
         open_advanced(&mut harness);
         harness.get_by_role_and_label(
-            egui::accesskit::Role::SpinButton,
-            "Delete what hasn't been opened in",
+            egui::accesskit::Role::TextInput,
+            "Remove from cache what has not been opened in",
         );
         harness.get_by_label("Use a size limit");
         let slider = |h: &egui_kittest::Harness<'_, _>| {
-            h.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size")
-                .accesskit_node()
-                .is_disabled()
+            h.get_by_role_and_label(
+                egui::accesskit::Role::Slider,
+                "Cache for opening files (on disk)",
+            )
+            .accesskit_node()
+            .is_disabled()
         };
         assert!(!slider(&harness));
         harness.get_by_label("Don't use a size limit").click();
@@ -6369,6 +6299,27 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn upload_failure_notifications_are_a_switch_in_both_languages() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        for (lang, label) in [
+            (crate::i18n::Lang::EnUs, "Notify me when an upload fails"),
+            (crate::i18n::Lang::PtBr, "Avisar quando um envio falhar"),
+        ] {
+            harness.state_mut().model.prefs.lang = Some(lang);
+            harness.run_steps(4);
+            assert_eq!(
+                harness
+                    .query_all_by_role_and_label(egui::accesskit::Role::Switch, label)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
@@ -6759,7 +6710,7 @@ mod tests {
         state.model.page = Page::Settings;
         let harness = harness_for(state, vec2(1_160.0, 2_000.0));
         assert!(
-            harness.query_all_by_value("1,00×").count() > 0,
+            harness.query_all_by_value("1,00").count() > 0,
             "the scale is not written with a comma"
         );
     }

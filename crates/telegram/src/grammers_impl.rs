@@ -8,7 +8,7 @@ use grammers_client::client::{LoginToken as CodeToken, PasswordToken};
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle};
 use grammers_session::types::{
-    ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
+    ChannelState, DcOption, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState,
 };
 use grammers_session::updates::UpdatesLike;
 use grammers_session::{BoxFuture, Session, SessionData};
@@ -353,6 +353,23 @@ fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
     }
 }
 
+/// The filtered walks a listing needs, as indices of [`listing_filter`].
+fn listing_walks(wanted: Wanted) -> Vec<usize> {
+    (0..LISTING_FILTERS)
+        .filter(|&walk| match walk {
+            // anything sent as a file, photos and videos included
+            0 => true,
+            2 | 3 => wanted.other,
+            _ => wanted.videos,
+        })
+        .collect()
+}
+
+/// Walking newest first, whether this message and all older ones are of no interest.
+fn ends_walk(id: i32, date: i64, after: i32, since: i64) -> bool {
+    id <= after || date < since
+}
+
 type DocumentPage = (Vec<ChatDocument>, usize, Option<i32>);
 
 /// A flood wait, or the deadline: the listing stops here but keeps what it already has.
@@ -480,7 +497,7 @@ where
 }
 
 type ListingsInProgress =
-    std::sync::Mutex<HashMap<(i64, usize), Arc<tokio::sync::Mutex<ListingProgress>>>>;
+    std::sync::Mutex<HashMap<(i64, usize, i32, Wanted), Arc<tokio::sync::Mutex<ListingProgress>>>>;
 
 /// How far a listing that ran out of time got, so that the next one goes on from there.
 #[derive(Default)]
@@ -824,6 +841,9 @@ pub struct GrammersTransport {
     hedge_slots: Arc<tokio::sync::Semaphore>,
     /// Listings cut short, by dialog and limit: the next call for one goes on from there.
     listings: ListingsInProgress,
+    /// Chats already looked up: finding one walks the whole dialog list, which Telegram
+    /// rate limits.
+    peers: std::sync::Mutex<HashMap<i64, PeerRef>>,
     /// Which upload senders are parked after a flood wait or a connection error.
     lanes: crate::lanes::LaneBoard,
     upload_control: crate::lanes::UploadController,
@@ -865,6 +885,7 @@ impl GrammersTransport {
             )),
             hedge_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             listings: Default::default(),
+            peers: Default::default(),
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
@@ -1186,6 +1207,114 @@ impl GrammersTransport {
     }
 }
 
+impl GrammersTransport {
+    async fn dialog_peer(&self, dialog: i64, deadline: tokio::time::Instant) -> TgResult<PeerRef> {
+        let lock = || self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(peer) = lock().get(&dialog) {
+            return Ok(*peer);
+        }
+        let id = PeerId::from_bot_api_dialog_id(dialog)
+            .ok_or_else(|| other("invalid selected dialog"))?;
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
+        loop {
+            let next = tokio::time::timeout_at(deadline, dialogs.next())
+                .await
+                .map_err(|_| listing_too_slow())?;
+            let Some(entry) = next.map_err(map_err)? else {
+                tracing::warn!("the selected dialog is no longer in the dialog list");
+                return Err(no_access());
+            };
+            if entry.peer_id() == id {
+                let resolved = tokio::time::timeout_at(deadline, entry.peer().to_ref())
+                    .await
+                    .map_err(|_| listing_too_slow())?
+                    .map_err(|e| other(&e.to_string()))?;
+                let peer = with_access(resolved)?;
+                lock().insert(dialog, peer);
+                return Ok(peer);
+            }
+        }
+    }
+
+    /// The files of `dialog` newer than message `after` (0: the whole history).
+    async fn listing_after(
+        &self,
+        dialog: i64,
+        limit: usize,
+        after: i32,
+        wanted: Wanted,
+    ) -> TgResult<ChatListing> {
+        let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
+        let peer = self.dialog_peer(dialog, deadline).await?;
+        let walks = &listing_walks(wanted);
+        let kept = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((dialog, limit, after, wanted))
+            .or_default()
+            .clone();
+        // a second listing of the same chat meanwhile starts from the newest, on its own
+        let mut own = ListingProgress::default();
+        let mut shared = kept.try_lock().ok();
+        let progress = shared.as_deref_mut().unwrap_or(&mut own);
+        resume_listing(
+            progress,
+            limit,
+            DOCUMENT_PAGE_SIZE,
+            walks.len(),
+            deadline,
+            |filter, offset_id, page_size| async move {
+                // Telegram filters for files itself, so text messages cost no calls.
+                let mut messages = self
+                    .client()
+                    .search_messages(peer)
+                    .filter(listing_filter(walks[filter]))
+                    .offset_id(offset_id)
+                    .limit(page_size);
+                let mut documents = Vec::new();
+                let mut message_count = 0;
+                let mut last_message_id = None;
+                while let Some(message) = messages.next().await.map_err(map_err)? {
+                    // newest first: reaching what is already known ends the walk
+                    if ends_walk(
+                        message.id(),
+                        message.date().as_second(),
+                        after,
+                        wanted.since,
+                    ) {
+                        message_count = 0;
+                        break;
+                    }
+                    message_count += 1;
+                    last_message_id = Some(message.id());
+                    if let Some(grammers_client::media::Media::Document(document)) = message.media()
+                    {
+                        let name = document
+                            .name()
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("document-{}", message.id()));
+                        if !wanted.keeps(&name, document.mime_type()) {
+                            continue;
+                        }
+                        documents.push(ChatDocument {
+                            message_id: message.id(),
+                            name,
+                            size: document.size().unwrap_or_default() as u64,
+                            mime_type: document.mime_type().map(str::to_owned),
+                            telefs_owned: crate::storage::is_telefs_caption(message.text()),
+                        });
+                    }
+                }
+                Ok((documents, message_count, last_message_id))
+            },
+        )
+        .await
+    }
+}
+
 impl Transport for GrammersTransport {
     fn session_bytes(&self) -> Option<Vec<u8>> {
         Some(self.session.to_bytes())
@@ -1358,6 +1487,10 @@ impl Transport for GrammersTransport {
     async fn log_out(&self) -> TgResult<()> {
         // from here on nothing is stored and no upload sender is made, whatever the outcome
         self.session.retire();
+        self.peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         // the upload senders' key dies with the sign-out: they must not linger on it
         self.stop_upload_lanes();
         // bounded: shutdown waits for the sign-out, and a server may never answer
@@ -1533,80 +1666,24 @@ impl Transport for GrammersTransport {
     }
 
     async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<ChatListing> {
-        let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
-        let id = PeerId::from_bot_api_dialog_id(dialog)
-            .ok_or_else(|| other("invalid selected dialog"))?;
-        let client = self.client();
-        let mut dialogs = client.iter_dialogs();
-        let peer = loop {
-            let next = tokio::time::timeout_at(deadline, dialogs.next())
-                .await
-                .map_err(|_| listing_too_slow())?;
-            let Some(entry) = next.map_err(map_err)? else {
-                tracing::warn!(
-                    "listing files: the selected dialog is no longer in the dialog list"
-                );
-                return Err(no_access());
-            };
-            if entry.peer_id() == id {
-                let resolved = tokio::time::timeout_at(deadline, entry.peer().to_ref())
-                    .await
-                    .map_err(|_| listing_too_slow())?
-                    .map_err(|e| other(&e.to_string()))?;
-                break with_access(resolved)?;
-            }
-        };
-        let kept = self
-            .listings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((dialog, limit))
-            .or_default()
-            .clone();
-        // a second listing of the same chat meanwhile starts from the newest, on its own
-        let mut own = ListingProgress::default();
-        let mut shared = kept.try_lock().ok();
-        let progress = shared.as_deref_mut().unwrap_or(&mut own);
-        resume_listing(
-            progress,
-            limit,
-            DOCUMENT_PAGE_SIZE,
-            LISTING_FILTERS,
-            deadline,
-            |filter, offset_id, page_size| async move {
-                // Telegram filters for files itself, so text messages cost no calls.
-                let mut messages = self
-                    .client()
-                    .search_messages(peer)
-                    .filter(listing_filter(filter))
-                    .offset_id(offset_id)
-                    .limit(page_size);
-                let mut documents = Vec::new();
-                let mut message_count = 0;
-                let mut last_message_id = None;
-                while let Some(message) = messages.next().await.map_err(map_err)? {
-                    message_count += 1;
-                    last_message_id = Some(message.id());
-                    if let Some(grammers_client::media::Media::Document(document)) = message.media()
-                    {
-                        let name = document
-                            .name()
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("document-{}", message.id()));
-                        documents.push(ChatDocument {
-                            message_id: message.id(),
-                            name,
-                            size: document.size().unwrap_or_default() as u64,
-                            mime_type: document.mime_type().map(str::to_owned),
-                            telefs_owned: crate::storage::is_telefs_caption(message.text()),
-                        });
-                    }
-                }
-                Ok((documents, message_count, last_message_id))
-            },
-        )
-        .await
+        self.listing_after(dialog, limit, 0, Wanted::default())
+            .await
+    }
+
+    async fn list_new_documents(&self, dialog: i64, after: i32) -> TgResult<ChatListing> {
+        self.listing_after(dialog, usize::MAX, after, Wanted::default())
+            .await
+    }
+
+    async fn list_wanted_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+        limit: usize,
+        wanted: Wanted,
+    ) -> TgResult<ChatListing> {
+        let limit = if after == 0 { limit } else { usize::MAX };
+        self.listing_after(dialog, limit, after, wanted).await
     }
 
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
@@ -1938,23 +2015,9 @@ impl Transport for GrammersTransport {
     }
 
     async fn get_dialog_message(&self, dialog: i64, id: i32) -> TgResult<Option<Message>> {
-        let peer_id = PeerId::from_bot_api_dialog_id(dialog)
-            .ok_or_else(|| other("invalid selected dialog"))?;
+        let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
+        let peer = self.dialog_peer(dialog, deadline).await?;
         let client = self.client();
-        let mut dialogs = client.iter_dialogs();
-        let peer = loop {
-            let Some(entry) = dialogs.next().await.map_err(map_err)? else {
-                return Err(no_access());
-            };
-            if entry.peer_id() == peer_id {
-                break entry
-                    .peer()
-                    .to_ref()
-                    .await
-                    .map_err(|e| other(&e.to_string()))?
-                    .ok_or_else(no_access)?;
-            }
-        };
         let messages = client
             .get_messages_by_id(peer, &[id])
             .await
@@ -3022,5 +3085,30 @@ mod retry_policy_tests {
                 .should_retry(&context(io(), 2))
                 .is_break()
         );
+    }
+
+    #[test]
+    fn only_the_walks_of_what_is_wanted_are_made() {
+        let only = |photos, videos, other| {
+            listing_walks(Wanted {
+                photos,
+                videos,
+                other,
+                since: 0,
+            })
+        };
+        // a photo or a video sent as a file is a plain document, so that walk always stays
+        assert_eq!(only(true, false, false), vec![0]);
+        assert_eq!(only(false, true, false), vec![0, 1, 4, 5]);
+        assert_eq!(only(false, false, true), vec![0, 2, 3]);
+        assert_eq!(listing_walks(Wanted::default()), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_walk_stops_at_the_start_date_or_at_what_is_known() {
+        assert!(ends_walk(9, 999, 0, 1000), "older than the start date");
+        assert!(!ends_walk(9, 1000, 0, 1000));
+        assert!(ends_walk(9, 5000, 9, 1000), "already known");
+        assert!(!ends_walk(10, 5000, 9, 1000));
     }
 }

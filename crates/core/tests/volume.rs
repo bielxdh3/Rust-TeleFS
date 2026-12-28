@@ -3321,3 +3321,32 @@ async fn imported_chat_files_keep_their_size_through_an_export_and_restore() {
     let handle = vol.open_file("/Archive/notes.txt").unwrap();
     assert_eq!(vol.read(handle, 0, 100).await.unwrap(), bytes);
 }
+
+#[tokio::test]
+async fn a_remote_view_read_is_cached_and_not_downloaded_again() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.clone()))
+        .await
+        .unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "photo.jpg".into(),
+                size: bytes.len() as u64,
+                remote,
+            }],
+        )
+        .unwrap();
+    let handle = fx.vol.open_file("/Archive/photo.jpg").unwrap();
+    assert_eq!(fx.vol.read(handle, 0, 1024).await.unwrap(), bytes[..1024]);
+    let first = fx.storage.calls(Op::Get);
+    assert_eq!(fx.vol.read(handle, 10, 100).await.unwrap(), bytes[10..110]);
+    assert_eq!(fx.vol.read(handle, 0, 1024).await.unwrap(), bytes[..1024]);
+    assert_eq!(fx.storage.calls(Op::Get), first, "downloaded again");
+    assert_eq!(fx.vol.read(handle, 0, 5000).await.unwrap(), bytes);
+}
