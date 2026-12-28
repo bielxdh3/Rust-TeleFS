@@ -386,6 +386,15 @@ fn rename(
             ));
         }
         tombstone(c, existing.id)?;
+        // saving by replacing must not lose "keep offline": the mark moves to the new node
+        c.execute(
+            "UPDATE OR IGNORE offline_pins SET node = ?1 WHERE node = ?2",
+            (id as i64, existing.id as i64),
+        )?;
+        c.execute(
+            "DELETE FROM offline_pins WHERE node = ?1",
+            [existing.id as i64],
+        )?;
         replaced = Some(existing.id);
     }
     c.execute(

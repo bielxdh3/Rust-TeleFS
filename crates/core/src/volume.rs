@@ -455,6 +455,8 @@ struct Inner<S> {
     handles: Mutex<HashMap<u64, OpenHandle>>,
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
+    /// Marked files whose last download failed: see `offline.rs`.
+    offline_retry: Mutex<HashMap<NodeId, offline::Retry>>,
     /// Serializes one RAM-backed write operation while its chunks wait for buffer room.
     write_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
@@ -913,6 +915,7 @@ impl<S: RemoteStorage> Volume<S> {
                 bundling: tokio::sync::Mutex::default(),
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
+                offline_retry: Mutex::default(),
                 claims: Arc::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
@@ -2226,13 +2229,16 @@ impl<S: RemoteStorage> Volume<S> {
         k: u64,
         data: &[u8],
     ) -> Result<bool> {
+        self.cache_block_at(id, version, p.offset + k * p.block_size, data)
+    }
+
+    /// Cache the block at `off`, unless the file has moved on from `version`.
+    fn cache_block_at(&self, id: NodeId, version: u64, off: u64, data: &[u8]) -> Result<bool> {
         let guard = self.guard(id);
         let _st = lock(&guard);
         match self.inner.catalog.get(id) {
             Ok(n) if n.version == version => {
-                self.inner
-                    .cache
-                    .put_clean_block(id, version, p.offset + k * p.block_size, data)
+                self.inner.cache.put_clean_block(id, version, off, data)
             }
             _ => Ok(false),
         }

@@ -3,6 +3,16 @@
 
 use super::*;
 
+const RETRY_BASE: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// When a marked file that failed may be asked for again.
+pub(super) struct Retry {
+    version: u64,
+    failures: u32,
+    at: Instant,
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Mark or unmark a file or folder. Marking returns how many bytes the cache disk is short
     /// of holding it (0 = it fits, or the disk cannot be asked).
@@ -17,6 +27,8 @@ impl<S: RemoteStorage> Volume<S> {
             c.execute(sql, [id as i64])?;
             Ok(())
         })?;
+        // asked by hand: try at once whatever had failed before
+        lock(&self.inner.offline_retry).clear();
         let Some((free, total)) = self.inner.cfg.free_space.as_ref().and_then(|s| s.get()) else {
             return Ok(0);
         };
@@ -33,8 +45,18 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get::<_, i64>(0),
             )? as u64)
         })?;
+        // unmarked read cache makes way for marked data, so it counts as room
+        let evictable = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                 WHERE dirty = 0 AND node NOT IN (SELECT id FROM pinned_nodes)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })?;
         let reserve = total / 100 * u64::from(self.inner.cfg.disk_free_reserve_percent);
-        Ok(missing.saturating_sub(free.saturating_sub(reserve)))
+        let room = free.saturating_add(evictable).saturating_sub(reserve);
+        Ok(missing.saturating_sub(room))
     }
 
     /// Paths of the marked files and folders that still exist.
@@ -63,7 +85,8 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Download every block of the marked files that the cache does not hold yet, including
-    /// new versions. A file that fails does not stop the others; the first error is returned.
+    /// new versions. A file that fails does not stop the others; the first error is returned,
+    /// and that file is left alone for a while (longer after each failure).
     pub async fn fetch_offline(&self) -> Result<()> {
         let files = self.inner.db.with(|c| {
             Ok(c.prepare(
@@ -81,17 +104,44 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         let mut first_error = None;
         for (id, version, size) in files {
-            if let Err(e) = self.fetch_file(id, version, size).await {
-                first_error.get_or_insert(e);
+            let failures = match lock(&self.inner.offline_retry).get(&id) {
+                Some(r) if r.version == version && Instant::now() < r.at => continue,
+                Some(r) if r.version == version => r.failures,
+                _ => 0,
+            };
+            match self.fetch_file(id, version, size).await {
+                Ok(()) => {
+                    lock(&self.inner.offline_retry).remove(&id);
+                }
+                Err(e) => {
+                    let wait = RETRY_MAX.min(RETRY_BASE * 2u32.pow(failures.min(4)));
+                    let retry = Retry {
+                        version,
+                        failures: failures + 1,
+                        at: Instant::now() + wait,
+                    };
+                    lock(&self.inner.offline_retry).insert(id, retry);
+                    first_error.get_or_insert(e);
+                }
             }
         }
         first_error.map_or(Ok(()), Err)
     }
 
     async fn fetch_file(&self, id: NodeId, version: u64, size: u64) -> Result<()> {
-        // unconfirmed edits are already local and are never dropped
-        if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+        // unconfirmed edits are already local and are never dropped; a file whose cached bytes
+        // cover its size has nothing left to ask for, so no block of it is looked at
+        if self
+            .inner
+            .cache
+            .entry(id)?
+            .is_some_and(|e| e.dirty || (e.version == version && e.bytes >= size))
+        {
             return Ok(());
+        }
+        // a read-only remote view has no parts of its own
+        if let Some(remote) = self.inner.catalog.remote_view_file(id)? {
+            return self.fetch_view(id, version, size, &remote).await;
         }
         let parts = self
             .inner
@@ -101,7 +151,7 @@ impl<S: RemoteStorage> Volume<S> {
             let cached = |k: u64| {
                 self.inner
                     .cache
-                    .has_block(id, version, p.offset + k * p.block_size)
+                    .holds_block(id, version, p.offset + k * p.block_size)
             };
             let mut k = 0;
             while k < p.nblocks() {
@@ -123,6 +173,42 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 k = k1 + 1;
             }
+        }
+        Ok(())
+    }
+
+    async fn fetch_view(&self, id: NodeId, version: u64, size: u64, r: &RemoteRef) -> Result<()> {
+        let grain = self.inner.cfg.block_size;
+        let cached = |off: u64| self.inner.cache.holds_block(id, version, off);
+        let mut start = 0;
+        while start < size {
+            if cached(start)? {
+                start += grain;
+                continue;
+            }
+            let mut end = start + grain;
+            while end < size && end - start < grain * MAX_RUN_BLOCKS && !cached(end)? {
+                end += grain;
+            }
+            let want = end.min(size) - start;
+            let data = {
+                let _permit = self
+                    .inner
+                    .remote
+                    .acquire()
+                    .await
+                    .map_err(|_| CoreError::Cancelled)?;
+                self.inner.storage.get_range(r, start, want).await?
+            };
+            if data.len() as u64 != want {
+                return Err(CoreError::Integrity("short read from remote view".into()));
+            }
+            for (j, block) in (0..).zip(data.chunks(grain as usize)) {
+                if !self.cache_block_at(id, version, start + j * grain, block)? {
+                    return Ok(());
+                }
+            }
+            start = end;
         }
         Ok(())
     }

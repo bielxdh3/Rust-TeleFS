@@ -571,7 +571,8 @@ enum Pending {
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
     ListTrash(DriveId),
-    KeepOffline(DriveId),
+    /// With the text of the path field when this request adds a mark.
+    KeepOffline(DriveId, Option<String>),
     RestoreTrash(DriveId, u64),
     EmptyTrash(DriveId),
     Snapshot(DriveId),
@@ -1985,21 +1986,16 @@ impl Model {
                     });
                     self.request(
                         RequestBody::ListKeepOffline { drive: id.clone() },
-                        Pending::KeepOffline(id),
+                        Pending::KeepOffline(id, None),
                     );
                 }
             }
             Action::SetKeepOffline { path, keep } => {
-                if let Some(Dialog::KeepOffline {
-                    drive, path: typed, ..
-                }) = &mut self.dialog
-                {
+                if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
+                    let sent = keep.then(|| path.clone());
                     let Some(path) = drive_path(&path) else {
                         return;
                     };
-                    if keep {
-                        typed.clear();
-                    }
                     let drive = drive.clone();
                     self.request(
                         RequestBody::SetKeepOffline {
@@ -2007,7 +2003,7 @@ impl Model {
                             path,
                             keep,
                         },
-                        Pending::KeepOffline(drive),
+                        Pending::KeepOffline(drive, sent),
                     );
                 }
             }
@@ -3126,7 +3122,7 @@ impl Model {
                 Ok(_) => {}
                 Err(e) => self.fail(&id, &e),
             },
-            (Pending::KeepOffline(id), r) => match r {
+            (Pending::KeepOffline(id, sent), r) => match r {
                 Ok(ResponseBody::KeepOffline { paths, short_bytes }) => {
                     if short_bytes > 0 {
                         self.toast(
@@ -3136,6 +3132,13 @@ impl Model {
                                 crate::format::bytes(short_bytes)
                             ),
                         );
+                    }
+                    // accepted: empty the field, unless something else was typed meanwhile
+                    if let Some(Dialog::KeepOffline { drive, path, .. }) = &mut self.dialog
+                        && *drive == id
+                        && sent.as_ref() == Some(path)
+                    {
+                        path.clear();
                     }
                     self.keep_offline.insert(id, paths);
                 }
