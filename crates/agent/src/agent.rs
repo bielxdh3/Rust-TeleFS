@@ -155,6 +155,10 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
     safe
 }
 
+/// Refreshes of an imported chat that must fail in a row before the window is told: one passing
+/// server error is retried on the next pass without a word.
+const FAILED_REFRESHES_BEFORE_NOTICE: u32 = 3;
+
 /// The folder of imported chats: in Portuguese and in English.
 const IMPORT_FOLDERS: [&str; 2] = ["Canais", "Channels"];
 
@@ -3890,6 +3894,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let listings = self.listings.clone();
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
+                // chat -> refreshes failed in a row, and what the window is told about it
+                let mut failing = HashMap::<i64, (u32, String)>::new();
+                let cleared = |(count, message): (u32, String)| {
+                    if count >= FAILED_REFRESHES_BEFORE_NOTICE {
+                        let _ = events.send(Event::NoticeCleared {
+                            drive: id_s.clone(),
+                            message,
+                        });
+                    }
+                };
                 loop {
                     let mut fetched = HashMap::<
                         (i64, Wanted),
@@ -3912,6 +3926,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         };
                         match tree {
                             Ok(tree) => {
+                                if let Some(failed) = failing.remove(&chat.id) {
+                                    cleared(failed);
+                                }
                                 let _sync_guard = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
@@ -3933,14 +3950,30 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             }
                             Err(error) => {
                                 tracing::warn!("imported chat {} on {id_s}: {error}", chat.id);
-                                let _ = events.send(Event::Notice {
-                                    drive: Some(id_s.clone()),
-                                    message: format!(
-                                        "Could not refresh imported chat {}",
-                                        chat.title
-                                    ),
-                                });
+                                let (count, message) =
+                                    failing.entry(chat.id).or_insert_with(|| {
+                                        let title = &chat.title;
+                                        (0, format!("Could not refresh imported chat {title}"))
+                                    });
+                                *count = count.saturating_add(1);
+                                if *count == FAILED_REFRESHES_BEFORE_NOTICE {
+                                    let _ = events.send(Event::Notice {
+                                        drive: Some(id_s.clone()),
+                                        message: message.clone(),
+                                    });
+                                }
                             }
+                        }
+                    }
+                    // a chat that was removed has nothing left to report
+                    let gone: Vec<i64> = {
+                        let chats = lock(&chats);
+                        let ids = failing.keys().copied();
+                        ids.filter(|id| !chats.contains_key(id)).collect()
+                    };
+                    for id in gone {
+                        if let Some(failed) = failing.remove(&id) {
+                            cleared(failed);
                         }
                     }
 

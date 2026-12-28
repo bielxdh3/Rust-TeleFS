@@ -471,6 +471,8 @@ pub enum Action {
     GetWinFsp,
     OpenUrl(String),
     DismissToast(u64),
+    /// Close the error box of a drive.
+    DismissCardError(DriveId),
     // window and tray
     CloseRequested,
     ConfirmCloseHint,
@@ -1222,6 +1224,11 @@ impl Model {
                 }
                 Event::Transfers(t) => {
                     self.transfers.insert(t.drive, t.stats);
+                }
+                Event::NoticeCleared { drive, message } => {
+                    if self.card_errors.get(&drive) == Some(&localized_message(&message)) {
+                        self.card_errors.remove(&drive);
+                    }
                 }
                 Event::Notice { drive, message } => {
                     let of_backup =
@@ -2236,6 +2243,9 @@ impl Model {
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
             Action::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+            Action::DismissCardError(drive) => {
+                self.card_errors.remove(&drive);
+            }
             Action::CloseRequested => {
                 if self.zoom_save_at.is_some() {
                     self.save_prefs();
