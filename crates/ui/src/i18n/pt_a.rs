@@ -204,10 +204,6 @@ pub static PT_A: &[(&str, &str)] = &[
         "Cópia local não é backup remoto",
     ),
     ("{} failed", "{} com falha"),
-    (
-        "A local save is not yet a remote copy",
-        "Salvar no PC ainda não é uma cópia remota",
-    ),
     ("Uploads", "Envios"),
     ("Pause upload", "Pausar envio"),
     ("Resume upload", "Retomar envio"),
@@ -264,7 +260,6 @@ pub static PT_A: &[(&str, &str)] = &[
     ),
     ("Current speed", "Velocidade atual"),
     ("Last 5 minutes", "Últimos 5 minutos"),
-    ("Dismiss upload notice", "Dispensar aviso de envio"),
     (
         "5-second bars · dashed average",
         "Barras de 5 segundos · média em linha tracejada",

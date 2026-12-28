@@ -469,7 +469,6 @@ pub enum Action {
     GetWinFsp,
     OpenUrl(String),
     DismissToast(u64),
-    DismissUploadNotice,
     // window and tray
     CloseRequested,
     ConfirmCloseHint,
@@ -2087,12 +2086,6 @@ impl Model {
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
             Action::DismissToast(id) => self.toasts.retain(|t| t.id != id),
-            Action::DismissUploadNotice => {
-                if !self.prefs.upload_notice_dismissed {
-                    self.prefs.upload_notice_dismissed = true;
-                    self.save_prefs();
-                }
-            }
             Action::CloseRequested => {
                 if self.zoom_save_at.is_some() {
                     self.save_prefs();
