@@ -1262,3 +1262,18 @@ async fn a_failed_catalog_read_records_no_bundled_part_as_obsolete() {
         .unwrap();
     assert_eq!(obsolete, 0);
 }
+
+#[tokio::test]
+async fn a_bundle_that_reads_back_wrong_is_sent_again() {
+    let mut fx = bundling(&THREE).await;
+    fx.vol.set_verify_uploads(true);
+    fx.storage.corrupt_next_gets(1);
+
+    let reports = fx.vol.run_uploads(1).await.unwrap();
+
+    let count = |o| reports.iter().filter(|r| r.outcome == o).count();
+    assert_eq!(count(UploadOutcome::Retry), 3, "{reports:?}");
+    assert_eq!(count(UploadOutcome::Confirmed), 3, "{reports:?}");
+    assert_eq!(fx.storage.calls(Op::Put), 2);
+    assert_reads(&mut fx, &THREE).await;
+}

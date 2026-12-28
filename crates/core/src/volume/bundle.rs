@@ -541,12 +541,7 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         let put = {
             let _active = ActiveUploadPart::new(&self.inner.active_upload_parts);
-            let send = self.inner.storage.put_part_with_id_to(
-                namespace,
-                upload_id,
-                data.len() as u64,
-                data.as_slice(),
-            );
+            let send = self.send_part(namespace, upload_id, data.len() as u64, data.as_slice());
             // cut: the journal stays, so the next pass asks the remote first
             tokio::select! {
                 biased;
@@ -790,6 +785,13 @@ impl<S: RemoteStorage> Volume<S> {
             .map(|r| r.3 + r.4 + r.4.div_ceil(r.6.max(1)) * r.8)
             .max()
             .unwrap_or(0);
+        // found after a crash, so never read back yet
+        if self.inner.verify_uploads.load(Ordering::SeqCst) {
+            for r in &rows {
+                let stored = r.4 + r.4.div_ceil(r.6.max(1)) * r.8;
+                self.confirm_part(remote, r.3, stored, &r.5).await?;
+            }
+        }
         self.record_document(remote, len)?;
         let mut published = Vec::new();
         for (
@@ -1029,9 +1031,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(());
         };
         let new = self
-            .inner
-            .storage
-            .put_part_with_id_to(namespace, upload_id, len, data.as_slice())
+            .send_part(namespace, upload_id, len, data.as_slice())
             .await?;
         self.inner.db.tx_durable(|c| {
             let at = next_retention_timestamp_tx(c)?;

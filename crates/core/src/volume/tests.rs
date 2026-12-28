@@ -2732,3 +2732,57 @@ async fn a_write_without_room_does_not_hold_back_the_queued_file() {
     assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
     v.close(b).unwrap();
 }
+
+/// A part is only confirmed once what the remote hands back is what was sent.
+#[tokio::test]
+async fn a_verified_upload_that_reads_back_wrong_is_sent_again() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("a");
+    v.set_verify_uploads(true);
+    v.close(put(&v, "/f", &pattern(500)).await).unwrap();
+    fx.storage.corrupt_next_gets(1);
+
+    let reports = v.run_uploads(1).await.unwrap();
+    assert_eq!(reports[0].outcome, UploadOutcome::Retry, "{reports:?}");
+    upload_all(&v).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 2);
+    assert_eq!(fx.storage.part_count(), 1, "the bad copy is removed");
+    assert_eq!(v.stats().unwrap().queue.pending_bytes, 0);
+}
+
+#[tokio::test]
+async fn a_verified_upload_that_never_reads_back_is_never_reported_done() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("a");
+    v.set_verify_uploads(true);
+    v.close(put(&v, "/f", &pattern(500)).await).unwrap();
+    fx.storage.corrupt_next_gets(100);
+
+    let reports = v.run_uploads(1).await.unwrap();
+
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome != UploadOutcome::Confirmed),
+        "{reports:?}"
+    );
+    let queue = v.stats().unwrap().queue;
+    assert_eq!(
+        (queue.failed, queue.failed_bytes),
+        (1, 500),
+        "kept, not dropped"
+    );
+}
+
+#[tokio::test]
+async fn verifying_reads_each_byte_back_once_and_is_opt_in_for_the_library() {
+    for (on, downloaded) in [(false, 0), (true, 500)] {
+        let fx = Fx::new(1 << 20);
+        let v = fx.open("a");
+        v.set_verify_uploads(on);
+        v.close(put(&v, "/f", &pattern(500)).await).unwrap();
+        upload_all(&v).await;
+        assert_eq!(fx.storage.get_bytes(), downloaded, "verify {on}");
+    }
+}

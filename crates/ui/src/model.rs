@@ -471,6 +471,7 @@ pub enum Action {
     SetWriteBufferMb(u16),
     SetUploadPartSizeMb(u16),
     SetGroupSmallFiles(bool),
+    SetVerifyUploads(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -505,6 +506,7 @@ pub enum Effect {
     EnableAutostartByDefault,
     SaveSettings(UiPrefs),
     SaveGroupSmallFiles(bool),
+    SaveVerifyUploads(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -602,6 +604,8 @@ impl Pending {
 pub struct Model {
     /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
+    /// Read every upload back before reporting it done.
+    pub verify_uploads: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -732,6 +736,7 @@ impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
             group_small_files: false,
+            verify_uploads: true,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -2047,6 +2052,10 @@ impl Model {
             Action::SetCloseToTray(b) => {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
+            }
+            Action::SetVerifyUploads(b) => {
+                self.verify_uploads = b;
+                self.effects.push(Effect::SaveVerifyUploads(b));
             }
             Action::SetGroupSmallFiles(b) => {
                 self.group_small_files = b;

@@ -661,7 +661,7 @@ impl<S: RemoteStorage> Volume<S> {
                 biased;
                 // The entry stays: the remote may have taken the part before cancellation.
                 () = cancel.cancelled() => return Err(CoreError::Cancelled),
-                put = self.inner.storage.put_part_with_id_to(namespace.clone(), upload_id, remote_len, reader) => put,
+                put = self.send_part(namespace.clone(), upload_id, remote_len, reader) => put,
             };
             drop(permit);
             let remote = match put {

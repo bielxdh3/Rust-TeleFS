@@ -190,22 +190,30 @@ impl PrefsFile {
     }
 
     pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
-        let file = self.group_small_files_file();
-        if on {
-            if let Some(folder) = file.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            return std::fs::write(file, []);
-        }
-        match std::fs::remove_file(file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        set_marker(&self.group_small_files_file(), on)
+    }
+
+    /// Whether uploads are read back to check them (on unless switched off).
+    pub fn verify_uploads(&self) -> bool {
+        !self
+            .marker(telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE)
+            .is_file()
+    }
+
+    pub fn set_verify_uploads(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE),
+            !on,
+        )
     }
 
     fn group_small_files_file(&self) -> PathBuf {
-        self.path
-            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
+        self.marker(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
+    }
+
+    /// A setting the agent reads as the presence of a file.
+    fn marker(&self, name: &str) -> PathBuf {
+        self.path.with_file_name(name)
     }
 
     /// Store installer choices under the same keys as the UI while preserving other preferences.
@@ -309,6 +317,19 @@ impl PrefsFile {
             std::fs::write(dir.join(telefs_ipc::write_buffer::MIGRATION_MARKER), b"")?;
         }
         Ok(())
+    }
+}
+
+fn set_marker(file: &Path, present: bool) -> std::io::Result<()> {
+    if present {
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        return std::fs::write(file, []);
+    }
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -565,6 +586,22 @@ mod tests {
             "an existing settings file is never overridden"
         );
         assert!(later.start_with_windows);
+    }
+
+    #[test]
+    fn checking_uploads_is_on_until_switched_off_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.verify_uploads());
+        file.set_verify_uploads(true).unwrap();
+
+        file.set_verify_uploads(false).unwrap();
+        file.save(&UiPrefs::default()).unwrap();
+
+        assert!(!PrefsFile::new(file.path()).verify_uploads());
+        assert!(file.path().with_file_name("skip-upload-check").is_file());
+        file.set_verify_uploads(true).unwrap();
+        assert!(file.verify_uploads());
     }
 
     #[test]
