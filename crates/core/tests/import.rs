@@ -729,8 +729,8 @@ impl RemoteStorage for HeldCheck {
     }
 }
 
-#[tokio::test]
-async fn a_discard_spares_the_part_an_import_is_about_to_reuse() {
+/// Runs `cleanup` while an import holds a part it found but has not recorded.
+async fn cleanup_while_a_part_is_about_to_be_reused(cleanup: impl AsyncFnOnce(Volume<HeldCheck>)) {
     let dir = tempfile::tempdir().unwrap();
     let src_dir = tempfile::tempdir().unwrap();
     let data = pattern(5500);
@@ -750,10 +750,26 @@ async fn a_discard_spares_the_part_an_import_is_about_to_reuse() {
     let (v, s) = (vol.clone(), src.clone());
     let again = tokio::spawn(async move { v.import_file(&s, "/copy.bin", &resuming()).await });
     wait_until(|| storage.checking.load(std::sync::atomic::Ordering::SeqCst)).await;
-    vol.discard_import(ROOT_ID, "movie.bin").await.unwrap();
+    cleanup(vol.clone()).await;
     storage.go.send_replace(true);
     again.await.unwrap().unwrap();
 
     let h = vol.open_file("/copy.bin").unwrap();
     assert_eq!(vol.read(h, 0, 5510).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_discard_spares_the_part_an_import_is_about_to_reuse() {
+    cleanup_while_a_part_is_about_to_be_reused(async |vol| {
+        vol.discard_import(ROOT_ID, "movie.bin").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deletion_pass_spares_the_part_an_import_is_about_to_reuse() {
+    cleanup_while_a_part_is_about_to_be_reused(async |vol| {
+        vol.process_deletions(100).await.unwrap();
+    })
+    .await;
 }
