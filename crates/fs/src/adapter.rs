@@ -271,7 +271,8 @@ unsafe extern "C" fn get_volume_info<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let used = sh.vol.used_bytes().unwrap_or(0);
-        ((*vi).TotalSize, (*vi).FreeSize) = translate::volume_space(sh.capacity.load(Ordering::Relaxed), used);
+        ((*vi).TotalSize, (*vi).FreeSize) =
+            translate::volume_space(sh.capacity.load(Ordering::Relaxed), used);
         let n = sh.label.len().min(32);
         (*vi).VolumeLabelLength = (n * 2) as u16;
         std::ptr::copy_nonoverlapping(sh.label.as_ptr(), (*vi).VolumeLabel.as_mut_ptr(), n);
