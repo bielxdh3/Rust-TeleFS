@@ -5,8 +5,8 @@
 
 use crate::i18n::{tr, trf};
 use crate::model::{
-    Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
-    ToastKind, TrayEntry, WinFsp,
+    Action, Busy, Connection, Controller, Dialog, ImportPeriod, LoginMethod, LoginStep, Model,
+    Page, Screen, ToastKind, TrayEntry, WinFsp,
 };
 use crate::tf;
 use crate::{
@@ -1685,6 +1685,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     }
                 });
             ui.add_space(theme::space::S);
+            import_choice(ui, model, actions);
             let importable: Vec<_> = model
                 .selected_import_chats
                 .iter()
@@ -1703,7 +1704,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 } else {
                     "Import selected chats"
                 },
-                !importable.is_empty() && !import_busy,
+                !importable.is_empty() && !import_busy && model.import_options().is_some(),
             )
             .clicked()
             {
@@ -2014,6 +2015,35 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         });
         ui.add_space(theme::space::M);
     }
+}
+
+/// "What to bring" and "From when" of the next import.
+fn import_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    let mut choice = model.import_choice.clone();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("What to bring"));
+        ui.checkbox(&mut choice.photos, tr("Photos"));
+        ui.checkbox(&mut choice.videos, tr("Videos"));
+        ui.checkbox(&mut choice.other, tr("Other files"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("From when"));
+        for (period, label) in [
+            (ImportPeriod::All, "Everything"),
+            (ImportPeriod::LastMonth, "Last 30 days"),
+            (ImportPeriod::LastYear, "Last year"),
+            (ImportPeriod::FromDate, "From a date"),
+        ] {
+            ui.radio_value(&mut choice.period, period, tr(label));
+        }
+    });
+    if choice.period == ImportPeriod::FromDate {
+        widgets::field(ui, "Date", &mut choice.date, "yyyy-mm-dd", false, 10);
+    }
+    if choice != model.import_choice {
+        actions.push(Action::SetImportChoice(choice));
+    }
+    ui.add_space(theme::space::S);
 }
 
 fn chat_kind_label(kind: ChatKind) -> &'static str {

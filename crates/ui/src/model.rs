@@ -617,9 +617,52 @@ impl Default for ImportChoice {
 impl ImportChoice {
     /// What to ask the agent for at `now` (unix seconds); `None` while it asks for nothing or
     /// the date cannot be read.
-    pub fn options(&self, _now: i64, _lang: Lang) -> Option<ChatImportOptions> {
-        Some(ChatImportOptions::default())
+    pub fn options(&self, now: i64, lang: Lang) -> Option<ChatImportOptions> {
+        const DAY: i64 = 86_400;
+        let since = match self.period {
+            ImportPeriod::All => None,
+            ImportPeriod::LastMonth => Some(now - 30 * DAY),
+            ImportPeriod::LastYear => Some(now - 365 * DAY),
+            ImportPeriod::FromDate => Some(date_start(&self.date, lang)?),
+        };
+        (self.photos || self.videos || self.other).then_some(ChatImportOptions {
+            photos: self.photos,
+            videos: self.videos,
+            other: self.other,
+            since,
+        })
     }
+}
+
+/// Midnight (UTC) of a typed date: `dd/mm/yyyy` in Portuguese, `yyyy-mm-dd` in English.
+// shortcut: UTC midnight, not the PC's; use the local offset if a day's edge ever matters.
+fn date_start(text: &str, lang: Lang) -> Option<i64> {
+    let mut parts: Vec<&str> = text.trim().split(['/', '-']).collect();
+    if lang == Lang::PtBr {
+        parts.reverse();
+    }
+    let [year, month, day] = parts[..] else {
+        return None;
+    };
+    if year.len() != 4 {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + i64::from(leap),
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days).contains(&d) {
+        return None;
+    }
+    // days since 1970-01-01, with the year starting in March so the leap day comes last
+    let y = if m <= 2 { y - 1 } else { y };
+    let of_year = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let since_era = y * 365 + y / 4 - y / 100 + y / 400 + of_year;
+    Some((since_era - 719_468) * 86_400)
 }
 
 #[derive(Debug)]
@@ -856,6 +899,14 @@ impl Model {
 
     pub fn is_busy(&self, b: &Busy) -> bool {
         self.busy.contains(b)
+    }
+
+    /// What an import asked for now would bring, if the choice is complete.
+    pub fn import_options(&self) -> Option<ChatImportOptions> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        self.import_choice.options(now, crate::i18n::lang())
     }
 
     pub fn filtered_available_chats(&self) -> Vec<&ChatInfo> {
@@ -1786,6 +1837,9 @@ impl Model {
                         "Log into Telegram before importing chats.",
                     );
                 } else {
+                    let Some(options) = self.import_options() else {
+                        return;
+                    };
                     let ids: Vec<_> = self.selected_import_chats.iter().copied().collect();
                     for chat_id in ids {
                         if self.imported_chats.iter().any(|chat| chat.id == chat_id)
@@ -1794,10 +1848,7 @@ impl Model {
                             continue;
                         }
                         self.request(
-                            RequestBody::ImportChat {
-                                chat_id,
-                                options: Default::default(),
-                            },
+                            RequestBody::ImportChat { chat_id, options },
                             Pending::ImportChat(chat_id),
                         );
                     }
@@ -1809,12 +1860,11 @@ impl Model {
                         ToastKind::Error,
                         "Log into Telegram before importing a chat.",
                     );
-                } else if self.busy.insert(Busy::ChatImport(chat_id)) {
+                } else if let Some(options) = self.import_options()
+                    && self.busy.insert(Busy::ChatImport(chat_id))
+                {
                     self.request(
-                        RequestBody::ImportChat {
-                            chat_id,
-                            options: Default::default(),
-                        },
+                        RequestBody::ImportChat { chat_id, options },
                         Pending::ImportChat(chat_id),
                     );
                 }
