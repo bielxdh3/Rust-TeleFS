@@ -909,9 +909,16 @@ fn drive_settings_rename_the_drive() {
         r.act(Action::SubmitDriveSettings);
     };
 
+    let saved = |r: &mut Rig| {
+        r.reply(
+            |b| matches!(b, RequestBody::SetStorageOptions { .. }),
+            Ok(ResponseBody::Ack),
+        );
+    };
+
     type_name(&mut r, "Drive d1");
     assert!(renames(&r).is_empty(), "an unchanged name is not sent");
-    r.c.pump();
+    saved(&mut r);
 
     type_name(&mut r, "   ");
     assert!(r.sent().is_empty(), "a drive keeps a name");
@@ -928,8 +935,17 @@ fn drive_settings_rename_the_drive() {
             name: "Work".into(),
         }]
     );
-    r.c.pump();
+    // the rename is answered before the other settings, which were copied before it
+    let mut renamed = drive("d1", DriveState::Stopped);
+    renamed.name = "Work".into();
+    renamed.options.label = "Work".into();
+    r.reply(
+        |b| matches!(b, RequestBody::RenameDrive { .. }),
+        Ok(ResponseBody::Drive(renamed)),
+    );
+    saved(&mut r);
     assert_eq!(r.m().drives[0].name, "Work");
+    assert_eq!(r.m().drives[0].options.label, "Work");
 }
 
 #[test]
