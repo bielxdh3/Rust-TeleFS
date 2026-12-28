@@ -24,11 +24,12 @@ async fn read_all(fx: &Fx, path: &str, len: usize) -> telefs_core::error::Result
 
 #[tokio::test]
 async fn a_marked_folder_is_downloaded_and_opens_without_the_remote() {
-    // the cache limit is smaller than the marked data: the mark wins over the size limit
-    let mut fx = Fx::new(PART, 512);
+    let mut fx = Fx::new(PART, 1 << 20);
     fx.vol.mkdir("/Trip").unwrap();
     let data = vec![7u8; 3000];
     uploaded(&fx, "/Trip/a.bin", &data).await;
+    // the cache limit is now smaller than the marked data: the mark wins over the size limit
+    fx.cfg.cache_limit = 512;
     fx.reopen_with_cold_cache();
 
     assert_eq!(fx.vol.set_keep_offline("/Trip", true).unwrap(), 0);
