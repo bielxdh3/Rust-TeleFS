@@ -1072,6 +1072,76 @@ pub struct DriveUploadProgress {
     pub files: Vec<UploadFileProgress>,
     pub sample: UploadThroughputSample,
     pub confirmed_today: u64,
+    /// Totals of the rows left out of `files` to fit one frame.
+    #[serde(default)]
+    pub omitted: UploadTotals,
+}
+
+/// How long a confirmed upload stays in the window's overall figures.
+pub const RECENT_FINISHED_MS: i64 = 10 * 60 * 1_000;
+
+/// What a set of upload rows adds to the window's overall figures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadTotals {
+    pub files: u64,
+    pub active: u64,
+    pub total_bytes: u64,
+    pub sent_bytes: u64,
+    pub finished_files: u64,
+    pub finished_bytes: u64,
+    pub queued_parts: u64,
+    pub in_flight_parts: u64,
+    pub retrying: u64,
+}
+
+impl UploadTotals {
+    pub fn add(&mut self, file: &UploadFileProgress, now_ms: i64) {
+        use UploadFileState as State;
+        let mut one = Self {
+            files: 1,
+            in_flight_parts: u64::from(file.in_flight_parts),
+            ..Self::default()
+        };
+        if matches!(file.state, State::Queued | State::Sending | State::Pausing) {
+            one.queued_parts = u64::from(
+                file.total_parts
+                    .saturating_sub(file.confirmed_parts.saturating_add(file.in_flight_parts)),
+            );
+            one.retrying = u64::from(file.retries > 0);
+        }
+        match file.state {
+            State::Queued | State::Sending | State::Pausing | State::Paused | State::Unverified => {
+                one.active = 1;
+                one.total_bytes = file.size;
+                one.sent_bytes = file.bytes_sent.min(file.size);
+            }
+            State::Confirmed
+                if file
+                    .finished_at_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) <= RECENT_FINISHED_MS) =>
+            {
+                one.finished_files = 1;
+                one.finished_bytes = file.size;
+                one.total_bytes = file.size;
+                one.sent_bytes = file.size;
+            }
+            _ => {}
+        }
+        self.merge(&one);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        let add = |to: &mut u64, from: u64| *to = to.saturating_add(from);
+        add(&mut self.files, other.files);
+        add(&mut self.active, other.active);
+        add(&mut self.total_bytes, other.total_bytes);
+        add(&mut self.sent_bytes, other.sent_bytes);
+        add(&mut self.finished_files, other.finished_files);
+        add(&mut self.finished_bytes, other.finished_bytes);
+        add(&mut self.queued_parts, other.queued_parts);
+        add(&mut self.in_flight_parts, other.in_flight_parts);
+        add(&mut self.retrying, other.retrying);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

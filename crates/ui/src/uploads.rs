@@ -14,8 +14,8 @@ use egui::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
-    DriveId, DriveInfo, DriveUploadProgress, UploadFileProgress, UploadFileState,
-    UploadThroughputSample, WriteMode,
+    DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UploadFileProgress,
+    UploadFileState, UploadThroughputSample, UploadTotals, WriteMode,
 };
 
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
@@ -28,7 +28,6 @@ const BUCKETS: usize = (HISTORY_MS / BUCKET_MS) as usize;
 #[cfg(test)]
 const CHART_SUBSAMPLES: usize = 8;
 /// A finished upload from an earlier session stays listed for this long.
-const RECENT_FINISHED_MS: i64 = 10 * 60 * 1_000;
 
 const RING_SIZE: f32 = 132.0;
 const RING_STROKE: f32 = 14.0;
@@ -336,6 +335,21 @@ impl UploadsState {
             .retain(|key| files.get(key).is_some_and(|file| is_active(file.state)));
         self.pausing.retain(|key| files.contains_key(key));
         self.ensure_selection();
+    }
+
+    /// The overall figures for the drives shown.
+    pub fn totals(&self, now_ms: i64) -> UploadTotals {
+        let mut totals = UploadTotals::default();
+        for ((drive, _), file) in &self.files {
+            if self
+                .drive_filter
+                .as_ref()
+                .is_none_or(|shown| shown == drive)
+            {
+                totals.add(file, now_ms);
+            }
+        }
+        totals
     }
 
     pub fn ensure_selection(&mut self) {
@@ -859,7 +873,8 @@ fn page(
         );
         ui.add_space(theme::space::M);
     }
-    let batch = current_batch(visible_files.iter().map(|(_, file)| file), now_ms);
+    let totals = state.totals(now_ms);
+    let batch = batch_of(&totals);
     let ring = ring_state(&batch);
     let history = match state.drive_filter.as_ref() {
         Some(drive) => state.history_by_drive.get(drive).unwrap_or(&state.history),
@@ -887,18 +902,6 @@ fn page(
         }
     };
     let figure = speed_value(ring, speed);
-    let (queued_parts, in_flight_parts) =
-        upload_part_counts(visible_files.iter().map(|(_, file)| file));
-    let retrying = visible_files
-        .iter()
-        .filter(|(_, file)| {
-            file.retries > 0
-                && matches!(
-                    file.state,
-                    UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
-                )
-        })
-        .count();
     let confirmed_today = confirmed_today_for(state);
 
     // The three header cards share one height: the tallest content of the last frame.
@@ -914,10 +917,10 @@ fn page(
     // Three cards in a row need room for the words in their tiles; narrower, they stack.
     let stacked = ui.available_width() < HEADER_ROW_MIN;
     let counts = ActivityCounts {
-        in_flight_parts,
-        queued_parts,
+        in_flight_parts: totals.in_flight_parts,
+        queued_parts: totals.queued_parts,
         confirmed: confirmed_today,
-        retrying,
+        retrying: totals.retrying as usize,
         failed,
         failed_bytes,
     };
@@ -1069,28 +1072,6 @@ struct ActivityCounts {
     failed_bytes: u64,
 }
 
-fn upload_part_counts<'a>(files: impl IntoIterator<Item = &'a UploadFileProgress>) -> (u64, u64) {
-    files
-        .into_iter()
-        .fold((0_u64, 0_u64), |(queued, in_flight), file| {
-            let queued = if matches!(
-                file.state,
-                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
-            ) {
-                queued
-                    .saturating_add(u64::from(file.total_parts.saturating_sub(
-                        file.confirmed_parts.saturating_add(file.in_flight_parts),
-                    )))
-            } else {
-                queued
-            };
-            (
-                queued,
-                in_flight.saturating_add(u64::from(file.in_flight_parts)),
-            )
-        })
-}
-
 /// The height a header card is given: the tallest content of the last frame, and the content
 /// this card had then (its own content is centred in the tallest height).
 #[derive(Debug, Clone, Copy)]
@@ -1204,35 +1185,21 @@ pub fn current_batch<'a>(
     files: impl IntoIterator<Item = &'a UploadFileProgress>,
     now_ms: i64,
 ) -> Batch {
-    let mut batch = Batch::default();
+    let mut totals = UploadTotals::default();
     for file in files {
-        match effective_state(file) {
-            UploadFileState::Queued
-            | UploadFileState::Sending
-            | UploadFileState::Pausing
-            | UploadFileState::Paused
-            | UploadFileState::Unverified => {
-                batch.active += 1;
-                batch.total_bytes = batch.total_bytes.saturating_add(file.size);
-                batch.sent_bytes = batch
-                    .sent_bytes
-                    .saturating_add(file.bytes_sent.min(file.size));
-            }
-            UploadFileState::Confirmed if finished_in_last_ten_minutes(file, now_ms) => {
-                batch.finished_files += 1;
-                batch.finished_bytes = batch.finished_bytes.saturating_add(file.size);
-                batch.total_bytes = batch.total_bytes.saturating_add(file.size);
-                batch.sent_bytes = batch.sent_bytes.saturating_add(file.size);
-            }
-            _ => {}
-        }
+        totals.add(file, now_ms);
     }
-    batch
+    batch_of(&totals)
 }
 
-fn finished_in_last_ten_minutes(file: &UploadFileProgress, now_ms: i64) -> bool {
-    file.finished_at_ms
-        .is_some_and(|finished| now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS)
+fn batch_of(totals: &UploadTotals) -> Batch {
+    Batch {
+        sent_bytes: totals.sent_bytes,
+        total_bytes: totals.total_bytes,
+        active: totals.active as usize,
+        finished_files: totals.finished_files as usize,
+        finished_bytes: totals.finished_bytes,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

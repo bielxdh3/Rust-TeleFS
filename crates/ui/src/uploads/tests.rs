@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use telefs_ipc::protocol::{
     DriveUploadProgress, ResponseBody, TransferInfo, UploadFileProgress, UploadFileState,
-    UploadThroughputSample, WriteMode,
+    UploadThroughputSample, UploadTotals, WriteMode,
 };
 
 const MINUTE_MS: i64 = 60_000;
@@ -76,6 +76,7 @@ fn drive(id: &str, files: Vec<UploadFileProgress>) -> DriveUploadProgress {
         files,
         sample: sample(0, 0),
         confirmed_today: 0,
+        omitted: Default::default(),
     }
 }
 
@@ -2753,4 +2754,46 @@ fn a_file_no_longer_listed_keeps_no_active_row() {
         state.update(vec![drive("d1", Vec::new())], 1_000);
         assert!(state.files.is_empty(), "{active:?} stayed listed");
     }
+}
+
+#[test]
+fn rows_cut_from_the_reply_still_count_in_the_overall_figures() {
+    let mut done = parts(2, "done.bin", UploadFileState::Confirmed, 4, 4, 0);
+    done.finished_at_ms = Some(0);
+    let sending = file(UploadFileState::Sending);
+    let mut state = UploadsState::default();
+    state.update(vec![drive("d1", vec![sending.clone(), done])], 0);
+
+    // the finished row, listed before, is now one of the rows cut
+    let mut cut = drive("d1", vec![sending]);
+    cut.omitted = UploadTotals {
+        files: 3,
+        active: 2,
+        total_bytes: 3_000,
+        sent_bytes: 1_100,
+        finished_files: 1,
+        finished_bytes: 1_000,
+        queued_parts: 5,
+        in_flight_parts: 3,
+        retrying: 1,
+    };
+    state.update(vec![cut], 0);
+
+    assert_eq!(
+        state.totals(0),
+        UploadTotals {
+            files: 4,
+            active: 3,
+            total_bytes: 4_000,
+            sent_bytes: 1_475,
+            finished_files: 1,
+            finished_bytes: 1_000,
+            queued_parts: 7,
+            in_flight_parts: 4,
+            retrying: 1,
+        }
+    );
+
+    state.drive_filter = Some("d2".into());
+    assert_eq!(state.totals(0), UploadTotals::default());
 }
