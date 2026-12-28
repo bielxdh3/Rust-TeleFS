@@ -1974,12 +1974,12 @@ fn import_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.checkbox(&mut choice.other, tr("Other files"));
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(tr("From when"));
+        ui.label(tr("From:"));
         for (period, label) in [
-            (ImportPeriod::All, "Everything"),
+            (ImportPeriod::All, "Always"),
             (ImportPeriod::LastMonth, "Last 30 days"),
             (ImportPeriod::LastYear, "Last year"),
-            (ImportPeriod::FromDate, "From a date"),
+            (ImportPeriod::FromDate, "A date"),
         ] {
             ui.radio_value(&mut choice.period, period, tr(label));
         }
@@ -5133,6 +5133,50 @@ mod tests {
                 frame.contains_rect(rect),
                 "{label} is clipped: {rect:?} outside the dialog {frame:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_import_period_row_says_from_when_in_both_languages() {
+        for (lang, labels) in [
+            (
+                Lang::EnUs,
+                ["From:", "Always", "Last 30 days", "Last year", "A date"],
+            ),
+            (
+                Lang::PtBr,
+                [
+                    "A partir de:",
+                    "Sempre",
+                    "Últimos 30 dias",
+                    "Último ano",
+                    "Uma data",
+                ],
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.available_chats = vec![ChatInfo {
+                id: -1001,
+                title: "Archive channel".into(),
+                kind: ChatKind::Channel,
+            }];
+            let mut harness = Harness::builder()
+                .with_size(vec2(1_080.0, 1_600.0))
+                .with_context_setup(|ctx| {
+                    crate::fonts::install(ctx);
+                })
+                .build_ui_state(
+                    |ui, state: &mut TestUi| {
+                        render(ui, &mut state.model, &mut state.cache);
+                    },
+                    state,
+                );
+            harness.run();
+            for label in labels {
+                harness.get_by_label(label);
+            }
         }
     }
 
