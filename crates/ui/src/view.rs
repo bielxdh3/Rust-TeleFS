@@ -1964,7 +1964,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
-/// "What to bring" and "From when" of the next import.
+/// "What to bring" and the period of the next import.
 fn import_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     let mut choice = model.import_choice.clone();
     ui.horizontal_wrapped(|ui| {

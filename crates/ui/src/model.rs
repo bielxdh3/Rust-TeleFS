@@ -623,7 +623,7 @@ fn newer_lines(lines: Vec<String>, cleared: &str) -> Vec<String> {
         .collect()
 }
 
-/// "From when" of an import.
+/// How far back an import reaches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ImportPeriod {
     #[default]
