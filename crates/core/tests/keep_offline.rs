@@ -5,9 +5,15 @@ mod common;
 use common::*;
 use std::time::Duration;
 use telefs_core::cache::FreeSpace;
-use telefs_core::storage::{Fault, Op};
+use telefs_core::catalog::RemoteViewFile;
+use telefs_core::storage::{Fault, Op, RemoteStorage};
 
 const PART: u64 = 1024;
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_millis() as i64
+}
 
 async fn uploaded(fx: &Fx, path: &str, data: &[u8]) {
     let h = fx.put_file(path, data).await;
@@ -98,4 +104,108 @@ async fn marking_reports_how_much_the_cache_disk_is_short() {
     fx.reopen_with_cold_cache();
 
     assert_eq!(fx.vol.set_keep_offline("/big.bin", true).unwrap(), 2000);
+}
+
+#[tokio::test]
+async fn a_marked_remote_view_is_downloaded_and_opens_without_the_remote() {
+    let fx = Fx::new(PART, 1 << 20);
+    let data = pattern(3000);
+    let remote = fx
+        .storage
+        .put_part(data.len() as u64, std::io::Cursor::new(data.clone()))
+        .await
+        .unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "photo.jpg".into(),
+                size: data.len() as u64,
+                remote,
+            }],
+        )
+        .unwrap();
+
+    fx.vol.set_keep_offline("/Archive", true).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+
+    fx.storage.fail_always(Op::Get, Fault::Permanent);
+    assert_eq!(
+        read_all(&fx, "/Archive/photo.jpg", 3000).await.unwrap(),
+        data
+    );
+}
+
+#[tokio::test]
+async fn a_file_saved_by_replacing_it_stays_marked() {
+    let fx = Fx::new(PART, 1 << 20);
+    uploaded(&fx, "/a.bin", &vec![1u8; 2000]).await;
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+
+    uploaded(&fx, "/a.tmp", &vec![9u8; 2000]).await;
+    fx.vol.rename("/a.tmp", "/a.bin", true).unwrap();
+
+    assert_eq!(
+        fx.vol.keep_offline_paths().unwrap(),
+        vec!["/a.bin".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_pass_over_a_complete_file_does_not_touch_its_cache_entry() {
+    let retention = Duration::from_secs(3600);
+    let mut cfg = config(PART, 1 << 20);
+    cfg.cache_retention = Some(retention);
+    let mut fx = Fx::with_config(cfg);
+    uploaded(&fx, "/a.bin", &vec![1u8; 2000]).await;
+    fx.reopen_with_cold_cache();
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let after_download = now_ms();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    fx.vol.fetch_offline().await.unwrap();
+
+    // last used before `after_download`, so it is old enough once unmarked
+    fx.vol.set_keep_offline("/a.bin", false).unwrap();
+    let expired = fx
+        .vol
+        .expire_read_cache_at(after_download + retention.as_millis() as i64)
+        .unwrap();
+    assert_eq!(expired, 2000);
+}
+
+#[tokio::test]
+async fn a_file_that_failed_is_not_asked_for_again_on_the_next_pass() {
+    let mut fx = Fx::new(PART, 1 << 20);
+    uploaded(&fx, "/a.bin", &vec![1u8; 2000]).await;
+    fx.reopen_with_cold_cache();
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+    fx.storage.fail_always(Op::Get, Fault::Permanent);
+
+    assert!(fx.vol.fetch_offline().await.is_err());
+    let asked = fx.storage.calls(Op::Get);
+    fx.vol.fetch_offline().await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Get), asked);
+
+    // marking again asks at once
+    fx.storage.clear_faults();
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+    assert!(fx.storage.calls(Op::Get) > asked);
+}
+
+#[tokio::test]
+async fn room_that_the_read_cache_can_give_up_is_not_reported_as_short() {
+    let mut cfg = config(PART, 1 << 20);
+    cfg.free_space = Some(FreeSpace::new(|| Some((1000, 1_000_000))));
+    let mut fx = Fx::with_config(cfg);
+    uploaded(&fx, "/other.bin", &vec![2u8; 2000]).await;
+    uploaded(&fx, "/big.bin", &vec![3u8; 3000]).await;
+    fx.reopen_with_cold_cache();
+    read_all(&fx, "/other.bin", 2000).await.unwrap();
+
+    assert_eq!(fx.vol.set_keep_offline("/big.bin", true).unwrap(), 0);
 }
