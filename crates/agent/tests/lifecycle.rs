@@ -32,9 +32,12 @@ struct FakeMounter {
     /// How long each unmount blocks (a real unmount waits for open handles).
     unmount_delay: Arc<Mutex<Duration>>,
     per_mount_unmount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
+    /// Sizes applied to drives that were already mounted.
+    resized: Arc<Mutex<Vec<u64>>>,
 }
 
 struct FakeHandle {
+    resized: Arc<Mutex<Vec<u64>>>,
     point: String,
     unmounted: Arc<AtomicBool>,
     delay: Arc<Mutex<Duration>>,
@@ -58,6 +61,10 @@ impl MountHandle for FakeHandle {
         self.unmounted.store(true, Ordering::SeqCst);
         true
     }
+
+    fn set_capacity(&mut self, bytes: u64) {
+        self.resized.lock().unwrap().push(bytes);
+    }
 }
 
 impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
@@ -68,6 +75,7 @@ impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
             .unwrap()
             .push((o.mount_point.clone(), volume, flag.clone()));
         Ok(Box::new(FakeHandle {
+            resized: self.resized.clone(),
             point: o.mount_point.clone(),
             unmounted: flag,
             delay: self.unmount_delay.clone(),
@@ -5288,6 +5296,8 @@ async fn a_new_drive_size_is_saved_even_while_mounted() {
     fx.agent.handle(set(None)).await.unwrap();
     let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
     assert_eq!(saved[0].options.size_bytes, 2 << 50);
+    // the drive Windows already shows takes it too, without a remount
+    assert_eq!(fx.mounter.resized.lock().unwrap().last(), Some(&(2 << 50)));
     fx.agent.shutdown().await;
 }
 
