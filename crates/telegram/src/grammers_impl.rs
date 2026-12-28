@@ -1280,7 +1280,7 @@ impl GrammersTransport {
                     // newest first: reaching what is already known ends the walk
                     if ends_walk(
                         message.id(),
-                        message.date().timestamp(),
+                        message.date().as_second(),
                         after,
                         wanted.since,
                     ) {
