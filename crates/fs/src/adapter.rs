@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use telefs_core::catalog::{Node, NodeKind};
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::storage::RemoteStorage;
@@ -29,7 +29,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub api: Api,
     pub sd: Vec<u8>,
     pub created_filetime: u64,
-    pub capacity: u64,
+    /// The drive size Windows is told; it can change while mounted.
+    pub capacity: AtomicU64,
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
@@ -270,7 +271,7 @@ unsafe extern "C" fn get_volume_info<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let used = sh.vol.used_bytes().unwrap_or(0);
-        ((*vi).TotalSize, (*vi).FreeSize) = translate::volume_space(sh.capacity, used);
+        ((*vi).TotalSize, (*vi).FreeSize) = translate::volume_space(sh.capacity.load(Ordering::Relaxed), used);
         let n = sh.label.len().min(32);
         (*vi).VolumeLabelLength = (n * 2) as u16;
         std::ptr::copy_nonoverlapping(sh.label.as_ptr(), (*vi).VolumeLabel.as_mut_ptr(), n);

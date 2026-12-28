@@ -522,6 +522,8 @@ impl MountHandle for NoMount {
     fn unmount(&mut self, _timeout: Duration) -> bool {
         true
     }
+
+    fn set_capacity(&mut self, _bytes: u64) {}
 }
 
 impl<S: telefs_core::storage::RemoteStorage> Mounter<S> for NoMount {

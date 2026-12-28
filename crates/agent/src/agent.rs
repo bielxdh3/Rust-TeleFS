@@ -5861,7 +5861,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
                 let d = self.need_drive(&drive)?;
-                let run = d.run.lock().await;
+                let mut run = d.run.lock().await;
                 let old_options = lock(&d.rec).options.clone();
                 let location_changed = old_options.cache_dir != cache_dir;
                 if run.active() && (location_changed || old_options.read_cache != read_cache) {
@@ -5895,7 +5895,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     rec.options.cache_unlimited = cache_unlimited;
                     rec.options.cache_retention = cache_retention;
                     if let Some(size) = size_bytes {
-                        rec.options.size_bytes = size; // applies at the next mount
+                        rec.options.size_bytes = size;
+                        if let Some(mount) = run.mount.as_mut() {
+                            mount.set_capacity(size);
+                        }
                     }
                     if let Some(limit) = preview_limit {
                         rec.options.preview_limit = limit; // applies at the next mount
