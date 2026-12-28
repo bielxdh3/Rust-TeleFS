@@ -457,7 +457,22 @@ pub trait Transport: Send + Sync + 'static {
         about: &str,
     ) -> impl Future<Output = TgResult<()>> + Send;
     /// Rename an existing writable channel selected for a mapped drive folder.
+    /// A title the channel already has counts as renamed.
     fn set_title(
+        &self,
+        channel: ChannelRef,
+        title: &str,
+    ) -> impl Future<Output = TgResult<()>> + Send {
+        let edit = self.edit_title(channel, title);
+        async move {
+            match edit.await {
+                Err(e) if e.name() == Some("CHAT_NOT_MODIFIED") => Ok(()),
+                done => done,
+            }
+        }
+    }
+    /// The raw title request behind `set_title`: Telegram refuses an unchanged title.
+    fn edit_title(
         &self,
         _channel: ChannelRef,
         _title: &str,

@@ -1916,7 +1916,7 @@ impl Transport for GrammersTransport {
         }))
     }
 
-    async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
+    async fn edit_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
         self.client()
             .invoke(&tl::functions::channels::EditTitle {
                 channel: input_channel(channel),
