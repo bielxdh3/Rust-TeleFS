@@ -2509,3 +2509,66 @@ async fn a_write_without_room_does_not_hold_back_the_queued_file() {
     assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
     v.close(b).unwrap();
 }
+
+/// Every write rotates the remote publication id, but the window holds the one it last listed.
+#[tokio::test]
+async fn cancel_and_pause_take_the_identity_listed_while_the_same_copy_is_writing() {
+    let fx = Fx::new(64 * MIB);
+    let v = fx.open("A");
+    let h = v.create("/a.bin").unwrap();
+    v.write(h, 0, b"first").await.unwrap();
+    let listed = v.upload_progress(0).unwrap().0.remove(0);
+    v.write(h, 5, b"more").await.unwrap();
+
+    assert!(
+        v.set_upload_paused("/a.bin", listed.node, listed.publication_id, true)
+            .unwrap(),
+        "the pause was refused while the same copy went on"
+    );
+    assert!(
+        v.cancel_upload("/a.bin", listed.node, listed.publication_id)
+            .unwrap(),
+        "the cancel was refused while the same copy went on"
+    );
+}
+
+/// Another file's permanent upload error, met while making room, is not this writer's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_files_large_upload_error_does_not_fail_this_writer() {
+    let budget = crate::cache::RamBudget::new(2 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let h = v.create("/other.bin").unwrap();
+    v.write(h, 0, &pattern(2 * MIB as usize)).await.unwrap();
+    v.close(h).unwrap();
+    fx.storage.fail_next(
+        Op::Put,
+        2, // both parts in flight
+        Fault::Error(crate::error::StorageError::permanent("other file")),
+    );
+
+    let mine = v.create("/mine.bin").unwrap();
+    v.write(mine, 0, b"x").await.unwrap();
+}
+
+/// The same for a file too small for a part, which only the queue can send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_files_queued_upload_error_does_not_fail_this_writer() {
+    let budget = crate::cache::RamBudget::new(2 * MIB);
+    let mut fx = ram_fx(&budget);
+    fx.cfg.block_size = MIB / 2;
+    let v = fx.open("A");
+    for path in ["/one.bin", "/two.bin", "/three.bin", "/four.bin"] {
+        let h = v.create(path).unwrap();
+        v.write(h, 0, &pattern(MIB as usize / 2)).await.unwrap();
+        v.close(h).unwrap();
+    }
+    fx.storage.fail_next(
+        Op::Put,
+        1,
+        Fault::Error(crate::error::StorageError::permanent("other file")),
+    );
+
+    let mine = v.create("/mine.bin").unwrap();
+    v.write(mine, 0, b"x").await.unwrap();
+}

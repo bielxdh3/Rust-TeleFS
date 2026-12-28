@@ -85,6 +85,11 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
     }
 }
 
+/// Stub for the RED run.
+pub fn status_of_open_file(kind: ErrorKind) -> NtStatus {
+    status_of(kind)
+}
+
 /// Failures of the drive itself (not ordinary answers like "not found"): each one Windows gets
 /// is logged with its reason, or an "I/O device error" in Explorer cannot be traced.
 pub fn is_fault(kind: ErrorKind) -> bool {
@@ -117,6 +122,16 @@ mod tests {
             let s = status_of(k);
             assert_ne!(s, SUCCESS, "{k:?}");
         }
+    }
+
+    /// A file deleted under an open copy (cancelled in the app) must end that copy.
+    #[test]
+    fn a_write_to_a_cancelled_file_aborts_the_request() {
+        assert_eq!(
+            status_of_open_file(ErrorKind::NotFound),
+            0xC000_0240u32 as i32
+        );
+        assert_eq!(status_of_open_file(ErrorKind::NoSpace), DISK_FULL);
     }
 
     #[test]
