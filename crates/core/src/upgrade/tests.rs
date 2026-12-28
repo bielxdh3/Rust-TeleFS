@@ -219,7 +219,7 @@ fn upgraded_with_a_pending_upload(drive: &Path) -> Connection {
     writer
         .execute_batch(
             "INSERT INTO upload_jobs(node, state, updated_at, upload_id)
-             VALUES (2, 'queued', 0, x'01')",
+             VALUES (2, 'queued', 0, zeroblob(16))",
         )
         .unwrap();
     upgrade_volume(drive, None, None).unwrap();
@@ -239,10 +239,10 @@ fn what_was_pending_when_copied_does_not_keep_the_old_folder() {
 fn what_the_old_release_changes_after_the_copy_keeps_its_folder() {
     for change in [
         // the pending file written again: same node and version, new upload id
-        "UPDATE upload_jobs SET upload_id = x'02' WHERE node = 2",
+        "UPDATE upload_jobs SET upload_id = randomblob(16) WHERE node = 2",
         "UPDATE cache_entries SET dirty = 1 WHERE node = 3;
          INSERT INTO upload_jobs(node, state, updated_at, upload_id)
-         VALUES (3, 'queued', 0, x'03')",
+         VALUES (3, 'queued', 0, randomblob(16))",
         "INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime, deleted)
          VALUES (1, 'later', 'LATER', 1, 0, 0, 0, 0)",
     ] {
