@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.pickedFiles
@@ -455,6 +456,16 @@ fun PhotoTile(photo: Entry, state: AppState, modifier: Modifier, onClick: () -> 
             } else {
                 Thumbnail(photo.id, photo.name, state.demo)
             }
+        }
+        // Without a picture of its own, a real file is told apart only by its name.
+        if (picture == null && !state.demo) {
+            Text(
+                photo.name,
+                Modifier.align(Alignment.BottomCenter).padding(4.dp),
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis,
+            )
         }
     }
 }

@@ -23,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
+import uniffi.telefs_android_bridge.CodeDelivery
 import uniffi.telefs_android_bridge.FoundDrive
 import uniffi.telefs_android_bridge.Login
 import uniffi.telefs_android_bridge.LoginState
@@ -50,7 +51,7 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
-enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed }
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed }
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -133,13 +134,16 @@ data class AppState(
     val cancelId: Int? = null,
     val qrAge: Int = 0,
     /** False when the sign-in code went to an e-mail, or waits for one. */
-    val codeOnPhone: Boolean = true,
+    val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
     val connectionFailed: Boolean = false,
     val catalogError: Boolean = false,
     val fileId: Int? = null,
     // Saving and sharing run at once: each has its own note.
     val saveNote: FileNote? = null,
-    val shareFailed: Boolean = false,
+    /** Why the last share or open failed. */
+    val handOutNote: FileNote? = null,
+    /** A copy of the file to open is being made. */
+    val opening: Boolean = false,
     val deletingFolder: Boolean = false,
     val demo: Boolean = false,
     val account: Account? = null,
@@ -177,7 +181,7 @@ data class AppState(
     val folder get() = entries.find { it.id == folderId }
 
     /** The first of what there is to say about the open file, and about the drive list. */
-    val fileNote get() = saveNote ?: FileNote.ShareFailed.takeIf { shareFailed }
+    val fileNote get() = saveNote ?: handOutNote
 
     val driveNote get() = addNote ?: DriveNote.SearchFailed.takeIf { searchFailed }
 
@@ -475,7 +479,7 @@ class AppModel(
     val session: ArrayList<String>?
         get() = when (state.screen) {
             Screen.Phone -> null
-            Screen.Code -> arrayListOf(state.screen.name, state.codeOnPhone.toString())
+            Screen.Code -> arrayListOf(state.screen.name, state.codeDelivery.name)
             Screen.Qr, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
             Screen.DrivePassword -> ArrayList(place ?: listOf(Screen.Main.name, "${state.drive?.id}"))
             Screen.Main -> arrayListOf(
@@ -493,7 +497,10 @@ class AppModel(
     /** Back where [session] was taken. An encrypted drive asks for its password first. */
     fun restore(session: List<String>?) {
         val screen = Screen.valueOf(session?.firstOrNull() ?: return)
-        if (screen == Screen.Code) set(state.copy(codeOnPhone = session.getOrNull(1) != "false"))
+        if (screen == Screen.Code) {
+            val delivery = CodeDelivery.entries.find { it.name == session.getOrNull(1) }
+            set(state.copy(codeDelivery = delivery ?: CodeDelivery.PHONE))
+        }
         if (screen != Screen.Drives && screen != Screen.DrivePassword && screen != Screen.Main) return show(screen)
         signedIn()
         if (screen != Screen.Main) return
@@ -587,8 +594,8 @@ class AppModel(
                 // A sign-in from nothing, also after Telegram ended the old session by itself.
                 repository.forget()
                 login.requestCode((if (own) "+" else prefix) + number, cancel)
-            }) { onPhone ->
-                set(state.copy(codeOnPhone = onPhone))
+            }) { delivery ->
+                set(state.copy(codeDelivery = delivery))
                 show(Screen.Code)
             }
         }
@@ -868,7 +875,7 @@ class AppModel(
     fun switchDrive() {
         if (state.screen != Screen.Main) return
         preparing = null
-        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, cancelled = null, addNote = null, searchFailed = false))
+        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, opening = false, cancelled = null, addNote = null, searchFailed = false))
         discover()
     }
 
@@ -883,7 +890,7 @@ class AppModel(
         val prefix = markPrefix()
         val rest = marks.opened.filterNot { it.startsWith("$prefix$id/") }
         marks.opened = listOf("$prefix$id/${LocalDate.now().toEpochDay()}") + rest.take(MOST_OPENED)
-        set(marked(state.copy(fileId = id, saveNote = null, shareFailed = false)))
+        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null)))
     }
 
     /** A file is shown in its folder, so that back leads there. */
@@ -1014,7 +1021,7 @@ class AppModel(
         val file = reachable() ?: return
         if (preparing != null) return
         viewing = view
-        set(state.copy(shareFailed = false))
+        set(state.copy(handOutNote = null))
         onShare(file)
     }
 
@@ -1022,6 +1029,8 @@ class AppModel(
     fun sharing(file: Entry, copy: suspend () -> File) {
         val mine = Any()
         preparing = mine
+        val open = viewing
+        if (open) set(state.copy(opening = true))
         scope.launch {
             var made: File? = null
             var handedOut = false
@@ -1034,12 +1043,15 @@ class AppModel(
                         // Kept until the next share, start or sign-out removes old copies.
                         if (viewing && it.extension.lowercase() in VIEWABLE) set(state.copy(viewer = it)) else onShareReady(it)
                     },
-                    { set(state.copy(shareFailed = true)) },
+                    { set(state.copy(handOutNote = if (open) FileNote.OpenFailed else FileNote.ShareFailed)) },
                 )
             } finally {
                 // Also when the screens closed while the copy was being made.
                 if (!handedOut) made?.parentFile?.deleteRecursively()
-                if (preparing === mine) preparing = null
+                if (preparing === mine) {
+                    preparing = null
+                    if (state.opening) set(state.copy(opening = false))
+                }
             }
         }
     }
@@ -1194,7 +1206,7 @@ class AppModel(
             state.screen != Screen.Main -> show(Screen.Phone)
             state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
-            state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
+            state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, handOutNote = null))
             state.tab == Tab.Files && state.folderId != null -> set(state.copy(folderId = state.folder?.parent, query = ""))
             else -> select(Tab.Home)
         }

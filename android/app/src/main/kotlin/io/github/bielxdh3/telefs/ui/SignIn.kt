@@ -63,6 +63,7 @@ import io.github.bielxdh3.telefs.FakeRepository
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.Screen
 import io.github.bielxdh3.telefs.SignInError
+import uniffi.telefs_android_bridge.CodeDelivery
 
 private val COUNTRIES = listOf(
     R.string.country_br to "+55",
@@ -322,7 +323,12 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     var code by remember { mutableStateOf("") }
     val send = { model.submitCode(code) }
     Title(stringResource(R.string.code_title))
-    if (state.codeOnPhone) Text(stringResource(R.string.code_text), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val sent = when (state.codeDelivery) {
+        CodeDelivery.PHONE -> R.string.code_text
+        CodeDelivery.EMAIL, CodeDelivery.EMAIL_SETUP_SENT -> R.string.code_email
+        CodeDelivery.EMAIL_SETUP -> R.string.code_email_setup
+    }
+    Text(stringResource(sent), color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (state.demo) Fine(stringResource(R.string.demo_code, FakeRepository.CODE))
     val type = { value: String ->
         code = value.filter(Char::isDigit).take(5)

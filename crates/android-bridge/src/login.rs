@@ -10,6 +10,7 @@
 //! it across in, and not what the Telegram client copies from it.
 
 use crate::error::BridgeError;
+use crate::ffi::CodeDelivery;
 use crate::runtime::{Cancellation, run};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -58,17 +59,19 @@ impl<T: Transport> Login<T> {
         self.step(cancel, async move { auth.check().await }).await
     }
 
-    /// Returns whether the code went to the phone rather than to an e-mail.
-    pub async fn request_code(&self, phone: String, cancel: &Cancellation) -> Result<bool> {
+    /// Returns where the code was sent.
+    pub async fn request_code(&self, phone: String, cancel: &Cancellation) -> Result<CodeDelivery> {
         let phone = Zeroizing::new(phone);
         let auth = self.auth.clone();
         self.step(cancel, async move {
             auth.request_code(&phone).await?;
             let via = auth.code_info().await.map(|info| info.via);
-            Ok(!matches!(
-                via,
-                Some(CodeVia::Email | CodeVia::EmailSetup | CodeVia::EmailSetupSent)
-            ))
+            Ok(match via {
+                Some(CodeVia::Email) => CodeDelivery::Email,
+                Some(CodeVia::EmailSetupSent) => CodeDelivery::EmailSetupSent,
+                Some(CodeVia::EmailSetup) => CodeDelivery::EmailSetup,
+                _ => CodeDelivery::Phone,
+            })
         })
         .await
     }

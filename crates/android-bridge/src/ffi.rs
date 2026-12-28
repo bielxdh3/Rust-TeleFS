@@ -52,6 +52,17 @@ impl From<error::BridgeError> for BridgeError {
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
+/// Where Telegram sent the sign-in code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CodeDelivery {
+    /// Another signed-in app, an SMS or a call.
+    Phone,
+    Email,
+    EmailSetupSent,
+    /// No code yet: the account has to add a login e-mail first.
+    EmailSetup,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NodeKind {
     Folder,
@@ -631,7 +642,7 @@ trait LoginOps: Send + Sync {
         &'a self,
         phone: String,
         cancel: &'a runtime::Cancellation,
-    ) -> Pending<'a, bool>;
+    ) -> Pending<'a, CodeDelivery>;
     fn submit_code<'a>(
         &'a self,
         code: String,
@@ -659,7 +670,7 @@ impl<T: Transport> LoginOps for login::Login<T> {
         &'a self,
         phone: String,
         cancel: &'a runtime::Cancellation,
-    ) -> Pending<'a, bool> {
+    ) -> Pending<'a, CodeDelivery> {
         Box::pin(async move { Ok(self.request_code(phone, cancel).await?) })
     }
 
@@ -718,7 +729,11 @@ impl Login {
         self.0.check(&cancel.0).await
     }
 
-    pub async fn request_code(&self, phone: String, cancel: Arc<Cancellation>) -> Result<bool> {
+    pub async fn request_code(
+        &self,
+        phone: String,
+        cancel: Arc<Cancellation>,
+    ) -> Result<CodeDelivery> {
         self.0.request_code(phone, &cancel.0).await
     }
 
