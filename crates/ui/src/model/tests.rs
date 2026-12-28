@@ -2,7 +2,7 @@ use super::*;
 use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
-    AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind,
+    AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatImportOptions, ChatInfo, ChatKind,
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, DriveTransfers, ErrorBody, FolderChannelInfo,
     FolderSyncState, ImportedChatInfo, UpdateInfo, WriteMode,
 };
@@ -1531,6 +1531,7 @@ fn opening_sync_page_loads_chat_choices_and_folder_routes() {
                 id: -1002,
                 title: "Reference group".into(),
                 kind: ChatKind::Group,
+                options: Default::default(),
             }],
         }),
     );
@@ -1607,6 +1608,7 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
         id: -1005,
         title: "Saved messages".into(),
         kind: ChatKind::SavedMessages,
+        options: Default::default(),
     }];
     r.mark();
 
@@ -1638,8 +1640,14 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     assert_eq!(
         r.take_sent(),
         vec![
-            RequestBody::ImportChat { chat_id: -1003 },
-            RequestBody::ImportChat { chat_id: -1001 },
+            RequestBody::ImportChat {
+                chat_id: -1003,
+                options: Default::default()
+            },
+            RequestBody::ImportChat {
+                chat_id: -1001,
+                options: Default::default()
+            },
         ]
     );
     assert!(r.m().is_busy(&Busy::ChatImport(-1003)));
@@ -1649,21 +1657,23 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     assert!(r.sent().is_empty(), "in-flight imports are not duplicated");
 
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1003 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1003, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1003,
             title: "Project group".into(),
             kind: ChatKind::Group,
+            options: Default::default(),
         })),
     );
     assert!(!r.m().selected_import_chats.contains(&-1003));
     assert!(r.m().selected_import_chats.contains(&-1001));
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         })),
     );
     assert!(r.m().selected_import_chats.is_empty());
@@ -1677,7 +1687,7 @@ fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() 
 
     r.act(Action::SetSnapshotInterval {
         drive: "d1".into(),
-        interval_secs: 3_333,
+        interval_secs: 7_333,
         daily_at: None,
     });
 
@@ -1685,18 +1695,18 @@ fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() 
         r.take_sent(),
         vec![RequestBody::SetSnapshotInterval {
             drive: "d1".into(),
-            interval_secs: 3_333,
+            interval_secs: 7_333,
             daily_at: None,
         }]
     );
     assert!(r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
     let mut updated = drive("d1", DriveState::Stopped);
-    updated.snapshot_interval_secs = 3_333;
+    updated.snapshot_interval_secs = 7_333;
     r.reply(
         |body| matches!(body, RequestBody::SetSnapshotInterval { .. }),
         Ok(ResponseBody::Drive(updated)),
     );
-    assert_eq!(r.m().drive("d1").unwrap().snapshot_interval_secs, 3_333);
+    assert_eq!(r.m().drive("d1").unwrap().snapshot_interval_secs, 7_333);
     assert!(!r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
 }
 
@@ -1709,15 +1719,19 @@ fn selected_chat_import_and_document_listing_use_agent_replies() {
 
     assert_eq!(
         r.take_sent(),
-        vec![RequestBody::ImportChat { chat_id: -1001 }]
+        vec![RequestBody::ImportChat {
+            chat_id: -1001,
+            options: Default::default()
+        }]
     );
     assert!(r.m().is_busy(&Busy::ChatImport(-1001)));
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         })),
     );
     assert_eq!(r.m().imported_chats[0].id, -1001);
@@ -1753,6 +1767,7 @@ fn rig_with_imported_chat() -> Rig {
         id: -1001,
         title: "Archive channel".into(),
         kind: ChatKind::Channel,
+        options: Default::default(),
     }];
     r
 }
@@ -2196,6 +2211,7 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
         id: -1001,
         title: "Old account source".into(),
         kind: ChatKind::Channel,
+        options: Default::default(),
     }];
     r.c.model.chat_documents.insert(-1001, vec![]);
     r.c.model
@@ -2312,6 +2328,52 @@ fn diagnostics_fetch_and_copy_the_log() {
     assert_eq!(r.m().logs, vec!["one".to_string(), "two".to_string()]);
     r.act(Action::CopyLogs);
     assert_eq!(r.effects(), vec![Effect::CopyText("one\ntwo".into())]);
+}
+
+/// Clearing only forgets what was shown: nothing is asked of the agent, which alone touches the
+/// log files, and the choice outlives the window.
+#[test]
+fn cleared_log_lines_stay_out_of_the_view_and_the_copy() {
+    let old = "2000-01-01T00:00:00.000000Z  INFO old".to_owned();
+    let new = "2999-01-01T00:00:00.000000Z  INFO new".to_owned();
+    let file = vec![
+        old.clone(),
+        "  trace of old".into(),
+        new.clone(),
+        "  trace of new".into(),
+    ];
+    let load = |r: &mut Rig, lines: &[String]| {
+        r.act(Action::LoadLogs);
+        r.reply(
+            |b| matches!(b, RequestBody::Diagnostics { .. }),
+            Ok(ResponseBody::Logs {
+                lines: lines.to_vec(),
+            }),
+        );
+    };
+    let mut r = Rig::logged_in(vec![]);
+    load(&mut r, &file[..2]);
+    r.mark();
+    r.effects();
+
+    r.act(Action::ClearLogs);
+    assert!(r.m().logs.is_empty());
+    assert!(r.sent().is_empty(), "the files are left alone");
+    let effects = r.effects();
+    let [Effect::SaveSettings(saved)] = &effects[..] else {
+        panic!("only the choice is saved: {effects:?}");
+    };
+
+    load(&mut r, &file);
+    assert_eq!(r.m().logs, file[2..]);
+    r.act(Action::CopyLogs);
+    assert_eq!(r.effects(), vec![Effect::CopyText(file[2..].join("\n"))]);
+
+    // the window is closed and opened again
+    let mut again = Rig::logged_in(vec![]);
+    again.c.model.prefs = saved.clone();
+    load(&mut again, &file);
+    assert_eq!(again.m().logs, file[2..]);
 }
 
 #[test]
@@ -2906,5 +2968,67 @@ fn the_accent_colour_is_chosen_and_saved() {
     assert_eq!(r.m().prefs.accent, AccentChoice::Purple);
     assert!(
         matches!(&r.effects()[..], [Effect::SaveSettings(p)] if p.accent == AccentChoice::Purple)
+    );
+}
+
+#[test]
+fn the_import_choice_goes_with_the_request() {
+    let choice = |period, date: &str| ImportChoice {
+        photos: false,
+        period,
+        date: date.into(),
+        ..ImportChoice::default()
+    };
+    let since = |period, date: &str, lang| {
+        choice(period, date)
+            .options(100_000_000, lang)
+            .map(|options| options.since)
+    };
+    assert_eq!(since(ImportPeriod::All, "", Lang::EnUs), Some(None));
+    assert_eq!(
+        since(ImportPeriod::LastMonth, "", Lang::EnUs),
+        Some(Some(100_000_000 - 30 * 86_400))
+    );
+    assert_eq!(
+        since(ImportPeriod::LastYear, "", Lang::EnUs),
+        Some(Some(100_000_000 - 365 * 86_400))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "2024-03-01", Lang::EnUs),
+        Some(Some(1_709_251_200))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "01/03/2024", Lang::PtBr),
+        Some(Some(1_709_251_200))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "31/02/2024", Lang::PtBr),
+        None
+    );
+    assert_eq!(since(ImportPeriod::FromDate, "", Lang::EnUs), None);
+    let nothing = ImportChoice {
+        photos: false,
+        videos: false,
+        other: false,
+        ..ImportChoice::default()
+    };
+    assert_eq!(nothing.options(0, Lang::EnUs), None);
+
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::SetImportChoice(nothing));
+    r.act(Action::ImportChat(-1001));
+    assert!(r.sent().is_empty(), "at least one kind is required");
+    r.act(Action::SetImportChoice(choice(ImportPeriod::All, "")));
+    r.act(Action::ImportChat(-1001));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ImportChat {
+            chat_id: -1001,
+            options: ChatImportOptions {
+                photos: false,
+                ..ChatImportOptions::default()
+            },
+        }]
     );
 }

@@ -329,3 +329,18 @@ fn a_settings_file_that_cannot_be_read_does_not_fall_back_to_the_backup() {
 
     assert!(load_write_settings_for(&settings_path, 2048).is_err());
 }
+
+#[test]
+fn a_stored_backup_interval_under_an_hour_becomes_a_day() {
+    for (stored, read) in [
+        (300, 86_400),
+        (900, 86_400),
+        (3_600, 3_600),
+        (172_800, 172_800),
+    ] {
+        let mut json = serde_json::to_value(rec("d1")).unwrap();
+        json["snapshot_interval_secs"] = stored.into();
+        let record: DriveRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(record.snapshot_interval_secs, read, "{stored}");
+    }
+}

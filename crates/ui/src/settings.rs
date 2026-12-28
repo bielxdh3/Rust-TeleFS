@@ -59,8 +59,6 @@ pub struct UiPrefs {
     pub close_to_tray: bool,
     /// The "still running in the notification area" note was shown once.
     pub tray_hint_shown: bool,
-    /// The upload warning about local saves was dismissed.
-    pub upload_notice_dismissed: bool,
     /// Start the agent when the window cannot reach it.
     pub start_agent: bool,
     /// Interface language; `None` follows the Windows display language.
@@ -80,6 +78,8 @@ pub struct UiPrefs {
     pub write_buffer_mb: u16,
     /// Part size for uploads started after the next drive mount.
     pub upload_part_size_mb: u16,
+    /// "Clear logs" was pressed at this time (as the log writes it): older lines are not shown.
+    pub logs_cleared_at: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -90,7 +90,6 @@ impl Default for UiPrefs {
             zoom: 1.0,
             close_to_tray: true,
             tray_hint_shown: false,
-            upload_notice_dismissed: false,
             start_agent: true,
             lang: None,
             start_with_windows: true,
@@ -102,6 +101,7 @@ impl Default for UiPrefs {
                 1,
             ),
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
+            logs_cleared_at: None,
         }
     }
 }
@@ -387,7 +387,6 @@ mod tests {
             zoom: 1.25,
             close_to_tray: false,
             tray_hint_shown: true,
-            upload_notice_dismissed: false,
             start_agent: false,
             lang: Some(Lang::PtBr),
             start_with_windows: false,
@@ -396,27 +395,25 @@ mod tests {
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
+            logs_cleared_at: None,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
     }
 
     #[test]
-    fn upload_notice_dismissal_round_trips_and_old_settings_show_it() {
-        let dismissed: UiPrefs = serde_json::from_value(serde_json::json!({
-            "upload_notice_dismissed": true
+    fn old_settings_with_the_removed_upload_notice_key_still_load() {
+        let old: UiPrefs = serde_json::from_value(serde_json::json!({
+            "upload_notice_dismissed": true,
+            "close_to_tray": false
         }))
         .unwrap();
-        assert_eq!(
-            serde_json::to_value(dismissed).unwrap()["upload_notice_dismissed"],
-            true
-        );
-
-        let old: UiPrefs = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(
-            serde_json::to_value(old).unwrap()["upload_notice_dismissed"],
-            false,
-            "old settings keep the notice visible until it is dismissed"
+        assert!(!old.close_to_tray);
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("upload_notice_dismissed")
+                .is_none()
         );
     }
 

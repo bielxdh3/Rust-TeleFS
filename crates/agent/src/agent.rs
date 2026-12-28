@@ -10,6 +10,7 @@ use crate::drive::{
     is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, save_drives,
     volume_config,
 };
+use crate::listing::Listings;
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
 use crate::schedule::{Clock, latest_occurrence_day};
@@ -45,7 +46,9 @@ use telefs_telegram::snapshot::{
 };
 use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
 use telefs_telegram::sync_log::{SyncError, SyncLog};
-use telefs_telegram::transport::{ChannelRef, ChannelRoute, ChatDocument, DialogKind, Transport};
+use telefs_telegram::transport::{
+    ChannelRef, ChannelRoute, ChatDocument, DialogKind, Transport, Wanted, document_category,
+};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -113,76 +116,6 @@ fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), St
 
 /// How long renaming a mapped channel may take: the folder sync waits for it.
 const CHANNEL_RENAME_DEADLINE: Duration = Duration::from_secs(30);
-
-fn document_category(name: &str, mime_type: Option<&str>) -> &'static str {
-    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let extension = leaf
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
-    let mime = mime_type.unwrap_or_default().to_ascii_lowercase();
-    let has_extension = |extensions: &[&str]| extensions.contains(&extension.as_str());
-
-    if has_extension(&[
-        "exe", "msi", "dll", "sys", "bat", "cmd", "ps1", "sh", "appx", "msix", "apk", "deb", "rpm",
-        "dmg", "pkg",
-    ]) || matches!(
-        mime.as_str(),
-        "application/x-msdownload" | "application/vnd.microsoft.portable-executable"
-    ) {
-        "Programs"
-    } else if has_extension(&[
-        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso",
-    ]) || matches!(
-        mime.as_str(),
-        "application/zip" | "application/x-7z-compressed" | "application/x-rar-compressed"
-    ) {
-        "Archives"
-    } else if mime.starts_with("image/")
-        || has_extension(&[
-            "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif", "avif",
-        ])
-    {
-        "Photos"
-    } else if mime.starts_with("video/")
-        || has_extension(&[
-            "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpeg", "mpg", "3gp",
-        ])
-    {
-        "Videos"
-    } else if mime.starts_with("audio/")
-        || has_extension(&[
-            "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "alac",
-        ])
-    {
-        "Music"
-    } else if matches!(
-        extension.as_str(),
-        "pdf"
-            | "txt"
-            | "md"
-            | "rtf"
-            | "csv"
-            | "tsv"
-            | "doc"
-            | "docx"
-            | "xls"
-            | "xlsx"
-            | "ppt"
-            | "pptx"
-            | "odt"
-            | "ods"
-            | "odp"
-            | "epub"
-    ) || mime.starts_with("text/")
-        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
-        || matches!(mime.as_str(), "application/pdf" | "application/msword")
-    {
-        "Documents"
-    } else {
-        "Other"
-    }
-}
 
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
 const MAX_REMOTE_NAME_UTF16: usize = MAX_COMPONENT_UTF16 - 40;
@@ -320,19 +253,23 @@ fn remote_name_with_suffix(name: &str, suffix: &str) -> String {
 }
 
 async fn fetch_remote_tree<T: Transport>(
+    listings: &Listings,
     transport: &T,
     dialog: i64,
+    every: Duration,
+    wanted: Wanted,
 ) -> Result<(Vec<String>, Vec<RemoteViewFile>), String> {
-    let listing = transport
-        .list_documents(dialog, usize::MAX)
-        .await
-        .map_err(|error| error.to_string())?;
-    if listing.truncated {
-        return Err(
-            "Telegram did not finish listing this chat; the previous folder was kept".into(),
-        );
+    let documents = listings.documents(transport, dialog, every, wanted).await?;
+    Ok(remote_tree_entries(dialog, &documents))
+}
+
+fn wanted(options: ChatImportOptions) -> Wanted {
+    Wanted {
+        photos: options.photos,
+        videos: options.videos,
+        other: options.other,
+        since: options.since.unwrap_or(0),
     }
-    Ok(remote_tree_entries(dialog, &listing.documents))
 }
 
 fn apply_remote_tree<T: Transport>(
@@ -1555,6 +1492,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     session_pending: std::sync::atomic::AtomicBool,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
     imported_chats: Arc<Mutex<BTreeMap<i64, ImportedChatInfo>>>,
+    listings: Arc<Listings>,
     remote_view_changes: watch::Sender<u64>,
     /// Held from reading the registry to renaming the file into place, so a slower writer can
     /// never replace a newer drives.json with an older view (all writers share one temp file).
@@ -2053,6 +1991,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drives.size(write_settings);
         let imported_chats = load_imported_chats(&paths.imported_chats_file())?;
         let (remote_view_changes, _) = watch::channel(0u64);
+        let listings = Arc::new(Listings::new(
+            paths
+                .imported_chats_file()
+                .parent()
+                .unwrap_or(Path::new(".")),
+        ));
         let agent = Arc::new(Self {
             transport,
             auth,
@@ -2064,6 +2008,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             events,
             drives,
             imported_chats: Arc::new(Mutex::new(imported_chats)),
+            listings,
             remote_view_changes,
             persist: Mutex::new(()),
             reserved_channels: Mutex::new(BTreeSet::new()),
@@ -2706,9 +2651,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::AvailableChats { chats })
     }
 
-    async fn import_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
+    async fn import_chat(
+        &self,
+        chat_id: i64,
+        options: ChatImportOptions,
+    ) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         if let Some(chat) = lock(&self.imported_chats).get(&chat_id).cloned() {
+            // importing it again is how the person asks for a full check
+            self.listings.forget(chat_id);
             self.notify_remote_views_changed();
             return Ok(ResponseBody::ImportedChat(chat));
         }
@@ -2728,6 +2679,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telefs_telegram::transport::DialogKind::Group => ChatKind::Group,
                 telefs_telegram::transport::DialogKind::Channel => ChatKind::Channel,
             },
+            options,
         };
         {
             let _persist = lock(&self.persist);
@@ -2823,6 +2775,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Err(error) = self.save() {
             tracing::warn!("imported chat {chat_id} removed, cleanup not cleared: {error:?}");
         }
+        self.listings.forget(chat_id);
         self.notify_remote_views_changed();
         self.configure_imported_dialogs().await;
         Ok(ResponseBody::Ack)
@@ -2836,16 +2789,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn list_imported_chat_documents(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
-        if !lock(&self.imported_chats).contains_key(&chat_id) {
+        let Some(options) = lock(&self.imported_chats).get(&chat_id).map(|c| c.options) else {
             return Err(err(
                 ErrorCode::NotFound,
                 "import the chat before listing its documents",
             ));
-        }
+        };
         // One more than is shown, so a chat with exactly the limit is not called truncated.
         let listing = self
             .transport
-            .list_documents(chat_id, LISTED_DOCUMENTS + 1)
+            .list_wanted_documents(chat_id, 0, LISTED_DOCUMENTS + 1, wanted(options))
             .await
             .map_err(documents_error)?;
         let truncated = listing.truncated || listing.documents.len() > LISTED_DOCUMENTS;
@@ -3943,6 +3896,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 id.to_owned(),
             );
             let ui_settings = self.paths.ui_settings_file();
+            let listings = self.listings.clone();
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
                 loop {
@@ -3958,7 +3912,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(transport.as_ref(), chat.id) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), chat.id, remote_check_every, wanted(chat.options)) => tree.map(Arc::new),
                                 };
                                 fetched.insert(chat.id, tree.clone());
                                 tree
@@ -4013,7 +3967,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 let tree = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    tree = fetch_remote_tree(transport.as_ref(), route.dialog_id) => tree.map(Arc::new),
+                                    tree = fetch_remote_tree(&listings, transport.as_ref(), route.dialog_id, remote_check_every, Wanted::default()) => tree.map(Arc::new),
                                 };
                                 fetched.insert(route.dialog_id, tree.clone());
                                 tree
@@ -5990,7 +5944,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             SnapshotNow { drive } => self.snapshot_now(&drive).await,
             RestoreCatalog { drive } => self.restore_catalog(&drive).await,
             ListAvailableChats => self.list_available_chats().await,
-            ImportChat { chat_id } => self.import_chat(chat_id).await,
+            ImportChat { chat_id, options } => self.import_chat(chat_id, options).await,
             RemoveImportedChat { chat_id } => self.remove_imported_chat(chat_id).await,
             ListImportedChats => Ok(self.list_imported_chats()),
             ListImportedChatDocuments { chat_id } => {

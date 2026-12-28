@@ -135,6 +135,108 @@ pub struct ChatListing {
     pub truncated: bool,
 }
 
+/// Which documents of a chat a listing is after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Wanted {
+    pub photos: bool,
+    pub videos: bool,
+    pub other: bool,
+    /// Unix seconds; older messages are not wanted. 0 is the whole history.
+    pub since: i64,
+}
+
+impl Default for Wanted {
+    fn default() -> Self {
+        Self {
+            photos: true,
+            videos: true,
+            other: true,
+            since: 0,
+        }
+    }
+}
+
+impl Wanted {
+    pub fn keeps(&self, name: &str, mime_type: Option<&str>) -> bool {
+        match document_category(name, mime_type) {
+            "Photos" => self.photos,
+            "Videos" => self.videos,
+            _ => self.other,
+        }
+    }
+}
+
+/// The folder a chat's document is shown in.
+pub fn document_category(name: &str, mime_type: Option<&str>) -> &'static str {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let extension = leaf
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = mime_type.unwrap_or_default().to_ascii_lowercase();
+    let has_extension = |extensions: &[&str]| extensions.contains(&extension.as_str());
+
+    if has_extension(&[
+        "exe", "msi", "dll", "sys", "bat", "cmd", "ps1", "sh", "appx", "msix", "apk", "deb", "rpm",
+        "dmg", "pkg",
+    ]) || matches!(
+        mime.as_str(),
+        "application/x-msdownload" | "application/vnd.microsoft.portable-executable"
+    ) {
+        "Programs"
+    } else if has_extension(&[
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso",
+    ]) || matches!(
+        mime.as_str(),
+        "application/zip" | "application/x-7z-compressed" | "application/x-rar-compressed"
+    ) {
+        "Archives"
+    } else if mime.starts_with("image/")
+        || has_extension(&[
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif", "avif",
+        ])
+    {
+        "Photos"
+    } else if mime.starts_with("video/")
+        || has_extension(&[
+            "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpeg", "mpg", "3gp",
+        ])
+    {
+        "Videos"
+    } else if mime.starts_with("audio/")
+        || has_extension(&[
+            "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "alac",
+        ])
+    {
+        "Music"
+    } else if matches!(
+        extension.as_str(),
+        "pdf"
+            | "txt"
+            | "md"
+            | "rtf"
+            | "csv"
+            | "tsv"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+    ) || mime.starts_with("text/")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+        || matches!(mime.as_str(), "application/pdf" | "application/msword")
+    {
+        "Documents"
+    } else {
+        "Other"
+    }
+}
+
 /// Everything needed to download a document. `Debug` hides the access hash and file reference.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DocRef {
@@ -255,6 +357,39 @@ pub trait Transport: Send + Sync + 'static {
         dialog: i64,
         limit: usize,
     ) -> impl Future<Output = TgResult<ChatListing>> + Send;
+    /// The documents of `dialog` newer than message `after`, without walking the older history.
+    fn list_new_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send {
+        async move {
+            let mut listing = self.list_documents(dialog, usize::MAX).await?;
+            listing.documents.retain(|d| d.message_id > after);
+            Ok(listing)
+        }
+    }
+    /// The `wanted` documents of `dialog`: all newer than message `after`, or with `after` 0
+    /// the newest `limit`. The default cannot tell dates apart: real transports override it.
+    fn list_wanted_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+        limit: usize,
+        wanted: Wanted,
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send {
+        async move {
+            let mut listing = if after == 0 {
+                self.list_documents(dialog, limit).await?
+            } else {
+                self.list_new_documents(dialog, after).await?
+            };
+            listing
+                .documents
+                .retain(|d| wanted.keeps(&d.name, d.mime_type.as_deref()));
+            Ok(listing)
+        }
+    }
     /// Refresh document metadata in any explicitly selected dialog. The default supports
     /// broadcast channels for transports that only implement the older channel lookup.
     fn get_dialog_message(

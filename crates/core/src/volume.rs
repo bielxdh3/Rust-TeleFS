@@ -1663,26 +1663,71 @@ impl<S: RemoteStorage> Volume<S> {
             (node, len, remote_view)
         };
         if let Some(remote) = remote_view {
-            let _permit = self
-                .inner
-                .remote
-                .acquire()
-                .await
-                .map_err(|_| CoreError::Cancelled)?;
-            let data = self
-                .inner
-                .storage
-                .get_range(&remote, offset, len as u64)
-                .await?;
-            if data.len() != len {
+            return self.read_remote_view(&node, &remote, offset, len).await;
+        }
+        self.read_published(id, &node, offset, len).await
+    }
+
+    /// A file that lives in another chat, read in blocks through the read cache like the
+    /// drive's own files (a disabled cache stores nothing).
+    async fn read_remote_view(
+        &self,
+        node: &Node,
+        remote: &RemoteRef,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let (id, version, grain) = (node.id, node.version, self.inner.cfg.block_size);
+        let end = offset + len as u64;
+        let block_end = |k: u64| node.size.min((k + 1) * grain);
+        let mut out = Vec::with_capacity(len);
+        let mut k = offset / grain;
+        let last = (end - 1) / grain;
+        while k <= last {
+            let start = k * grain;
+            let (from, to) = (offset.max(start), end.min(block_end(k)));
+            if let Some(d) = self.read_cached(id, version, (start, block_end(k)), from, to)? {
+                out.extend_from_slice(&d);
+                k += 1;
+                continue;
+            }
+            let mut k1 = k;
+            while k1 < last
+                && k1 - k + 1 < MAX_RUN_BLOCKS
+                && !self.inner.cache.has_block(id, version, (k1 + 1) * grain)?
+            {
+                k1 += 1;
+            }
+            let want = block_end(k1) - start;
+            let data = {
+                let _permit = self
+                    .inner
+                    .remote
+                    .acquire()
+                    .await
+                    .map_err(|_| CoreError::Cancelled)?;
+                self.inner.storage.get_range(remote, start, want).await?
+            };
+            if data.len() as u64 != want {
                 return Err(CoreError::Integrity(format!(
                     "short read from remote view file {}",
                     node.name
                 )));
             }
-            return Ok(data);
+            let to = end.min(block_end(k1));
+            out.extend_from_slice(&data[(from - start) as usize..(to - start) as usize]);
+            for (j, block) in (k..).zip(data.chunks(grain as usize)) {
+                let guard = self.guard(id);
+                let _st = lock(&guard);
+                if matches!(self.inner.catalog.get(id), Ok(n) if n.version == version) {
+                    self.inner
+                        .cache
+                        .put_clean_block(id, version, j * grain, block)?;
+                }
+            }
+            k = k1 + 1;
         }
-        self.read_published(id, &node, offset, len).await
+        Ok(out)
     }
 
     /// Like [`Volume::read`]; cancelling `token` abandons the download with `Cancelled`.

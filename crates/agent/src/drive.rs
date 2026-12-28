@@ -10,13 +10,26 @@ use telefs_core::error::{CoreError, Result as CoreResult};
 use telefs_core::volume::try_holds_a_catalog;
 use telefs_ipc::protocol::{
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_UPLOAD_PART_SIZE_MB, DriveOptions,
-    UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode,
+    MIN_SNAPSHOT_INTERVAL_SECS, UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode,
 };
 use telefs_ipc::write_buffer::{MIGRATION_MARKER, default_mb, effective_mb, machine_cap_mb};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 
 fn default_snapshot_interval_secs() -> u64 {
     DEFAULT_SNAPSHOT_INTERVAL_SECS
+}
+
+/// Intervals under an hour are no longer offered (the old default was 15 minutes).
+fn stored_snapshot_interval_secs<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let secs = u64::deserialize(deserializer)?;
+    Ok(if secs < MIN_SNAPSHOT_INTERVAL_SECS {
+        DEFAULT_SNAPSHOT_INTERVAL_SECS
+    } else {
+        secs
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +40,10 @@ pub struct DriveRecord {
     pub access_hash: i64,
     pub options: DriveOptions,
     pub encrypted: bool,
-    #[serde(default = "default_snapshot_interval_secs")]
+    #[serde(
+        default = "default_snapshot_interval_secs",
+        deserialize_with = "stored_snapshot_interval_secs"
+    )]
     pub snapshot_interval_secs: u64,
     /// Minutes after local midnight; overrides the interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]

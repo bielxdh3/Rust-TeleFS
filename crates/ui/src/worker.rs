@@ -665,7 +665,10 @@ mod tests {
     fn requests_that_wait_on_telegram_outlive_the_ordinary_deadline() {
         let drive = || "archive".to_owned();
         for body in [
-            RequestBody::ImportChat { chat_id: -1001 },
+            RequestBody::ImportChat {
+                chat_id: -1001,
+                options: Default::default(),
+            },
             RequestBody::SetFolderChannel {
                 drive: drive(),
                 folder: "/a".into(),
