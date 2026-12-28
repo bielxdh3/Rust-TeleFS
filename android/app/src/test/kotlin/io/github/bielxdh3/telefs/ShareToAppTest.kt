@@ -10,6 +10,7 @@ import io.github.bielxdh3.telefs.upload.UploadHost
 import kotlinx.coroutines.Dispatchers
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -74,8 +75,23 @@ class ShareToAppTest {
         for (action in listOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) {
             val intent = Intent(action).setType("image/jpeg").addCategory(Intent.CATEGORY_DEFAULT).setPackage(app.packageName)
             val found = app.packageManager.queryIntentActivities(intent, 0).map { it.activityInfo.name }
-            assertEquals(action, listOf(MainActivity::class.java.name), found)
+            assertEquals(action, listOf(ShareActivity::class.java.name), found)
         }
+    }
+
+    /** Into the app already open, not a second copy of it in the sender's task. */
+    @Test
+    fun theShareIsHandedToTheOneMainScreen() {
+        val shared = send("content://picked/1").setClass(app, ShareActivity::class.java)
+        val forwarder = Robolectric.buildActivity(ShareActivity::class.java, shared).setup().get()
+
+        val next = shadowOf(forwarder).nextStartedActivity
+        assertEquals(MainActivity::class.java.name, next.component?.className)
+        assertEquals(Intent.ACTION_SEND, next.action)
+        val flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION
+        assertEquals(flags, next.flags and flags)
+        assertTrue(forwarder.isFinishing)
     }
 
     @Test

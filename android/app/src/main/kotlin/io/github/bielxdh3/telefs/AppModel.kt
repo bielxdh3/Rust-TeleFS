@@ -1012,6 +1012,23 @@ class AppModel(
         return true
     }
 
+    /** Files shared by another app, until a drive is on screen to take them. */
+    private var incoming: (() -> List<PickedFile>)? = null
+
+    fun receive(read: () -> List<PickedFile>) {
+        val before = incoming
+        incoming = { before?.invoke().orEmpty() + read() }
+        takeIncoming()
+    }
+
+    private fun takeIncoming() {
+        val read = incoming ?: return
+        if (state.screen != Screen.Main) return
+        incoming = null
+        addFiles(read)
+        if (!state.readOnly) select(Tab.Uploads)
+    }
+
     /** Queues the files chosen in the picker into the current folder. [read] asks their providers. */
     fun addFiles(read: () -> List<PickedFile>) {
         // A real drive queues by writing the file; only the fake is told to.
