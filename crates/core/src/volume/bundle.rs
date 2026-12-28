@@ -234,8 +234,23 @@ impl<S: RemoteStorage> Volume<S> {
         match gathered {
             Gathered::Nothing => {}
             Gathered::Alone(id) => {
-                reports.push(self.upload_claimed(id, token).await?);
-                claims.end(id);
+                // cut like a bundle send, so a cancel does not wait for the wire; the job stays
+                // on the list, which gives it back
+                let sent = tokio::select! {
+                    biased;
+                    () = token.cancelled() => None,
+                    sent = self.upload_claimed(id, token) => Some(sent),
+                };
+                match sent {
+                    Some(report) => {
+                        reports.push(report?);
+                        claims.end(id);
+                    }
+                    None => reports.push(UploadReport {
+                        node: id,
+                        outcome: UploadOutcome::Cancelled,
+                    }),
+                }
             }
             Gathered::Send {
                 namespace,
