@@ -1097,6 +1097,28 @@ impl Transport for FakeTransport {
         })
     }
 
+    async fn list_wanted_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+        limit: usize,
+        wanted: Wanted,
+    ) -> TgResult<ChatListing> {
+        let mut listing = if after == 0 {
+            self.list_documents(dialog, usize::MAX).await?
+        } else {
+            self.list_new_documents(dialog, after).await?
+        };
+        let g = self.g();
+        listing.documents.retain(|d| {
+            let sent = g.document_dates.get(&(dialog, d.message_id));
+            sent.is_none_or(|&sent| sent >= wanted.since)
+                && wanted.keeps(&d.name, d.mime_type.as_deref())
+        });
+        listing.documents.truncate(limit);
+        Ok(listing)
+    }
+
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
         self.enter("delete_channel").await?;
         let mut g = self.g();

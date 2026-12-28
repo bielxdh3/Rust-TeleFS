@@ -591,6 +591,9 @@ impl RequestBody {
             | ClearCache { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
+            ImportChat { options, .. } if !(options.photos || options.videos || options.other) => {
+                Err("nothing was chosen to import".into())
+            }
             ImportChat { chat_id, .. }
             | RemoveImportedChat { chat_id }
             | ListImportedChatDocuments { chat_id } => {
