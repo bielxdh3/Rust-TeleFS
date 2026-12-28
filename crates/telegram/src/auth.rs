@@ -291,12 +291,25 @@ impl<T: Transport> Auth<T> {
         self.transport.resend_code().await.map_err(map_err)
     }
 
-    pub async fn send_login_email(&self, _email: &str) -> Result<(), AuthError> {
-        Err(AuthError::WrongState("not built yet"))
+    /// Set up the login e-mail Telegram requires before it sends a code.
+    pub async fn send_login_email(&self, email: &str) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport
+            .send_login_email(email.trim())
+            .await
+            .map_err(map_err)
     }
 
-    pub async fn confirm_login_email(&self, _code: &str) -> Result<(), AuthError> {
-        Err(AuthError::WrongState("not built yet"))
+    pub async fn confirm_login_email(&self, code: &str) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport
+            .confirm_login_email(code.trim())
+            .await
+            .map_err(map_err)
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<AuthState, AuthError> {

@@ -5648,8 +5648,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 })
                 .await
             }
-            AuthLoginEmail { .. } | AuthConfirmLoginEmail { .. } => {
-                Err(err(ErrorCode::Unsupported, "not built yet"))
+            AuthLoginEmail { email } => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .send_login_email(email.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
+                })
+                .await
+            }
+            AuthConfirmLoginEmail { code } => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .confirm_login_email(code.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
+                })
+                .await
             }
             AuthLogout => {
                 self.cancel_auth_transitions();

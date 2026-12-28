@@ -299,7 +299,8 @@ fn code_info(sent: &tl::types::auth::SentCode) -> CodeInfo {
         SentCodeType::Call(_) | SentCodeType::FlashCall(_) | SentCodeType::MissedCall(_) => {
             CodeVia::Call
         }
-        SentCodeType::EmailCode(_) | SentCodeType::SetUpEmailRequired(_) => CodeVia::Other,
+        SentCodeType::EmailCode(_) => CodeVia::Email,
+        SentCodeType::SetUpEmailRequired(_) => CodeVia::EmailSetup,
     };
     let next = sent.next_type.as_ref().map(|next| match next {
         CodeType::Sms | CodeType::FragmentSms => CodeVia::Sms,
@@ -313,6 +314,14 @@ fn code_info(sent: &tl::types::auth::SentCode) -> CodeInfo {
             .and_then(|t| u32::try_from(t).ok())
             .unwrap_or(0),
     }
+}
+
+fn login_setup(pending: &PendingCode) -> tl::enums::EmailVerifyPurpose {
+    tl::types::EmailVerifyPurposeLoginSetup {
+        phone_number: pending.phone.clone(),
+        phone_code_hash: pending.hash.clone(),
+    }
+    .into()
 }
 
 fn pending_code(phone: String, answer: tl::enums::auth::SentCode) -> TgResult<PendingCode> {
@@ -1540,18 +1549,69 @@ impl Transport for GrammersTransport {
         Ok(())
     }
 
+    async fn send_login_email(&self, email: &str) -> TgResult<()> {
+        let mut guard = self.code.lock().await;
+        let pending = guard
+            .as_mut()
+            .ok_or_else(|| other("no login code was requested"))?;
+        self.client()
+            .invoke(&tl::functions::account::SendVerifyEmailCode {
+                purpose: login_setup(pending),
+                email: email.to_owned(),
+            })
+            .await
+            .map_err(map_err)?;
+        pending.info.via = CodeVia::EmailSetupSent;
+        Ok(())
+    }
+
+    async fn confirm_login_email(&self, code: &str) -> TgResult<()> {
+        let mut guard = self.code.lock().await;
+        let pending = guard
+            .as_ref()
+            .ok_or_else(|| other("no login code was requested"))?;
+        let phone = pending.phone.clone();
+        let verified = self
+            .client()
+            .invoke(&tl::functions::account::VerifyEmail {
+                purpose: login_setup(pending),
+                verification: tl::types::EmailVerificationCode {
+                    code: code.to_owned(),
+                }
+                .into(),
+            })
+            .await
+            .map_err(map_err)?;
+        match verified {
+            tl::enums::account::EmailVerified::Login(login) => {
+                *guard = Some(pending_code(phone, login.sent_code)?);
+                Ok(())
+            }
+            tl::enums::account::EmailVerified::Verified(_) => {
+                Err(other("Telegram did not send the login code"))
+            }
+        }
+    }
+
     async fn sign_in(&self, code: &str) -> TgResult<SignIn> {
         let guard = self.code.lock().await;
         let pending = guard
             .as_ref()
             .ok_or_else(|| other("no login code was requested"))?;
+        // an e-mailed code is a verification of the e-mail, not a phone code
+        let emailed = pending.info.via == CodeVia::Email;
         let answer = self
             .client()
             .invoke(&tl::functions::auth::SignIn {
                 phone_number: pending.phone.clone(),
                 phone_code_hash: pending.hash.clone(),
-                phone_code: Some(code.to_owned()),
-                email_verification: None,
+                phone_code: (!emailed).then(|| code.to_owned()),
+                email_verification: emailed.then(|| {
+                    tl::types::EmailVerificationCode {
+                        code: code.to_owned(),
+                    }
+                    .into()
+                }),
             })
             .await
             .map_err(map_err);

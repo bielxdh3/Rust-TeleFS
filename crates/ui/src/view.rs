@@ -581,10 +581,36 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
         CodeVia::App => Some("Sent to your Telegram app."),
         CodeVia::Sms => Some("Sent by SMS."),
         CodeVia::Call => Some("Told in a phone call."),
-        CodeVia::Email | CodeVia::EmailSetup | CodeVia::EmailSetupSent | CodeVia::Other => None,
+        CodeVia::Email => Some("Sent to your login e-mail."),
+        CodeVia::EmailSetupSent => Some("Check your e-mail for the code."),
+        CodeVia::EmailSetup | CodeVia::Other => None,
     });
     if let Some(sent) = sent {
         widgets::small_muted(ui, sent);
+    }
+    // Telegram sends no code until the account has a login e-mail.
+    if delivery.is_some_and(|d| d.via == CodeVia::EmailSetup) {
+        ui.add_space(theme::space::M);
+        widgets::field(
+            ui,
+            "Login e-mail",
+            &mut model.login.email.0,
+            "you@example.com",
+            false,
+            254,
+        );
+        if let Some(error) = &model.login.error {
+            error_message(ui, error);
+        }
+        ui.add_space(theme::space::M);
+        let enabled = !model.is_busy(&Busy::Login);
+        if widgets::button(ui, widgets::Kind::Primary, None, "Send code", enabled).clicked() {
+            actions.push(Action::SubmitLoginEmail);
+        }
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Start over", true).clicked() {
+            actions.push(Action::RestartLogin);
+        }
+        return;
     }
     if let Some(wait) = model.resend_wait_secs() {
         let label = tr(match delivery.and_then(|d| d.next) {

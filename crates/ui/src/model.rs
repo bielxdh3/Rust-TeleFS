@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
-    DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
+    CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
     MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret,
     SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState, WriteMode,
 };
@@ -1468,9 +1468,16 @@ impl Model {
                 }
                 self.login.error = None;
                 self.busy.insert(Busy::Login);
+                let code = Secret::new(code);
+                let confirming_email = self
+                    .login
+                    .code_delivery
+                    .is_some_and(|(d, _)| d.via == CodeVia::EmailSetupSent);
                 self.request(
-                    RequestBody::AuthSubmitCode {
-                        code: Secret::new(code),
+                    if confirming_email {
+                        RequestBody::AuthConfirmLoginEmail { code }
+                    } else {
+                        RequestBody::AuthSubmitCode { code }
                     },
                     Pending::Login,
                 );
@@ -1483,7 +1490,27 @@ impl Model {
                 self.busy.insert(Busy::Login);
                 self.request(RequestBody::AuthResendCode, Pending::Login);
             }
-            Action::SubmitLoginEmail => {}
+            Action::SubmitLoginEmail => {
+                if self.is_busy(&Busy::Login) {
+                    return;
+                }
+                let email = self.login.email.0.trim().to_owned();
+                let valid = email
+                    .split_once('@')
+                    .is_some_and(|(name, host)| !name.is_empty() && host.contains('.'));
+                if !valid || email.len() > 254 {
+                    self.login.error = Some(tr("Enter a valid e-mail address.").into_owned());
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                self.request(
+                    RequestBody::AuthLoginEmail {
+                        email: Secret::new(email),
+                    },
+                    Pending::Login,
+                );
+            }
             Action::SubmitPassword => {
                 if self.is_busy(&Busy::Login) {
                     return;
