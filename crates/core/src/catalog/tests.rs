@@ -58,6 +58,19 @@ fn a_remote_view_is_recognised_while_a_write_is_in_progress() {
 }
 
 #[test]
+fn the_used_size_is_answered_while_a_write_is_in_progress() {
+    let (_d, cat, db) = setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    db.tx(|_| {
+        let cat = cat.clone();
+        std::thread::spawn(move || tx.send(cat.used_bytes().unwrap()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(0));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn mkdir_create_lookup_list_stat() {
     let (_d, cat, _) = setup();
     let docs = cat.mkdir(ROOT_ID, "Docs").unwrap();
