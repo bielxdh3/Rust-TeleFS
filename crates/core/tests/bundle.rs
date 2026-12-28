@@ -673,6 +673,79 @@ async fn eight_workers_gather_small_files_into_one_bundle() {
     assert_eq!(fx.storage.calls(Op::Put), 1);
 }
 
+/// `count` small files in one folder, four to a document, eight remote calls at once.
+async fn one_folder_of_bundles(count: usize) -> Fx {
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.max_remote_concurrency = 8;
+    let fx = Fx::with_config(cfg);
+    fx.storage.set_max_part_size(4096);
+    fx.vol.set_bundle_limit(1024);
+    for i in 0..count {
+        let mut data = vec![0; 1024];
+        data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        fx.put_file(&format!("/f{i:03}"), &data).await;
+    }
+    fx
+}
+
+fn journaled(fx: &Fx) -> i64 {
+    let db = rusqlite::Connection::open(fx.dir.path().join("vol").join("catalog.db")).unwrap();
+    db.query_row("SELECT COUNT(*) FROM bundle_members", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Regression: one document at a time was on the way, however many files waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouping_keeps_several_documents_of_one_folder_on_the_way() {
+    let fx = one_folder_of_bundles(48).await;
+    fx.storage.close_gate(Op::Put);
+    let worker = fx.vol.clone();
+    let uploading = tokio::spawn(async move { worker.run_uploads(8).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 8).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // bounded: the next group is neither read nor claimed until a document has been sent
+    assert_eq!(fx.storage.calls(Op::Put), 8);
+    assert!(fx.vol.stats().unwrap().queue.uploading <= 33);
+    // a clean-up pass must leave the journals of the sends on the way alone
+    assert_eq!(journaled(&fx), 32);
+    fx.vol.process_deletions(100).await.unwrap();
+    assert_eq!(journaled(&fx), 32);
+
+    fx.storage.open_gate(Op::Put);
+    let reports = uploading.await.unwrap().unwrap();
+    assert_eq!(reports.len(), 48);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed),
+        "{reports:?}"
+    );
+    assert_eq!(fx.storage.calls(Op::Put), 12);
+    assert_eq!(journaled(&fx), 0);
+}
+
+/// Not a timing gate: the figures go straight to stderr, which the test harness does not hide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouped_upload_figures_with_a_slow_transport() {
+    let fx = one_folder_of_bundles(200).await;
+    fx.storage.set_latency(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let reports = fx.vol.run_uploads(8).await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(reports.len(), 200);
+    std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "GROUPING: 200 files of 1 KiB, 200 ms per send: {} documents in {elapsed:?}, peak {} in flight\n",
+            fx.storage.calls(Op::Put),
+            fx.storage.max_in_flight(Op::Put),
+        ),
+    )
+    .unwrap();
+}
+
 /// The bundle buffer is part of the RAM write buffer: writers leave a share of it free, and a
 /// bundle is never larger than that share.
 #[tokio::test]
