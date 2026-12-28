@@ -2511,20 +2511,6 @@ async fn a_file_moved_to_the_trash_is_counted_as_deleted() {
     assert_eq!(v.take_deleted_files(), 1);
 }
 
-#[tokio::test]
-async fn a_file_moved_to_the_trash_is_counted_as_deleted() {
-    let fx = Fx::new(1 << 20);
-    let v = fx.open("boot");
-    v.default_trash_days(30).unwrap();
-    let h = put(&v, "/a", b"data").await;
-    v.close(h).unwrap();
-
-    v.delete("/a").unwrap();
-
-    assert_eq!(v.trash().unwrap().len(), 1);
-    assert_eq!(v.take_deleted_files(), 1);
-}
-
 /// Two queued small files, and the next job that is given back fails to be.
 async fn two_jobs_and_a_failing_requeue(fx: &Fx) -> (Vol, NodeId) {
     let v = fx.open("boot");
