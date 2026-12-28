@@ -2531,3 +2531,40 @@ async fn cancel_and_pause_take_the_identity_listed_while_the_same_copy_is_writin
         "the cancel was refused while the same copy went on"
     );
 }
+
+/// Another file's permanent upload error, met while making room, is not this writer's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_files_large_upload_error_does_not_fail_this_writer() {
+    let budget = crate::cache::RamBudget::new(2 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let h = v.create("/other.bin").unwrap();
+    v.write(h, 0, &pattern(2 * MIB as usize)).await.unwrap();
+    v.close(h).unwrap();
+    fx.storage.fail_next(
+        Op::Put,
+        2, // both parts in flight
+        Fault::Permanent,
+    );
+
+    let mine = v.create("/mine.bin").unwrap();
+    v.write(mine, 0, b"x").await.unwrap();
+}
+
+/// The same for a file too small for a part, which only the queue can send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_files_queued_upload_error_does_not_fail_this_writer() {
+    let budget = crate::cache::RamBudget::new(2 * MIB);
+    let mut fx = ram_fx(&budget);
+    fx.cfg.block_size = MIB / 2;
+    let v = fx.open("A");
+    for path in ["/one.bin", "/two.bin", "/three.bin", "/four.bin"] {
+        let h = v.create(path).unwrap();
+        v.write(h, 0, &pattern(MIB as usize / 2)).await.unwrap();
+        v.close(h).unwrap();
+    }
+    fx.storage.fail_next(Op::Put, 1, Fault::Permanent);
+
+    let mine = v.create("/mine.bin").unwrap();
+    v.write(mine, 0, b"x").await.unwrap();
+}
