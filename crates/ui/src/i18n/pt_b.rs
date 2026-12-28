@@ -1132,6 +1132,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "could not delete the local files of the removed drive: {}",
         "Não foi possível apagar os arquivos locais do drive removido: {}",
     ),
+    ("Clear logs", "Limpar logs"),
     ("What to bring", "O que trazer"),
     ("Photos", "Fotos"),
     ("Videos", "Vídeos"),

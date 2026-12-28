@@ -66,6 +66,8 @@ pub struct UiPrefs {
     pub write_buffer_mb: u16,
     /// Part size for uploads started after the next drive mount.
     pub upload_part_size_mb: u16,
+    /// "Clear logs" was pressed at this time (as the log writes it): older lines are not shown.
+    pub logs_cleared_at: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -86,6 +88,7 @@ impl Default for UiPrefs {
                 1,
             ),
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
+            logs_cleared_at: None,
         }
     }
 }

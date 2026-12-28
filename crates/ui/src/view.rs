@@ -2717,6 +2717,17 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::CopyLogs);
                 }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Ghost,
+                    Some(widgets::icon::DELETE),
+                    "Clear logs",
+                    !model.logs.is_empty(),
+                )
+                .clicked()
+                {
+                    actions.push(Action::ClearLogs);
+                }
                 if model.log_copy_confirmation_visible() {
                     widgets::small_muted(ui, "Copied");
                 }
@@ -4436,59 +4447,75 @@ mod tests {
     }
 
     #[test]
-    fn a_drive_with_every_pending_file_paused_does_not_say_it_waits_for_a_slot() {
-        for (paused_files, expected, absent) in [
-            (2, "Uploads are paused", "Waiting for an upload slot"),
-            (1, "Waiting for an upload slot", "Uploads are paused"),
-        ] {
+    fn a_drive_card_on_uploads_is_one_row_and_shows_trouble_only_when_there_is_some() {
+        let show = |info: TransferInfo| {
             let mut state = logged_in_ui();
             state.model.page = Page::Uploads;
             state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
             state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-            state.model.transfers.insert(
-                "a".into(),
-                TransferInfo {
-                    queued: 2,
-                    paused: paused_files,
-                    pending_bytes: 512,
-                    ..Default::default()
-                },
-            );
-            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
-            assert!(harness.query_all_by_label(expected).next().is_some());
-            assert!(harness.query_all_by_label(absent).next().is_none());
+            state.model.transfers.insert("a".into(), info);
+            harness_for(state, vec2(1_080.0, 3_000.0))
+        };
+        let quiet = show(TransferInfo {
+            queued: 2,
+            pending_bytes: 512,
+            ..Default::default()
+        });
+        quiet.get_by_label("2 pending");
+        quiet.get_by_label("Written to SSD");
+        for gone in [
+            "Disk writes",
+            "Retry count",
+            "Waiting for an upload slot",
+            "Check recovered files",
+        ] {
+            assert!(quiet.query_by_label(gone).is_none(), "still shown: {gone}");
         }
+        let trouble = show(TransferInfo {
+            failed: 1,
+            unverified: 2,
+            ..Default::default()
+        });
+        trouble.get_by_label("Check recovered files");
     }
 
     #[test]
-    fn a_drive_with_only_unverified_files_asks_for_a_decision_in_either_language() {
-        for (lang, expected, absent) in [
-            (
-                crate::i18n::Lang::EnUs,
-                "Recovered files are waiting for your decision",
-                "Waiting for an upload slot",
-            ),
-            (
-                crate::i18n::Lang::PtBr,
-                "Arquivos recuperados aguardam sua decisão",
-                "Esperando uma vaga de envio",
-            ),
+    fn the_read_cache_is_told_apart_from_ram_and_numbers_keep_their_unit() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.env.free_letters = vec!['D'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&['D'])));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("Not the RAM used to copy files to the drive.");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::TextInput,
+            "Cache for opening files (on disk)",
+        );
+        harness.get_by_label("GB");
+        assert!(
+            harness
+                .query_all_by_role(egui::accesskit::Role::SpinButton)
+                .next()
+                .is_none(),
+            "a number that drags"
+        );
+    }
+
+    #[test]
+    fn the_backup_screen_has_no_grey_lines() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        for gone in [
+            "The last backup time is not available yet.",
+            "Mount the drive before making a backup.",
         ] {
-            let mut state = logged_in_ui();
-            state.model.page = Page::Uploads;
-            state.model.prefs.lang = Some(lang);
-            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-            state.model.transfers.insert(
-                "a".into(),
-                TransferInfo {
-                    unverified: 2,
-                    pending_bytes: 512,
-                    ..Default::default()
-                },
+            assert!(
+                harness.query_by_label(gone).is_none(),
+                "still shown: {gone}"
             );
-            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
-            assert!(harness.query_all_by_label(expected).next().is_some());
-            assert!(harness.query_all_by_label(absent).next().is_none());
         }
     }
 
@@ -4848,14 +4875,21 @@ mod tests {
             );
         harness.run();
 
+        let field = harness.get_by_role_and_label(
+            egui::accesskit::Role::TextInput,
+            "Automatic backup frequency",
+        );
+        field.click();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         harness
             .get_by_role_and_label(
-                egui::accesskit::Role::ComboBox,
+                egui::accesskit::Role::TextInput,
                 "Automatic backup frequency",
             )
-            .click();
+            .type_text("48");
         harness.run_steps(2);
-        harness.get_by_label("Every 30 minutes").click();
+        harness.key_press(egui::Key::Enter);
         harness.run_steps(2);
         let sent: Vec<_> = harness
             .state()
@@ -4868,8 +4902,8 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            vec![1_800],
-            "exactly one request with the selected value"
+            vec![48 * 3_600],
+            "exactly one request with the typed value"
         );
         assert!(
             harness
@@ -5903,12 +5937,18 @@ mod tests {
         let harness = harness_for(state, vec2(1_080.0, 1_100.0));
         assert_eq!(
             harness
-                .query_all_by_role_and_label(egui::accesskit::Role::Label, "Tamanho do cache local")
+                .query_all_by_role_and_label(
+                    egui::accesskit::Role::Label,
+                    "Cache para abrir arquivos (no disco)"
+                )
                 .count(),
             1,
             "the cache size label is shown twice"
         );
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Tamanho do cache local");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            "Cache para abrir arquivos (no disco)",
+        );
     }
 
     #[test]
@@ -6056,7 +6096,7 @@ mod tests {
             "Enable read cache",
             "Cache folder",
             "Thumbnail and icon cache",
-            "Delete what hasn't been opened in",
+            "Remove from cache what has not been opened in",
             "RAM buffer for this drive",
         ] {
             assert!(
@@ -6092,7 +6132,10 @@ mod tests {
         harness.run_steps(4);
         open_advanced(&mut harness);
         harness.get_by_label("Enable read cache");
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Slider,
+            "Cache for opening files (on disk)",
+        );
         harness.get_by_label("Cache folder");
     }
 
@@ -6109,14 +6152,17 @@ mod tests {
         harness.run_steps(4);
         open_advanced(&mut harness);
         harness.get_by_role_and_label(
-            egui::accesskit::Role::SpinButton,
-            "Delete what hasn't been opened in",
+            egui::accesskit::Role::TextInput,
+            "Remove from cache what has not been opened in",
         );
         harness.get_by_label("Use a size limit");
         let slider = |h: &egui_kittest::Harness<'_, _>| {
-            h.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size")
-                .accesskit_node()
-                .is_disabled()
+            h.get_by_role_and_label(
+                egui::accesskit::Role::Slider,
+                "Cache for opening files (on disk)",
+            )
+            .accesskit_node()
+            .is_disabled()
         };
         assert!(!slider(&harness));
         harness.get_by_label("Don't use a size limit").click();

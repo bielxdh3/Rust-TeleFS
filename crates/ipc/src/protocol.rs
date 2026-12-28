@@ -1421,20 +1421,21 @@ mod tests {
 
     #[test]
     fn snapshot_interval_setting_has_safe_bounds() {
-        for seconds in [300, 900, 86_400] {
+        for seconds in [3_600, 86_400, 2_419_200] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_snapshot_interval","drive":"d1","interval_secs":{seconds}}}"#
             ))
             .unwrap();
             assert!(request.validate().is_ok());
         }
-        for seconds in [0, 299, 86_401] {
+        for seconds in [0, 900, 3_599, 2_419_201] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_snapshot_interval","drive":"d1","interval_secs":{seconds}}}"#
             ))
             .unwrap();
             assert!(request.validate().is_err());
         }
+        assert_eq!(DEFAULT_SNAPSHOT_INTERVAL_SECS, 86_400);
     }
 
     #[test]
