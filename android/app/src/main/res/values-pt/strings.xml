@@ -208,7 +208,6 @@
     <string name="accent_purple">Roxo</string>
     <string name="accent_orange">Laranja</string>
     <string name="backup_title">Backup automático</string>
-    <string name="backup_text">Arquivos novos e alterados destas pastas são enviados para este drive. Apagar no celular nunca apaga do drive.</string>
     <string name="backup_off">Desativado. Escolha uma pasta para começar.</string>
     <string name="backup_choose">Escolher pasta</string>
     <string name="backup_to">para Backup/%1$s</string>

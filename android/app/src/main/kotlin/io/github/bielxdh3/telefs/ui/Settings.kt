@@ -258,11 +258,13 @@ fun BackupSection(folders: List<BackupFolder>, onChoose: () -> Unit, onStop: (St
     var leaving by remember { mutableStateOf<BackupFolder?>(null) }
     Section(stringResource(R.string.backup_title))
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            stringResource(if (folders.isEmpty()) R.string.backup_off else R.string.backup_text),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall,
-        )
+        if (folders.isEmpty()) {
+            Text(
+                stringResource(R.string.backup_off),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         for (folder in folders) {
             Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
