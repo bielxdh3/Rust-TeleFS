@@ -189,8 +189,7 @@ impl<S: RemoteStorage> Volume<S> {
             st.staged = true;
         }
         if !self.being_written(node.id, None) {
-            let id = self.inner.queue.upload_id(node.id)?;
-            lock(&self.inner.listed_ids).insert(node.id, id);
+            self.inner.queue.list_current_id(node.id)?;
         }
         Ok(was_dirty)
     }

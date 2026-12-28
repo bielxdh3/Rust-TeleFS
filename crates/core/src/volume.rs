@@ -406,9 +406,6 @@ struct Inner<S> {
     node_pauses: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
     /// Parts over [`PAUSE_CANCEL_LIMIT`] on the wire, per node: a pause lets them finish.
     finishing_parts: Mutex<HashMap<NodeId, usize>>,
-    /// The upload identity the window is given, per node: one for a whole writing session, while
-    /// the remote's `upload_id` rotates with every change.
-    listed_ids: Mutex<HashMap<NodeId, UploadId>>,
     /// Remote reads and deletes.
     remote: Semaphore,
     /// Number of concurrent remote part calls, kept separate so small parts can fill lanes.
@@ -781,7 +778,6 @@ impl<S: RemoteStorage> Volume<S> {
                 node_cancels: Mutex::default(),
                 node_pauses: Mutex::default(),
                 finishing_parts: Mutex::default(),
-                listed_ids: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
                 quiesce: CancellationToken::new(),

@@ -393,6 +393,16 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
     if !present {
         tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")?;
     }
+    // `listed_id`: the upload identity the window is given, kept for a whole writing session
+    // while `upload_id` rotates with every change. NULL: `upload_id` itself.
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'listed_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN listed_id BLOB")?;
+    }
     // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
     // file whose empty node is not its content (1: bytes lost or discarded, 2: being created,
     // 3: being saved over after 1, 4: being imported).
