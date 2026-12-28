@@ -4642,8 +4642,9 @@ mod tests {
                 .count(),
             0
         );
-        // a day is shown in hours, the smallest unit offered
-        assert!(harness.query_all_by_value("24").count() > 0);
+        // the daily default reads as one day
+        assert!(harness.query_all_by_value("1").count() > 0);
+        assert_eq!(harness.query_all_by_value("24").count(), 0);
         harness
             .get_by_role_and_label(
                 egui::accesskit::Role::ComboBox,
@@ -4671,6 +4672,46 @@ mod tests {
             .click();
         harness.run_steps(2);
         assert_eq!(harness.query_all_by_label("Dias").count(), 1);
+    }
+
+    #[test]
+    fn choosing_another_backup_unit_converts_the_number_and_keeps_the_duration() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state
+            .model
+            .drives
+            .push(sample_drive("d1", DriveState::Stopped));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+        for (unit, shown) in [("Hours", "24"), ("Weeks", "0.14"), ("Days", "1")] {
+            harness
+                .get_by_role_and_label(
+                    egui::accesskit::Role::ComboBox,
+                    "Automatic backup frequency",
+                )
+                .click();
+            harness.run_steps(2);
+            harness.get_by_label(unit).click();
+            harness.run_steps(4);
+            let field = harness.get_by_role_and_label(
+                egui::accesskit::Role::TextInput,
+                "Automatic backup frequency",
+            );
+            assert_eq!(
+                field.accesskit_node().value().as_deref(),
+                Some(shown),
+                "{unit}"
+            );
+        }
+        assert!(
+            !harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::SetSnapshotInterval { .. })),
+            "choosing a unit must not change the backup frequency"
+        );
     }
 
     #[test]

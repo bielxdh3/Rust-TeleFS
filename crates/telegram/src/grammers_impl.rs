@@ -3097,11 +3097,12 @@ mod retry_policy_tests {
                 since: 0,
             })
         };
-        // a photo or a video sent as a file is a plain document, so that walk always stays
-        assert_eq!(only(true, false, false), vec![0]);
+        // a photo or a video sent as a file is a plain document, so that walk always stays;
+        // ordinary (compressed) photos have a walk of their own
+        assert_eq!(only(true, false, false), vec![0, 6]);
         assert_eq!(only(false, true, false), vec![0, 1, 4, 5]);
         assert_eq!(only(false, false, true), vec![0, 2, 3]);
-        assert_eq!(listing_walks(Wanted::default()), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(listing_walks(Wanted::default()), vec![0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
