@@ -429,7 +429,11 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS upload_jobs_due
              ON upload_jobs(state, next_attempt_at, node);
          CREATE INDEX IF NOT EXISTS upload_jobs_claim
-             ON upload_jobs(state, blocked, next_attempt_at, node);",
+             ON upload_jobs(state, blocked, next_attempt_at, node);
+         -- a file's rows are looked up by node in every state, which `parts_current` (partial)
+         -- cannot serve: without these, each file and each progress row read the whole table
+         CREATE INDEX IF NOT EXISTS parts_node ON parts(node, version, idx);
+         CREATE INDEX IF NOT EXISTS bundle_members_node ON bundle_members(node);",
     )?;
     tx.commit()?;
     Ok(())
@@ -603,6 +607,32 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Regression: one file's rows were found by reading every part of the drive, so uploading
+    /// and listing a queue of small files cost files x parts.
+    #[test]
+    fn a_files_rows_are_found_without_reading_every_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("c.db")).unwrap();
+        for query in [
+            "SELECT 1 FROM parts WHERE node = 1 AND state = 'staged'",
+            "SELECT SUM(len) FROM parts WHERE node = 1 AND version = 1 AND state = 'live'",
+            "UPDATE parts SET state = 'obsolete' WHERE node = 1 AND state = 'live'",
+            "SELECT COUNT(*) FROM bundle_members WHERE node = 1",
+        ] {
+            let plan: Vec<String> = db
+                .with(|c| {
+                    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+                    let rows = st.query_map([], |r| r.get::<_, String>(3))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{query}: {plan:?}"
+            );
+        }
     }
 
     #[test]
