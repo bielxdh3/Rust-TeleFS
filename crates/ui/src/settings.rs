@@ -367,21 +367,18 @@ mod tests {
     }
 
     #[test]
-    fn upload_notice_dismissal_round_trips_and_old_settings_show_it() {
-        let dismissed: UiPrefs = serde_json::from_value(serde_json::json!({
-            "upload_notice_dismissed": true
+    fn old_settings_with_the_removed_upload_notice_key_still_load() {
+        let old: UiPrefs = serde_json::from_value(serde_json::json!({
+            "upload_notice_dismissed": true,
+            "close_to_tray": false
         }))
         .unwrap();
-        assert_eq!(
-            serde_json::to_value(dismissed).unwrap()["upload_notice_dismissed"],
-            true
-        );
-
-        let old: UiPrefs = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(
-            serde_json::to_value(old).unwrap()["upload_notice_dismissed"],
-            false,
-            "old settings keep the notice visible until it is dismissed"
+        assert!(!old.close_to_tray);
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("upload_notice_dismissed")
+                .is_none()
         );
     }
 

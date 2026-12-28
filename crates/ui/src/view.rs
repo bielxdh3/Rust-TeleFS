@@ -5826,47 +5826,61 @@ mod tests {
     }
 
     #[test]
-    fn the_upload_warning_starts_at_the_top_and_dismissal_is_saved() {
-        let mut state = logged_in_ui();
-        state.model.page = Page::Uploads;
-        let mut harness = harness_for(state, vec2(1_080.0, 1_400.0));
-
-        let warning = harness
-            .get_by_role_and_label(
-                egui::accesskit::Role::Status,
+    fn the_uploads_page_has_no_standing_local_save_banner() {
+        for lang in [Lang::EnUs, Lang::PtBr] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Uploads;
+            state.model.prefs.lang = Some(lang);
+            let harness = harness_for(state, vec2(1_080.0, 1_400.0));
+            for gone in [
                 "A local save is not yet a remote copy",
-            )
-            .rect();
-        let title = harness
-            .get_by_role_and_label(egui::accesskit::Role::Label, "Uploads")
-            .rect();
-        assert!(
-            warning.top() < title.top(),
-            "warning {warning:?}, title {title:?}"
-        );
+                "Salvar no PC ainda não é uma cópia remota",
+                "Dismiss upload notice",
+                "Dispensar aviso de envio",
+            ] {
+                assert_eq!(
+                    harness.query_all_by_label(gone).count(),
+                    0,
+                    "still shown: {gone}"
+                );
+            }
+        }
+    }
 
-        harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss upload notice")
-            .click();
-        harness.run_steps(4);
-
-        assert_eq!(
-            harness
-                .query_all_by_label("A local save is not yet a remote copy")
-                .count(),
-            0,
-            "the dismissed warning remains visible"
-        );
-        let prefs = serde_json::to_value(&harness.state().model.prefs).unwrap();
-        assert_eq!(prefs["upload_notice_dismissed"], true);
-        assert!(
-            harness
-                .state_mut()
-                .model
-                .take_effects()
-                .iter()
-                .any(|effect| matches!(effect, crate::model::Effect::SaveSettings(_)))
-        );
+    #[test]
+    fn a_mounted_drive_says_why_its_cache_settings_are_disabled() {
+        for (lang, hint) in [
+            (Lang::EnUs, "Unmount the drive to change"),
+            (Lang::PtBr, "Desmonte o drive para alterar"),
+        ] {
+            for (drive_state, shown) in [(DriveState::Mounted, 1), (DriveState::Stopped, 0)] {
+                let mut state = logged_in_ui();
+                state.model.page = Page::Settings;
+                state.model.prefs.lang = Some(lang);
+                state.model.drives = vec![sample_drive("a", drive_state)];
+                let drive = state.model.drives[0].clone();
+                state.model.act(Action::OpenDriveSettings(drive.id));
+                let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+                harness
+                    .query_all_by_role_and_label(
+                        egui::accesskit::Role::DisclosureTriangle,
+                        if lang == Lang::EnUs {
+                            "Advanced"
+                        } else {
+                            "Avançado"
+                        },
+                    )
+                    .last()
+                    .expect("an Advanced section")
+                    .click();
+                harness.run_steps(8);
+                assert_eq!(
+                    harness.query_all_by_label(hint).count(),
+                    shown,
+                    "{lang:?} {drive_state:?}"
+                );
+            }
+        }
     }
 
     #[test]
