@@ -42,6 +42,11 @@ impl Paths {
         self.root.join("drives").join(id)
     }
 
+    /// The drive's volume folder; an older release keeps using its own.
+    pub fn volume_dir(&self, id: &str) -> PathBuf {
+        telefs_core::upgrade::volume_dir(&self.drive_dir(id))
+    }
+
     pub fn secrets_dir(&self) -> PathBuf {
         self.root.join("secrets")
     }
