@@ -49,7 +49,10 @@ fn the_old_catalog_stays_usable_by_the_old_release() {
     let version = "SELECT MAX(version) FROM schema_migrations";
     assert_eq!(count(&old.join("catalog.db"), version), 16);
     assert_eq!(count(&new.join("catalog.db"), version), 28);
-    assert_eq!(count(&new.join("catalog.db"), "SELECT COUNT(*) FROM nodes"), 3);
+    assert_eq!(
+        count(&new.join("catalog.db"), "SELECT COUNT(*) FROM nodes"),
+        3
+    );
     // the unconfirmed file is in both; the clean one is moved, so it takes no extra space
     for dir in [&old, &new] {
         let dirty = dir.join("cache").join("0000000000000002.dat");
