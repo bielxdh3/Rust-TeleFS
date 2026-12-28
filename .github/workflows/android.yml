@@ -45,8 +45,6 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Check how a release tag becomes a version
-        run: bash android/release-version-test.sh
       - name: Install the NDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null'
       # API 29 (Android 10) is the oldest supported version.
@@ -62,6 +60,9 @@ jobs:
           bash android/build-bridge.sh
       - name: Test and assemble
         run: gradle -p android testDebugUnitTest lintRelease assembleRelease
+      - name: Check how a release tag becomes a version
+        if: ${{ !cancelled() }}
+        run: bash android/release-version-test.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
         with:
