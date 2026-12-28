@@ -10114,3 +10114,64 @@ async fn a_new_upload_part_size_reaches_a_mounted_drive() {
 
     assert_eq!(files[0].part_size_bytes, 128 << 20);
 }
+
+#[tokio::test]
+async fn the_imported_chats_folder_goes_away_with_the_last_import() {
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Reference group");
+    let root = format!("/Canais/Reference group ({})", dialog.id);
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: dialog.id,
+            options: Default::default(),
+        },
+    )
+    .await;
+    eventually("the imported folder", || async {
+        volume.stat(&root).is_ok()
+    })
+    .await;
+
+    ok(
+        &fx.agent,
+        RequestBody::RemoveImportedChat { chat_id: dialog.id },
+    )
+    .await;
+
+    assert!(volume.stat("/Canais").is_err());
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_emptied_drive_can_turn_encryption_off() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "emptied", "X:").await;
+    let set = |enabled, password: &str| RequestBody::SetEncryption {
+        drive: drive.id.clone(),
+        enabled,
+        password: Secret::new(password),
+    };
+    ok(&fx.agent, set(true, "password")).await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/secret.txt", b"encrypted remote data").await;
+    settled(&fx.agent, &drive.id).await;
+    volume.delete("/secret.txt").unwrap();
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    ok(&fx.agent, set(false, "")).await;
+    // and the drive still opens, without a password
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
