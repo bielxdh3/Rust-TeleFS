@@ -2806,6 +2806,14 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         Some(Dialog::DriveSettings { drive, .. }) => model.write_buffers_mb(Some(drive)),
         _ => 0,
     };
+    let current_name = match &model.dialog {
+        Some(Dialog::DriveSettings { drive, .. }) => model
+            .drives
+            .iter()
+            .find(|d| d.id == *drive)
+            .map(|d| d.name.clone()),
+        _ => None,
+    };
     let encrypted = match &model.dialog {
         Some(Dialog::DriveSettings { drive, .. }) => {
             model.drives.iter().any(|d| d.id == *drive && d.encrypted)
@@ -2901,7 +2909,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     }
                     Dialog::DriveSettings {
                         drive,
-                        name: _,
+                        name,
                         cache_gb,
                         size,
                         preview_gb,
@@ -2913,6 +2921,11 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         remember_password,
                         error,
                     } => {
+                        widgets::field(ui, "Drive name", name, "e.g. Archive", false, forms::MAX_NAME);
+                        if drive_settings_mounted && current_name.as_deref() != Some(name.trim()) {
+                            widgets::small_muted(ui, "Explorer shows the new name after the next mount.");
+                        }
+                        ui.add_space(theme::space::M);
                         drive_size_field(ui, size);
                         ui.add_space(theme::space::M);
                         cache_limits(ui, cache_gb, unlimited);
@@ -3164,7 +3177,7 @@ fn add_drive_dialog(
         ui,
         "Explorer label",
         &mut form.label,
-        "TeleFS",
+        "Same as the drive name",
         false,
         forms::MAX_LABEL,
     );

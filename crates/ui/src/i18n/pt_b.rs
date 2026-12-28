@@ -279,6 +279,11 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Hide window", "Esconder a janela"),
     ("Drive name", "Nome do drive"),
+    ("Same as the drive name", "Igual ao nome do drive"),
+    (
+        "Explorer shows the new name after the next mount.",
+        "O Explorer mostra o novo nome depois da próxima montagem.",
+    ),
     ("Explorer label", "Nome no Explorer"),
     ("Mount location", "Onde montar"),
     ("Drive letter", "Letra de unidade"),

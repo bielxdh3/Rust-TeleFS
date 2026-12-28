@@ -2873,6 +2873,42 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Drive(info))
     }
 
+    /// The channel title goes first: it is what other devices read, and a failure there
+    /// leaves the name as it was everywhere. A mounted drive shows the new Explorer label
+    /// after its next mount.
+    async fn rename_drive(&self, id: &str, name: &str) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let name = name.trim();
+        let d = self.need_drive(id)?;
+        let _lifecycle = d.lifecycle.lock().await;
+        let channel = {
+            let rec = lock(&d.rec);
+            ChannelRef {
+                id: rec.channel_id,
+                access_hash: rec.access_hash,
+            }
+        };
+        self.transport
+            .set_title(channel, name)
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let previous = {
+            let mut rec = lock(&d.rec);
+            (
+                std::mem::replace(&mut rec.name, name.to_owned()),
+                std::mem::replace(&mut rec.options.label, volume_label(name)),
+            )
+        };
+        if let Err(e) = self.save() {
+            let mut rec = lock(&d.rec);
+            (rec.name, rec.options.label) = previous;
+            return Err(e);
+        }
+        let info = self.info(&d).await;
+        self.emit(Event::Drive(info.clone()));
+        Ok(ResponseBody::Drive(info))
+    }
+
     async fn set_drive_sync(&self, id: &str, enabled: bool) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
         let dir = self.paths.drive_dir(id);
@@ -5956,7 +5992,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Ack)
             }
             SetDriveSync { drive, enabled } => self.set_drive_sync(&drive, enabled).await,
-            RenameDrive { .. } => Err(err(ErrorCode::Unsupported, "not built yet")),
+            RenameDrive { drive, name } => self.rename_drive(&drive, &name).await,
             SetSnapshotInterval {
                 drive,
                 interval_secs,

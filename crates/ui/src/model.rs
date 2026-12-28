@@ -545,6 +545,7 @@ enum Pending {
     WriteMode(WriteMode, u16, u16),
     DriveWriteBuffer(DriveId, Option<u16>),
     RememberPassword(DriveId, bool),
+    RenameDrive(DriveId),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -587,6 +588,7 @@ impl Pending {
                 | Self::WriteMode(..)
                 | Self::DriveWriteBuffer(..)
                 | Self::RememberPassword(..)
+                | Self::RenameDrive(_)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
@@ -1619,7 +1621,7 @@ impl Model {
             Action::SubmitDriveSettings => {
                 if let Some(Dialog::DriveSettings {
                     drive,
-                    name: _,
+                    name,
                     cache_gb,
                     size,
                     preview_gb,
@@ -1632,6 +1634,18 @@ impl Model {
                     error,
                 }) = &mut self.dialog
                 {
+                    let name = name.trim().to_owned();
+                    if name.is_empty() {
+                        *error = Some(crate::i18n::tr("Give the drive a name.").into_owned());
+                        return;
+                    }
+                    if name.len() > forms::MAX_NAME {
+                        *error = Some(tf!(
+                            "The name can use at most {} UTF-8 bytes.",
+                            forms::MAX_NAME
+                        ));
+                        return;
+                    }
                     if !forms::CACHE_GB_RANGE.contains(cache_gb) {
                         *error = Some(tf!(
                             "The local cache must be between {} and {} GB.",
@@ -1661,9 +1675,20 @@ impl Model {
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
                     let write_buffer_mb = *write_buffer_mb;
                     let remember = *remember_password;
-                    let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
+                    let Some((old_name, mut options)) =
+                        self.drive(&id).map(|d| (d.name.clone(), d.options.clone()))
+                    else {
                         return;
                     };
+                    if name != old_name && !self.is_busy(&Busy::Drive(id.clone())) {
+                        self.request(
+                            RequestBody::RenameDrive {
+                                drive: id.clone(),
+                                name,
+                            },
+                            Pending::RenameDrive(id.clone()),
+                        );
+                    }
                     options.cache_limit = limit;
                     options.read_cache = enabled;
                     options.cache_dir = cache_dir.clone();
@@ -2969,6 +2994,11 @@ impl Model {
                         d.options.remember_password = on;
                     }
                 }
+                Err(e) => self.fail(&id, &e),
+            },
+            (Pending::RenameDrive(id), r) => match r {
+                Ok(ResponseBody::Drive(drive)) => self.upsert(drive),
+                Ok(_) => {}
                 Err(e) => self.fail(&id, &e),
             },
             (Pending::ListTrash(id), r) => {
