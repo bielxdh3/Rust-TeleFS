@@ -65,7 +65,6 @@ import io.github.bielxdh3.telefs.Category
 import io.github.bielxdh3.telefs.category
 import io.github.bielxdh3.telefs.DriveNote
 import io.github.bielxdh3.telefs.Entry
-import io.github.bielxdh3.telefs.NEW_DRIVE_NAME
 import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.fileKind
@@ -142,12 +141,6 @@ fun day(date: LocalDate): String = dayText(
 
 @Composable
 fun DrivesScreen(model: AppModel, state: AppState) {
-    var naming by rememberSaveable { mutableStateOf(false) }
-    if (naming) {
-        NameDialog(stringResource(R.string.drive_create), NEW_DRIVE_NAME, stringResource(R.string.create), model::createDrive) {
-            naming = false
-        }
-    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
         Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.switchingFrom != null) {
@@ -162,7 +155,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
         if (none) {
             Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
-                MainButton(stringResource(R.string.drive_create), { naming = true })
+                MainButton(stringResource(R.string.drive_create), model::createDrive)
             }
         }
         for (drive in state.drives) {
