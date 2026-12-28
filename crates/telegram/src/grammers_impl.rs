@@ -1264,7 +1264,7 @@ impl GrammersTransport {
                 let mut last_message_id = None;
                 while let Some(message) = messages.next().await.map_err(map_err)? {
                     // newest first: reaching what is already known ends the walk
-                    if ends_walk(message.id(), message.date().timestamp(), after, 0) {
+                    if ends_walk(message.id(), message.date().as_second(), after, 0) {
                         message_count = 0;
                         break;
                     }
