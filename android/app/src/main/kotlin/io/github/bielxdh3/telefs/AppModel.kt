@@ -123,6 +123,8 @@ data class AppState(
     val uploads: List<Upload> = emptyList(),
     val cancelId: Int? = null,
     val qrAge: Int = 0,
+    /** False when the sign-in code went to an e-mail, or waits for one. */
+    val codeOnPhone: Boolean = true,
     val connectionFailed: Boolean = false,
     val catalogError: Boolean = false,
     val fileId: Int? = null,

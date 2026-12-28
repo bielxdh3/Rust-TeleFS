@@ -58,11 +58,12 @@ impl<T: Transport> Login<T> {
         self.step(cancel, async move { auth.check().await }).await
     }
 
-    pub async fn request_code(&self, phone: String, cancel: &Cancellation) -> Result<()> {
+    pub async fn request_code(&self, phone: String, cancel: &Cancellation) -> Result<bool> {
         let phone = Zeroizing::new(phone);
         let auth = self.auth.clone();
         self.step(cancel, async move { auth.request_code(&phone).await })
-            .await
+            .await?;
+        Ok(true)
     }
 
     pub async fn submit_code(&self, code: String, cancel: &Cancellation) -> Result<AuthState> {
