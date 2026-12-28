@@ -2873,17 +2873,17 @@ fn the_import_choice_goes_with_the_request() {
             .options(100_000_000, lang)
             .map(|options| options.since)
     };
-    assert_eq!(since(ImportPeriod::All, "", Lang::En), Some(None));
+    assert_eq!(since(ImportPeriod::All, "", Lang::EnUs), Some(None));
     assert_eq!(
-        since(ImportPeriod::LastMonth, "", Lang::En),
+        since(ImportPeriod::LastMonth, "", Lang::EnUs),
         Some(Some(100_000_000 - 30 * 86_400))
     );
     assert_eq!(
-        since(ImportPeriod::LastYear, "", Lang::En),
+        since(ImportPeriod::LastYear, "", Lang::EnUs),
         Some(Some(100_000_000 - 365 * 86_400))
     );
     assert_eq!(
-        since(ImportPeriod::FromDate, "2024-03-01", Lang::En),
+        since(ImportPeriod::FromDate, "2024-03-01", Lang::EnUs),
         Some(Some(1_709_251_200))
     );
     assert_eq!(
@@ -2894,14 +2894,14 @@ fn the_import_choice_goes_with_the_request() {
         since(ImportPeriod::FromDate, "31/02/2024", Lang::PtBr),
         None
     );
-    assert_eq!(since(ImportPeriod::FromDate, "", Lang::En), None);
+    assert_eq!(since(ImportPeriod::FromDate, "", Lang::EnUs), None);
     let nothing = ImportChoice {
         photos: false,
         videos: false,
         other: false,
         ..ImportChoice::default()
     };
-    assert_eq!(nothing.options(0, Lang::En), None);
+    assert_eq!(nothing.options(0, Lang::EnUs), None);
 
     let mut r = Rig::logged_in(vec![]);
     r.mark();
