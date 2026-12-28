@@ -10521,3 +10521,201 @@ async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
     assert!(!drive_dir.join("snapshots.json").exists());
     upgraded.shutdown().await;
 }
+
+/// A drive this release upgraded from `vol`, the folder releases up to 1.0.2 work in. Its latest
+/// file list is published, so only what happens to the older folder can stop a removal.
+async fn upgraded_drive() -> (Fx, String, std::path::PathBuf) {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    snapshot_then_unmount(&fx, &d.id).await;
+    fx.agent.shutdown().await;
+    // copied from a folder with a schema number: a `vol` with this release's schema would be
+    // taken for a development build and moved. The copy then gets `vol`'s name.
+    let source = fx.paths.drive_dir(&d.id).join("vol-v20");
+    std::fs::rename(fx.paths.volume_dir(&d.id), &source).unwrap();
+    let fx = restarted(fx).await;
+    fx.agent.shutdown().await;
+    let old = fx.paths.drive_dir(&d.id).join("vol");
+    std::fs::rename(source, &old).unwrap();
+    let marker = fx.paths.volume_dir(&d.id).join("upgraded-from");
+    let note = std::fs::read_to_string(&marker).unwrap();
+    std::fs::write(&marker, note.replacen("vol-v20", "vol", 1)).unwrap();
+    let fx = restarted(fx).await;
+    (fx, d.id, old)
+}
+
+async fn restarted(mut fx: Fx) -> Fx {
+    fx.agent.shutdown().await;
+    let (agent, mounter) = build(&fx.paths, &fx.transport, fast());
+    agent.start().await;
+    fx.agent = agent;
+    fx.mounter = mounter;
+    fx
+}
+
+fn change_catalog(volume: &std::path::Path, sql: &str) {
+    let db = telefs_core::db::Db::open(&volume.join("catalog.db")).unwrap();
+    db.with(|c| {
+        assert_eq!(c.execute(sql, [])?, 1, "{sql}");
+        Ok(())
+    })
+    .unwrap();
+}
+
+const ADD_A_FILE: &str =
+    "INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime, deleted)
+     VALUES (1, 'later', 'LATER', 1, 0, 0, 0, 0)";
+const ONLY_IN_OLDER: &str = "files that exist only in the folder of an older TeleFS version";
+
+async fn refusal(fx: &Fx, body: RequestBody) -> String {
+    let error = fx.agent.handle(body).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict, "{}", error.message);
+    error.message
+}
+
+async fn assert_older_folder_stops_removal(fx: &Fx, id: &str, folder: &std::path::Path) {
+    let message = refusal(fx, RequestBody::RemoveDrive { drive: id.into() }).await;
+    assert!(message.contains(ONLY_IN_OLDER), "{message}");
+    assert!(
+        message.ends_with(&folder.display().to_string()),
+        "{message}"
+    );
+    assert!(folder.join("catalog.db").exists());
+    assert!(fx.paths.volume_dir(id).join("catalog.db").exists());
+}
+
+#[tokio::test]
+async fn removing_a_drive_keeps_files_added_by_a_downgraded_release() {
+    let (fx, id, old) = upgraded_drive().await;
+    change_catalog(&old, ADD_A_FILE);
+
+    assert_older_folder_stops_removal(&fx, &id, &old).await;
+
+    // taking the folder away is the way to say its files are not wanted
+    std::fs::remove_dir_all(&old).unwrap();
+    ok(&fx.agent, RequestBody::RemoveDrive { drive: id.clone() }).await;
+    assert!(!fx.paths.drive_dir(&id).exists());
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_a_drive_keeps_changes_a_downgraded_release_never_uploaded() {
+    let (fx, id, old) = upgraded_drive().await;
+    // an edit of a file both releases know: no new file or part
+    change_catalog(
+        &old,
+        "INSERT OR REPLACE INTO cache_entries(node, version, bytes, dirty, last_access)
+         SELECT id, 0, 1, 1, 0 FROM nodes WHERE id <> 1 LIMIT 1",
+    );
+
+    assert_older_folder_stops_removal(&fx, &id, &old).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_a_drive_keeps_a_folder_an_older_release_made_after_this_one() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    snapshot_then_unmount(&fx, &d.id).await;
+    // a drive this release created has no `vol`; a downgrade makes one
+    let old = fx.paths.drive_dir(&d.id).join("vol");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::copy(
+        fx.paths.volume_dir(&d.id).join("catalog.db"),
+        old.join("catalog.db"),
+    )
+    .unwrap();
+
+    assert_older_folder_stops_removal(&fx, &d.id, &old).await;
+    fx.agent.shutdown().await;
+}
+
+/// [`upgraded_drive`] before the upgrade, which fails on every start: its data is in `older`.
+async fn drive_that_cannot_be_upgraded(older: &str) -> (Fx, String, std::path::PathBuf) {
+    let (fx, id, vol) = upgraded_drive().await;
+    fx.agent.shutdown().await;
+    std::fs::remove_dir_all(fx.paths.volume_dir(&id)).unwrap();
+    let old = fx.paths.drive_dir(&id).join(older);
+    std::fs::rename(vol, &old).unwrap();
+    if older == "vol" {
+        // the schema 1.0.1 leaves, or the folder is moved instead of copied
+        let db = telefs_core::db::Db::open(&old.join("catalog.db")).unwrap();
+        db.with(|c| {
+            c.execute("DELETE FROM schema_migrations WHERE version > 16", [])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    // a file where the copy is made
+    let mut tmp = fx.paths.volume_dir(&id).into_os_string();
+    tmp.push(".tmp");
+    std::fs::write(tmp, b"in the way").unwrap();
+    let fx = restarted(fx).await;
+    assert!(!fx.paths.volume_dir(&id).exists());
+    (fx, id, old)
+}
+
+#[tokio::test]
+async fn a_drive_that_was_not_upgraded_cannot_be_removed_or_restored() {
+    for older in ["vol", "vol-v20"] {
+        let (fx, id, old) = drive_that_cannot_be_upgraded(older).await;
+
+        for body in [
+            RequestBody::RemoveDrive { drive: id.clone() },
+            RequestBody::RestoreCatalog { drive: id.clone() },
+        ] {
+            let message = refusal(&fx, body).await;
+            assert!(message.contains("not upgraded yet"), "{older}: {message}");
+        }
+        assert!(old.join("catalog.db").exists());
+        // a restore would have made it, and the older data would never be copied
+        assert!(!fx.paths.volume_dir(&id).exists());
+        // the mount error must not point at a restore
+        let message = refusal(&fx, RequestBody::Mount { drive: id.clone() }).await;
+        assert!(
+            message.starts_with("the drive could not be upgraded"),
+            "{message}"
+        );
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn the_cache_folder_of_a_drive_that_was_not_upgraded_cannot_change() {
+    let (fx, id, _old) = drive_that_cannot_be_upgraded("vol").await;
+    let body = serde_json::from_value::<RequestBody>(serde_json::json!({
+        "type": "set_storage_options",
+        "drive": id,
+        "cache_limit": 20_000_000_000_u64,
+        "read_cache": true,
+        "cache_dir": fx._dir.path().join("elsewhere").to_string_lossy(),
+    }))
+    .unwrap();
+
+    // the upgrade finds the unconfirmed files through this setting
+    let message = refusal(&fx, body).await;
+
+    assert!(message.contains("not upgraded yet"), "{message}");
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_upgrade_keeps_an_older_folder_changed_since_it_was_copied() {
+    let (fx, id, vol) = upgraded_drive().await;
+    fx.agent.shutdown().await;
+    // as a later release finds it: its source is a newer folder, copied from `vol`
+    let source = fx.paths.drive_dir(&id).join("vol-v20");
+    std::fs::rename(fx.paths.volume_dir(&id), &source).unwrap();
+    change_catalog(&vol, ADD_A_FILE);
+
+    let fx = restarted(fx).await;
+
+    assert!(fx.paths.volume_dir(&id).join("catalog.db").exists());
+    assert!(
+        vol.join("catalog.db").exists(),
+        "the added file is only there"
+    );
+    fx.agent.shutdown().await;
+}
