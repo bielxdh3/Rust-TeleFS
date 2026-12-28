@@ -2563,8 +2563,10 @@ async fn another_files_queued_upload_error_does_not_fail_this_writer() {
         v.write(h, 0, &pattern(MIB as usize / 2)).await.unwrap();
         v.close(h).unwrap();
     }
-    fx.storage.fail_next(Op::Put, 1, Fault::Permanent);
+    // every one of them: nothing frees room
+    fx.storage.fail_next(Op::Put, 4, Fault::Permanent);
 
     let mine = v.create("/mine.bin").unwrap();
-    v.write(mine, 0, b"x").await.unwrap();
+    let error = v.write(mine, 0, b"x").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NoSpace, "{error}");
 }
