@@ -192,6 +192,20 @@ fn imported_folder<S: telefs_core::storage::RemoteStorage>(
         .unwrap_or_else(|| IMPORT_FOLDERS[usize::from(!is_portuguese(ui_settings))])
 }
 
+/// Removes the folder of imported chats once it holds nothing. A folder the person made
+/// themselves is left alone by the catalog.
+fn drop_empty_import_folders<S: telefs_core::storage::RemoteStorage>(
+    volume: &Volume<S>,
+) -> telefs_core::error::Result<()> {
+    for folder in IMPORT_FOLDERS {
+        let path = format!("/{folder}");
+        if volume.list(&path).is_ok_and(|children| children.is_empty()) {
+            volume.remove_readonly_remote_tree(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Every place the folder of `chat` may be on a drive.
 fn imported_chat_roots(chat: &ImportedChatInfo) -> [String; 2] {
     IMPORT_FOLDERS.map(|folder| imported_chat_root(folder, chat))
@@ -2759,13 +2773,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .zip(&held)
             .filter_map(|(drive, (run, _))| Some((drive, run.volume.clone()?)))
             .collect();
+        let last = lock(&self.imported_chats).len() == 1;
         let mut removed = Vec::new();
         for (drive, volume) in mounted {
             let roots = roots.clone();
             tokio::task::spawn_blocking(move || {
                 roots
                     .iter()
-                    .try_for_each(|root| volume.remove_readonly_remote_tree(root))
+                    .try_for_each(|root| volume.remove_readonly_remote_tree(root))?;
+                if last {
+                    drop_empty_import_folders(&volume)?;
+                }
+                Ok(())
             })
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
@@ -3580,6 +3599,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .pending_remote_view_removals
                 .retain(|view| !due.contains(view));
             self.save()?;
+        }
+        // also a folder left by a removal made while the drive was stopped, or by an older version
+        if lock(&self.imported_chats).is_empty() {
+            drop_empty_import_folders(&volume).map_err(core_err)?;
         }
         // before anything can process deletions: parts retained snapshots reference must stay
         volume
