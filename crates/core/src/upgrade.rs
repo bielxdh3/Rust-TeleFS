@@ -8,6 +8,7 @@ use crate::db::CURRENT_SCHEMA_VERSION;
 use crate::error::{CoreError, Result};
 use crate::volume::try_holds_a_catalog;
 use rusqlite::{Connection, OpenFlags};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Where this release keeps what it knows about the remote backups, in the drive's folder. Named
@@ -26,6 +27,11 @@ const NEWEST_NODE: &str = "SELECT COALESCE(MAX(id), 0) FROM nodes";
 const NEWEST_PART: &str = "SELECT COALESCE(MAX(id), 0) FROM parts";
 const PENDING: &str = "SELECT (SELECT COUNT(*) FROM upload_jobs WHERE state <> 'remote_confirmed')
                              + (SELECT COUNT(*) FROM cache_entries WHERE dirty = 1)";
+/// Each unconfirmed item as `node:upload id`. Every change of content gets a new upload id.
+const PENDING_ITEMS: &str = "SELECT node || ':' || hex(upload_id) FROM upload_jobs
+                              WHERE state <> 'remote_confirmed'
+                             UNION SELECT e.node || ':' || hex(j.upload_id) FROM cache_entries e
+                              LEFT JOIN upload_jobs j ON j.node = e.node WHERE e.dirty = 1";
 
 /// The volume folder this release works in.
 pub fn volume_dir(drive_dir: &Path) -> PathBuf {
@@ -212,12 +218,17 @@ fn upgrade_catalog(drive_dir: &Path, custom: Option<&Path>, free: Option<u64>) -
         // rebuildable: not worth failing the upgrade for
         let _ = std::fs::rename(previews, new_cache.join(crate::volume::PREVIEW_DIR));
     }
-    let marker = format!(
+    let mut marker = format!(
         "{}\n{}\n{}",
         source.file_name().unwrap_or_default().to_string_lossy(),
         number(&old, NEWEST_NODE)?,
         number(&old, NEWEST_PART)?,
     );
+    // copied above, so this release's own folder answers for them from now on
+    for item in pending_items(&old)? {
+        marker.push('\n');
+        marker.push_str(&item);
+    }
     crate::write_synced(&tmp.join(MARKER), marker.as_bytes())?;
     drop(old);
     std::fs::rename(&tmp, &target)?;
@@ -310,6 +321,14 @@ fn number(c: &Connection, sql: &str) -> Result<i64> {
     Ok(c.query_row(sql, [], |r| r.get(0))?)
 }
 
+fn pending_items(c: &Connection) -> Result<Vec<String>> {
+    let items = c
+        .prepare(PENDING_ITEMS)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(items)
+}
+
 /// Whether this release has yet to copy the drive's data from an older volume.
 pub fn not_upgraded(drive_dir: &Path) -> std::io::Result<bool> {
     if volume_dir(drive_dir).exists() {
@@ -324,11 +343,14 @@ pub fn not_upgraded(drive_dir: &Path) -> std::io::Result<bool> {
 }
 
 /// Another release's volume folder that may be the only list of some files: it has unconfirmed
-/// data, it changed since this release copied it, or this release never copied it. A folder
+/// data that was not copied from it, it changed since this release copied it, or this release never copied it. A folder
 /// whose catalog cannot be read counts too.
 pub fn only_copy_elsewhere(drive_dir: &Path) -> std::io::Result<Option<PathBuf>> {
     let marker = std::fs::read_to_string(volume_dir(drive_dir).join(MARKER)).unwrap_or_default();
-    let source = marker.lines().next().map(|name| drive_dir.join(name));
+    let mut lines = marker.lines();
+    let source = lines.next().map(|name| drive_dir.join(name));
+    // after the newest node and part: what was pending when `source` was copied
+    let copied_pending: HashSet<&str> = lines.skip(2).collect();
     let changed = changed_by_older_release(drive_dir);
     for (_, dir) in other_volumes(drive_dir)? {
         if !try_holds_a_catalog(&dir)? {
@@ -336,7 +358,10 @@ pub fn only_copy_elsewhere(drive_dir: &Path) -> std::io::Result<Option<PathBuf>>
         }
         let copied = source.as_ref() == Some(&dir);
         let needed = read_only(&dir.join("catalog.db")).and_then(|c| {
-            Ok(number(&c, PENDING)? > 0
+            let pending = pending_items(&c)?;
+            Ok(pending
+                .iter()
+                .any(|item| !(copied && copied_pending.contains(item.as_str())))
                 || (!copied && number(&c, "SELECT COUNT(*) FROM nodes WHERE id <> 1")? > 0))
         });
         if changed.as_ref() == Some(&dir) || needed.unwrap_or(true) {

@@ -9,6 +9,7 @@ use super::*;
 use crate::cache::RamBudgetReservation;
 use crate::queue::JobState;
 use tokio::io::AsyncReadExt;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Most files in one bundle: bounds the time its members wait and its catalog work.
 const MAX_MEMBERS: usize = 1000;
@@ -78,8 +79,20 @@ enum Gathered<'a> {
         data: Vec<u8>,
         /// The RAM budget charge for `data`.
         _charged: Vec<RamBudgetReservation>,
-        _lock: tokio::sync::MutexGuard<'a, ()>,
+        _slot: SemaphorePermit<'a>,
     },
+}
+
+/// Marks a bundle as on its way for as long as it lives.
+struct Live<'a> {
+    ids: &'a Mutex<HashSet<UploadId>>,
+    id: UploadId,
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        lock(self.ids).remove(&self.id);
+    }
 }
 
 enum Prepared {
@@ -157,7 +170,7 @@ impl<S: RemoteStorage> Volume<S> {
             // the grouper guards the job from here: a second release would take it from whoever
             // claimed it after the first
             claim.settled = true;
-            self.upload_bundle(node, token).await?
+            self.upload_bundle(node, token, None).await?
         } else {
             let report = self.upload_claimed(node, token).await?;
             claim.settled = true;
@@ -178,10 +191,12 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// `turn` is held while the files are gathered, not while they are sent.
     pub(super) async fn upload_bundle(
         &self,
         first: NodeId,
         token: &CancellationToken,
+        turn: Option<OwnedSemaphorePermit>,
     ) -> Result<Vec<UploadReport>> {
         let mut claims = Claims {
             queue: &self.inner.queue,
@@ -215,18 +230,34 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Some(Ok(gathered)) => gathered?,
         };
+        drop(turn);
         match gathered {
             Gathered::Nothing => {}
             Gathered::Alone(id) => {
-                reports.push(self.upload_claimed(id, token).await?);
-                claims.end(id);
+                // cut like a bundle send, so a cancel does not wait for the wire; the job stays
+                // on the list, which gives it back
+                let sent = tokio::select! {
+                    biased;
+                    () = token.cancelled() => None,
+                    sent = self.upload_claimed(id, token) => Some(sent),
+                };
+                match sent {
+                    Some(report) => {
+                        reports.push(report?);
+                        claims.end(id);
+                    }
+                    None => reports.push(UploadReport {
+                        node: id,
+                        outcome: UploadOutcome::Cancelled,
+                    }),
+                }
             }
             Gathered::Send {
                 namespace,
                 members,
                 data,
                 _charged,
-                _lock,
+                _slot,
             } => {
                 self.send_bundle(namespace, members, data, token, &mut claims, &mut reports)
                     .await?;
@@ -243,7 +274,14 @@ impl<S: RemoteStorage> Volume<S> {
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
     ) -> Result<Gathered<'_>> {
-        let lock = self.inner.bundling.lock().await;
+        // the slot comes first: a failed send takes the lock while it still holds its own
+        let slot = self
+            .inner
+            .bundle_slots
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
+        let _alone = self.inner.bundling.lock().await;
         let settling = std::time::Instant::now();
         if let Err(e) = self.settle_bundles().await {
             reports.push(self.finish_attempt(first, Err(e))?);
@@ -376,7 +414,7 @@ impl<S: RemoteStorage> Volume<S> {
                 members,
                 data,
                 _charged: charged,
-                _lock: lock,
+                _slot: slot,
             },
         })
     }
@@ -534,6 +572,11 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(());
         };
         let upload_id = UploadId::new_random()?;
+        lock(&self.inner.live_bundles).insert(upload_id);
+        let live = Live {
+            ids: &self.inner.live_bundles,
+            id: upload_id,
+        };
         self.inner.db.tx_durable(|c| {
             let mut st = c.prepare(
                 "INSERT INTO bundle_members(upload_id, node, version, publication_id, ref_offset,
@@ -576,6 +619,13 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         };
+        // Unless every member was recorded, nobody may settle the journal before the jobs are
+        // back in the queue, or a file could be sent again while its document is being adopted.
+        let _settling = match put {
+            Some(Ok(_)) => None,
+            _ => Some(self.inner.bundling.lock().await),
+        };
+        let _live = live; // dropped before the lock above
         let Some(put) = put else {
             // give them all back: the others go again without the paused one
             for m in &members {
@@ -735,7 +785,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Ask the remote about journaled bundles: adopt what it holds, forget what it does not.
-    /// Only the holder of `bundling` may call this.
+    /// Only the holder of `bundling` may call this. Bundles on their way are left alone.
     pub(super) async fn settle_bundles(&self) -> Result<()> {
         let journaled: Vec<Vec<u8>> = self.inner.db.with(|c| {
             let mut st = c.prepare("SELECT DISTINCT upload_id FROM bundle_members")?;
@@ -745,6 +795,9 @@ impl<S: RemoteStorage> Volume<S> {
         for raw in journaled {
             let upload_id = UploadId::from_bytes(&raw)
                 .ok_or_else(|| CoreError::Integrity("invalid bundle identity".into()))?;
+            if lock(&self.inner.live_bundles).contains(&upload_id) {
+                continue;
+            }
             let remote = match self.inner.storage.settle_part_upload(upload_id).await {
                 Ok(remote) => remote,
                 Err(e) if e.transient => return Err(e.into()),
@@ -886,12 +939,22 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// `None` while a bundle is gathered, sent or settled; holding it keeps new ones waiting.
+    pub(super) fn no_bundle_under_way(
+        &self,
+    ) -> Option<(tokio::sync::MutexGuard<'_, ()>, SemaphorePermit<'_>)> {
+        let lock = self.inner.bundling.try_lock().ok()?;
+        let all = u32::try_from(self.inner.max_upload_parts).ok()?;
+        let slots = self.inner.bundle_slots.try_acquire_many(all).ok()?;
+        Some((lock, slots))
+    }
+
     /// With nothing to upload, rewrite one bundle of which less than a quarter is still live.
     pub(super) async fn compact_when_idle(&self) -> Result<()> {
         if self.inner.bundle_limit.load(Ordering::SeqCst) == 0 {
             return Ok(());
         }
-        let Ok(_alone) = self.inner.bundling.try_lock() else {
+        let Some(_alone) = self.no_bundle_under_way() else {
             return Ok(());
         };
         // Other PCs refer to synced documents; enrollment protects the gap before the first

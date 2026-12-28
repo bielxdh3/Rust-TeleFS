@@ -492,8 +492,13 @@ struct Inner<S> {
     bundle_gather_ms: AtomicU64,
     /// Woken when a file is paused: a bundle on its way holding it is stopped.
     paused: tokio::sync::Notify,
-    /// One bundle is sent or settled at a time, which bounds its memory to one part.
+    /// One bundle is gathered or settled at a time.
     bundling: tokio::sync::Mutex<()>,
+    /// One permit for each bundle being gathered or sent, which bounds their memory; all of
+    /// them are taken by what must see no bundle on its way.
+    bundle_slots: Semaphore,
+    /// Bundles on their way: their journal rows are not for settling yet.
+    live_bundles: Mutex<HashSet<UploadId>>,
     /// Serializes complete sync-log passes across clones of this volume.
     sync_lock: tokio::sync::Mutex<()>,
     /// Shared documents whose bytes did not match on download: left alone until restart.
@@ -934,6 +939,8 @@ impl<S: RemoteStorage> Volume<S> {
                 bundle_gather_ms: AtomicU64::new(5000),
                 paused: tokio::sync::Notify::new(),
                 bundling: tokio::sync::Mutex::default(),
+                bundle_slots: Semaphore::new(max_upload_parts),
+                live_bundles: Mutex::default(),
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
                 offline_retry: Mutex::default(),
@@ -2486,7 +2493,8 @@ impl<S: RemoteStorage> Volume<S> {
         let mut set = JoinSet::new();
         let mut large = 0;
         // Only one worker gathers small files: more would each claim one and wait for the lock.
-        let mut bundling = false;
+        // It frees the permit before it sends, so the next document is gathered meanwhile.
+        let gathering = Arc::new(Semaphore::new(1));
         let mut all = Vec::new();
         loop {
             while set.len() < workers.max(1) && !token.is_cancelled() {
@@ -2495,7 +2503,7 @@ impl<S: RemoteStorage> Volume<S> {
                 } else {
                     window_filling
                 };
-                let above = if bundling {
+                let above = if gathering.available_permits() == 0 {
                     Some(self.inner.bundle_limit.load(Ordering::SeqCst))
                 } else {
                     None
@@ -2513,7 +2521,9 @@ impl<S: RemoteStorage> Volume<S> {
                     settled: false,
                 };
                 let is_bundle = self.bundles(node)?;
-                bundling |= is_bundle;
+                let turn = is_bundle
+                    .then(|| gathering.clone().try_acquire_owned().ok())
+                    .flatten();
                 let token = token.clone();
                 set.spawn(async move {
                     // the whole guard: capturing only its fields would copy `settled`
@@ -2521,13 +2531,13 @@ impl<S: RemoteStorage> Volume<S> {
                     let reports = if is_bundle {
                         // the grouper guards the job from here, on every exit
                         claim.settled = true;
-                        claim.vol.upload_bundle(node, &token).await
+                        claim.vol.upload_bundle(node, &token, turn).await
                     } else {
                         let report = claim.vol.upload_claimed(node, &token).await;
                         claim.settled = report.is_ok();
                         report.map(|r| vec![r])
                     };
-                    (is_large, is_bundle, reports)
+                    (is_large, reports)
                 });
             }
             if set.is_empty() {
@@ -2536,12 +2546,11 @@ impl<S: RemoteStorage> Volume<S> {
             // Also wake without a finished job: files queued meanwhile take the free slots.
             tokio::select! {
                 Some(done) = set.join_next() => {
-                    let (was_large, was_bundle, reports) =
-                        done.map_err(|_| CoreError::Cancelled)?;
+                    let (was_large, reports) = done.map_err(|_| CoreError::Cancelled)?;
                     large -= usize::from(was_large);
-                    bundling &= !was_bundle;
                     all.extend(reports?);
                 }
+                _ = gathering.acquire(), if gathering.available_permits() == 0 => {}
                 () = tokio::time::sleep(QUEUE_POLL) => {}
             }
         }

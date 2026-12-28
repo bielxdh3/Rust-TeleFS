@@ -39,7 +39,9 @@ row is committed, as before.
 
 The journal is local bookkeeping and is removed from exported snapshots. `parts(remote_ref)` has an
 index, since deletion looks parts up by it and a bundle shares one reference among many rows. One
-bundle is sent or settled at a time, which bounds its memory to one part.
+bundle is gathered or settled at a time; several are sent side by side, at most as many as the
+volume sends parts at once, which bounds their memory. A journal whose send is still running is
+not settled.
 
 ## Reads
 
@@ -106,7 +108,8 @@ The document name and size reveal how much was bundled, not the file names or bo
 - A paused file is left out of bundles, and pausing one that is on its way stops that send: the
   others are grouped again without it.
 - A drive being unmounted sends what it has without waiting for more files.
-- One worker gathers a bundle at a time; the others upload larger files meanwhile.
+- One worker gathers a bundle at a time; while it does, the others upload larger files. The next
+  bundle is gathered while earlier ones are sent.
 - The bundle buffer is charged to the RAM write budget. Writers leave a share of it free for that
   (one part, at most an eighth of the buffer), which also caps a bundle's size.
 - Sync records must carry `ref_offset` before the sync branch and bundling are combined.
