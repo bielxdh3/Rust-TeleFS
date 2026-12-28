@@ -1034,6 +1034,27 @@ async fn a_mount_that_cannot_install_the_recovered_catalog_keeps_the_saved_route
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_drive_still_in_the_folder_of_1_2_is_not_removed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let previous = fx.agent.paths.drive_dir("d1").join("vol-v28");
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::write(previous.join("catalog.db"), b"not upgraded").unwrap();
+
+    let error = fx
+        .agent
+        .handle(RequestBody::RemoveDrive { drive: "d1".into() })
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.message.contains("not upgraded yet"),
+        "{}",
+        error.message
+    );
+    assert!(previous.join("catalog.db").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_mount_recovers_a_catalog_left_empty_by_a_power_loss() {
     let fx = about_to_recover_the_catalog_on_mount().await;
     let root = fx.agent.paths.volume_dir("d1");

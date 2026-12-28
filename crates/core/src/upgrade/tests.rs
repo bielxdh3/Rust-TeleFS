@@ -48,7 +48,10 @@ fn the_old_catalog_stays_usable_by_the_old_release() {
 
     let version = "SELECT MAX(version) FROM schema_migrations";
     assert_eq!(count(&old.join("catalog.db"), version), 16);
-    assert_eq!(count(&new.join("catalog.db"), version), 28);
+    assert_eq!(
+        count(&new.join("catalog.db"), version),
+        i64::from(CURRENT_SCHEMA_VERSION)
+    );
     assert_eq!(
         count(&new.join("catalog.db"), "SELECT COUNT(*) FROM nodes"),
         3
@@ -88,7 +91,8 @@ fn an_interrupted_upgrade_is_started_over() {
 
     upgrade_volume(drive.path(), None, None).unwrap();
 
-    assert_eq!(volumes(drive.path()), ["vol", "vol-v28"]);
+    let current = format!("vol-v{CURRENT_SCHEMA_VERSION}");
+    assert_eq!(volumes(drive.path()), ["vol", current.as_str()]);
     let new = volume_dir(drive.path()).join("catalog.db");
     assert_eq!(count(&new, "SELECT COUNT(*) FROM nodes"), 3);
 }
@@ -121,7 +125,8 @@ fn only_one_previous_volume_is_ever_kept() {
     upgrade_volume(drive.path(), None, None).unwrap();
     upgrade_volume(drive.path(), None, None).unwrap();
 
-    assert_eq!(volumes(drive.path()), ["vol-v20", "vol-v28"]);
+    let current = format!("vol-v{CURRENT_SCHEMA_VERSION}");
+    assert_eq!(volumes(drive.path()), ["vol-v20", current.as_str()]);
 }
 
 #[test]

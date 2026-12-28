@@ -10,6 +10,7 @@ use telefs_agent::drive::{DriveRecord, FileKeyStore, load_drives, save_drives};
 use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
 use telefs_core::crypto::{KdfParams, create_key};
+use telefs_core::db::CURRENT_SCHEMA_VERSION;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
@@ -5128,7 +5129,7 @@ async fn remove_drive_refuses_a_missing_catalog_with_an_external_cache_orphan() 
     ok(&fx.agent, options).await;
 
     let marker = custom_cache
-        .join(format!("{}-v28", d.id))
+        .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
         .join("orphan.dat");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, b"external cache bytes").unwrap();
@@ -6322,7 +6323,9 @@ async fn removing_a_drive_deletes_only_its_subfolder_of_a_custom_cache_folder() 
     mount(&fx.agent, &d.id).await;
     snapshot_then_unmount(&fx, &d.id).await;
     assert!(
-        custom.join(format!("{}-v28", d.id)).exists(),
+        custom
+            .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
+            .exists(),
         "the drive cached into its subfolder"
     );
 
@@ -6334,7 +6337,11 @@ async fn removing_a_drive_deletes_only_its_subfolder_of_a_custom_cache_folder() 
     )
     .await;
 
-    assert!(!custom.join(format!("{}-v28", d.id)).exists());
+    assert!(
+        !custom
+            .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
+            .exists()
+    );
     assert!(custom.join("keep.txt").exists(), "the shared folder stays");
     assert!(!fx.paths.drive_dir(&d.id).exists());
     fx.agent.shutdown().await;
@@ -6436,8 +6443,12 @@ async fn a_folder_that_cannot_be_deleted_is_reported_not_swallowed() {
     mount(&fx.agent, &d.id).await;
     snapshot_then_unmount(&fx, &d.id).await;
     // the drive's cache subfolder is replaced by a plain file: deleting it as a folder fails
-    std::fs::remove_dir_all(custom.join(format!("{}-v28", d.id))).unwrap();
-    std::fs::write(custom.join(format!("{}-v28", d.id)), b"x").unwrap();
+    std::fs::remove_dir_all(custom.join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))).unwrap();
+    std::fs::write(
+        custom.join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id)),
+        b"x",
+    )
+    .unwrap();
     let mut events = fx.agent.subscribe();
 
     ok(
