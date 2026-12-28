@@ -51,7 +51,7 @@ class ThumbnailsAndPinchTest {
     fun aRealPhotoShowsItsOwnPicture() {
         val real = object : Repository by FakeRepository() {
             override val demo = false
-            override fun thumbnail(id: Int) = png
+            override suspend fun thumbnail(id: Int) = png
         }
         show(AppModel(real))
         rule.waitUntil(5_000) { rule.onAllNodesWithTag("thumbnail", true).fetchSemanticsNodes().isNotEmpty() }

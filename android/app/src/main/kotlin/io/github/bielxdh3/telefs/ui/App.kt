@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
 import android.content.Context
 import android.graphics.Color
 import androidx.activity.ComponentActivity
@@ -81,6 +82,7 @@ fun App(
     val screens = rememberSaveableStateHolder()
     val accent = remember { mutableStateOf(prefs.getString("accent", "").orEmpty()) }
     TeleFsTheme(dark, accent) {
+        CompositionLocalProvider(LocalThumbnails provides model::thumbnail) {
         Surface(Modifier.fillMaxSize()) {
             Column {
             if (state.demo) DemoNotice()
@@ -106,6 +108,7 @@ fun App(
             } }
             }
             }
+        }
         }
     }
 }

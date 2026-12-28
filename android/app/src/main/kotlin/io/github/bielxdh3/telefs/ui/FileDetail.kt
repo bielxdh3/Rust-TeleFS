@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -88,8 +90,16 @@ fun Picture(id: Int, modifier: Modifier) {
 
 /** A picture for images, a page with the extension for the rest; the name beside it says the same. */
 @Composable
-fun Thumbnail(id: Int, name: String, sample: Boolean) {
-    // Only the demonstration has a picture to show: a real image gets the page, like other files.
+fun Thumbnail(id: Int, name: String, sample: Boolean, load: Boolean = true) {
+    val picture = thumbnail(id, load && !sample && fileKind(name) == FileKind.Image)
+    if (picture != null) {
+        Image(
+            picture, null, Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)).testTag("thumbnail"),
+            contentScale = ContentScale.Crop,
+        )
+        return
+    }
+    // The demonstration draws its own; a real image without a picture gets the page.
     if (sample && fileKind(name) == FileKind.Image) {
         Picture(id, Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)))
         return

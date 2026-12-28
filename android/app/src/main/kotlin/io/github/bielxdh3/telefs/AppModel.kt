@@ -1,5 +1,8 @@
 package io.github.bielxdh3.telefs
 
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.sync.Semaphore
+import android.graphics.Bitmap
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.Phase
 import io.github.bielxdh3.telefs.upload.UploadExecutor
@@ -701,6 +704,28 @@ class AppModel(
             val result = attempt { repository.renameDrive(drive.id, wanted) }
             if (session0 !== mine) return@launch
             result.fold({ done() }, { set(state.copy(renameFailed = true)) })
+        }
+    }
+
+    private val thumbnails = object : android.util.LruCache<Triple<Any, Int, Int>, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: Triple<Any, Int, Int>, value: Bitmap) = value.byteCount
+    }
+
+    /** Two at a time: each one may be a read from Telegram. */
+    private val reading = Semaphore(2)
+
+    /** The picture of the file [id] of the open drive; null when there is none to show. */
+    suspend fun thumbnail(id: Int): Bitmap? {
+        val drive = state.drive?.id ?: return null
+        val key = Triple<Any, Int, Int>(session0, drive, id)
+        thumbnails.get(key)?.let { return it }
+        // Offline, only what is on the phone can be read.
+        if (state.offline && state.entries.find { it.id == id }?.onPhone != true) return null
+        return reading.withPermit {
+            attempt { repository.thumbnail(id)?.let(::decodeThumbnail) }.getOrNull()
+                // Another drive opened meanwhile: the same number there is another file.
+                ?.takeIf { state.drive?.id == drive && key.first === session0 }
+                ?.also { thumbnails.put(key, it) }
         }
     }
 

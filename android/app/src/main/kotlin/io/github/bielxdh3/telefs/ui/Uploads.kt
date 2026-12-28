@@ -90,7 +90,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
             val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}"
-            ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name, state.demo) }, below = narrow) {
+            ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name, state.demo, load = false) }, below = narrow) {
                 val paused = upload.status == UploadStatus.Paused
                 IconButton({ model.togglePause(upload.id) }) {
                     Icon(
@@ -105,7 +105,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         }
         if (done.isNotEmpty()) Section(stringResource(if (state.demo) R.string.demo_finished else R.string.completed))
         for (upload in done) {
-            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}", null, { Thumbnail(upload.id, upload.name, state.demo) })
+            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}", null, { Thumbnail(upload.id, upload.name, state.demo, load = false) })
         }
         if (state.downloads.isNotEmpty()) Section(stringResource(R.string.downloads_title))
         for (download in state.downloads.asReversed()) DownloadRow(model, download, narrow)
@@ -287,7 +287,7 @@ private fun Failed(model: AppModel, upload: Upload, demo: Boolean) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Thumbnail(upload.id, upload.name, demo) }
+            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Thumbnail(upload.id, upload.name, demo, load = false) }
             Column(Modifier.weight(1f)) {
                 Text(upload.name, style = MaterialTheme.typography.titleMedium)
                 Text(
