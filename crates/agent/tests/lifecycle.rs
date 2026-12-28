@@ -10530,8 +10530,17 @@ async fn upgraded_drive() -> (Fx, String, std::path::PathBuf) {
     mount(&fx.agent, &d.id).await;
     snapshot_then_unmount(&fx, &d.id).await;
     fx.agent.shutdown().await;
+    // copied from a folder with a schema number: a `vol` with this release's schema would be
+    // taken for a development build and moved. The copy then gets `vol`'s name.
+    let source = fx.paths.drive_dir(&d.id).join("vol-v20");
+    std::fs::rename(fx.paths.volume_dir(&d.id), &source).unwrap();
+    let fx = restarted(fx).await;
+    fx.agent.shutdown().await;
     let old = fx.paths.drive_dir(&d.id).join("vol");
-    std::fs::rename(fx.paths.volume_dir(&d.id), &old).unwrap();
+    std::fs::rename(source, &old).unwrap();
+    let marker = fx.paths.volume_dir(&d.id).join("upgraded-from");
+    let note = std::fs::read_to_string(&marker).unwrap();
+    std::fs::write(&marker, note.replacen("vol-v20", "vol", 1)).unwrap();
     let fx = restarted(fx).await;
     (fx, d.id, old)
 }
@@ -10630,6 +10639,15 @@ async fn drive_that_cannot_be_upgraded(older: &str) -> (Fx, String, std::path::P
     std::fs::remove_dir_all(fx.paths.volume_dir(&id)).unwrap();
     let old = fx.paths.drive_dir(&id).join(older);
     std::fs::rename(vol, &old).unwrap();
+    if older == "vol" {
+        // the schema 1.0.1 leaves, or the folder is moved instead of copied
+        let db = telefs_core::db::Db::open(&old.join("catalog.db")).unwrap();
+        db.with(|c| {
+            c.execute("DELETE FROM schema_migrations WHERE version > 16", [])?;
+            Ok(())
+        })
+        .unwrap();
+    }
     // a file where the copy is made
     let mut tmp = fx.paths.volume_dir(&id).into_os_string();
     tmp.push(".tmp");
