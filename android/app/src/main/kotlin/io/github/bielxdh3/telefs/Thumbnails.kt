@@ -6,7 +6,7 @@ import android.media.ExifInterface
 import java.io.ByteArrayInputStream
 
 /** The most that is read whole for a tile, and how much of a larger picture is read. */
-internal const val WHOLE_PICTURE = 512uL * 1024uL
+internal const val WHOLE_PICTURE = 524_288uL
 internal const val PICTURE_START = 128 * 1024
 
 private const val TILE_SIDE = 320
