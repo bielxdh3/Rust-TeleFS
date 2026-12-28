@@ -44,6 +44,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.PLAYABLE
 import io.github.bielxdh3.telefs.R
@@ -141,12 +144,29 @@ private fun Player(file: File) {
             delay(500)
         }
     }
+    // leaving the app releases the video surface; the file reopens stopped, at the start
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, file) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                // a player still preparing has no duration and no place worth keeping
+                view?.takeIf { it.duration > 0 }?.let { position = it.currentPosition }
+                view?.pause()
+                playing = false
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     if (failed) return Unreadable()
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
             AndroidView({ context ->
                 VideoView(context).apply {
-                    setOnPreparedListener { length = it.duration.coerceAtLeast(0) }
+                    setOnPreparedListener {
+                        length = it.duration.coerceAtLeast(0)
+                        if (position > 0) seekTo(position)
+                    }
                     setOnCompletionListener { playing = false }
                     setOnErrorListener { _, _, _ ->
                         failed = true
