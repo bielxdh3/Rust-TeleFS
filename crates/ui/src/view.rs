@@ -262,10 +262,6 @@ fn language_row(
 /// The button that turns start-with-Windows off for good (or back on, after an opt-out).
 fn autostart_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     if !model.prefs.start_with_windows {
-        widgets::small_muted(
-            ui,
-            "Starting with Windows is off. TeleFS will not turn it on again by itself.",
-        );
         if widgets::button(
             ui,
             widgets::Kind::Secondary,
@@ -304,30 +300,16 @@ fn render_welcome(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 ui.add_space(theme::space::S);
                 centered_language_buttons(ui, model.lang(), actions);
                 ui.add_space(theme::space::XS);
-                widgets::small_muted(ui, "You can change this later in Settings.");
             });
             ui.add_space(theme::space::M);
             widgets::card(ui, |ui| {
                 widgets::title(ui, "Start with Windows", 18.0);
-                ui.add_space(theme::space::XS);
-                widgets::muted(
-                    ui,
-                    "TeleFS starts with Windows by default, so your drives are ready when you sign in.",
-                );
                 ui.add_space(theme::space::M);
                 autostart_choice(ui, model, actions);
             });
         });
         ui.add_space(theme::space::L);
-        if widgets::button(
-            ui,
-            widgets::Kind::Primary,
-            None,
-            "Get started",
-            true,
-        )
-        .clicked()
-        {
+        if widgets::button(ui, widgets::Kind::Primary, None, "Get started", true).clicked() {
             actions.push(Action::FinishSetup);
         }
     });
@@ -410,10 +392,6 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
             });
         }
         ui.add_space(theme::space::L);
-        widgets::small_muted(
-            ui,
-            "The desktop window can close while the agent keeps running.",
-        );
     });
 }
 
@@ -423,10 +401,6 @@ fn render_loading(ui: &mut egui::Ui) {
         ui.add(egui::Spinner::new());
         ui.add_space(theme::space::M);
         widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
-        widgets::muted(
-            ui,
-            "Drives with local data can mount while the agent connects to Telegram.",
-        );
     });
 }
 
@@ -437,27 +411,11 @@ fn render_login(
     step: LoginStep,
     actions: &mut Vec<Action>,
 ) {
-    egui::Panel::bottom("login_privacy_note")
-        .frame(egui::Frame::NONE)
-        .show_separator_line(false)
-        .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                widgets::small_muted(
-                    ui,
-                    "TeleFS will never ask you to share your Telegram code or password.",
-                );
-                ui.add_space(theme::space::M);
-            });
-        });
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.08).max(20.0));
         widgets::brand_mark(ui, 56.0);
         ui.add_space(theme::space::M);
         widgets::title(ui, "Connect your Telegram account", 26.0);
-        widgets::muted(
-            ui,
-            "Your sign-in stays on this computer and is handled by the agent.",
-        );
         ui.add_space(theme::space::XL);
 
         ui.scope(|ui| {
@@ -570,10 +528,6 @@ fn render_qr_step(ui: &mut egui::Ui, model: &Model, cache: &ViewCache, actions: 
 
 fn render_phone_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
     widgets::title(ui, "Sign in with your phone", 18.0);
-    widgets::muted(
-        ui,
-        "Include your country code. Brazilian local numbers may omit +55.",
-    );
     ui.add_space(theme::space::M);
     widgets::field(
         ui,
@@ -610,8 +564,6 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
     widgets::title(ui, "Enter the Telegram code", 18.0);
     if let Some(phone) = model.login.code_sent_to.as_ref() {
         widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
-    } else {
-        widgets::muted(ui, "Enter the latest code Telegram sent to your account.");
     }
     ui.add_space(theme::space::M);
     widgets::field(
@@ -658,10 +610,6 @@ fn render_password_step(
     actions: &mut Vec<Action>,
 ) {
     widgets::title(ui, "Two-step verification", 18.0);
-    widgets::muted(
-        ui,
-        "Telegram requires your account password to finish signing in.",
-    );
     if let Some(hint) = hint.filter(|h| !h.trim().is_empty()) {
         ui.add_space(theme::space::XS);
         widgets::small_muted(ui, tf!("Telegram password hint: {}", short_error(&hint)));
@@ -773,7 +721,7 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                                         widgets::Tone::Warning,
                                                         widgets::icon::INFO,
                                                         "A local save is not yet a remote copy",
-                                                        "Keep TeleFS online until pending files finish uploading. Failed and unverified items remain visible for a deliberate recovery choice.",
+                                                        "",
                                                         |ui| {
                                                             if widgets::icon_button(
                                                                 ui,
@@ -783,7 +731,9 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                                             )
                                                             .clicked()
                                                             {
-                                                                actions.push(Action::DismissUploadNotice);
+                                                                actions.push(
+                                                                    Action::DismissUploadNotice,
+                                                                );
                                                             }
                                                         },
                                                     );
@@ -982,10 +932,8 @@ fn page_icon(page: Page) -> &'static str {
     }
 }
 
-fn page_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+fn page_heading(ui: &mut egui::Ui, title: &str) {
     widgets::title(ui, title, 28.0);
-    ui.add_space(theme::space::XS);
-    widgets::muted(ui, subtitle);
     ui.add_space(theme::space::L);
 }
 
@@ -1019,13 +967,7 @@ fn summary_card(
 
 fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            page_heading(
-                ui,
-                "Drives",
-                "Mount, unlock, and manage your private cloud volumes.",
-            )
-        });
+        ui.vertical(|ui| page_heading(ui, "Drives"));
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             if widgets::button(
                 ui,
@@ -1047,7 +989,7 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             widgets::Tone::Warning,
             widgets::icon::WARNING,
             "Install WinFsp to mount drives in Explorer",
-            "The agent and your account are connected. Drive mounting becomes available after the Windows file-system driver is installed.",
+            "",
             |ui| {
                 if widgets::button(
                     ui,
@@ -1124,10 +1066,6 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 widgets::brand_mark(ui, 48.0);
                 ui.add_space(theme::space::S);
                 widgets::title(ui, "Create your first drive", 20.0);
-                widgets::muted(
-                    ui,
-                    "A private Telegram channel will hold the remote data for this drive.",
-                );
                 ui.add_space(theme::space::M);
                 if widgets::button(
                     ui,
@@ -1150,13 +1088,16 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
-/// Size mode, size slider and retention, shared by the add-drive and drive settings dialogs.
-fn cache_limits(
-    ui: &mut egui::Ui,
-    gb: &mut u32,
-    unlimited: &mut bool,
-    retention: &mut CacheRetention,
-) {
+/// Technical settings, closed until asked for.
+fn advanced(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    // a fixed id: a change of language must not close an open section
+    egui::CollapsingHeader::new(tr("Advanced").into_owned())
+        .id_salt("advanced")
+        .show(ui, add);
+}
+
+/// Size mode and size slider, shared by the add-drive and drive settings dialogs.
+fn cache_limits(ui: &mut egui::Ui, gb: &mut u32, unlimited: &mut bool) {
     ui.radio_value(unlimited, false, tr("Use a size limit"));
     ui.add_enabled_ui(!*unlimited, |ui| {
         ui.horizontal(|ui| {
@@ -1172,13 +1113,10 @@ fn cache_limits(
         });
     });
     ui.radio_value(unlimited, true, tr("Don't use a size limit"));
-    if *unlimited {
-        widgets::small_muted(
-            ui,
-            "Without a size limit the cache still leaves 10% of the disk free.",
-        );
-    }
-    ui.add_space(theme::space::S);
+}
+
+/// Age-based cleanup of the read cache.
+fn cache_age(ui: &mut egui::Ui, retention: &mut CacheRetention) {
     ui.horizontal(|ui| {
         let label = ui.label(tr("Delete what hasn't been opened in"));
         ui.add(egui::DragValue::new(&mut retention.amount).range(1..=MAX_RETENTION_AMOUNT))
@@ -1499,10 +1437,6 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     ],
                 );
                 ui.add_space(theme::space::S);
-                widgets::small_muted(
-                    ui,
-                    "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
-                );
             });
             if stats.uploading > 0 || stats.pending_bytes > 0 {
                 ui.add_space(theme::space::S);
@@ -1661,21 +1595,7 @@ fn metric_grid(ui: &mut egui::Ui, metrics: &[(&str, String)]) {
 }
 
 fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    page_heading(
-        ui,
-        "Sync & backup",
-        "Back up your file list, import chosen conversations, and send folders to other channels.",
-    );
-    widgets::banner(
-        ui,
-        widgets::Tone::Accent,
-        widgets::icon::INFO,
-        "What the backup protects",
-        "Backups save file and folder names plus their destinations, so another PC can restore the same drive. File contents are sent separately.",
-        |_| {},
-    );
-    ui.add_space(theme::space::L);
-
+    page_heading(ui, "Sync & backup");
     ui.horizontal_wrapped(|ui| {
         widgets::title(ui, "Conversation imports", 19.0);
         if widgets::button(
@@ -1694,10 +1614,6 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     widgets::card(ui, |ui| {
         widgets::title(ui, "Import selected conversations", 16.0);
         ui.add_space(theme::space::XS);
-        widgets::muted(
-            ui,
-            "Imported chats are read-only listings. Filter and choose the sources explicitly; TeleFS does not scan your other conversations.",
-        );
         ui.add_space(theme::space::M);
         if let Some(error) = &model.available_chats_error {
             error_message(ui, error);
@@ -1821,15 +1737,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     });
     ui.add_space(theme::space::M);
 
-    if model.imported_chats.is_empty() {
-        if model.is_busy(&Busy::ImportedChats) {
-            widgets::small_muted(ui, "Loading imported chat listings…");
-        } else {
-            widgets::small_muted(
-                ui,
-                "Imported chats will appear here with their remote documents.",
-            );
-        }
+    if model.imported_chats.is_empty() && model.is_busy(&Busy::ImportedChats) {
+        widgets::small_muted(ui, "Loading imported chat listings…");
     }
     for chat in &model.imported_chats {
         let id = chat.id;
@@ -1936,10 +1845,6 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 ui.add_space(theme::space::S);
             }
             widgets::title(ui, "Automatic file list backup", 15.0);
-            widgets::muted(
-                ui,
-                "Backups save file and folder names so you can restore this drive on another PC.",
-            );
             ui.add_space(theme::space::S);
             ui.horizontal_wrapped(|ui| {
                 let mut interval = drive.snapshot_interval_secs;
@@ -1988,14 +1893,6 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     });
                 }
             });
-            widgets::small_muted(
-                ui,
-                if drive.snapshot_daily_at.is_some() {
-                    "If the PC is off at that time, it syncs at the next start."
-                } else {
-                    "Choose a backup interval from 5 minutes to 24 hours."
-                },
-            );
             ui.add_space(theme::space::M);
             if drive.sync_setting_damaged {
                 damaged_sync_section(ui, &id, actions);
@@ -2027,10 +1924,6 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     });
                 }
             });
-            widgets::small_muted(
-                ui,
-                "Files in /Photos can go to another Telegram channel; other folders stay on the main channel.",
-            );
             match model.folder_channels.get(&id) {
                 Some(routes) if routes.is_empty() => {
                     widgets::small_muted(ui, "New files use the drive's primary Telegram channel.");
@@ -2209,17 +2102,17 @@ fn damaged_sync_section(ui: &mut egui::Ui, drive: &str, actions: &mut Vec<Action
 
 fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions: &mut Vec<Action>) {
     let mut on = status.on;
-    if ui
-        .checkbox(&mut on, tr("Keep this drive in step with my other PCs"))
-        .changed()
-    {
+    let mut switch = ui.checkbox(&mut on, tr("Keep this drive in step with my other PCs"));
+    if !status.on {
+        switch = switch.on_hover_text(tr("Turn it on here first, then on the other PC."));
+    }
+    if switch.changed() {
         actions.push(Action::SetDriveSync {
             drive: status.drive.clone(),
             enabled: on,
         });
     }
     if !status.on {
-        widgets::small_muted(ui, "Turn it on here first, then on the other PC.");
         return;
     }
     if checking {
@@ -2242,7 +2135,6 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions:
             ui,
             tf!("Conflicting copies to review: {}", status.conflicts),
         );
-        widgets::small_muted(ui, "Their names say which PC they came from.");
     }
     for device in &status.devices {
         forget_device(ui, &status.drive, device, actions);
@@ -2384,10 +2276,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         }
     });
     ui.add_space(theme::space::XS);
-    widgets::muted(
-        ui,
-        "Choose how TeleFS starts and how the window looks and behaves.",
-    );
     ui.add_space(theme::space::L);
 
     if let Some(error) = &model.update_error {
@@ -2471,10 +2359,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 actions.push(Action::SetZoom(zoom));
             }
         });
-        widgets::small_muted(
-            ui,
-            "Windows display scaling is applied automatically; this slider adjusts the interface on top of it.",
-        );
     });
     ui.add_space(theme::space::M);
 
@@ -2486,7 +2370,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui,
             &mut close_to_tray,
             "Keep TeleFS in the notification area",
-            Some("Closing the window hides it while transfers and mounts continue."),
+            None,
         )
         .changed()
         {
@@ -2498,7 +2382,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui,
             &mut auto_start_agent,
             "Start the agent when it is unavailable",
-            Some("The agent runs in the background and is not stopped when this window closes."),
+            None,
         )
         .changed()
         {
@@ -2510,7 +2394,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui,
             &mut autostart,
             "Start TeleFS when I sign in to Windows",
-            Some("On by default. Choose whether TeleFS starts for this Windows user at sign-in; turning it off removes every startup entry TeleFS uses."),
+            None,
         )
         .changed()
         {
@@ -2523,10 +2407,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
 
     widgets::card(ui, |ui| {
         widgets::title(ui, "Drive cache and encryption", 18.0);
-        widgets::muted(
-            ui,
-            "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
-        );
         ui.add_space(theme::space::S);
         if model.drives.is_empty() {
             widgets::small_muted(
@@ -2565,10 +2445,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             }
         }
         ui.add_space(theme::space::S);
-        widgets::small_muted(
-            ui,
-            "The cache settings apply the next time the drive is mounted.",
-        );
     });
     ui.add_space(theme::space::M);
 
@@ -2576,7 +2452,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         widgets::title(ui, "How file copies are saved", 18.0);
         ui.add_space(theme::space::M);
         let mut mode = model.prefs.write_mode;
-        let mut buffer_limit_mb = model.prefs.write_buffer_mb;
         let enabled = !model.is_busy(&Busy::WriteMode);
         let palette = theme::Palette::current(ui.ctx());
         ui.add_enabled_ui(enabled, |ui| {
@@ -2593,10 +2468,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     .color(palette.danger)
                     .strong(),
                 );
-                ui.label(tf!(
-                    "Uses up to {} MB of memory per drive for the copy buffer, plus 1 MB per active upload.",
-                    model.drive_buffer_mb(None)
-                ));
             });
             ui.add_space(theme::space::S);
             ui.radio_value(
@@ -2604,105 +2475,59 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 telefs_ipc::protocol::WriteMode::SaferPowerLoss,
                 tr("Safer if power fails"),
             );
-            ui.indent("safer-write-details", |ui| {
-                ui.label(
-                    egui::RichText::new(tr(
-                        "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
-                    ))
-                    .color(palette.danger),
-                );
-                ui.label(tr("Uses up to 1 MB of memory per active upload."));
-                if mode == telefs_ipc::protocol::WriteMode::SaferPowerLoss {
-                    ui.label(tr(
-                        "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)",
-                    ));
-                }
-            });
-            ui.add_space(theme::space::S);
-            ui.label(tr(
-                "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
-            ));
-            ui.add_space(theme::space::S);
-            if mode == telefs_ipc::protocol::WriteMode::SaveSsd {
-                egui::ComboBox::from_label(tr("RAM buffer limit"))
-                    .selected_text(format!("{buffer_limit_mb} MB"))
-                    .show_ui(ui, |ui| {
-                        for mb in
-                            crate::settings::write_buffer_choices(model.write_buffer_cap_mb())
-                        {
-                            ui.selectable_value(
-                                &mut buffer_limit_mb,
-                                mb,
-                                format!("{mb} MB"),
-                            );
-                        }
-                    });
-                if model.prefs.write_buffer_mb >= 2048 {
-                    ui.label(
-                        egui::RichText::new(tf!(
-                            "This uses {} GB of memory. If the computer gets slow, pick a smaller limit.",
-                            model.prefs.write_buffer_mb / 1024
-                        ))
-                        .color(palette.danger)
-                        .strong(),
-                    );
-                }
-                let limit =
-                    telefs_ipc::write_buffer::warning_mb(model.write_buffer_cap_mb());
-                if model.write_buffers_mb(None) > u32::from(limit) {
-                    ui.label(
-                        egui::RichText::new(tr(ABOVE_MEMORY_SHARE))
-                            .color(palette.danger)
-                            .strong(),
-                    );
-                }
-            }
         });
         if mode != model.prefs.write_mode {
             actions.push(Action::SetWriteMode(mode));
-        }
-        if buffer_limit_mb != model.prefs.write_buffer_mb {
-            actions.push(Action::SetWriteBufferMb(buffer_limit_mb));
         }
     });
     ui.add_space(theme::space::M);
 
     widgets::card(ui, |ui| {
-        widgets::title(ui, "Advanced", 18.0);
-        ui.add_space(theme::space::M);
-        let mut part_size_mb = model.prefs.upload_part_size_mb;
-        ui.add_enabled_ui(!model.is_busy(&Busy::WriteMode), |ui| {
-            egui::ComboBox::from_label(tr("Upload part size"))
-                .selected_text(format!("{part_size_mb} MiB"))
-                .show_ui(ui, |ui| {
-                    for size in telefs_ipc::protocol::UPLOAD_PART_SIZE_MB_OPTIONS {
-                        ui.selectable_value(&mut part_size_mb, size, format!("{size} MiB"));
-                    }
+        advanced(ui, |ui| {
+            if model.prefs.write_mode == telefs_ipc::protocol::WriteMode::SaveSsd {
+                let mut buffer_limit_mb = model.prefs.write_buffer_mb;
+                ui.add_enabled_ui(!model.is_busy(&Busy::WriteMode), |ui| {
+                    egui::ComboBox::from_label(tr("RAM buffer limit"))
+                        .selected_text(format!("{buffer_limit_mb} MB"))
+                        .show_ui(ui, |ui| {
+                            for mb in
+                                crate::settings::write_buffer_choices(model.write_buffer_cap_mb())
+                            {
+                                ui.selectable_value(&mut buffer_limit_mb, mb, format!("{mb} MB"));
+                            }
+                        });
                 });
+                let limit = telefs_ipc::write_buffer::warning_mb(model.write_buffer_cap_mb());
+                if model.write_buffers_mb(None) > u32::from(limit) {
+                    error_message(ui, tr(ABOVE_MEMORY_SHARE).as_ref());
+                }
+                if buffer_limit_mb != model.prefs.write_buffer_mb {
+                    actions.push(Action::SetWriteBufferMb(buffer_limit_mb));
+                }
+                ui.add_space(theme::space::M);
+            }
+            let mut part_size_mb = model.prefs.upload_part_size_mb;
+            ui.add_enabled_ui(!model.is_busy(&Busy::WriteMode), |ui| {
+                egui::ComboBox::from_label(tr("Upload part size"))
+                    .selected_text(format!("{part_size_mb} MiB"))
+                    .show_ui(ui, |ui| {
+                        for size in telefs_ipc::protocol::UPLOAD_PART_SIZE_MB_OPTIONS {
+                            ui.selectable_value(&mut part_size_mb, size, format!("{size} MiB"));
+                        }
+                    });
+            });
+            if part_size_mb != model.prefs.upload_part_size_mb {
+                actions.push(Action::SetUploadPartSizeMb(part_size_mb));
+            }
+            ui.add_space(theme::space::M);
+            let mut group = model.group_small_files;
+            if widgets::toggle(ui, &mut group, "Group small files into one upload", None)
+                .on_hover_text(tr("Experimental"))
+                .changed()
+            {
+                actions.push(Action::SetGroupSmallFiles(group));
+            }
         });
-        widgets::small_muted(
-            ui,
-            tr(
-                "Applies to new uploads after the next drive mount. Existing files keep their stored part size.",
-            ),
-        );
-        if part_size_mb != model.prefs.upload_part_size_mb {
-            actions.push(Action::SetUploadPartSizeMb(part_size_mb));
-        }
-        ui.add_space(theme::space::M);
-        let mut group = model.group_small_files;
-        if widgets::toggle(
-            ui,
-            &mut group,
-            "Group small files into one upload",
-            Some(
-                "Experimental. Folders with many small files upload faster. Applies after the next drive mount.",
-            ),
-        )
-        .changed()
-        {
-            actions.push(Action::SetGroupSmallFiles(group));
-        }
     });
     ui.add_space(theme::space::M);
 
@@ -2715,7 +2540,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             }
             WinFsp::Missing => {
                 widgets::badge(ui, "WinFsp not found", widgets::Tone::Warning);
-                widgets::muted(ui, "Install the required driver before mounting a drive.");
                 ui.horizontal(|ui| {
                     if widgets::button(
                         ui,
@@ -2760,10 +2584,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::M);
     widgets::card(ui, |ui| {
         widgets::title(ui, "Account", 18.0);
-        widgets::muted(
-            ui,
-            "Sign out removes this agent's authenticated Telegram session. It does not remove drive contents or remote messages.",
-        );
         ui.add_space(theme::space::S);
         if widgets::button(
             ui,
@@ -2803,11 +2623,7 @@ fn theme_label(theme: ThemeChoice) -> &'static str {
 }
 
 fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    page_heading(
-        ui,
-        "Diagnostics",
-        "Check local components and copy a redacted agent log when you need support.",
-    );
+    page_heading(ui, "Diagnostics");
     widgets::card(ui, |ui| {
         widgets::title(ui, "System status", 18.0);
         ui.add_space(theme::space::S);
@@ -2900,11 +2716,6 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
             });
         });
-        ui.add_space(theme::space::S);
-        widgets::small_muted(
-            ui,
-            "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
-        );
         ui.add_space(theme::space::S);
         let log = ui.scope(|ui| {
             // Sized from the window, not from what is left of the page: the page itself
@@ -3032,90 +2843,77 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     } => {
                         drive_size_field(ui, size);
                         ui.add_space(theme::space::M);
-                        widgets::muted(ui, "Choose the maximum local cache size for this drive.");
-                        ui.add_space(theme::space::M);
-                        cache_limits(ui, cache_gb, unlimited, retention);
-                        widgets::small_muted(ui, CACHE_EXPLAINED);
-                        widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
-                        ui.add_space(theme::space::S);
-                        ui.add(
-                            egui::Slider::new(preview_gb, 0..=forms::MAX_PREVIEW_GB)
-                                .text(tr("Thumbnail and icon cache"))
-                                .suffix(" GB"),
-                        );
-                        widgets::small_muted(ui, "Downloads the start of photos, videos and documents and the icons of programs in the background, so Explorer draws them quickly. 0 GB turns it off.");
-                        ui.add_space(theme::space::S);
-                        ui.add_enabled_ui(!drive_settings_mounted, |ui| {
-                            ui.checkbox(read_cache, tr("Enable read cache"));
-                            widgets::field(
-                                ui,
-                                "Cache folder",
-                                cache_dir,
-                                r"D:\TeleFS\Cache",
-                                false,
-                                4096,
-                            );
-                        });
-                        widgets::small_muted(
-                            ui,
-                            if cache_dir.trim().is_empty() {
-                                "Leave blank to use this drive's default cache folder."
-                            } else {
-                                "Each drive keeps its cache in a separate subfolder here."
-                            },
-                        );
-                        if drive_settings_mounted {
-                            widgets::small_muted(
-                                ui,
-                                "The drive must be unmounted before changing read-cache settings.",
-                            );
-                        }
-                        if drive_settings_mounted {
-                            ui.add_space(theme::space::S);
-                            if widgets::button(ui, widgets::Kind::Ghost, None, "Clear cache", !busy).clicked() {
-                                actions.push(Action::AskClearCache(drive.clone()));
-                            }
-                            widgets::small_muted(ui, "Frees the files kept for reading. Files still waiting to upload are kept.");
-                        }
-                        ui.add_space(theme::space::S);
-                        let automatic = tf!("Automatic ({} MB)", buffer_automatic);
-                        egui::ComboBox::from_label(tr("RAM buffer for this drive"))
-                            .selected_text(match write_buffer_mb {
-                                Some(mb) => format!("{mb} MB"),
-                                None => automatic.clone(),
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(write_buffer_mb, None, automatic.clone());
-                                for mb in crate::settings::write_buffer_choices(buffer_cap) {
-                                    ui.selectable_value(write_buffer_mb, Some(mb), format!("{mb} MB"));
-                                }
-                            });
-                        let total = other_buffers
-                            + u32::from(write_buffer_mb.unwrap_or(buffer_automatic));
-                        if total > u32::from(telefs_ipc::write_buffer::warning_mb(buffer_cap)) {
-                            error_message(ui, tr(ABOVE_MEMORY_SHARE).as_ref());
-                        }
+                        cache_limits(ui, cache_gb, unlimited);
                         if encrypted {
                             ui.add_space(theme::space::S);
                             ui.checkbox(remember_password, tr("Remember the password on this PC"));
-                            widgets::small_muted(
-                                ui,
-                                "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
-                            );
+                            // the risk is said when it is chosen
+                            if *remember_password {
+                                widgets::small_muted(
+                                    ui,
+                                    "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
+                                );
+                            }
                         }
+                        ui.add_space(theme::space::S);
+                        advanced(ui, |ui| {
+                            cache_age(ui, retention);
+                            ui.add_space(theme::space::S);
+                            ui.add(
+                                egui::Slider::new(preview_gb, 0..=forms::MAX_PREVIEW_GB)
+                                    .text(tr("Thumbnail and icon cache"))
+                                    .suffix(" GB"),
+                            );
+                            ui.add_space(theme::space::S);
+                            ui.add_enabled_ui(!drive_settings_mounted, |ui| {
+                                ui.checkbox(read_cache, tr("Enable read cache"))
+                                    .on_disabled_hover_text(tr(
+                                        "The drive must be unmounted before changing read-cache settings.",
+                                    ));
+                                widgets::field(
+                                    ui,
+                                    "Cache folder",
+                                    cache_dir,
+                                    r"D:\TeleFS\Cache",
+                                    false,
+                                    4096,
+                                );
+                            });
+                            if drive_settings_mounted {
+                                ui.add_space(theme::space::S);
+                                if widgets::button(ui, widgets::Kind::Ghost, None, "Clear cache", !busy).clicked() {
+                                    actions.push(Action::AskClearCache(drive.clone()));
+                                }
+                            }
+                            ui.add_space(theme::space::S);
+                            let automatic = tf!("Automatic ({} MB)", buffer_automatic);
+                            egui::ComboBox::from_label(tr("RAM buffer for this drive"))
+                                .selected_text(match write_buffer_mb {
+                                    Some(mb) => format!("{mb} MB"),
+                                    None => automatic.clone(),
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(write_buffer_mb, None, automatic.clone());
+                                    for mb in crate::settings::write_buffer_choices(buffer_cap) {
+                                        ui.selectable_value(write_buffer_mb, Some(mb), format!("{mb} MB"));
+                                    }
+                                });
+                            let total = other_buffers
+                                + u32::from(write_buffer_mb.unwrap_or(buffer_automatic));
+                            if total > u32::from(telefs_ipc::write_buffer::warning_mb(buffer_cap)) {
+                                error_message(ui, tr(ABOVE_MEMORY_SHARE).as_ref());
+                            }
+                        });
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save settings", busy, false);
                     }
                     Dialog::Unlock { password, error, .. } => {
-                        widgets::muted(ui, "Enter the password for this drive's encryption key.");
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "Drive password", &mut password.0, "Password", true, 256);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitUnlock, "Unlock drive", busy, false);
                     }
                     Dialog::EnableEncryption { password, confirm, understood, error, .. } => {
-                        widgets::muted(ui, "Protect new uploaded blocks with an encryption key derived from your password.");
-                        ui.add_space(theme::space::S);
                         widgets::banner(ui, widgets::Tone::Warning, widgets::icon::WARNING, "Keep this password safe", "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.", |_| {});
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "New encryption password", &mut password.0, &forms::password_hint(), true, 256);
@@ -3130,8 +2928,6 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         dialog_buttons(ui, actions, Action::ConfirmDisableEncryption, "Turn encryption off", busy, true);
                     }
                     Dialog::ChangePassword { old, new, confirm, error, .. } => {
-                        widgets::muted(ui, "Change the password that unlocks this drive's encryption key.");
-                        ui.add_space(theme::space::M);
                         widgets::field(ui, "Current password", &mut old.0, "Current password", true, 256);
                         widgets::field(ui, "New password", &mut new.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm new password", &mut confirm.0, "Enter it again", true, 256);
@@ -3160,7 +2956,6 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     Dialog::UnmountBeforeRestore { name, error, .. } => {
                         widgets::muted(ui, tf!("To restore the latest backup, {} must be unmounted first.", name));
                         ui.add_space(theme::space::S);
-                        widgets::small_muted(ui, "TeleFS will unmount the drive, then show the restore confirmation.");
                         if let Some(error) = error {
                             ui.add_space(theme::space::M);
                             error_message(ui, error);
@@ -3180,11 +2975,6 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         chat_id,
                         error,
                     } => {
-                        widgets::muted(
-                            ui,
-                            "Choose a folder whose files should go to another Telegram channel, for example /Archive.",
-                        );
-                        ui.add_space(theme::space::M);
                         widgets::field(
                             ui,
                             "Folder to send to another channel",
@@ -3211,10 +3001,6 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                     ui.selectable_value(chat_id, Some(chat.id), &chat.title);
                                 }
                             });
-                        widgets::small_muted(
-                            ui,
-                            "Only broadcast channels are available. Choose the drive's main channel to send this folder there.",
-                        );
                         if let Some(error) = error {
                             error_message(ui, error);
                         }
@@ -3270,9 +3056,6 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         });
 }
 
-/// What the local cache is and what it costs, shown wherever its size is chosen.
-const CACHE_EXPLAINED: &str = "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.";
-
 /// The size Windows shows for a drive: a typed number and its unit.
 fn drive_size_field(ui: &mut egui::Ui, size: &mut forms::DriveSize) {
     ui.horizontal(|ui| {
@@ -3289,10 +3072,6 @@ fn drive_size_field(ui: &mut egui::Ui, size: &mut forms::DriveSize) {
             });
         unit.response.labelled_by(label.id);
     });
-    widgets::small_muted(
-        ui,
-        "This is only what Windows shows: your storage has no total limit.",
-    );
 }
 
 fn add_drive_dialog(
@@ -3302,11 +3081,6 @@ fn add_drive_dialog(
     busy: bool,
     actions: &mut Vec<Action>,
 ) {
-    widgets::muted(
-        ui,
-        "Create a new volume with its own private Telegram storage channel.",
-    );
-    ui.add_space(theme::space::M);
     widgets::field(
         ui,
         "Drive name",
@@ -3314,10 +3088,6 @@ fn add_drive_dialog(
         "e.g. Archive",
         false,
         forms::MAX_NAME,
-    );
-    widgets::small_muted(
-        ui,
-        tf!("Drive names may use up to {} UTF-8 bytes.", forms::MAX_NAME),
     );
     widgets::field(
         ui,
@@ -3372,8 +3142,6 @@ fn add_drive_dialog(
                     ui,
                     "No unused drive letters were found. Choose an empty folder instead.",
                 );
-            } else {
-                widgets::small_muted(ui, "Letters currently in use are excluded from this list.");
             }
         }
         forms::MountTarget::Folder(path) => {
@@ -3396,13 +3164,7 @@ fn add_drive_dialog(
         }
     }
     ui.add_space(theme::space::S);
-    cache_limits(
-        ui,
-        &mut form.cache_gb,
-        &mut form.cache_unlimited,
-        &mut form.cache_retention,
-    );
-    widgets::small_muted(ui, CACHE_EXPLAINED);
+    cache_limits(ui, &mut form.cache_gb, &mut form.cache_unlimited);
     ui.add_space(theme::space::S);
     drive_size_field(ui, &mut form.size);
     ui.checkbox(
@@ -3419,17 +3181,19 @@ fn add_drive_dialog(
             |_| {},
         );
     }
-    ui.checkbox(
-        &mut form.use_existing_channel,
-        tr("Advanced: use an existing marked channel"),
-    );
-    if form.use_existing_channel {
-        widgets::small_muted(
-            ui,
+    advanced(ui, |ui| {
+        cache_age(ui, &mut form.cache_retention);
+        ui.checkbox(
+            &mut form.use_existing_channel,
+            tr("Use an existing marked channel"),
+        )
+        .on_hover_text(tr(
             "Reconnect from another PC or after reinstall with channel_id from drives.json.",
-        );
-        widgets::field(ui, "Channel ID", &mut form.channel_id, "-100…", false, 32);
-    }
+        ));
+        if form.use_existing_channel {
+            widgets::field(ui, "Channel ID", &mut form.channel_id, "-100…", false, 32);
+        }
+    });
     if let Some(error) = &form.error {
         ui.add_space(theme::space::S);
         error_message(ui, error);
@@ -3779,25 +3543,19 @@ mod tests {
     }
 
     #[test]
-    fn startup_loading_screen_explains_local_mounting_in_both_languages() {
-        for (lang, title, body) in [
+    fn startup_loading_screen_has_its_title_in_both_languages() {
+        for (lang, title) in [
             (
                 Lang::EnUs,
                 "Starting the agent and connecting to Telegram...",
-                "Drives with local data can mount while the agent connects to Telegram.",
             ),
-            (
-                Lang::PtBr,
-                "Iniciando o agente e conectando ao Telegram...",
-                "Drives com dados locais podem ser montados enquanto o agente se conecta ao Telegram.",
-            ),
+            (Lang::PtBr, "Iniciando o agente e conectando ao Telegram..."),
         ] {
             let mut state = logged_in_ui();
             state.model.auth = Some(AuthInfo::Checking);
             state.model.prefs.lang = Some(lang);
             let harness = harness_for(state, vec2(860.0, 620.0));
             harness.get_by_label(title);
-            harness.get_by_label(body);
         }
     }
 
@@ -4031,7 +3789,6 @@ mod tests {
             Some(Dialog::AddDrive(_))
         ));
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Drive name");
-        harness.get_by_label("Drive names may use up to 128 UTF-8 bytes.");
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Explorer label");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Create drive");
     }
@@ -4903,14 +4660,6 @@ mod tests {
         harness.run_steps(2);
         assert_eq!(harness.query_all_by_label("Every 15 minutes").count(), 1);
         assert_eq!(harness.query_all_by_label("900").count(), 0);
-        assert_eq!(
-            harness
-                .query_all_by_label(
-                    "Files in /Photos can go to another Telegram channel; other folders stay on the main channel."
-                )
-                .count(),
-            1
-        );
         harness.key_press(egui::Key::Escape);
         harness.run();
         harness.state_mut().model.prefs.lang = Some(Lang::PtBr);
@@ -4929,14 +4678,6 @@ mod tests {
             .click();
         harness.run_steps(2);
         assert_eq!(harness.query_all_by_label("A cada 15 minutos").count(), 1);
-        assert_eq!(
-            harness
-                .query_all_by_label(
-                    "Os arquivos de /Fotos podem ir para outro canal do Telegram; as outras pastas ficam no canal principal."
-                )
-                .count(),
-            1
-        );
     }
 
     #[test]
@@ -5229,8 +4970,8 @@ mod tests {
     /// Each sidebar page keeps its own scroll position.
     #[test]
     fn every_page_keeps_its_own_scroll_position() {
-        const SETTINGS: &str = "Choose how TeleFS starts and how the window looks and behaves.";
-        const BACKUP: &str = "Back up your file list, import chosen conversations, and send folders to other channels.";
+        const SETTINGS: &str = "Appearance";
+        const BACKUP: &str = "Conversation imports";
         fn top(h: &Harness<'static, TestUi>, label: &str) -> f32 {
             h.get_by_label(label).rect().top()
         }
@@ -5249,6 +4990,13 @@ mod tests {
         state.model.page = Page::Settings;
         let mut harness = harness_for(state, vec2(860.0, 420.0));
         let settings_top = top(&harness, SETTINGS);
+        // where Backup sits before anything has scrolled
+        harness.state_mut().model.page = Page::Backup;
+        harness.run_steps(5);
+        let backup_top = top(&harness, BACKUP);
+        harness.state_mut().model.page = Page::Settings;
+        harness.run_steps(5);
+
         scroll(&mut harness, 150.0);
         let settings_scrolled = top(&harness, SETTINGS);
         assert!(
@@ -5258,10 +5006,10 @@ mod tests {
 
         harness.state_mut().model.page = Page::Backup;
         harness.run_steps(5);
-        let backup_top = top(&harness, BACKUP);
+        let opened = top(&harness, BACKUP);
         assert!(
-            (backup_top - settings_top).abs() < 2.0,
-            "Backup opened scrolled: {backup_top} vs {settings_top}"
+            (opened - backup_top).abs() < 2.0,
+            "Backup opened scrolled: {opened} vs {backup_top}"
         );
         scroll(&mut harness, 60.0);
 
@@ -5487,25 +5235,6 @@ mod tests {
             qr.rect().left() > 1_280.0 / 2.0 - 340.0,
             "login card stretched: tab starts at {:?}",
             qr.rect()
-        );
-    }
-
-    /// The privacy note is a footer: pinned to the bottom of the window and centered.
-    #[test]
-    fn the_sign_in_privacy_note_is_pinned_to_the_bottom_and_centered() {
-        let mut state = logged_in_ui();
-        state.model.auth = Some(AuthInfo::LoggedOut);
-        let harness = harness_for(state, vec2(860.0, 620.0));
-        let note = harness
-            .get_by_label("TeleFS will never ask you to share your Telegram code or password.");
-        let rect = note.rect();
-        assert!(
-            620.0 - rect.bottom() < 40.0,
-            "the note floats above the bottom: {rect:?}"
-        );
-        assert!(
-            (rect.center().x - 430.0).abs() < 2.0,
-            "not centered: {rect:?}"
         );
     }
 
@@ -6141,28 +5870,6 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_size_is_explained_where_it_is_chosen() {
-        let mut state = pt(logged_in_ui());
-        state.model.env.free_letters = vec!['D', 'U'];
-        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&[
-            'D', 'U',
-        ])));
-        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
-        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
-        harness.get_by_label_contains("para poupar um SSD");
-
-        let mut state = pt(logged_in_ui());
-        state.model.page = Page::Settings;
-        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
-        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
-        harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Configurar o cache")
-            .click();
-        harness.run_steps(4);
-        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
-    }
-
-    #[test]
     fn the_new_drive_form_names_the_cache_size_once() {
         let mut state = pt(logged_in_ui());
         state.model.env.free_letters = vec!['D', 'U'];
@@ -6266,30 +5973,13 @@ mod tests {
     }
 
     #[test]
-    fn the_existing_channel_hint_fits_on_one_line_and_says_where_to_find_the_id() {
-        let mut state = logged_in_ui();
-        let mut form = crate::forms::AddDriveForm::new(&['D']);
-        form.use_existing_channel = true;
-        state.model.dialog = Some(Dialog::AddDrive(form));
-        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
-
-        let hint = harness.get_by_label(
-            "Reconnect from another PC or after reinstall with channel_id from drives.json.",
-        );
-        assert!(
-            hint.rect().height() < 22.0,
-            "hint wrapped: {:?}",
-            hint.rect()
-        );
-    }
-
-    #[test]
     fn add_drive_fields_leave_room_before_the_scrollbar() {
         let mut state = logged_in_ui();
         let mut form = crate::forms::AddDriveForm::new(&['D']);
         form.use_existing_channel = true;
         state.model.dialog = Some(Dialog::AddDrive(form));
-        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        open_advanced(&mut harness);
 
         let channel = harness
             .get_by_role_and_label(egui::accesskit::Role::TextInput, "Channel ID")
@@ -6304,6 +5994,68 @@ mod tests {
     }
 
     #[test]
+    fn screens_have_no_fixed_paragraphs_and_advanced_starts_collapsed() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        for gone in [
+            "Choose how TeleFS starts and how the window looks and behaves.",
+            "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
+            "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
+        ] {
+            assert!(
+                harness.query_by_label(gone).is_none(),
+                "still shown: {gone}"
+            );
+        }
+        assert!(harness.query_by_label("RAM buffer limit").is_none());
+        assert!(harness.query_by_label("Upload part size").is_none());
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        for gone in [
+            "This is only what Windows shows: your storage has no total limit.",
+            "Choose the maximum local cache size for this drive.",
+            "Dirty data waiting for remote confirmation is never evicted silently.",
+        ] {
+            assert!(
+                harness.query_by_label(gone).is_none(),
+                "still shown: {gone}"
+            );
+        }
+        for hidden in [
+            "Enable read cache",
+            "Cache folder",
+            "Thumbnail and icon cache",
+            "Delete what hasn't been opened in",
+            "RAM buffer for this drive",
+        ] {
+            assert!(
+                harness.query_by_label(hidden).is_none(),
+                "not collapsed: {hidden}"
+            );
+        }
+        open_advanced(&mut harness);
+        harness.get_by_label("Enable read cache");
+        harness.get_by_label("Cache folder");
+    }
+
+    /// Opens the collapsed Advanced section of the screen or dialog on top.
+    fn open_advanced(harness: &mut Harness<'_, TestUi>) {
+        harness
+            .query_all_by_role_and_label(egui::accesskit::Role::DisclosureTriangle, "Advanced")
+            .last()
+            .expect("an Advanced section")
+            .click();
+        harness.run_steps(8);
+    }
+
+    #[test]
     fn drive_settings_expose_read_cache_toggle_size_and_location() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
@@ -6314,6 +6066,7 @@ mod tests {
             .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
             .click();
         harness.run_steps(4);
+        open_advanced(&mut harness);
         harness.get_by_label("Enable read cache");
         harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
         harness.get_by_label("Cache folder");
@@ -6330,6 +6083,7 @@ mod tests {
             .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
             .click();
         harness.run_steps(4);
+        open_advanced(&mut harness);
         harness.get_by_role_and_label(
             egui::accesskit::Role::SpinButton,
             "Delete what hasn't been opened in",
@@ -6347,7 +6101,7 @@ mod tests {
     }
 
     #[test]
-    fn write_mode_settings_explain_both_choices_and_the_ram_limit() {
+    fn write_mode_settings_offer_both_choices_and_keep_the_power_warning() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
@@ -6357,20 +6111,11 @@ mod tests {
 
         harness.get_by_label("Save my SSD: your drive lasts longer.");
         harness.get_by_label("If power goes out during a copy, you must copy it again.");
-        harness.get_by_label(
-            "Uses up to 96 MB of memory per drive for the copy buffer, plus 1 MB per active upload.",
-        );
         harness.get_by_label("Safer if power fails");
-        harness.get_by_label(
-            "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
-        );
-        harness.get_by_label("Uses up to 1 MB of memory per active upload.");
 
         harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
         harness.run_steps(4);
-        harness.get_by_label(
-            "Usa até 96 MB de memória por drive para a cópia, mais 1 MB por envio ativo.",
-        );
+        harness.get_by_label("Se faltar luz durante uma cópia, você precisa copiá-la de novo.");
     }
 
     #[test]
@@ -6379,6 +6124,7 @@ mod tests {
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
         let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        open_advanced(&mut harness);
         assert_eq!(harness.query_all_by_label("Upload part size").count(), 1);
         assert_eq!(harness.state().model.prefs.upload_part_size_mb, 32);
         harness
@@ -6406,12 +6152,6 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(
-            harness
-                .query_all_by_label("Aplica-se a novos uploads após a próxima montagem do drive. Os arquivos existentes mantêm o tamanho de parte armazenado.")
-                .count(),
-            1
-        );
         assert_eq!(harness.state().model.prefs.upload_part_size_mb, 32);
     }
 
@@ -6421,16 +6161,11 @@ mod tests {
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
         let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        open_advanced(&mut harness);
         let english = "Group small files into one upload";
         assert_eq!(
             harness
                 .query_all_by_role_and_label(egui::accesskit::Role::Switch, english)
-                .count(),
-            1
-        );
-        assert_eq!(
-            harness
-                .query_all_by_label("Experimental. Folders with many small files upload faster. Applies after the next drive mount.")
                 .count(),
             1
         );
@@ -6458,12 +6193,6 @@ mod tests {
                     egui::accesskit::Role::Switch,
                     "Agrupar arquivos pequenos em um só envio"
                 )
-                .count(),
-            1
-        );
-        assert_eq!(
-            harness
-                .query_all_by_label("Experimental. Pastas com muitos arquivos pequenos sobem mais rápido. Vale a partir da próxima montagem do drive.")
                 .count(),
             1
         );
@@ -6526,21 +6255,14 @@ mod tests {
     }
 
     #[test]
-    fn a_1024_mb_ram_buffer_is_offered_and_a_2_gb_one_warns_about_the_memory_it_uses() {
+    fn a_1024_mb_ram_buffer_is_offered() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
         state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
         state.model.prefs.write_buffer_mb = 256;
         let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
-        assert_eq!(
-            harness
-                .query_all_by_label(
-                    "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit."
-                )
-                .count(),
-            0
-        );
+        open_advanced(&mut harness);
         harness
             .get_by_role_and_label(egui::accesskit::Role::ComboBox, "RAM buffer limit")
             .focus();
@@ -6548,39 +6270,6 @@ mod tests {
         harness.key_press(egui::Key::Enter);
         harness.run();
         assert_eq!(harness.query_all_by_label("1024 MB").count(), 1);
-
-        let mut state = logged_in_ui();
-        state.model.page = Page::Settings;
-        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
-        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
-        state.model.prefs.write_buffer_mb = 1024;
-        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
-        assert_eq!(
-            harness
-                .query_all_by_label(
-                    "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit."
-                )
-                .count(),
-            0,
-            "1 GiB is the default and needs no warning"
-        );
-
-        if telefs_ipc::write_buffer::machine_cap_mb() >= 2048 {
-            let mut state = logged_in_ui();
-            state.model.page = Page::Settings;
-            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
-            state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
-            state.model.prefs.write_buffer_mb = 2048;
-            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
-            assert_eq!(
-                harness
-                    .query_all_by_label(
-                        "This uses 2 GB of memory. If the computer gets slow, pick a smaller limit."
-                    )
-                    .count(),
-                1
-            );
-        }
     }
 
     #[test]
@@ -6602,39 +6291,19 @@ mod tests {
                 state.model.prefs.lang = Some(lang);
                 state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
                 state.model.prefs.write_buffer_mb = mb;
-                let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+                let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+                // the warning is inside Advanced, next to the choice
+                let title = if lang == crate::i18n::Lang::EnUs {
+                    "Advanced"
+                } else {
+                    "Avançado"
+                };
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::DisclosureTriangle, title)
+                    .click();
+                harness.run_steps(8);
                 assert_eq!(harness.query_all_by_label(warning).count(), shown, "{mb}");
             }
-        }
-    }
-
-    /// The note for people with a hard disk shows only when the disk mode is the one picked.
-    #[test]
-    fn the_hard_disk_note_shows_only_for_the_disk_mode() {
-        const NOTE_PT: &str = "Usuários com HD podem usar: não gasta a vida útil do disco, o único problema possível seria a lentidão :)";
-        const NOTE_EN: &str = "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)";
-        for (mode, shown) in [
-            (telefs_ipc::protocol::WriteMode::SaferPowerLoss, true),
-            (telefs_ipc::protocol::WriteMode::SaveSsd, false),
-        ] {
-            let mut state = logged_in_ui();
-            state.model.page = Page::Settings;
-            state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
-            state.model.prefs.write_mode = mode;
-            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
-            assert_eq!(
-                harness.query_all_by_label(NOTE_PT).count(),
-                usize::from(shown)
-            );
-            let mut state = logged_in_ui();
-            state.model.page = Page::Settings;
-            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
-            state.model.prefs.write_mode = mode;
-            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
-            assert_eq!(
-                harness.query_all_by_label(NOTE_EN).count(),
-                usize::from(shown)
-            );
         }
     }
 
@@ -6647,6 +6316,7 @@ mod tests {
         state.model.prefs.write_buffer_mb = 64;
         let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
 
+        open_advanced(&mut harness);
         harness
             .get_by_role_and_label(egui::accesskit::Role::ComboBox, "RAM buffer limit")
             .focus();
@@ -6697,6 +6367,7 @@ mod tests {
             .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
             .click();
         harness.run_steps(4);
+        open_advanced(&mut harness);
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")
             .click();
@@ -6736,6 +6407,7 @@ mod tests {
             .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
             .click();
         harness.run_steps(4);
+        open_advanced(&mut harness);
         harness.get_by_label("Enable read cache");
         assert_eq!(
             harness
