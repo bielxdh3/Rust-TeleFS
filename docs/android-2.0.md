@@ -13,6 +13,9 @@
   - A `dataSync` foreground service sends the queue, with a notification that offers pause, resume and retry. Opening the app resumes a queue that still has work, and clears a notification left over from a lost queue.
   - An optional **app lock** (off by default) asks for the phone's fingerprint or screen lock at start and after 30 seconds away. Uploads keep running. It hides the screens; it does not encrypt anything. Before Android 13 it also blocks screenshots.
   - After the system kills the process, the app returns to the same screen, drive, folder, file, tab and search (an encrypted drive asks for its password again and does not keep the search). The fake upload queue itself is lost.
+- Files other apps share to TeleFS are queued into the current folder once a drive is on screen.
+- On a real drive, deleted files wait 30 days in the recycle bin (`/.Trash`), with a screen in Settings to restore or empty it. A file not yet sent is never expired. The number of days cannot be changed on the phone yet.
+- Saved files are listed under Downloads in the Uploads tab, with pause, resume and open. The list and a pause do not survive the process being killed.
 - Uploads wait on a metered network unless mobile data is allowed in Settings, warn at 5% battery and pause at 1% while not charging, and go on by themselves while the service is running. The first upload asks once for the battery optimisation exemption. A locked phone shows the progress without the file name unless Settings allows it.
 - Folders can be created and renamed, and files renamed and deleted, on the invented drive.
 - The permissions are the Internet, those of the upload service (foreground service, data sync, notifications), of the network check, of the battery exemption request and of the biometric prompt. App data is excluded from backup and device transfer.

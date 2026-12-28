@@ -12,6 +12,7 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -78,6 +79,9 @@ data class Entry(
 private const val PART = 8L * 1024 * 1024
 private const val MAX_MARKS = 40
 private const val SAMPLE_SECONDS = 5
+
+/** A file in the recycle bin; [path] is where it was. */
+data class Trashed(val id: Int, val path: String, val size: Long)
 
 data class Upload(
     val id: Int,
@@ -147,6 +151,10 @@ data class AppState(
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
+    /** The recycle bin, while it is on screen. */
+    val trash: List<Trashed>? = null,
+    val emptyingTrash: Boolean = false,
+    val downloads: List<Download> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -380,19 +388,21 @@ class AppModel(
     fun backUp() {
         if (state.screen != Screen.Main || state.readOnly || login == null || backingUp) return
         val drive = repository.openDrive ?: return
-        val folders = backups.folders.filter { it.drive == drive }
-        if (folders.isEmpty()) return
+        if (backups.folders.none { it.drive == drive }) return
         backingUp = true
         val mine = session0
         scope.launch {
             try {
                 var queued = 0
-                for (folder in folders) {
-                    // Signed out or on another drive: what is listed now is not this folder's.
-                    if (session0 !== mine || repository.openDrive != drive) break
-                    // Removed while an earlier one was being read.
-                    if (folder !in backups.folders) continue
-                    val done = attempt { Backup(phone, backups).run(folder, backupDrive(drive)) }
+                val seen = mutableSetOf<BackupFolder>()
+                // Signed out or on another drive: what is listed now is not these folders'.
+                while (session0 === mine && repository.openDrive == drive) {
+                    // Read again each time: one may have been added or removed meanwhile.
+                    val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
+                    seen += folder
+                    val done = attempt {
+                        Backup(phone, backups).run(folder, backupDrive(drive)) { folder in backups.folders }
+                    }
                     queued += done.getOrDefault(0)
                 }
                 if (queued > 0 && session0 === mine) {
@@ -472,6 +482,8 @@ class AppModel(
         state = new
         if (repository.demo && new.screen == Screen.Main) new.drive?.let { catalogs[it.id] = new.entries }
         onChange(new)
+        // A share that came before a drive was on screen.
+        if (new.screen == Screen.Main) takeIncoming()
     }
 
     private fun show(screen: Screen) = set(state.copy(screen = screen, error = null, qrAge = 0))
@@ -730,10 +742,13 @@ class AppModel(
             // Out of reach, it is tried again after the next change.
             val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
             val read = attempt { repository.entries }
+            val bin = if (state.trash == null) null else attempt { repository.trash() }.getOrNull()
             if (session0 !== mine || state.drive != drive) return@launch
             val entries = read.getOrDefault(state.entries)
             val failed = done.isFailure || read.isFailure
-            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed))
+            // Closed meanwhile, it stays closed.
+            val trash = state.trash?.let { bin ?: it }
+            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed, trash = trash))
         }
     }
 
@@ -751,12 +766,31 @@ class AppModel(
                 cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
                 screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = entries,
                 readOnly = false,
+                trash = null,
+                emptyingTrash = false,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
             ),
         )
         refresh()
+    }
+
+    fun openTrash() {
+        if (state.screen != Screen.Main) return
+        set(state.copy(trash = emptyList()))
+        change()
+    }
+
+    fun restoreTrashed(id: Int) = change { repository.restore(id) }
+
+    fun askEmptyTrash() = set(state.copy(emptyingTrash = true))
+
+    fun keepTrash() = set(state.copy(emptyingTrash = false))
+
+    fun emptyTrash() {
+        keepTrash()
+        change { repository.emptyTrash() }
     }
 
     /** Back to the list of drives, still signed in: the queue is left alone. */
@@ -803,11 +837,22 @@ class AppModel(
     }
 
     /** Fills the place picked for file [id]; [write] leaves nothing behind when it throws. */
-    fun saving(id: Int, write: suspend () -> Unit) {
+    fun saving(id: Int, document: String = "", write: suspend () -> Unit) {
         val mine = session0
         val drive = listedDrive
-        scope.launch {
-            val result = attempt { write() }
+        val key = nextDownload++
+        val control = SaveControl { done -> scope.launch { download(key) { it.copy(done = done) } } }
+        // Listed once there is a document to fill; without one the save only reports its failure.
+        val file = state.entries.find { it.id == id }
+        if (file != null && document.isNotEmpty()) {
+            set(state.copy(downloads = state.downloads + Download(key, file.name, file.size, document)))
+        }
+        val job = scope.launch {
+            val result = attempt { withContext(control) { write() } }
+            downloading -= key
+            download(key) {
+                it.copy(status = if (result.isSuccess) DownloadStatus.Done else DownloadStatus.Failed)
+            }
             // Signed out, or the files listed now are another drive's: the ids mean other files.
             if (session0 !== mine || listedDrive != drive) return@launch
             val saved = result.isSuccess
@@ -821,6 +866,30 @@ class AppModel(
             val hides = saved && state.saveNote.let { it != null && it != FileNote.Downloaded }
             set(state.copy(entries = entries, saveNote = if (state.fileId == id && !hides) note else state.saveNote))
         }
+        if (job.isActive) downloading[key] = control to job
+    }
+
+    /** The downloads still running, to pause them or to stop them on sign out. */
+    private val downloading = mutableMapOf<Int, Pair<SaveControl, Job?>>()
+    private var nextDownload = 1
+
+    private fun download(key: Int, change: (Download) -> Download) {
+        if (state.downloads.none { it.key == key }) return
+        set(state.copy(downloads = state.downloads.map { if (it.key == key) change(it) else it }))
+    }
+
+    fun toggleDownload(key: Int) {
+        val control = downloading[key]?.first ?: return
+        val pause = !control.paused.value
+        download(key) { it.copy(status = if (pause) DownloadStatus.Paused else DownloadStatus.Active) }
+        control.paused.value = pause
+    }
+
+    /** Opens a finished download in another app. */
+    var onOpenDownload: (Download) -> Unit = {}
+
+    fun openDownload(key: Int) {
+        state.downloads.find { it.key == key && it.status == DownloadStatus.Done }?.let(onOpenDownload)
     }
 
     /** The name a copy of [name] is offered under. A placeholder must not pass for the user's file. */
@@ -949,6 +1018,8 @@ class AppModel(
     fun staySignedIn() = set(state.copy(askingSignOut = false))
 
     fun signOut() {
+        downloading.values.toList().forEach { it.second?.cancel() }
+        downloading.clear()
         place = null
         preparing = null
         search = null
@@ -966,7 +1037,7 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
 
@@ -986,7 +1057,8 @@ class AppModel(
         get() = state.connectionFailed || when (state.screen) {
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
-            Screen.Main -> state.tab != Tab.Files || state.folderId != null || state.fileId != null
+            Screen.Main ->
+                state.tab != Tab.Files || state.folderId != null || state.fileId != null || state.trash != null
             else -> true
         }
 
@@ -1003,11 +1075,29 @@ class AppModel(
             state.screen == Screen.Drives ->
                 set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
             state.screen != Screen.Main -> show(Screen.Phone)
+            state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
             state.tab != Tab.Files -> select(Tab.Files)
             state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
             else -> set(state.copy(folderId = state.folder?.parent, query = ""))
         }
         return true
+    }
+
+    /** Files shared by another app, until a drive is on screen to take them. */
+    private var incoming: (() -> List<PickedFile>)? = null
+
+    fun receive(read: () -> List<PickedFile>) {
+        val before = incoming
+        incoming = { before?.invoke().orEmpty() + read() }
+        takeIncoming()
+    }
+
+    private fun takeIncoming() {
+        val read = incoming ?: return
+        if (state.screen != Screen.Main) return
+        incoming = null
+        addFiles(read)
+        if (!state.readOnly) select(Tab.Uploads)
     }
 
     /** Queues the files chosen in the picker into the current folder. [read] asks their providers. */

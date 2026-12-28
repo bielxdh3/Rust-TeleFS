@@ -17,6 +17,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.IntentCompat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -118,7 +119,7 @@ class MainActivity : ComponentActivity() {
         }
         val app = applicationContext
         val from = viewModel.savingFrom
-        viewModel.model.saving(id) { saveDocument(app, id, document, from) }
+        viewModel.model.saving(id, document.toString()) { saveDocument(app, id, document, from) }
     }
 
     // Android 10's way to ask for the screen lock. With no one waiting, the activity that asked was
@@ -156,6 +157,7 @@ class MainActivity : ComponentActivity() {
                 viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
             }
         }
+        viewModel.model.onOpenDownload = { openDocument(this, it.document, it.name) }
         viewModel.model.onShareReady = {
             viewModel.ready = it
             handOut()
@@ -175,6 +177,32 @@ class MainActivity : ComponentActivity() {
         }
         deleteShares(app, SHARE_KEPT_MS)
         setContent { App(viewModel.model, viewModel.state, lock, ::ask) }
+        // Once: not again when the activity is recreated or reopened from the recent apps.
+        val old = savedInstanceState != null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (!old) takeShared(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takeShared(intent)
+    }
+
+    private fun takeShared(intent: Intent) {
+        val uris = when (intent.action) {
+            Intent.ACTION_SEND ->
+                listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE ->
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            else -> return
+        }
+        // Only what another app hands over: a path or the app's own content would have it upload
+        // what the sender cannot read.
+        val others = uris.filter {
+            it.scheme == "content" && !it.authority.orEmpty().substringAfterLast('@').startsWith(packageName)
+        }
+        if (others.isEmpty()) return
+        val resolver = applicationContext.contentResolver
+        viewModel.model.receive { pickedFiles(resolver, others) }
     }
 
     /**

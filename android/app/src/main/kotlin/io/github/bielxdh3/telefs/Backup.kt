@@ -50,10 +50,14 @@ private const val ROOT = "Backup"
 
 /** Sends what is new or changed in a chosen folder to "Backup/<folder>" on the drive. */
 class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
-    /** How many files were queued. One that fails is left for the next run. */
-    suspend fun run(folder: BackupFolder, drive: BackupDrive): Int {
+    /**
+     * How many files were queued. One that fails is left for the next run.
+     * [wanted] is asked before each file: false once the folder is no longer chosen.
+     */
+    suspend fun run(folder: BackupFolder, drive: BackupDrive, wanted: () -> Boolean = { true }): Int {
         var queued = 0
         for (file in phone.files(folder.tree)) {
+            if (!wanted()) break
             val stamp = "${file.size}:${file.modified}"
             val before = store.sent(folder, file.path)
             if (before == stamp) continue

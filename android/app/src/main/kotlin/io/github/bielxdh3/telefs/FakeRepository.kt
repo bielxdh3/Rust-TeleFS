@@ -52,6 +52,13 @@ interface Repository {
 
     fun deleteFolder(id: Int) = Unit
 
+    /** The files in the recycle bin. */
+    fun trash(): List<Trashed> = emptyList()
+
+    fun restore(id: Int) = Unit
+
+    fun emptyTrash() = Unit
+
     /** The open drive as a place to copy into, which stays it however long the copying takes. */
     fun destination(): Destination = Destination { _, _, _ -> }
 

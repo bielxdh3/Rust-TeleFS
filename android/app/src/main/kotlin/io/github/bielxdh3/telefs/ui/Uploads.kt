@@ -25,6 +25,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
@@ -51,6 +52,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.Download
+import io.github.bielxdh3.telefs.DownloadStatus
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.Upload
 import io.github.bielxdh3.telefs.UploadStatus
@@ -81,7 +84,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         Title(stringResource(R.string.tab_uploads), Modifier.padding(16.dp))
         OfflineBanner(state.offline)
         if (state.cancelled != null) Cancelled(model)
-        if (state.uploads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
+        if (state.uploads.isEmpty() && state.downloads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
         if (current != null) Current(model, state, current)
         for (upload in failed) if (upload.unverified) Unverified(model, upload) else Failed(model, upload, state.demo)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
@@ -104,6 +107,8 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         for (upload in done) {
             ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}", null, { Thumbnail(upload.id, upload.name, state.demo) })
         }
+        if (state.downloads.isNotEmpty()) Section(stringResource(R.string.downloads_title))
+        for (download in state.downloads.asReversed()) DownloadRow(model, download, narrow)
     }
 
     state.cancelling?.let { upload ->
@@ -125,6 +130,36 @@ fun UploadsScreen(model: AppModel, state: AppState) {
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun DownloadRow(model: AppModel, download: Download, narrow: Boolean) {
+    val locale = LocalConfiguration.current.locales[0]
+    val percent = if (download.size == 0L) 100 else download.done * 100 / download.size
+    val state = when (download.status) {
+        DownloadStatus.Active -> "$percent%"
+        DownloadStatus.Paused -> "$percent% · ${stringResource(R.string.download_paused)}"
+        DownloadStatus.Failed -> stringResource(R.string.download_failed)
+        DownloadStatus.Done -> null
+    }
+    val detail = listOfNotNull(formatSize(download.size, locale), state).joinToString(" · ")
+    ListRow(download.name, detail, null, { RowIcon(Icons.folder) }, below = narrow) {
+        when (download.status) {
+            DownloadStatus.Active, DownloadStatus.Paused -> {
+                val paused = download.status == DownloadStatus.Paused
+                IconButton({ model.toggleDownload(download.key) }) {
+                    Icon(
+                        if (paused) Icons.play else Icons.pause,
+                        "${stringResource(if (paused) R.string.resume else R.string.pause)}: ${download.name}",
+                    )
+                }
+            }
+            DownloadStatus.Done -> TextButton({ model.openDownload(download.key) }) {
+                Text(stringResource(R.string.download_open))
+            }
+            DownloadStatus.Failed -> Unit
+        }
     }
 }
 

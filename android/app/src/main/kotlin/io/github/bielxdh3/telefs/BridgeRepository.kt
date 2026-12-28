@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.time.Instant
 import java.time.ZoneId
+import kotlinx.coroutines.currentCoroutineContext
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
@@ -120,6 +121,16 @@ class BridgeRepository(
 
     override fun deleteFolder(id: Int) = Cancellation().use { drive().deleteTree(id.toULong(), it) }
 
+    override fun trash() = drive().trash().map { Trashed(it.id.toInt(), it.path, it.size.toLong()) }
+
+    override fun restore(id: Int) {
+        drive().restore(id.toULong())
+    }
+
+    override fun emptyTrash() {
+        drive().emptyTrash()
+    }
+
     override fun destination(): Destination {
         val drive = drive()
         return object : Destination {
@@ -162,7 +173,7 @@ class BridgeRepository(
             // Half a copy is not the file the user picked.
             if (!complete) {
                 runCatching { file.closeFile() }
-                runCatching { drive.delete(file.stat().id) }
+                runCatching { drive.purge(file.stat().id) }
             }
             file.close()
         }
@@ -180,6 +191,7 @@ class BridgeRepository(
                     if (bytes.isEmpty()) break
                     out.write(bytes)
                     offset += bytes.size.toULong()
+                    currentCoroutineContext()[SaveControl]?.step(offset.toLong())
                 }
             }
             file.closeFile()

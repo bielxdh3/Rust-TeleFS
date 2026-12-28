@@ -291,3 +291,103 @@ fn a_folder_delete_spares_what_was_moved_out_of_it_meanwhile() {
         }
     }
 }
+
+/// Deleting on the phone is the same as on the PC: the file waits in the recycle bin.
+#[tokio::test]
+async fn a_file_deleted_on_an_opened_drive_waits_in_the_recycle_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = VolumeConfig {
+        disk_free_reserve_percent: 0,
+        ..VolumeConfig::default()
+    };
+    let drive =
+        Drive::open_drive(dir.path(), Arc::new(MemoryStorage::new()), config, None).unwrap();
+    let file = drive.create_file(ROOT_ID, "doc.txt").unwrap();
+    let id = file.stat().unwrap().id;
+    file.write_at(0, b"keep me".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+
+    drive.delete(id).unwrap();
+
+    let root = drive.list_children(ROOT_ID, 0, 10).unwrap();
+    let names: Vec<_> = root.into_iter().map(|n| n.name).collect();
+    assert_eq!(names, [".Trash"]);
+}
+
+async fn opened_with_a_deleted_file() -> (tempfile::TempDir, Drive<MemoryStorage>, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = VolumeConfig {
+        disk_free_reserve_percent: 0,
+        ..VolumeConfig::default()
+    };
+    let drive =
+        Drive::open_drive(dir.path(), Arc::new(MemoryStorage::new()), config, None).unwrap();
+    let file = drive.create_file(ROOT_ID, "doc.txt").unwrap();
+    let id = file.stat().unwrap().id;
+    file.write_at(0, b"keep me".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+    drive.delete(id).unwrap();
+    (dir, drive, id)
+}
+
+#[tokio::test]
+async fn a_file_is_restored_from_the_recycle_bin_without_overwriting() {
+    let (_dir, drive, id) = opened_with_a_deleted_file().await;
+    let listed = drive.trash().unwrap();
+    assert_eq!((listed[0].id, listed[0].path.as_str()), (id, "/doc.txt"));
+    drive
+        .create_file(ROOT_ID, "doc.txt")
+        .unwrap()
+        .close()
+        .unwrap();
+
+    let restored = drive.restore(id).unwrap();
+
+    assert_eq!(restored.name, "doc (1).txt");
+    assert!(drive.trash().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn emptying_the_recycle_bin_deletes_for_good() {
+    let (_dir, drive, id) = opened_with_a_deleted_file().await;
+
+    assert_eq!(drive.empty_trash().unwrap(), 1);
+
+    assert_eq!(code(drive.stat(id)), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_file_leaves_the_recycle_bin_after_thirty_days_once_it_was_sent() {
+    let (_dir, drive, _) = opened_with_a_deleted_file().await;
+    let deleted = drive.trash().unwrap()[0].deleted_ms;
+    const DAY: i64 = 24 * 3600 * 1000;
+    // Never sent, it is the only copy: it stays however old.
+    assert_eq!(drive.expire_trash(deleted + 31 * DAY).unwrap(), 0);
+    drive
+        .run_uploads(|| true, &Cancellation::new())
+        .await
+        .unwrap();
+
+    assert_eq!(drive.expire_trash(deleted + 29 * DAY).unwrap(), 0);
+    assert_eq!(drive.expire_trash(deleted + 31 * DAY).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_purged_file_is_not_kept() {
+    let (_dir, drive, _) = opened_with_a_deleted_file().await;
+    let file = drive.create_file(ROOT_ID, "half.bin").unwrap();
+    let id = file.stat().unwrap().id;
+    file.write_at(0, b"half".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+
+    drive.purge(id).unwrap();
+
+    assert_eq!(code(drive.stat(id)), ErrorCode::NotFound);
+    assert_eq!(drive.trash().unwrap().len(), 1);
+}
