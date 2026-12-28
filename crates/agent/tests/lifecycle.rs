@@ -10512,7 +10512,11 @@ async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
         .unwrap()
         .unwrap()
         .0;
-    assert_ne!(i64::from(head), before, "this release published a newer head");
+    assert_ne!(
+        i64::from(head),
+        before,
+        "this release published a newer head"
+    );
     assert_eq!(seen_by_old(&drive_dir), before);
     assert!(!drive_dir.join("snapshots.json").exists());
     upgraded.shutdown().await;
