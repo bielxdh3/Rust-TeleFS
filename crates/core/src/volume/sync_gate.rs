@@ -155,8 +155,8 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(());
         }
         // Compaction moves remote refs without publishing sync records, so enrollment shares
-        // its lock and retries if an an in-flight bundle operation still owns the bundle.
-        let Ok(_alone) = self.inner.bundling.try_lock() else {
+        // its exclusion and retries if a bundle is still under way.
+        let Some(_alone) = self.no_bundle_under_way() else {
             return Err(CoreError::Cancelled);
         };
         self.inner.db.tx_durable(|c| {
