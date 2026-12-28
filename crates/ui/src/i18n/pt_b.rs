@@ -7,10 +7,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Settings", "Configurações"),
     ("Agent log lines", "Linhas do log do agente"),
-    (
-        "Choose how TeleFS starts and how the window looks and behaves.",
-        "Escolha como o TeleFS inicia e como a janela se parece e se comporta.",
-    ),
     ("Appearance", "Aparência"),
     ("Theme", "Tema"),
     ("System", "Sistema"),
@@ -56,10 +52,6 @@ pub static PT_B: &[(&str, &str)] = &[
         "The agent returned an installer response that this window cannot use.",
         "O agente enviou uma resposta de instalador que esta janela não reconhece.",
     ),
-    (
-        "Windows display scaling is applied automatically; this slider adjusts the interface on top of it.",
-        "A escala de tela do Windows é aplicada sozinha; este controle ajusta a interface por cima dela.",
-    ),
     ("Language", "Idioma"),
     ("English (US) · en-US", "English (US) · en-US"),
     ("Português (Brasil) · pt-BR", "Português (Brasil) · pt-BR"),
@@ -69,16 +61,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "Manter o TeleFS na área de notificação",
     ),
     (
-        "Closing the window hides it while transfers and mounts continue.",
-        "Fechar a janela só a esconde; as transferências e os drives montados continuam.",
-    ),
-    (
         "Start the agent when it is unavailable",
         "Iniciar o agente quando ele não estiver disponível",
-    ),
-    (
-        "The agent runs in the background and is not stopped when this window closes.",
-        "O agente roda em segundo plano e não para quando esta janela fecha.",
     ),
     (
         "Start TeleFS when I sign in to Windows",
@@ -87,10 +71,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "On by default. Turning it off removes every startup entry TeleFS uses.",
         "Ligado por padrão. Ao desligar, o TeleFS remove todas as entradas de inicialização que usa.",
-    ),
-    (
-        "On by default. Choose whether TeleFS starts for this Windows user at sign-in; turning it off removes every startup entry TeleFS uses.",
-        "Ativado por padrão. Escolha se o TeleFS deve iniciar quando este usuário do Windows entrar; desativar essa opção remove todas as entradas de inicialização do TeleFS.",
     ),
     (
         "Drive cache and encryption",
@@ -112,10 +92,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("WinFsp ready", "WinFsp pronto"),
     ("WinFsp not found", "WinFsp não encontrado"),
-    (
-        "Install the required driver before mounting a drive.",
-        "Instale o driver necessário antes de montar um drive.",
-    ),
     ("Download WinFsp", "Baixar o WinFsp"),
     (
         "Checking whether the required driver is installed…",
@@ -123,16 +99,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Check now", "Verificar agora"),
     ("Account", "Conta"),
-    (
-        "Sign out removes this agent's authenticated Telegram session. It does not remove drive contents or remote messages.",
-        "Sair da conta remove a sessão do Telegram deste agente. Não apaga o conteúdo dos drives nem as mensagens remotas.",
-    ),
     ("Stop agent…", "Parar o agente…"),
     ("Diagnostics", "Diagnóstico"),
-    (
-        "Check local components and copy a redacted agent log when you need support.",
-        "Confira os componentes locais e copie um log do agente, sem segredos, quando precisar de suporte.",
-    ),
     ("System status", "Estado do sistema"),
     ("Waiting for agent", "Esperando o agente"),
     ("Agent", "Agente"),
@@ -145,10 +113,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "Written for the read cache (estimate)",
         "Gravado para o cache de leitura (estimativa)",
-    ),
-    (
-        "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
-        "Estimativa do que o TeleFS pediu ao Windows para gravar nos envios e no cache de leitura. Não mede o desgaste real do SSD.",
     ),
     ("{} of {} drives", "{} de {} drives"),
     ("{} · protocol {}", "{} · protocolo {}"),
@@ -190,10 +154,6 @@ pub static PT_B: &[(&str, &str)] = &[
         "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
     ),
     (
-        "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
-        "O agente devolve no máximo 200 linhas recentes. Os segredos são ocultados pelo agente antes de chegarem a esta janela.",
-    ),
-    (
         "No log lines loaded. Select Refresh to request diagnostics from the agent.",
         "Nenhuma linha de log carregada. Use Atualizar para pedir o diagnóstico ao agente.",
     ),
@@ -211,10 +171,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.",
         "Os arquivos que já estão no Telegram saem deste computador e são baixados de novo quando abertos. Os arquivos que ainda vão subir ficam guardados.",
-    ),
-    (
-        "Frees the files kept for reading. Files still waiting to upload are kept.",
-        "Libera os arquivos guardados para leitura. Os arquivos que ainda vão subir ficam guardados.",
     ),
     ("Freed {}", "Liberado {}"),
     (
@@ -238,21 +194,9 @@ pub static PT_B: &[(&str, &str)] = &[
         "Choose the maximum local staging cache for this drive.",
         "Escolha o tamanho máximo do cache local deste drive.",
     ),
-    (
-        "Dirty data waiting for remote confirmation is never evicted silently.",
-        "Dados que aguardam confirmação remota nunca são descartados em silêncio.",
-    ),
     ("Save cache limit", "Salvar o limite do cache"),
-    (
-        "Enter the password for this drive's encryption key.",
-        "Digite a senha da chave de criptografia deste drive.",
-    ),
     ("Drive password", "Senha do drive"),
     ("Unlock drive", "Desbloquear o drive"),
-    (
-        "Protect new uploaded blocks with an encryption key derived from your password.",
-        "Proteja os novos blocos enviados com uma chave de criptografia derivada da sua senha.",
-    ),
     ("Keep this password safe", "Guarde bem esta senha"),
     (
         "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.",
@@ -269,10 +213,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "New uploads will no longer be encrypted. Existing encrypted blocks remain encrypted and are not rewritten.",
         "Os novos envios deixam de ser criptografados. Os blocos já criptografados continuam assim e não são reescritos.",
-    ),
-    (
-        "Change the password that unlocks this drive's encryption key.",
-        "Troque a senha que desbloqueia a chave de criptografia deste drive.",
     ),
     ("Current password", "Senha atual"),
     ("New password", "Nova senha"),
@@ -292,10 +232,6 @@ pub static PT_B: &[(&str, &str)] = &[
         "To restore the latest backup, {} must be unmounted first.",
         "Para restaurar o backup mais recente, {} precisa ser desmontado primeiro.",
     ),
-    (
-        "TeleFS will unmount the drive, then show the restore confirmation.",
-        "O TeleFS vai desmontar o drive e depois mostrar a confirmação da restauração.",
-    ),
     ("Unmount before restore?", "Desmontar antes de restaurar?"),
     ("Unmount drive", "Desmontar drive"),
     (
@@ -311,20 +247,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "Resolva o problema de {} antes de restaurar o backup.",
     ),
     (
-        "Choose a folder whose files should go to another Telegram channel, for example /Archive.",
-        "Escolha uma pasta cujos arquivos devem ir para outro canal do Telegram, por exemplo /Fotos.",
-    ),
-    (
         "Folder to send to another channel",
         "Pasta para enviar a outro canal",
     ),
     ("Unavailable channel {}", "Canal indisponível {}"),
     ("Drive primary channel", "Canal principal do drive"),
     ("Upload channel", "Canal de envio"),
-    (
-        "Only broadcast channels are available. Choose the drive's main channel to send this folder there.",
-        "Só canais de transmissão estão disponíveis. Escolha o canal principal do drive para enviar esta pasta para lá.",
-    ),
     ("Save destination", "Salvar destino"),
     (
         "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.",
@@ -350,15 +278,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "Fechar esta janela mantém o TeleFS na área de notificação. O agente e as transferências continuam.",
     ),
     ("Hide window", "Esconder a janela"),
-    (
-        "Create a new volume with its own private Telegram storage channel.",
-        "Crie um novo volume com seu próprio canal privado de armazenamento no Telegram.",
-    ),
     ("Drive name", "Nome do drive"),
-    (
-        "Drive names may use up to {} UTF-8 bytes.",
-        "Nomes de drive podem ter até {} bytes em UTF-8.",
-    ),
     ("Explorer label", "Nome no Explorer"),
     ("Mount location", "Onde montar"),
     ("Drive letter", "Letra de unidade"),
@@ -367,10 +287,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "No unused drive letters were found. Choose an empty folder instead.",
         "Nenhuma letra de unidade livre foi encontrada. Escolha uma pasta vazia.",
-    ),
-    (
-        "Letters currently in use are excluded from this list.",
-        "As letras em uso ficam fora desta lista.",
     ),
     (
         "{}: is already in use by another drive or device, so {}: is suggested instead.",
@@ -413,8 +329,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "A montagem automática está desligada. Depois de cada reinício o drive fica desconectado até você montá-lo na mão.",
     ),
     (
-        "Advanced: use an existing marked channel",
-        "Avançado: usar um canal marcado já existente",
+        "Use an existing marked channel",
+        "Usar um canal marcado já existente",
     ),
     ("Channel ID", "ID do canal"),
     ("Create drive", "Criar o drive"),
@@ -447,14 +363,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Welcome to TeleFS", "Bem-vindo ao TeleFS"),
     ("Choose your language", "Escolha o idioma"),
     (
-        "You can change this later in Settings.",
-        "Você pode mudar isso depois em Configurações.",
-    ),
-    (
-        "TeleFS starts with Windows by default, so your drives are ready when you sign in.",
-        "O TeleFS inicia com o Windows por padrão, para seus drives estarem prontos quando você entrar.",
-    ),
-    (
         "Don't start with Windows",
         "Não quero iniciar com o Windows",
     ),
@@ -474,10 +382,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "Starting with Windows is still on: {}",
         "A inicialização com o Windows continua ligada: {}",
-    ),
-    (
-        "Starting with Windows is off. TeleFS will not turn it on again by itself.",
-        "A inicialização com o Windows está desligada. O TeleFS não vai ligá-la de novo sozinho.",
     ),
     ("Get started", "Começar"),
     (
@@ -971,17 +875,9 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Enable read cache", "Ativar cache de leitura"),
     ("Local cache size", "Tamanho do cache local"),
-    (
-        "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.",
-        "O cache guarda no disco os arquivos que você já abriu, para não baixar de novo. Ele só cresce conforme você abre arquivos, até esse tamanho. Ele grava no disco: para poupar um SSD, escolha uma pasta num HD ou desligue o cache de leitura em \"Configurar o cache\" do disco.",
-    ),
     ("Cache folder", "Pasta do cache"),
     ("Every so often", "De tempos em tempos"),
     ("Once a day at a set time", "Uma vez por dia em um horário"),
-    (
-        "If the PC is off at that time, it syncs at the next start.",
-        "Se o PC estiver desligado nesse horário, sincroniza na próxima inicialização.",
-    ),
     ("Hour", "Hora"),
     ("Minute", "Minuto"),
     ("Apply time", "Aplicar horário"),
@@ -992,10 +888,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Use a size limit", "Usar um limite de tamanho"),
     ("Don't use a size limit", "Não usar limite de tamanho"),
-    (
-        "Without a size limit the cache still leaves 10% of the disk free.",
-        "Sem limite de tamanho, o cache ainda deixa 10% do disco livre.",
-    ),
     (
         "Delete what hasn't been opened in",
         "Apagar o que não é aberto há",
@@ -1023,52 +915,20 @@ pub static PT_B: &[(&str, &str)] = &[
         "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
     ),
     (
-        "Uses up to {} MB of memory per drive for the copy buffer, plus 1 MB per active upload.",
-        "Usa até {} MB de memória por drive para a cópia, mais 1 MB por envio ativo.",
-    ),
-    (
         "Above 20% of this PC's memory: the computer may get slow or freeze.",
         "Acima de 20% da memória deste PC: o computador pode ficar lento ou travar.",
     ),
     ("RAM buffer for this drive", "Memória de cópia deste drive"),
     ("Automatic ({} MB)", "Automático ({} MB)"),
     ("Safer if power fails", "Mais seguro contra queda de luz"),
-    (
-        "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
-        "As alterações vão primeiro para o disco e gastam mais o SSD. Após um desligamento repentino, talvez você precise manter ou refazer a cópia.",
-    ),
-    (
-        "Uses up to 1 MB of memory per active upload.",
-        "Usa até 1 MB de memória por envio ativo.",
-    ),
-    (
-        "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
-        "Vale quando você montar o drive novamente. Envios pendentes mantêm o modo atual.",
-    ),
     ("RAM buffer limit", "Limite de memória"),
-    (
-        "This uses {} GB of memory. If the computer gets slow, pick a smaller limit.",
-        "Isso usa {} GB de memória. Se o computador ficar lento, escolha um limite menor.",
-    ),
-    (
-        "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)",
-        "Usuários com HD podem usar: não gasta a vida útil do disco, o único problema possível seria a lentidão :)",
-    ),
     (
         "The write-mode setting applies the next time a drive is mounted.",
         "A configuração do modo de gravação vale na próxima vez que o drive for montado.",
     ),
     (
-        "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
-        "Defina o cache de leitura, o tamanho e o local de cada drive, além da criptografia, nas configurações do drive.",
-    ),
-    (
         "Add a drive to configure its read cache, cache location and encryption key.",
         "Adicione um drive para configurar o cache de leitura, o local do cache e a chave de criptografia.",
-    ),
-    (
-        "Choose the maximum local cache size for this drive.",
-        "Escolha o tamanho máximo do cache local deste drive.",
     ),
     ("Save settings", "Salvar configurações"),
     ("Thumbnail and icon cache", "Cache de miniaturas e ícones"),
@@ -1077,32 +937,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "O cache de miniaturas pode usar no máximo 10 GB.",
     ),
     (
-        "Downloads the start of photos, videos and documents and the icons of programs in the background, so Explorer draws them quickly. 0 GB turns it off.",
-        "Baixa em segundo plano o começo de fotos, vídeos e documentos e os ícones de programas, para o Explorador desenhá-los rápido. 0 GB desliga.",
-    ),
-    (
-        "The cache settings apply the next time the drive is mounted.",
-        "As configurações do cache serão aplicadas quando o drive for montado novamente.",
-    ),
-    (
         "Drive size shown by Windows",
         "Tamanho do drive exibido pelo Windows",
     ),
     (
-        "This is only what Windows shows: your storage has no total limit.",
-        "Isso é só o que o Windows exibe: o armazenamento não tem limite total.",
-    ),
-    (
         "The drive size must be between 1 GB and 8 PB.",
         "O tamanho do drive deve ficar entre 1 GB e 8 PB.",
-    ),
-    (
-        "Each drive keeps its cache in a separate subfolder here.",
-        "Cada drive guarda o próprio cache em uma subpasta separada deste local.",
-    ),
-    (
-        "Leave blank to use this drive's default cache folder.",
-        "Deixe em branco para usar a pasta de cache padrão deste drive.",
     ),
     (
         "The drive must be unmounted before changing read-cache settings.",
@@ -1159,10 +999,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "Conflicting copies to review: {}",
         "Cópias em conflito para revisar: {}",
-    ),
-    (
-        "Their names say which PC they came from.",
-        "O nome de cada uma diz de qual PC veio.",
     ),
     ("Remove {}", "Remover {}"),
     ("Remove {} for good", "Remover {} de vez"),

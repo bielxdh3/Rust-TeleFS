@@ -319,10 +319,6 @@ mod tests {
             tr_in(Lang::PtBr, "Drive settings"),
             "Configurações do drive"
         );
-        assert!(
-            tr_in(Lang::PtBr, "You can change this later in Settings.").contains("Configurações"),
-            "the welcome hint names the page the way the menu does"
-        );
     }
 
     #[test]
