@@ -208,7 +208,6 @@
     <string name="accent_purple">Purple</string>
     <string name="accent_orange">Orange</string>
     <string name="backup_title">Automatic backup</string>
-    <string name="backup_text">New and changed files in these folders upload to this drive. Deleting on the phone never deletes from the drive.</string>
     <string name="backup_off">Off. Choose a folder to start.</string>
     <string name="backup_choose">Choose folder</string>
     <string name="backup_to">to Backup/%1$s</string>

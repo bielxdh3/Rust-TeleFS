@@ -36,6 +36,13 @@ class BackupSectionTest {
     }
 
     @Test
+    fun noParagraphStaysOnTheScreen() {
+        show(listOf(BackupFolder("d", "content://camera", "Camera")))
+
+        rule.onNodeWithText("never deletes", substring = true).assertDoesNotExist()
+    }
+
+    @Test
     fun aFolderIsDroppedOnlyAfterConfirming() {
         show(listOf(BackupFolder("d", "content://camera", "Camera")))
 
