@@ -198,7 +198,7 @@ fn remove_older_than(drive_dir: &Path, custom: Option<&Path>, keep: &Path) {
 }
 
 /// Volume folders of older releases, oldest first: `vol` (schema 0 here) and `vol-vN`.
-fn older_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
+pub fn older_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
     let items = match std::fs::read_dir(drive_dir) {
         Ok(items) => items,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -224,7 +224,8 @@ fn older_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
     Ok(found)
 }
 
-fn cache_of(custom: &Path, schema: u32) -> PathBuf {
+/// The folder under a custom cache location of the release with catalog `schema` (0 for `vol`).
+pub fn cache_of(custom: &Path, schema: u32) -> PathBuf {
     if schema == 0 {
         return custom.to_path_buf();
     }

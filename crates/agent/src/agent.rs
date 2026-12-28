@@ -27,7 +27,7 @@ use telefs_core::crypto::{
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
-use telefs_core::upgrade::{changed_by_older_release, upgrade_volume};
+use telefs_core::upgrade::{changed_by_older_release, older_volumes, upgrade_volume};
 use telefs_core::volume::{
     ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
@@ -4897,7 +4897,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let drive_dir = self.paths.drive_dir(id);
         let root = self.paths.volume_dir(id);
         // its data is still in the older folder, which none of the checks below look at
-        if !root.exists() && drive_dir.join("vol").join("catalog.db").exists() {
+        let older =
+            older_volumes(&drive_dir).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        if !root.exists() && older.iter().any(|(_, dir)| dir.join("catalog.db").exists()) {
             return Err(err(
                 ErrorCode::Conflict,
                 "the drive is not upgraded yet; free disk space and restart TeleFS to remove it",

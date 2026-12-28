@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
-use telefs_core::db::Db;
+use telefs_core::db::{CURRENT_SCHEMA_VERSION, Db};
 use telefs_core::error::{CoreError, Result as CoreResult};
 use telefs_core::volume::try_holds_a_catalog;
 use telefs_ipc::protocol::{
@@ -209,6 +209,13 @@ pub fn local_data_dirs(
             return Err("the cache folder is not a safe place to delete from".into());
         }
         let current = telefs_core::upgrade::custom_cache_dir(&cache);
+        // an upgrade leaves behind the cache of the release it copied from
+        for schema in 1..CURRENT_SCHEMA_VERSION {
+            let older = telefs_core::upgrade::cache_of(&cache, schema);
+            if older.try_exists().unwrap_or(true) {
+                dirs.push(older);
+            }
+        }
         if cache != own {
             dirs.push(cache);
         }
