@@ -2711,3 +2711,31 @@ fn sizes_use_one_decimal_mark_per_language() {
     crate::i18n::set_lang(Lang::EnUs);
     assert_eq!(crate::format::bytes(52_000_000_000), "52.0 GB");
 }
+
+#[test]
+fn no_estimate_is_shown_while_the_speed_is_still_ramping_up() {
+    let mut state = UploadsState::default();
+    let mut moving = file(UploadFileState::Sending);
+    moving.size = 3_500_000_000;
+    moving.bytes_sent = 0;
+    state.files.insert(("d1".into(), moving.node), moving);
+    state.selected = Some(("d1".into(), 7));
+    for second in 0..=40_u64 {
+        let at = second as i64 * 1_000;
+        state.history.push(sample(at, second * 250_000), 40_000);
+    }
+    let mut harness = timed_uploads_harness(state, 40_000);
+    assert_eq!(
+        harness.query_all_by_label_contains("min left").count(),
+        0,
+        "a speed still climbing says nothing about the time left"
+    );
+
+    for second in 41..=80_i64 {
+        let history = &mut harness.state_mut().uploads.history;
+        history.push(sample(second * 1_000, 10_000_000), second * 1_000);
+    }
+    harness.state_mut().now_ms = 80_000;
+    harness.run();
+    assert!(harness.query_all_by_label("About 6 min left").count() > 0);
+}
