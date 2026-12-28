@@ -10566,7 +10566,7 @@ fn change_catalog(volume: &std::path::Path, sql: &str) {
 const ADD_A_FILE: &str =
     "INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime, deleted)
      VALUES (1, 'later', 'LATER', 1, 0, 0, 0, 0)";
-const ONLY_IN_OLDER: &str = "files that exist only in the folder of an older TeleFS version";
+const ONLY_IN_OLDER: &str = "copy your files with the older TeleFS version";
 
 async fn refusal(fx: &Fx, body: RequestBody) -> String {
     let error = fx.agent.handle(body).await.unwrap_err();

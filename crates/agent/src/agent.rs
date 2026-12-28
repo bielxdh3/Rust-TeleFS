@@ -4833,9 +4833,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(err(
                 ErrorCode::Conflict,
                 format!(
-                    "the drive was kept: it has files that exist only in the folder of an older \
-                     TeleFS version. Copy what you need with that version, then delete the folder \
-                     and remove the drive again: {}",
+                    "copy your files with the older TeleFS version, delete this folder, then \
+                     remove the drive: {}",
                     folder.display()
                 ),
             ));
@@ -5440,7 +5439,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // a restore would make this release's folder, and the older data would never be copied
         self.ensure_upgraded(
             id,
-            "the drive is not upgraded yet; free disk space and restart TeleFS to restore it",
+            "the drive is not upgraded yet: free disk space and restart TeleFS",
         )?;
         let root = self.paths.volume_dir(id);
         if pending_restore_path(&root).exists() {
@@ -6152,7 +6151,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     // the upgrade finds the unconfirmed files through the old location
                     self.ensure_upgraded(
                         &drive,
-                        "the drive is not upgraded yet; free disk space and restart TeleFS to change its cache folder",
+                        "the drive is not upgraded yet: free disk space and restart TeleFS",
                     )?;
                     let root = self.paths.volume_dir(&drive);
                     let options = old_options.clone();
