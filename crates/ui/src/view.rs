@@ -6045,7 +6045,7 @@ mod tests {
     /// Opens the collapsed Advanced section of the screen or dialog on top.
     fn open_advanced(harness: &mut Harness<'_, TestUi>) {
         harness
-            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Advanced")
+            .query_all_by_role_and_label(egui::accesskit::Role::DisclosureTriangle, "Advanced")
             .last()
             .expect("an Advanced section")
             .click();
@@ -6296,7 +6296,7 @@ mod tests {
                     "Avançado"
                 };
                 harness
-                    .get_by_role_and_label(egui::accesskit::Role::Button, title)
+                    .get_by_role_and_label(egui::accesskit::Role::DisclosureTriangle, title)
                     .click();
                 harness.run_steps(8);
                 assert_eq!(harness.query_all_by_label(warning).count(), shown, "{mb}");
