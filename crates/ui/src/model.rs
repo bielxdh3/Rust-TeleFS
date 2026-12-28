@@ -391,6 +391,7 @@ pub enum Action {
     AskEnableEncryption(DriveId),
     SubmitEnableEncryption,
     AskDisableEncryption(DriveId),
+    ConfirmRemoveEncryptedFiles,
     ConfirmDisableEncryption,
     AskChangePassword(DriveId),
     SubmitChangePassword,
@@ -733,6 +734,8 @@ pub struct Model {
     pub restore_uncertain: BTreeSet<DriveId>,
     /// Last error of an action on a drive, shown on its card until the next action on it.
     pub card_errors: BTreeMap<DriveId, String>,
+    /// What the key still protects, shown by the dialog that was refused turning encryption off.
+    pub encrypted_files_note: Option<String>,
     /// The card error that came from a backup, so a published one clears it and nothing else.
     backup_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
@@ -784,6 +787,9 @@ fn as_shown(mut d: DriveInfo) -> DriveInfo {
 }
 
 /// The agent's words in the window's language, including the sentences that carry a value.
+/// The agent's refusal to turn encryption off; the dialog recognizes it by its start.
+const ENCRYPTED_FILES: &str = "Files encrypted with this key: {}. Only this key can open them; delete them to turn encryption off.";
+
 pub(crate) fn localized_message(message: &str) -> String {
     // The detail after these may itself be a sentence of the agent.
     for template in [
@@ -802,6 +808,7 @@ pub(crate) fn localized_message(message: &str) -> String {
     for template in [
         "the mount point {} is a file, not a folder",
         "the mount folder {} is not empty; choose an empty folder",
+        ENCRYPTED_FILES,
     ] {
         if let Some((before, after)) = template.split_once("{}")
             && let Some(value) = message
@@ -859,6 +866,7 @@ impl Model {
             busy: BTreeSet::new(),
             restore_uncertain: BTreeSet::new(),
             card_errors: BTreeMap::new(),
+            encrypted_files_note: None,
             backup_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
             snapshots: BTreeMap::new(),
@@ -1724,10 +1732,7 @@ impl Model {
                 }
             }
             Action::AskEnableEncryption(id) => {
-                if self
-                    .stopped_drive_name(&id, "changing encryption")
-                    .is_some()
-                {
+                if self.drive(&id).is_some() {
                     self.dialog = Some(Dialog::EnableEncryption {
                         drive: id,
                         password: SecretText::default(),
@@ -1772,11 +1777,19 @@ impl Model {
                 }
             }
             Action::AskDisableEncryption(id) => {
-                if self
-                    .stopped_drive_name(&id, "changing encryption")
-                    .is_some()
-                {
+                if self.drive(&id).is_some() {
+                    self.encrypted_files_note = None;
                     self.dialog = Some(Dialog::DisableEncryption { drive: id });
+                }
+            }
+            Action::ConfirmRemoveEncryptedFiles => {
+                if let Some(Dialog::DisableEncryption { drive }) = &self.dialog {
+                    let id = drive.clone();
+                    self.drive_request(
+                        &id,
+                        RequestBody::RemoveEncryptedFiles { drive: id.clone() },
+                        Pending::SetEncryption(id.clone(), false),
+                    );
                 }
             }
             Action::ConfirmDisableEncryption => {
@@ -2174,6 +2187,13 @@ impl Model {
                 );
             }
             Action::SetUploadPartSizeMb(upload_part_size_mb) => {
+                if self.prefs.write_mode == WriteMode::SaveSsd
+                    && upload_part_size_mb > self.prefs.upload_part_size_mb
+                    && !self.is_busy(&Busy::WriteMode)
+                {
+                    let warning = tr("Cancelling an upload is slower with larger parts in RAM.");
+                    self.toast(ToastKind::Info, warning);
+                }
                 self.set_write_settings(
                     self.prefs.write_mode,
                     self.prefs.write_buffer_mb,
@@ -3191,6 +3211,7 @@ impl Model {
         let err = match r {
             Ok(body) => {
                 let mut freed = 0;
+                let encryption = matches!(p, Pending::SetEncryption(..));
                 match body {
                     ResponseBody::Drive(d) => self.upsert(d),
                     ResponseBody::CacheCleared { freed_bytes } => freed = freed_bytes,
@@ -3233,8 +3254,7 @@ impl Model {
                             d.options.write_buffer_mb = write_buffer_mb;
                             d.options.remember_password = remember;
                         }
-                        tr("The drive settings apply the next time the drive is mounted.")
-                            .into_owned()
+                        tr("Drive settings saved.").into_owned()
                     }
                     Pending::ClearCache(_) => tf!("Freed {}", crate::format::bytes(freed)),
                     Pending::Unlock(_) => tf!("{} is unlocked.", name),
@@ -3249,6 +3269,17 @@ impl Model {
                     _ => String::new(),
                 };
                 self.close_drive_dialog(&id);
+                if encryption {
+                    // one message per drive: the newer state replaces the older one
+                    let older = [
+                        tf!("New files on {} will be encrypted.", name),
+                        tf!(
+                            "New files on {} will not be encrypted. Encrypted files stay readable.",
+                            name
+                        ),
+                    ];
+                    self.toasts.retain(|t| !older.contains(&t.text));
+                }
                 self.toast(ToastKind::Success, text);
                 return;
             }
@@ -3265,6 +3296,14 @@ impl Model {
                     &err,
                     "That password does not open this drive's key.",
                 ));
+                true
+            }
+            (Pending::SetEncryption(_, false), Some(Dialog::DisableEncryption { .. }))
+                if ENCRYPTED_FILES
+                    .split_once("{}")
+                    .is_some_and(|(start, _)| err.message().starts_with(start)) =>
+            {
+                self.encrypted_files_note = Some(localized_message(err.message()));
                 true
             }
             (Pending::ChangePassword(_), Some(Dialog::ChangePassword { error, .. })) => {

@@ -498,18 +498,17 @@ impl FakeAgent {
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),
+            RemoveEncryptedFiles { drive } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].encrypted = false;
+                Ok(ResponseBody::Drive(s.drives[i].clone()))
+            }
             SetEncryption {
                 drive,
                 enabled,
                 password,
             } => {
                 let i = Self::find(&mut s, &drive)?;
-                if s.drives[i].state == DriveState::Mounted {
-                    return Err(err(
-                        ErrorCode::Conflict,
-                        "unmount the drive before changing encryption",
-                    ));
-                }
                 if enabled {
                     if password.expose().is_empty() {
                         return Err(err(ErrorCode::BadRequest, "a password is required"));

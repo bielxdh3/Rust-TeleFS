@@ -496,7 +496,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Unmount {} before {}.", "Desmonte {} antes de {}."),
     ("removing it", "removê-lo"),
-    ("changing encryption", "mudar a criptografia"),
     ("restoring its catalog", "restaurar o catálogo"),
     (
         "{} is ready. Mount it to use it.",
@@ -893,10 +892,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Days", "Dias"),
     ("Weeks", "Semanas"),
     ("Cache folder", "Pasta do cache"),
-    (
-        "Unmount the drive to change",
-        "Desmonte o drive para alterar",
-    ),
     ("Every so often", "De tempos em tempos"),
     ("Once a day at a set time", "Uma vez por dia em um horário"),
     ("Hour", "Hora"),
@@ -966,24 +961,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "O tamanho do drive deve ficar entre 1 GB e 8 PB.",
     ),
     (
-        "The drive must be unmounted before changing read-cache settings.",
-        "Desmonte o drive antes de alterar as configurações do cache de leitura.",
-    ),
-    (
-        "The drive settings apply the next time the drive is mounted.",
-        "As configurações do drive serão aplicadas quando ele for montado novamente.",
-    ),
-    (
         "Use a full path for the cache folder.",
         "Informe o caminho completo da pasta do cache.",
     ),
     (
         "The cache location must be a folder.",
         "O local do cache precisa ser uma pasta.",
-    ),
-    (
-        "Unmount the drive before changing read-cache settings.",
-        "Desmonte o drive antes de alterar as configurações do cache de leitura.",
     ),
     (
         "The cache has unconfirmed data. Let uploads finish before changing its location.",
@@ -1165,4 +1148,21 @@ pub static PT_B: &[(&str, &str)] = &[
     ("A date", "Uma data"),
     ("Date", "Data"),
     ("yyyy-mm-dd", "dd/mm/aaaa"),
+    ("Drive settings saved.", "Configurações do drive salvas."),
+    (
+        "Cancelling an upload is slower with larger parts in RAM.",
+        "Cancelar um envio fica mais lento com partes maiores na RAM.",
+    ),
+    (
+        "Delete these files and turn encryption off",
+        "Apagar esses arquivos e desativar a criptografia",
+    ),
+    (
+        "Files encrypted with this key: {}. Only this key can open them; delete them to turn encryption off.",
+        "Arquivos criptografados com esta chave: {}. Só esta chave abre esses arquivos; apague-os para desativar a criptografia.",
+    ),
+    (
+        "Uploads are still running from memory; change this after they finish.",
+        "Ainda há envios saindo da memória; mude isto depois que terminarem.",
+    ),
 ];

@@ -157,6 +157,8 @@ struct Inner<T> {
     cancel: CancellationToken,
     /// Answers of the chunk uploads, to tell a slow uplink from a stuck one.
     chunk_progress: crate::lanes::Progress,
+    /// Bytes of upload chunks Telegram acknowledged, for the speed shown while parts are sent.
+    uploaded_bytes: std::sync::atomic::AtomicU64,
     /// Data centers that already accept the account's copied authorization. Held across the
     /// import, so concurrent reads on one data center copy it once.
     dc_auth: tokio::sync::Mutex<HashSet<i32>>,
@@ -744,6 +746,7 @@ async fn upload_part<T: Transport>(
     // A full chunk gets extra time, and the clock only runs while nothing is answered at all:
     // a chunk queued behind many others on a slow uplink is slow, not stuck.
     let timeout = crate::lanes::scaled_for_chunk(inner.cfg.chunk_timeout, bytes.len());
+    let len = bytes.len() as u64;
     inner
         .call_with_timeout("save_file_part", None, sync_gate.as_ref(), || {
             let (inner, payload) = (inner.clone(), bytes.clone());
@@ -765,7 +768,9 @@ async fn upload_part<T: Transport>(
                 }
             }
         })
-        .await
+        .await?;
+    inner.uploaded_bytes.fetch_add(len, Ordering::Relaxed);
+    Ok(())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -828,6 +833,7 @@ impl<T: Transport> TelegramStorage<T> {
                 }),
                 cancel,
                 chunk_progress: crate::lanes::Progress::default(),
+                uploaded_bytes: Default::default(),
                 dc_auth: tokio::sync::Mutex::new(HashSet::new()),
             }),
         }
@@ -1415,6 +1421,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
 
     fn upload_chunk_size(&self) -> u64 {
         PART_SIZE
+    }
+
+    fn uploaded_bytes(&self) -> Option<u64> {
+        Some(self.inner.uploaded_bytes.load(Ordering::Relaxed))
     }
 
     fn max_upload_chunk_window(&self) -> usize {

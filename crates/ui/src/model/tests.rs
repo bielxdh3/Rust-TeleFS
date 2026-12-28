@@ -1012,11 +1012,21 @@ fn turning_encryption_on_needs_matching_passwords_and_an_acknowledgement() {
 }
 
 #[test]
-fn encryption_changes_need_the_drive_unmounted() {
+fn encryption_can_be_changed_while_the_drive_is_mounted() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
     r.act(Action::AskEnableEncryption("d1".into()));
-    assert_eq!(r.m().dialog, None);
-    assert_eq!(r.toast_texts()[0].0, ToastKind::Error);
+    assert!(r.m().dialog.is_some());
+    assert!(r.toast_texts().is_empty());
+}
+
+#[test]
+fn a_larger_part_size_in_ram_mode_warns_when_it_is_chosen() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::SetUploadPartSizeMb(128));
+    let toasts = r.toast_texts();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert_eq!(toasts[0].0, ToastKind::Info);
+    assert!(toasts[0].1.contains("ancel"), "{toasts:?}");
 }
 
 #[test]

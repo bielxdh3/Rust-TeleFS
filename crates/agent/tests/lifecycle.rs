@@ -5332,14 +5332,14 @@ async fn a_mounted_drive_preloads_thumbnails_in_the_background() {
 }
 
 #[tokio::test]
-async fn a_mounted_drive_rejects_read_cache_changes() {
+async fn read_cache_settings_apply_to_a_mounted_drive_by_mounting_it_again() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
     mount(&fx.agent, &d.id).await;
     let cache_dir = fx._dir.path().join("custom-cache");
-    let error = fx
-        .agent
-        .handle(RequestBody::SetStorageOptions {
+    ok(
+        &fx.agent,
+        RequestBody::SetStorageOptions {
             drive: d.id.clone(),
             cache_limit: d.options.cache_limit,
             read_cache: false,
@@ -5348,14 +5348,86 @@ async fn a_mounted_drive_rejects_read_cache_changes() {
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
             size_bytes: None,
             preview_limit: None,
-        })
+        },
+    )
+    .await;
+    assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 2);
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].state, DriveState::Mounted);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn encryption_toggles_on_a_mounted_drive_which_comes_back_by_itself() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    for (mounts, enabled) in [(2, true), (3, false)] {
+        let ResponseBody::Drive(i) = ok(
+            &fx.agent,
+            RequestBody::SetEncryption {
+                drive: d.id.clone(),
+                enabled,
+                password: Secret::new(if enabled { "password" } else { "" }),
+            },
+        )
         .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(
-        error.message.to_lowercase().contains("unmount"),
-        "{error:?}"
-    );
+        else {
+            panic!()
+        };
+        assert_eq!(i.encrypted, enabled);
+        assert_eq!(i.state, DriveState::Mounted);
+        assert_eq!(fx.mounter.mounted.lock().unwrap().len(), mounts);
+    }
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_write_mode_mounts_running_drives_again() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let set = |mode| RequestBody::SetWriteMode {
+        mode,
+        buffer_limit_mb: 256,
+        upload_part_size_mb: 32,
+    };
+    ok(&fx.agent, set(WriteMode::SaveSsd)).await;
+    assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 1, "same mode");
+    ok(&fx.agent, set(WriteMode::SaferPowerLoss)).await;
+    assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 2);
+    fx.agent.shutdown().await;
+}
+
+/// The speed follows the chunks Telegram acknowledged, not only the parts it finished.
+#[tokio::test]
+async fn upload_speed_is_reported_before_any_part_completes() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    // 16 MiB in one part at 2 MiB/s: about eight seconds on the wire
+    fx.transport.set_shared_upload_cap(2 << 20);
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/big.bin", &vec![7_u8; 16 << 20]).await;
+    let sample = || async {
+        let ResponseBody::UploadProgress { drives } =
+            ok(&fx.agent, RequestBody::UploadProgress { drive: None }).await
+        else {
+            panic!()
+        };
+        (
+            drives[0].sample.bytes_per_sec,
+            drives[0].files[0].confirmed_parts,
+        )
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    sample().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (speed, confirmed) = sample().await;
+    assert_eq!(confirmed, 0, "the part is still on the wire");
+    assert!(speed > 0, "chunks were acknowledged");
     fx.agent.shutdown().await;
 }
 
@@ -5788,6 +5860,10 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
         .await
         .expect_err("encrypted parts would become unreadable");
     assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(
+        e.message.starts_with("Files encrypted with this key: 1 ("),
+        "{e:?}"
+    );
     let ResponseBody::Drives { drives: l } = ok(&fx.agent, RequestBody::ListDrives).await else {
         panic!()
     };

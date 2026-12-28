@@ -48,6 +48,11 @@ impl<S: RemoteStorage> Volume<S> {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// See [`RemoteStorage::uploaded_bytes`].
+    pub fn uploaded_bytes(&self) -> Option<u64> {
+        self.inner.storage.uploaded_bytes()
+    }
+
     /// Test support: run `f` while the connection that reports read from is taken.
     #[doc(hidden)]
     pub fn hold_reports<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
