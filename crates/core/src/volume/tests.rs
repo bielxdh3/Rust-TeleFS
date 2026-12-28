@@ -2205,6 +2205,34 @@ async fn no_write_slips_between_a_close_check_and_its_promotion() {
     assert_eq!(*lock(&slipped), Some(false));
 }
 
+/// Regression: nothing was sent until a whole group had been read, however long that took.
+#[tokio::test]
+async fn a_slow_group_is_sent_with_what_it_has() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    v.set_bundle_limit(1000);
+    for path in ["/a", "/b", "/c", "/d"] {
+        let h = put(&v, path, path.as_bytes()).await;
+        v.close(h).unwrap();
+    }
+    v.inner
+        .bundle_gather_ms
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    *lock(&v.inner.hook) = Some(Arc::new(|point| {
+        if point == "bundle.member" {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }));
+
+    let reports = v
+        .process_batch(&CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(reports.len(), 2, "{reports:?}");
+}
+
 /// Two queued small files, and the next job that is given back fails to be.
 async fn two_jobs_and_a_failing_requeue(fx: &Fx) -> (Vol, NodeId) {
     let v = fx.open("boot");

@@ -244,10 +244,17 @@ impl<S: RemoteStorage> Volume<S> {
         reports: &mut Vec<UploadReport>,
     ) -> Result<Gathered<'_>> {
         let lock = self.inner.bundling.lock().await;
+        let settling = std::time::Instant::now();
         if let Err(e) = self.settle_bundles().await {
             reports.push(self.finish_attempt(first, Err(e))?);
             claims.end(first);
             return Ok(Gathered::Nothing);
+        }
+        if settling.elapsed() > Duration::from_secs(5) {
+            tracing::info!(
+                ms = settling.elapsed().as_millis() as u64,
+                "slow check of earlier small-file documents"
+            );
         }
         // settling may have adopted this very file
         if self
@@ -293,10 +300,16 @@ impl<S: RemoteStorage> Volume<S> {
         let mut members: Vec<Member> = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
         let others = self.inner.queue.due_small(limit, CANDIDATES)?;
+        let started = std::time::Instant::now();
+        let budget_ms = self.inner.bundle_gather_ms.load(Ordering::SeqCst);
         for id in std::iter::once(first).chain(others.into_iter().filter(|id| *id != first)) {
-            if members.len() == MAX_MEMBERS {
+            // reading a thousand files can take minutes on a slow PC: send what is ready
+            if members.len() == MAX_MEMBERS
+                || (members.len() >= 2 && started.elapsed().as_millis() >= u128::from(budget_ms))
+            {
                 break;
             }
+            self.hook("bundle.member");
             if id != first {
                 let node = match self.inner.catalog.get(id) {
                     Ok(node) => node,
@@ -348,6 +361,12 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         }
+        tracing::info!(
+            files = members.len(),
+            bytes = data.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "small files grouped"
+        );
         Ok(match members.as_slice() {
             [] => Gathered::Nothing,
             // a lone file goes the ordinary way
