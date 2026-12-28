@@ -20,10 +20,17 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.viewinterop.AndroidView
+import android.widget.VideoView
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -37,6 +44,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.PLAYABLE
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.formatSize
 import java.io.File
@@ -62,6 +70,7 @@ fun ViewerScreen(model: AppModel, copy: File) {
             when (copy.extension.lowercase()) {
                 "pdf" -> Pdf(copy)
                 "zip" -> Zip(copy)
+                in PLAYABLE -> Player(copy)
                 else -> Photo(copy)
             }
         }
@@ -111,6 +120,59 @@ private fun Zip(file: File) {
         },
         { Unreadable() },
     )
+}
+
+/** The platform's player, for video and audio alike: a song just has nothing to show. */
+@Composable
+private fun Player(file: File) {
+    var view by remember { mutableStateOf<VideoView?>(null) }
+    var playing by remember(file) { mutableStateOf(false) }
+    var failed by remember(file) { mutableStateOf(false) }
+    var position by remember(file) { mutableStateOf(0) }
+    var length by remember(file) { mutableStateOf(0) }
+    LaunchedEffect(playing) {
+        while (playing) {
+            position = view?.currentPosition ?: 0
+            delay(500)
+        }
+    }
+    if (failed) return Unreadable()
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
+            AndroidView({ context ->
+                VideoView(context).apply {
+                    setOnPreparedListener { length = it.duration.coerceAtLeast(0) }
+                    setOnCompletionListener { playing = false }
+                    setOnErrorListener { _, _, _ ->
+                        failed = true
+                        true
+                    }
+                    setVideoPath(file.path)
+                    view = this
+                }
+            }, onRelease = { it.stopPlayback() })
+        }
+        Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton({
+                playing = !playing
+                if (playing) view?.start() else view?.pause()
+            }) {
+                Icon(
+                    if (playing) Icons.pause else Icons.play,
+                    stringResource(if (playing) R.string.pause_media else R.string.play_media),
+                )
+            }
+            Slider(
+                position.toFloat(),
+                {
+                    position = it.toInt()
+                    view?.seekTo(position)
+                },
+                Modifier.weight(1f).padding(end = 12.dp),
+                valueRange = 0f..length.coerceAtLeast(1).toFloat(),
+            )
+        }
+    }
 }
 
 /** The renderer allows one open page at a time, and none after it is closed. */
