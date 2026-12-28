@@ -2901,6 +2901,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     }
                     Dialog::DriveSettings {
                         drive,
+                        name: _,
                         cache_gb,
                         size,
                         preview_gb,

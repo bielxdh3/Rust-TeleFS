@@ -5956,6 +5956,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Ack)
             }
             SetDriveSync { drive, enabled } => self.set_drive_sync(&drive, enabled).await,
+            RenameDrive { .. } => Err(err(ErrorCode::Unsupported, "not built yet")),
             SetSnapshotInterval {
                 drive,
                 interval_secs,

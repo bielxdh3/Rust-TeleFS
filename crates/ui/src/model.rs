@@ -256,6 +256,7 @@ pub enum Dialog {
     },
     DriveSettings {
         drive: DriveId,
+        name: String,
         cache_gb: u32,
         size: forms::DriveSize,
         preview_gb: u32,
@@ -1601,6 +1602,7 @@ impl Model {
                     ) as u32;
                     self.dialog = Some(Dialog::DriveSettings {
                         drive: id,
+                        name: d.name.clone(),
                         cache_gb: gb,
                         size: forms::DriveSize::from_bytes(d.options.size_bytes),
                         preview_gb: (d.options.preview_limit / forms::GB) as u32,
@@ -1617,6 +1619,7 @@ impl Model {
             Action::SubmitDriveSettings => {
                 if let Some(Dialog::DriveSettings {
                     drive,
+                    name: _,
                     cache_gb,
                     size,
                     preview_gb,

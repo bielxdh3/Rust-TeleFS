@@ -579,6 +579,12 @@ impl FakeAgent {
                 Ok(ResponseBody::Ack)
             }
             SetDriveSync { .. } | ForgetSyncDevice { .. } => Ok(ResponseBody::Ack),
+            RenameDrive { drive, name } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].name = name;
+                let d = s.drives[i].clone();
+                Ok(self.changed(&d))
+            }
             SetSnapshotInterval {
                 drive,
                 interval_secs,

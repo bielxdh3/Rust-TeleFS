@@ -1793,6 +1793,43 @@ async fn start_add_mount_write_upload_snapshot_shutdown() {
     );
 }
 
+async fn channel_titles(fx: &Fx) -> Vec<String> {
+    telefs_telegram::channel::ChannelManager::new(fx.transport.clone())
+        .discover()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.channel.title)
+        .collect()
+}
+
+#[tokio::test]
+async fn renaming_a_drive_renames_its_label_and_its_channel() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "My volume", "X:").await;
+    let rename = |name: &str| RequestBody::RenameDrive {
+        drive: d.id.clone(),
+        name: name.into(),
+    };
+
+    fx.transport
+        .fail_next("set_title", 1, TgError::Io("offline".into()));
+    assert!(fx.agent.handle(rename("Lost")).await.is_err());
+    let saved = load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].name, "My volume", "nothing changed");
+
+    let ResponseBody::Drive(renamed) = ok(&fx.agent, rename("  Trabalho ")).await else {
+        panic!()
+    };
+    assert_eq!(renamed.name, "Trabalho");
+    assert_eq!(renamed.options.label, "Trabalho");
+    let saved = load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].name, "Trabalho");
+    assert_eq!(saved[0].options.label, "Trabalho");
+    assert_eq!(channel_titles(&fx).await, ["Trabalho"]);
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_new_pc_adopting_a_drive_restores_its_pinned_snapshot_before_mount() {
     let owner = fixture(fast(), true).await;
