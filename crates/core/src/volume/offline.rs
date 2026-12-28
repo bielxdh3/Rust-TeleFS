@@ -45,8 +45,18 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get::<_, i64>(0),
             )? as u64)
         })?;
+        // unmarked read cache makes way for marked data, so it counts as room
+        let evictable = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                 WHERE dirty = 0 AND node NOT IN (SELECT id FROM pinned_nodes)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })?;
         let reserve = total / 100 * u64::from(self.inner.cfg.disk_free_reserve_percent);
-        Ok(missing.saturating_sub(free.saturating_sub(reserve)))
+        let room = free.saturating_add(evictable).saturating_sub(reserve);
+        Ok(missing.saturating_sub(room))
     }
 
     /// Paths of the marked files and folders that still exist.
