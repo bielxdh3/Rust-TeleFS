@@ -366,7 +366,12 @@ fn message_from(m: tl::enums::Message) -> Option<Message> {
                 file_reference: doc.file_reference,
                 dc: doc.dc_id,
                 size: doc.size as u64,
+                photo_size: None,
             }),
+            _ => None,
+        },
+        Some(tl::enums::MessageMedia::Photo(p)) => match p.photo {
+            Some(tl::enums::Photo::Photo(photo)) => photo_ref(photo),
             _ => None,
         },
         _ => None,
@@ -376,6 +381,56 @@ fn message_from(m: tl::enums::Message) -> Option<Message> {
         text: m.message,
         doc,
     })
+}
+
+/// The largest downloadable size of an ordinary photo (the inline previews are not files).
+fn photo_ref(photo: tl::types::Photo) -> Option<DocRef> {
+    let (size, kind) = photo
+        .sizes
+        .into_iter()
+        .filter_map(|size| match size {
+            tl::enums::PhotoSize::Size(s) => Some((s.size, s.r#type)),
+            tl::enums::PhotoSize::Progressive(s) => {
+                s.sizes.into_iter().max().map(|size| (size, s.r#type))
+            }
+            _ => None,
+        })
+        .max_by_key(|(size, _)| *size)?;
+    Some(DocRef {
+        id: photo.id,
+        access_hash: photo.access_hash,
+        file_reference: photo.file_reference,
+        dc: photo.dc_id,
+        size: size.max(0) as u64,
+        photo_size: Some(kind),
+    })
+}
+
+fn file_location(doc: &DocRef) -> tl::enums::InputFileLocation {
+    let (id, access_hash) = (doc.id, doc.access_hash);
+    let file_reference = doc.file_reference.clone();
+    match &doc.photo_size {
+        Some(size) => tl::types::InputPhotoFileLocation {
+            id,
+            access_hash,
+            file_reference,
+            thumb_size: size.clone(),
+        }
+        .into(),
+        None => tl::types::InputDocumentFileLocation {
+            id,
+            access_hash,
+            file_reference,
+            thumb_size: String::new(),
+        }
+        .into(),
+    }
+}
+
+/// The file name of an ordinary photo, which Telegram keeps as JPEG and without a name.
+fn photo_name(sent_at: &str, message_id: i32) -> String {
+    let day = sent_at.split('T').next().unwrap_or_default();
+    format!("photo-{day}-{message_id}.jpg")
 }
 
 fn messages_of(m: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
@@ -394,8 +449,9 @@ const DOCUMENT_PAGE_SIZE: usize = 100;
 const LISTING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8 * 60);
 const LISTING_TOO_SLOW: &str = "listing the files took too long";
 /// Telegram files audio, video, voice notes and animations apart from plain documents, and
-/// every one of them was a file in the chat. Each gets its own filtered walk, merged by message.
-const LISTING_FILTERS: usize = 6;
+/// every one of them was a file in the chat, as is an ordinary photo. Each gets its own filtered
+/// walk, merged by message.
+const LISTING_FILTERS: usize = 7;
 
 /// How long a sign-out waits for Telegram before wiping the local session regardless.
 const LOG_OUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -408,7 +464,8 @@ fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
         2 => F::InputMessagesFilterMusic,
         3 => F::InputMessagesFilterVoice,
         4 => F::InputMessagesFilterGif,
-        _ => F::InputMessagesFilterRoundVideo,
+        5 => F::InputMessagesFilterRoundVideo,
+        _ => F::InputMessagesFilterPhotos,
     }
 }
 
@@ -419,6 +476,7 @@ fn listing_walks(wanted: Wanted) -> Vec<usize> {
             // anything sent as a file, photos and videos included
             0 => true,
             2 | 3 => wanted.other,
+            6 => wanted.photos,
             _ => wanted.videos,
         })
         .collect()
@@ -1348,22 +1406,45 @@ impl GrammersTransport {
                     }
                     message_count += 1;
                     last_message_id = Some(message.id());
-                    if let Some(grammers_client::media::Media::Document(document)) = message.media()
-                    {
-                        let name = document
-                            .name()
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("document-{}", message.id()));
-                        if !wanted.keeps(&name, document.mime_type()) {
-                            continue;
+                    let owned = crate::storage::is_telefs_caption(message.text());
+                    let found = match message.media() {
+                        Some(grammers_client::media::Media::Document(document)) => {
+                            let name = document
+                                .name()
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("document-{}", message.id()));
+                            Some((
+                                name,
+                                document.size().unwrap_or_default() as u64,
+                                document.mime_type().map(str::to_owned),
+                            ))
                         }
+                        Some(grammers_client::media::Media::Photo(photo)) => {
+                            match photo.raw.photo {
+                                Some(tl::enums::Photo::Photo(photo)) => {
+                                    photo_ref(photo).map(|photo| {
+                                        (
+                                            photo_name(&message.date().to_string(), message.id()),
+                                            photo.size,
+                                            Some("image/jpeg".to_owned()),
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((name, size, mime_type)) = found
+                        && wanted.keeps(&name, mime_type.as_deref())
+                    {
                         documents.push(ChatDocument {
                             message_id: message.id(),
                             name,
-                            size: document.size().unwrap_or_default() as u64,
-                            mime_type: document.mime_type().map(str::to_owned),
-                            telefs_owned: crate::storage::is_telefs_caption(message.text()),
+                            size,
+                            mime_type,
+                            telefs_owned: owned,
                         });
                     }
                 }
@@ -2373,13 +2454,7 @@ impl Transport for GrammersTransport {
         let req = tl::functions::upload::GetFile {
             precise: false,
             cdn_supported: false, // a CDN redirect is only possible when we opt in
-            location: tl::types::InputDocumentFileLocation {
-                id: doc.id,
-                access_hash: doc.access_hash,
-                file_reference: doc.file_reference.clone(),
-                thumb_size: String::new(),
-            }
-            .into(),
+            location: file_location(doc),
             offset: offset as i64,
             limit: limit as i32,
         };
@@ -3302,11 +3377,53 @@ mod retry_policy_tests {
                 since: 0,
             })
         };
-        // a photo or a video sent as a file is a plain document, so that walk always stays
-        assert_eq!(only(true, false, false), vec![0]);
+        // a photo or a video sent as a file is a plain document, so that walk always stays;
+        // ordinary (compressed) photos have a walk of their own
+        assert_eq!(only(true, false, false), vec![0, 6]);
         assert_eq!(only(false, true, false), vec![0, 1, 4, 5]);
         assert_eq!(only(false, false, true), vec![0, 2, 3]);
-        assert_eq!(listing_walks(Wanted::default()), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(listing_walks(Wanted::default()), vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn an_ordinary_photo_is_read_at_its_largest_size() {
+        let size = |kind: &str, size| {
+            tl::enums::PhotoSize::Size(tl::types::PhotoSize {
+                r#type: kind.into(),
+                w: 1,
+                h: 1,
+                size,
+            })
+        };
+        let photo = photo_ref(tl::types::Photo {
+            has_stickers: false,
+            id: 7,
+            access_hash: 8,
+            file_reference: vec![9],
+            date: 0,
+            sizes: vec![
+                size("m", 100),
+                tl::enums::PhotoSize::Progressive(tl::types::PhotoSizeProgressive {
+                    r#type: "y".into(),
+                    w: 2,
+                    h: 2,
+                    sizes: vec![200, 900],
+                }),
+                size("x", 500),
+            ],
+            video_sizes: None,
+            dc_id: 2,
+        })
+        .unwrap();
+        assert_eq!((photo.size, photo.dc), (900, 2));
+        assert!(matches!(
+            file_location(&photo),
+            tl::enums::InputFileLocation::InputPhotoFileLocation(l) if l.thumb_size == "y"
+        ));
+        assert_eq!(
+            photo_name("2026-05-03T14:22:07Z", 41),
+            "photo-2026-05-03-41.jpg"
+        );
     }
 
     #[test]
