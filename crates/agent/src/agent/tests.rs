@@ -736,7 +736,7 @@ fn a_mount_does_not_overwrite_a_route_chosen_while_it_opened_the_volume() {
         );
         drop(
             Volume::open(
-                &fx.agent.paths.drive_dir("d1").join("vol"),
+                &fx.agent.paths.volume_dir("d1"),
                 Arc::new(storage),
                 telefs_core::volume::VolumeConfig::default(),
             )
@@ -878,7 +878,7 @@ async fn a_catalog_restore_that_could_not_save_its_routes_is_not_left_to_be_appl
     });
     assert!(fx.agent.restore_catalog("d1").await.is_err());
 
-    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let root = fx.agent.paths.volume_dir("d1");
     assert!(!pending_restore_path(&root).exists());
     assert!(!pending_catalog_path(&root).exists());
     fx.agent.do_mount(&fx.drive, false).await.unwrap();
@@ -887,7 +887,7 @@ async fn a_catalog_restore_that_could_not_save_its_routes_is_not_left_to_be_appl
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_catalog_install_never_shows_the_routes_of_the_snapshot() {
     let fx = routed_since_the_snapshot().await;
-    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let root = fx.agent.paths.volume_dir("d1");
     std::fs::create_dir_all(root.join("catalog.db.before-restore").join("in the way")).unwrap();
     let query = query_before_install(&fx, || ());
 
@@ -899,7 +899,7 @@ async fn a_failed_catalog_install_never_shows_the_routes_of_the_snapshot() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
     let fx = routed_since_the_snapshot().await;
-    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let root = fx.agent.paths.volume_dir("d1");
     // the current catalog cannot be set aside, so installing the restored one fails
     std::fs::create_dir_all(root.join("catalog.db.before-restore").join("in the way")).unwrap();
 
@@ -987,7 +987,7 @@ async fn assert_no_routes_seen(started: &std::cell::RefCell<Option<FolderQuery>>
 /// No local catalog, and a backup whose routes the saved record no longer has.
 async fn about_to_recover_the_catalog_on_mount() -> Routed {
     let fx = routed_since_the_snapshot().await;
-    std::fs::remove_dir_all(fx.agent.paths.drive_dir("d1").join("vol")).unwrap();
+    std::fs::remove_dir_all(fx.agent.paths.volume_dir("d1")).unwrap();
     fx
 }
 
@@ -1036,7 +1036,7 @@ async fn a_mount_that_cannot_install_the_recovered_catalog_keeps_the_saved_route
 #[tokio::test(flavor = "current_thread")]
 async fn a_mount_recovers_a_catalog_left_empty_by_a_power_loss() {
     let fx = about_to_recover_the_catalog_on_mount().await;
-    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let root = fx.agent.paths.volume_dir("d1");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("catalog.db"), b"").unwrap();
 
@@ -1062,7 +1062,7 @@ async fn an_empty_catalog_is_not_a_local_drive_to_mount_before_the_login_is_conf
         timings: Timings::default(),
     })
     .unwrap();
-    let catalog = agent.paths.drive_dir("d1").join("vol").join("catalog.db");
+    let catalog = agent.paths.volume_dir("d1").join("catalog.db");
     std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
     std::fs::write(&catalog, b"").unwrap();
 
@@ -1074,7 +1074,7 @@ async fn an_empty_catalog_is_not_a_local_drive_to_mount_before_the_login_is_conf
 #[tokio::test(flavor = "current_thread")]
 async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloading() {
     let fx = routed_since_the_snapshot().await;
-    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let root = fx.agent.paths.volume_dir("d1");
     let journal = Arc::new(Mutex::new(Vec::new()));
     let (seen, path) = (journal.clone(), pending_restore_path(&root));
     BEFORE_INSTALL.with(|step| {
@@ -1115,7 +1115,7 @@ async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloadi
 #[tokio::test(flavor = "current_thread")]
 async fn a_drive_with_local_files_beside_an_empty_catalog_is_not_removed() {
     let fx = about_to_recover_the_catalog_on_mount().await;
-    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let root = fx.agent.paths.volume_dir("d1");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("catalog.db"), b"").unwrap();
     std::fs::write(root.join("kept-data"), b"only copy").unwrap();
@@ -1129,7 +1129,7 @@ async fn a_drive_with_local_files_beside_an_empty_catalog_is_not_removed() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_drive_that_only_has_an_empty_catalog_can_be_removed() {
     let fx = about_to_recover_the_catalog_on_mount().await;
-    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let root = fx.agent.paths.volume_dir("d1");
     std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("catalog.db"), b"").unwrap();

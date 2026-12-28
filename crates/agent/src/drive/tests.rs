@@ -239,7 +239,7 @@ fn local_data_folders_are_only_the_drives_own_folders() {
     options.cache_dir = Some(custom.to_string_lossy().into_owned());
     assert_eq!(
         local_data_dirs(&drives, &options, "d1").unwrap(),
-        vec![drives.join("d1"), custom.join("d1")]
+        vec![drives.join("d1"), custom.join("d1"), custom.join("d1-v28")]
     );
     for bad in ["", ".", "..", "../x", "a/b", "a\\b", "C:\\x", "d1/.."] {
         assert!(
@@ -253,8 +253,8 @@ fn local_data_folders_are_only_the_drives_own_folders() {
     options.cache_dir = Some(drives.to_string_lossy().into_owned());
     assert_eq!(
         local_data_dirs(&drives, &options, "d1").unwrap().len(),
-        1,
-        "the same folder is not listed twice"
+        2,
+        "the drive's folder is listed once, next to this release's cache folder"
     );
 }
 
