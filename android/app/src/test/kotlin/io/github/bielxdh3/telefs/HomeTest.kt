@@ -62,4 +62,21 @@ class HomeTest {
         assertEquals(model.named("Documentos"), model.state.folderId)
         assertEquals(model.named("Comprovante.pdf"), model.state.fileId)
     }
+
+    @Test
+    fun theAppOpensOnHome() {
+        assertEquals(Tab.Home, model().state.tab)
+    }
+
+    @Test
+    fun backLeadsToHomeAndLeavesTheAppFromThere() {
+        val model = model()
+        model.select(Tab.Files)
+        model.open(model.named("Documentos"))
+        model.back()
+        assertEquals(null, model.state.folderId)
+        model.back()
+        assertEquals(Tab.Home, model.state.tab)
+        assertTrue(!model.canGoBack)
+    }
 }
