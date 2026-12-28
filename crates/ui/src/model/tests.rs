@@ -3205,3 +3205,13 @@ fn a_newly_failed_upload_notifies_once_unless_switched_off() {
     r.event(failed("d1", 4));
     assert_eq!(notices(&mut r), vec![]);
 }
+
+#[test]
+fn keep_offline_takes_an_explorer_path() {
+    assert_eq!(
+        drive_path(r#""T:\Trip\a.bin""#).as_deref(),
+        Some("/Trip/a.bin")
+    );
+    assert_eq!(drive_path("Trip").as_deref(), Some("/Trip"));
+    assert_eq!(drive_path("  "), None);
+}

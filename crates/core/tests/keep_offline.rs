@@ -33,7 +33,10 @@ async fn a_marked_folder_is_downloaded_and_opens_without_the_remote() {
 
     assert_eq!(fx.vol.set_keep_offline("/Trip", true).unwrap(), 0);
     fx.vol.fetch_offline().await.unwrap();
-    assert_eq!(fx.vol.keep_offline_paths().unwrap(), vec!["/Trip".to_string()]);
+    assert_eq!(
+        fx.vol.keep_offline_paths().unwrap(),
+        vec!["/Trip".to_string()]
+    );
 
     // the mark survives a restart, and nothing is asked of the remote again
     fx.reopen();

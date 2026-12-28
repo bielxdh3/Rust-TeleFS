@@ -3768,6 +3768,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         });
+        let (offline, offline_cancel, offline_id) = (volume.clone(), cancel.clone(), id.to_owned());
+        let keep_offline = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = offline_cancel.cancelled() => return,
+                    () = tokio::time::sleep(tick) => {}
+                }
+                tokio::select! {
+                    () = offline_cancel.cancelled() => return,
+                    // without internet this fails every pass, so it stays out of the warnings
+                    r = offline.fetch_offline() => if let Err(e) = r {
+                        tracing::debug!("keep offline on {offline_id}: {e}");
+                    }
+                }
+            }
+        });
         // Keep remote-part collection after sync, but let uploads cycle independently.
         let (synced, sync_volume, sync_cancel, sync_events, sync_id) = (
             snap.clone(),
@@ -4181,6 +4197,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             remote_watch,
             imported_views,
             previews,
+            keep_offline,
         ]
     }
 
@@ -5739,6 +5756,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
                     .map_err(core_err)?;
                 Ok(ResponseBody::CacheCleared { freed_bytes })
+            }
+            SetKeepOffline { drive, path, keep } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let short_bytes = volume.set_keep_offline(&path, keep).map_err(core_err)?;
+                let paths = volume.keep_offline_paths().map_err(core_err)?;
+                Ok(ResponseBody::KeepOffline { paths, short_bytes })
+            }
+            ListKeepOffline { drive } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let paths = volume.keep_offline_paths().map_err(core_err)?;
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes: 0,
+                })
             }
             GetCacheOptions { drive } => {
                 let d = self.need_drive(&drive)?;

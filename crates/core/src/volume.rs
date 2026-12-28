@@ -284,6 +284,7 @@ impl<S: RemoteStorage> Drop for Claim<S> {
 mod bundle;
 mod dirty;
 mod import;
+mod offline;
 mod preview;
 mod reuse;
 pub(crate) use preview::PREVIEW_DIR;

@@ -34,6 +34,7 @@ struct State {
     available_chats: Vec<ChatInfo>,
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
+    kept: std::collections::BTreeSet<(DriveId, String)>,
     passwords: BTreeMap<DriveId, String>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
@@ -115,6 +116,7 @@ impl FakeAgent {
             ],
             imported_chats: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
+            kept: Default::default(),
             passwords: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
@@ -458,6 +460,19 @@ impl FakeAgent {
                     cache_used: t.cache_used,
                     dirty_bytes: t.cache_dirty_bytes,
                 }))
+            }
+            SetKeepOffline { drive, path, keep } => {
+                Self::find(&mut s, &drive)?;
+                if keep {
+                    s.kept.insert((drive.clone(), path));
+                } else {
+                    s.kept.remove(&(drive.clone(), path));
+                }
+                Ok(kept(&s, &drive))
+            }
+            ListKeepOffline { drive } => {
+                Self::find(&mut s, &drive)?;
+                Ok(kept(&s, &drive))
             }
             ClearCache { drive } => {
                 Self::find(&mut s, &drive)?;
@@ -846,5 +861,17 @@ mod tests {
             .map(|r| matches!(r, ResponseBody::Drive(d) if d.state == DriveState::Stopped)),
             Ok(true)
         );
+    }
+}
+
+fn kept(s: &State, drive: &str) -> ResponseBody {
+    ResponseBody::KeepOffline {
+        paths: s
+            .kept
+            .iter()
+            .filter(|(d, _)| d == drive)
+            .map(|(_, path)| path.clone())
+            .collect(),
+        short_bytes: 0,
     }
 }
