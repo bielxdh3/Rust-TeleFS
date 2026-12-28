@@ -1150,6 +1150,18 @@ pub static PT_B: &[(&str, &str)] = &[
         "a unidade ainda não foi atualizada; libere espaço em disco e reinicie o TeleFS para removê-la",
     ),
     (
+        "the drive is not upgraded yet; free disk space and restart TeleFS to restore it",
+        "a unidade ainda não foi atualizada; libere espaço em disco e reinicie o TeleFS para restaurá-la",
+    ),
+    (
+        "the drive is not upgraded yet; free disk space and restart TeleFS to change its cache folder",
+        "a unidade ainda não foi atualizada; libere espaço em disco e reinicie o TeleFS para mudar a pasta de cache",
+    ),
+    (
+        "the drive was kept: it has files that exist only in the folder of an older TeleFS version. Copy what you need with that version, then delete the folder and remove the drive again: {}",
+        "a unidade foi mantida: há arquivos que só existem na pasta de uma versão antiga do TeleFS. Copie o que precisar com essa versão, depois apague a pasta e remova a unidade de novo: {}",
+    ),
+    (
         "the drive could not be upgraded, nothing was changed: {}",
         "não foi possível atualizar a unidade, nada foi alterado: {}",
     ),
