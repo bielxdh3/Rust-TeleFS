@@ -420,6 +420,8 @@ struct Inner<S> {
     bundle_limit: AtomicU64,
     /// See [`Volume::set_bundle_wait`].
     bundle_wait_ms: AtomicU64,
+    /// Longest a bundle goes on reading more files before what it has is sent.
+    bundle_gather_ms: AtomicU64,
     /// Woken when a file is paused: a bundle on its way holding it is stopped.
     paused: tokio::sync::Notify,
     /// One bundle is sent or settled at a time, which bounds its memory to one part.
@@ -434,6 +436,8 @@ struct Inner<S> {
     write_blocked: AtomicBool,
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
+    /// Files deleted since the agent last asked, for one summary log line.
+    deleted_files: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -765,6 +769,7 @@ impl<S: RemoteStorage> Volume<S> {
                 memory_part_cap: AtomicU64::new(spill::MEMORY_STAGING_PART_CAP),
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
+                bundle_gather_ms: AtomicU64::new(5000),
                 paused: tokio::sync::Notify::new(),
                 bundling: tokio::sync::Mutex::default(),
                 sync_lock: tokio::sync::Mutex::default(),
@@ -772,6 +777,7 @@ impl<S: RemoteStorage> Volume<S> {
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
+                deleted_files: AtomicU64::new(0),
                 previews,
                 recent_runs: Mutex::default(),
                 cfg,
@@ -1049,10 +1055,18 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
         self.inner.catalog.delete(node.id)?;
+        if node.kind == NodeKind::File {
+            self.inner.deleted_files.fetch_add(1, Ordering::Relaxed);
+        }
         st.bump_all();
         let removed = self.inner.cache.remove(node.id);
         self.cancel_node(node.id);
         removed
+    }
+
+    /// Files deleted since the previous call.
+    pub fn take_deleted_files(&self) -> u64 {
+        self.inner.deleted_files.swap(0, Ordering::Relaxed)
     }
 
     fn forget(&self, id: NodeId) -> Result<()> {

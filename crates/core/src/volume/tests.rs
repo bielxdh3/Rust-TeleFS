@@ -2205,6 +2205,51 @@ async fn no_write_slips_between_a_close_check_and_its_promotion() {
     assert_eq!(*lock(&slipped), Some(false));
 }
 
+/// Regression: nothing was sent until a whole group had been read, however long that took.
+#[tokio::test]
+async fn a_slow_group_is_sent_with_what_it_has() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    v.set_bundle_limit(1000);
+    for path in ["/a", "/b", "/c", "/d"] {
+        let h = put(&v, path, path.as_bytes()).await;
+        v.close(h).unwrap();
+    }
+    v.inner
+        .bundle_gather_ms
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    *lock(&v.inner.hook) = Some(Arc::new(|point| {
+        if point == "bundle.member" {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }));
+
+    let reports = v
+        .process_batch(&CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(reports.len(), 2, "{reports:?}");
+}
+
+#[tokio::test]
+async fn deleted_files_are_counted_once_and_folders_are_not() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    v.mkdir("/dir").unwrap();
+    for path in ["/dir/a", "/dir/b"] {
+        let h = put(&v, path, b"data").await;
+        v.close(h).unwrap();
+    }
+    for path in ["/dir/a", "/dir/b", "/dir"] {
+        v.delete(path).unwrap();
+    }
+
+    assert_eq!(v.take_deleted_files(), 2);
+    assert_eq!(v.take_deleted_files(), 0);
+}
+
 /// Two queued small files, and the next job that is given back fails to be.
 async fn two_jobs_and_a_failing_requeue(fx: &Fx) -> (Vol, NodeId) {
     let v = fx.open("boot");
@@ -2463,4 +2508,65 @@ async fn a_write_without_room_does_not_hold_back_the_queued_file() {
     upload_all(&v).await;
     assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
     v.close(b).unwrap();
+}
+
+/// Every write rotates the remote publication id, but the window holds the one it last listed.
+#[tokio::test]
+async fn cancel_and_pause_take_the_identity_listed_while_the_same_copy_is_writing() {
+    let fx = Fx::new(64 * MIB);
+    let v = fx.open("A");
+    let h = v.create("/a.bin").unwrap();
+    v.write(h, 0, b"first").await.unwrap();
+    let listed = v.upload_progress(0).unwrap().0.remove(0);
+    v.write(h, 5, b"more").await.unwrap();
+
+    assert!(
+        v.set_upload_paused("/a.bin", listed.node, listed.publication_id, true)
+            .unwrap(),
+        "the pause was refused while the same copy went on"
+    );
+    assert!(
+        v.cancel_upload("/a.bin", listed.node, listed.publication_id)
+            .unwrap(),
+        "the cancel was refused while the same copy went on"
+    );
+}
+
+/// Another file's permanent upload error, met while making room, is not this writer's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_files_large_upload_error_does_not_fail_this_writer() {
+    let budget = crate::cache::RamBudget::new(2 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let h = v.create("/other.bin").unwrap();
+    v.write(h, 0, &pattern(2 * MIB as usize)).await.unwrap();
+    v.close(h).unwrap();
+    fx.storage.fail_next(
+        Op::Put,
+        2, // both parts in flight
+        Fault::Permanent,
+    );
+
+    let mine = v.create("/mine.bin").unwrap();
+    v.write(mine, 0, b"x").await.unwrap();
+}
+
+/// The same for a file too small for a part, which only the queue can send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_files_queued_upload_error_does_not_fail_this_writer() {
+    let budget = crate::cache::RamBudget::new(2 * MIB);
+    let mut fx = ram_fx(&budget);
+    fx.cfg.block_size = MIB / 2;
+    let v = fx.open("A");
+    for path in ["/one.bin", "/two.bin", "/three.bin", "/four.bin"] {
+        let h = v.create(path).unwrap();
+        v.write(h, 0, &pattern(MIB as usize / 2)).await.unwrap();
+        v.close(h).unwrap();
+    }
+    // every one of them: nothing frees room
+    fx.storage.fail_next(Op::Put, 4, Fault::Permanent);
+
+    let mine = v.create("/mine.bin").unwrap();
+    let error = v.write(mine, 0, b"x").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NoSpace, "{error}");
 }

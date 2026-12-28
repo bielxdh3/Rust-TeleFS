@@ -201,6 +201,35 @@ impl Queue {
         })
     }
 
+    /// A writing session begins: the window knows it by the identity it has now.
+    pub(crate) fn list_current_id(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET listed_id = upload_id WHERE node = ?1",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The identity of this upload as the window knows it.
+    pub(crate) fn listed_id(&self, node: NodeId) -> Result<UploadId> {
+        self.db.with(|c| {
+            let bytes: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT COALESCE(listed_id, upload_id) FROM upload_jobs WHERE node = ?1",
+                    [node as i64],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            bytes
+                .as_deref()
+                .and_then(UploadId::from_bytes)
+                .ok_or_else(|| CoreError::Integrity("upload job has no valid identity".into()))
+        })
+    }
+
     /// Persist a pause or resume only for the selected publication. Failed paused jobs can be
     /// resumed as a fresh attempt; all other job state stays intact.
     pub(crate) fn set_paused(

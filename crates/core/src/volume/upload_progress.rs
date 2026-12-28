@@ -48,6 +48,12 @@ impl<S: RemoteStorage> Volume<S> {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Test support: run `f` while the connection that reports read from is taken.
+    #[doc(hidden)]
+    pub fn hold_reports<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
+        self.inner.db.report(|_| Ok(f()))
+    }
+
     /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
@@ -99,7 +105,7 @@ impl<S: RemoteStorage> Volume<S> {
                           + COALESCE((SELECT SUM(b.len) FROM bundle_members b
                              WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
                                AND b.version = j.version + 1 AND b.publication_id = j.upload_id), 0),
-                        j.upload_id
+                        COALESCE((SELECT listed_id FROM upload_jobs u WHERE u.node = j.node), j.upload_id)
                  FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node",
             )?;
@@ -213,7 +219,7 @@ impl<S: RemoteStorage> Volume<S> {
         ) {
             return Ok(false);
         }
-        if self.inner.queue.upload_id(node)? != expected {
+        if self.inner.queue.listed_id(node)? != expected {
             return Ok(false);
         }
         self.inner.catalog.delete(node)?;
@@ -253,7 +259,14 @@ impl<S: RemoteStorage> Volume<S> {
         if resolved.id != node {
             return Ok(false);
         }
-        let changed = self.inner.queue.set_paused(node, expected, paused)?;
+        if self.inner.queue.job(node)?.is_none() {
+            return Ok(false);
+        }
+        if self.inner.queue.listed_id(node)? != expected {
+            return Ok(false);
+        }
+        let current = self.inner.queue.upload_id(node)?;
+        let changed = self.inner.queue.set_paused(node, current, paused)?;
         if changed && paused {
             self.inner.paused.notify_waiters();
             self.pause_node(node);
