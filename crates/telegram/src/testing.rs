@@ -40,6 +40,8 @@ struct Inner {
     messages: BTreeMap<(i64, i32), Stored>,
     document_names: HashMap<(i64, i32), String>,
     document_mime_types: HashMap<(i64, i32), String>,
+    /// Unix seconds; a document without one counts as just sent.
+    document_dates: HashMap<(i64, i32), i64>,
     published_by_random_id: HashMap<(i64, i64), i32>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
@@ -630,6 +632,11 @@ impl FakeTransport {
         result
     }
 
+    /// When a seeded document was sent.
+    pub fn set_document_date(&self, chat: i64, message: i32, unix_secs: i64) {
+        self.g().document_dates.insert((chat, message), unix_secs);
+    }
+
     /// A document with a chosen caption, as another publisher or an edited copy would leave it.
     pub fn seed_captioned_document(&self, chat: i64, caption: &str, bytes: Vec<u8>) -> i32 {
         let mut g = self.g();
@@ -1088,6 +1095,28 @@ impl Transport for FakeTransport {
             documents,
             truncated: false,
         })
+    }
+
+    async fn list_wanted_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+        limit: usize,
+        wanted: Wanted,
+    ) -> TgResult<ChatListing> {
+        let mut listing = if after == 0 {
+            self.list_documents(dialog, usize::MAX).await?
+        } else {
+            self.list_new_documents(dialog, after).await?
+        };
+        let g = self.g();
+        listing.documents.retain(|d| {
+            let sent = g.document_dates.get(&(dialog, d.message_id));
+            sent.is_none_or(|&sent| sent >= wanted.since)
+                && wanted.keeps(&d.name, d.mime_type.as_deref())
+        });
+        listing.documents.truncate(limit);
+        Ok(listing)
     }
 
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {

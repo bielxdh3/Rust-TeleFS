@@ -32,9 +32,9 @@ pub const MAX_PREVIEW_BYTES: u64 = 10_000_000_000;
 pub const DEFAULT_PREVIEW_BYTES: u64 = 0;
 pub const MIN_CACHE_LIMIT_BYTES: u64 = 1_000_000_000;
 pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
-pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
-pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
-pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
+pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 3_600;
+pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 2_419_200;
+pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
 pub const MIN_WRITE_BUFFER_MB: u16 = 8;
 /// The wire's own bound; what a PC really allows is its physical memory (see `write_buffer`).
 pub const MAX_WRITE_BUFFER_MB: u16 = u16::MAX;
@@ -272,6 +272,31 @@ pub struct ImportedChatInfo {
     pub id: i64,
     pub title: String,
     pub kind: ChatKind,
+    /// What was chosen when importing; chats imported before there was a choice bring everything.
+    #[serde(default)]
+    pub options: ChatImportOptions,
+}
+
+/// Which files of a chat are brought in, and from when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatImportOptions {
+    pub photos: bool,
+    pub videos: bool,
+    pub other: bool,
+    /// Unix seconds: older messages are left out. Fixed at import time.
+    pub since: Option<i64>,
+}
+
+impl Default for ChatImportOptions {
+    fn default() -> Self {
+        Self {
+            photos: true,
+            videos: true,
+            other: true,
+            since: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,6 +500,8 @@ pub enum RequestBody {
     /// Explicitly import one selected dialog as a local read-only drive listing.
     ImportChat {
         chat_id: i64,
+        #[serde(default)]
+        options: ChatImportOptions,
     },
     /// Remove one selected chat from this PC and hide its local read-only folder views.
     RemoveImportedChat {
@@ -564,7 +591,10 @@ impl RequestBody {
             | ClearCache { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
-            ImportChat { chat_id }
+            ImportChat { options, .. } if !(options.photos || options.videos || options.other) => {
+                Err("nothing was chosen to import".into())
+            }
+            ImportChat { chat_id, .. }
             | RemoveImportedChat { chat_id }
             | ListImportedChatDocuments { chat_id } => {
                 if *chat_id == 0 {
@@ -1391,20 +1421,21 @@ mod tests {
 
     #[test]
     fn snapshot_interval_setting_has_safe_bounds() {
-        for seconds in [300, 900, 86_400] {
+        for seconds in [3_600, 86_400, 2_419_200] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_snapshot_interval","drive":"d1","interval_secs":{seconds}}}"#
             ))
             .unwrap();
             assert!(request.validate().is_ok());
         }
-        for seconds in [0, 299, 86_401] {
+        for seconds in [0, 900, 3_599, 2_419_201] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_snapshot_interval","drive":"d1","interval_secs":{seconds}}}"#
             ))
             .unwrap();
             assert!(request.validate().is_err());
         }
+        assert_eq!(DEFAULT_SNAPSHOT_INTERVAL_SECS, 86_400);
     }
 
     #[test]
@@ -1770,12 +1801,14 @@ mod wire_tests {
                     id: -7,
                     title: "Archive".into(),
                     kind: ChatKind::Group,
+                    options: Default::default(),
                 }],
             },
             ResponseBody::ImportedChat(ImportedChatInfo {
                 id: -7,
                 title: "Archive".into(),
                 kind: ChatKind::Group,
+                options: Default::default(),
             }),
             ResponseBody::ChatDocuments {
                 documents: vec![ChatDocumentInfo {
@@ -1968,5 +2001,22 @@ mod upload_protocol_tests {
                 .unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn importing_nothing_is_refused_and_an_old_request_means_everything() {
+        let nothing = RequestBody::ImportChat {
+            chat_id: -7,
+            options: ChatImportOptions {
+                photos: false,
+                videos: false,
+                other: false,
+                since: None,
+            },
+        };
+        assert!(nothing.validate().is_err());
+        let old: ImportedChatInfo =
+            serde_json::from_str(r#"{"id":-7,"title":"Archive","kind":"group"}"#).unwrap();
+        assert_eq!(old.options, ChatImportOptions::default());
     }
 }

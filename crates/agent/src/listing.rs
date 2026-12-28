@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use telefs_telegram::error::{Action, classify};
-use telefs_telegram::transport::{ChatDocument, Transport};
+use telefs_telegram::transport::{ChatDocument, Transport, Wanted};
 
 /// Passes between two full listings (about an hour at the default interval).
 const FULL_EVERY_PASSES: u32 = 60;
@@ -76,6 +76,7 @@ impl Listings {
         transport: &T,
         dialog: i64,
         every: Duration,
+        wanted: Wanted,
     ) -> Result<Vec<ChatDocument>, String> {
         // an unreadable or old file is only a cache: list in full again
         let known = std::fs::read(self.file(dialog))
@@ -97,10 +98,9 @@ impl Listings {
             .as_ref()
             .filter(|known| now.saturating_sub(known.full_at_ms) < full_every)
             .map(|known| known.documents.iter().map(|d| d.id).max().unwrap_or(0));
-        let listing = match newer_than {
-            Some(after) => transport.list_new_documents(dialog, after).await,
-            None => transport.list_documents(dialog, usize::MAX).await,
-        };
+        let listing = transport
+            .list_wanted_documents(dialog, newer_than.unwrap_or(0), usize::MAX, wanted)
+            .await;
         let listing = match listing {
             Ok(listing) if !listing.truncated => listing,
             Ok(_) => {

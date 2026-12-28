@@ -15,8 +15,8 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState,
-    ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
+    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, DriveId, DriveInfo,
+    DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
     MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
     TransferInfo, UploadFileState, WriteMode,
 };
@@ -412,6 +412,7 @@ pub enum Action {
     SelectAllFilteredChats,
     ClearSelectedChats,
     ImportSelectedChats,
+    SetImportChoice(ImportChoice),
     ImportChat(i64),
     RemoveImportedChat(i64),
     LoadChatDocuments(i64),
@@ -465,6 +466,7 @@ pub enum Action {
     ConfirmStopAgent,
     LoadLogs,
     CopyLogs,
+    ClearLogs,
     CheckWinFsp,
     GetWinFsp,
     OpenUrl(String),
@@ -580,6 +582,129 @@ impl Pending {
     }
 }
 
+/// `now` (since 1970) written the way the agent's log starts its lines, so the two compare as
+/// text.
+fn log_stamp(now: Duration) -> String {
+    let secs = now.as_secs() as i64;
+    let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // the civil date of a day number, with the year starting in March
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60,
+        now.subsec_micros()
+    )
+}
+
+/// The lines logged after `cleared`. A line without a time of its own goes with the one before.
+fn newer_lines(lines: Vec<String>, cleared: &str) -> Vec<String> {
+    let mut newer = false;
+    lines
+        .into_iter()
+        .filter(|line| {
+            let first = line.split_whitespace().next().unwrap_or_default();
+            if first.len() == cleared.len() && first.ends_with('Z') && first.contains('T') {
+                newer = first > cleared;
+            }
+            newer
+        })
+        .collect()
+}
+
+/// "From when" of an import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ImportPeriod {
+    #[default]
+    All,
+    LastMonth,
+    LastYear,
+    FromDate,
+}
+
+/// What the person picked for the next import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportChoice {
+    pub photos: bool,
+    pub videos: bool,
+    pub other: bool,
+    pub period: ImportPeriod,
+    /// Typed date, only for [`ImportPeriod::FromDate`].
+    pub date: String,
+}
+
+impl Default for ImportChoice {
+    fn default() -> Self {
+        Self {
+            photos: true,
+            videos: true,
+            other: true,
+            period: ImportPeriod::All,
+            date: String::new(),
+        }
+    }
+}
+
+impl ImportChoice {
+    /// What to ask the agent for at `now` (unix seconds); `None` while it asks for nothing or
+    /// the date cannot be read.
+    pub fn options(&self, now: i64, lang: Lang) -> Option<ChatImportOptions> {
+        const DAY: i64 = 86_400;
+        let since = match self.period {
+            ImportPeriod::All => None,
+            ImportPeriod::LastMonth => Some(now - 30 * DAY),
+            ImportPeriod::LastYear => Some(now - 365 * DAY),
+            ImportPeriod::FromDate => Some(date_start(&self.date, lang)?),
+        };
+        (self.photos || self.videos || self.other).then_some(ChatImportOptions {
+            photos: self.photos,
+            videos: self.videos,
+            other: self.other,
+            since,
+        })
+    }
+}
+
+/// Midnight (UTC) of a typed date: `dd/mm/yyyy` in Portuguese, `yyyy-mm-dd` in English.
+// shortcut: UTC midnight, not the PC's; use the local offset if a day's edge ever matters.
+fn date_start(text: &str, lang: Lang) -> Option<i64> {
+    let mut parts: Vec<&str> = text.trim().split(['/', '-']).collect();
+    if lang == Lang::PtBr {
+        parts.reverse();
+    }
+    let [year, month, day] = parts[..] else {
+        return None;
+    };
+    if year.len() != 4 {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + i64::from(leap),
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days).contains(&d) {
+        return None;
+    }
+    // days since 1970-01-01, with the year starting in March so the leap day comes last
+    let y = if m <= 2 { y - 1 } else { y };
+    let of_year = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let since_era = y * 365 + y / 4 - y / 100 + y / 400 + of_year;
+    Some((since_era - 719_468) * 86_400)
+}
+
 #[derive(Debug)]
 pub struct Model {
     /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
@@ -621,6 +746,8 @@ pub struct Model {
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
+    /// What the next import brings.
+    pub import_choice: ImportChoice,
     pub logs: Vec<String>,
     pub update_info: Option<telefs_ipc::protocol::UpdateInfo>,
     pub update_error: Option<String>,
@@ -742,6 +869,7 @@ impl Model {
             folder_channels: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
+            import_choice: ImportChoice::default(),
             logs: Vec::new(),
             update_info: None,
             update_error: None,
@@ -811,6 +939,14 @@ impl Model {
 
     pub fn is_busy(&self, b: &Busy) -> bool {
         self.busy.contains(b)
+    }
+
+    /// What an import asked for now would bring, if the choice is complete.
+    pub fn import_options(&self) -> Option<ChatImportOptions> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
+        self.import_choice.options(now, crate::i18n::lang())
     }
 
     pub fn filtered_available_chats(&self) -> Vec<&ChatInfo> {
@@ -1733,6 +1869,7 @@ impl Model {
                 self.selected_import_chats.extend(ids);
             }
             Action::ClearSelectedChats => self.selected_import_chats.clear(),
+            Action::SetImportChoice(choice) => self.import_choice = choice,
             Action::ImportSelectedChats => {
                 if !self.logged_in() {
                     self.toast(
@@ -1740,6 +1877,9 @@ impl Model {
                         "Log into Telegram before importing chats.",
                     );
                 } else {
+                    let Some(options) = self.import_options() else {
+                        return;
+                    };
                     let ids: Vec<_> = self.selected_import_chats.iter().copied().collect();
                     for chat_id in ids {
                         if self.imported_chats.iter().any(|chat| chat.id == chat_id)
@@ -1748,7 +1888,7 @@ impl Model {
                             continue;
                         }
                         self.request(
-                            RequestBody::ImportChat { chat_id },
+                            RequestBody::ImportChat { chat_id, options },
                             Pending::ImportChat(chat_id),
                         );
                     }
@@ -1760,9 +1900,11 @@ impl Model {
                         ToastKind::Error,
                         "Log into Telegram before importing a chat.",
                     );
-                } else if self.busy.insert(Busy::ChatImport(chat_id)) {
+                } else if let Some(options) = self.import_options()
+                    && self.busy.insert(Busy::ChatImport(chat_id))
+                {
                     self.request(
-                        RequestBody::ImportChat { chat_id },
+                        RequestBody::ImportChat { chat_id, options },
                         Pending::ImportChat(chat_id),
                     );
                 }
@@ -2058,6 +2200,14 @@ impl Model {
             Action::CopyLogs => {
                 self.log_copy_until = None;
                 self.effects.push(Effect::CopyText(self.logs.join("\n")));
+            }
+            Action::ClearLogs => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                self.prefs.logs_cleared_at = Some(log_stamp(now));
+                self.logs.clear();
+                self.save_prefs();
             }
             Action::CheckForUpdates => {
                 if self.busy.insert(Busy::UpdateCheck) {
@@ -2967,7 +3117,12 @@ impl Model {
             (Pending::Logs, r) => {
                 self.busy.remove(&Busy::Logs);
                 match r {
-                    Ok(ResponseBody::Logs { lines }) => self.logs = lines,
+                    Ok(ResponseBody::Logs { lines }) => {
+                        self.logs = match &self.prefs.logs_cleared_at {
+                            Some(cleared) => newer_lines(lines, cleared),
+                            None => lines,
+                        };
+                    }
                     Ok(_) => {}
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
                 }

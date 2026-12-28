@@ -254,6 +254,7 @@ fn imported_names_are_valid_catalog_components_with_their_suffixes() {
             id: i64::MIN,
             title: title.clone(),
             kind: ChatKind::Group,
+            options: Default::default(),
         };
         let root = imported_chat_root("Canais", &chat);
         let folder = root.strip_prefix("/Canais/").unwrap();

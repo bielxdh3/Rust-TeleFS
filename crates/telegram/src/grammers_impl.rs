@@ -353,6 +353,23 @@ fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
     }
 }
 
+/// The filtered walks a listing needs, as indices of [`listing_filter`].
+fn listing_walks(wanted: Wanted) -> Vec<usize> {
+    (0..LISTING_FILTERS)
+        .filter(|&walk| match walk {
+            // anything sent as a file, photos and videos included
+            0 => true,
+            2 | 3 => wanted.other,
+            _ => wanted.videos,
+        })
+        .collect()
+}
+
+/// Walking newest first, whether this message and all older ones are of no interest.
+fn ends_walk(id: i32, date: i64, after: i32, since: i64) -> bool {
+    id <= after || date < since
+}
+
 type DocumentPage = (Vec<ChatDocument>, usize, Option<i32>);
 
 /// A flood wait, or the deadline: the listing stops here but keeps what it already has.
@@ -480,7 +497,7 @@ where
 }
 
 type ListingsInProgress =
-    std::sync::Mutex<HashMap<(i64, usize, i32), Arc<tokio::sync::Mutex<ListingProgress>>>>;
+    std::sync::Mutex<HashMap<(i64, usize, i32, Wanted), Arc<tokio::sync::Mutex<ListingProgress>>>>;
 
 /// How far a listing that ran out of time got, so that the next one goes on from there.
 #[derive(Default)]
@@ -1221,14 +1238,21 @@ impl GrammersTransport {
     }
 
     /// The files of `dialog` newer than message `after` (0: the whole history).
-    async fn listing_after(&self, dialog: i64, limit: usize, after: i32) -> TgResult<ChatListing> {
+    async fn listing_after(
+        &self,
+        dialog: i64,
+        limit: usize,
+        after: i32,
+        wanted: Wanted,
+    ) -> TgResult<ChatListing> {
         let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
         let peer = self.dialog_peer(dialog, deadline).await?;
+        let walks = &listing_walks(wanted);
         let kept = self
             .listings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((dialog, limit, after))
+            .entry((dialog, limit, after, wanted))
             .or_default()
             .clone();
         // a second listing of the same chat meanwhile starts from the newest, on its own
@@ -1239,14 +1263,14 @@ impl GrammersTransport {
             progress,
             limit,
             DOCUMENT_PAGE_SIZE,
-            LISTING_FILTERS,
+            walks.len(),
             deadline,
             |filter, offset_id, page_size| async move {
                 // Telegram filters for files itself, so text messages cost no calls.
                 let mut messages = self
                     .client()
                     .search_messages(peer)
-                    .filter(listing_filter(filter))
+                    .filter(listing_filter(walks[filter]))
                     .offset_id(offset_id)
                     .limit(page_size);
                 let mut documents = Vec::new();
@@ -1254,7 +1278,12 @@ impl GrammersTransport {
                 let mut last_message_id = None;
                 while let Some(message) = messages.next().await.map_err(map_err)? {
                     // newest first: reaching what is already known ends the walk
-                    if message.id() <= after {
+                    if ends_walk(
+                        message.id(),
+                        message.date().as_second(),
+                        after,
+                        wanted.since,
+                    ) {
                         message_count = 0;
                         break;
                     }
@@ -1267,6 +1296,9 @@ impl GrammersTransport {
                             .filter(|name| !name.is_empty())
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("document-{}", message.id()));
+                        if !wanted.keeps(&name, document.mime_type()) {
+                            continue;
+                        }
                         documents.push(ChatDocument {
                             message_id: message.id(),
                             name,
@@ -1634,11 +1666,24 @@ impl Transport for GrammersTransport {
     }
 
     async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<ChatListing> {
-        self.listing_after(dialog, limit, 0).await
+        self.listing_after(dialog, limit, 0, Wanted::default())
+            .await
     }
 
     async fn list_new_documents(&self, dialog: i64, after: i32) -> TgResult<ChatListing> {
-        self.listing_after(dialog, usize::MAX, after).await
+        self.listing_after(dialog, usize::MAX, after, Wanted::default())
+            .await
+    }
+
+    async fn list_wanted_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+        limit: usize,
+        wanted: Wanted,
+    ) -> TgResult<ChatListing> {
+        let limit = if after == 0 { limit } else { usize::MAX };
+        self.listing_after(dialog, limit, after, wanted).await
     }
 
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
@@ -3040,5 +3085,30 @@ mod retry_policy_tests {
                 .should_retry(&context(io(), 2))
                 .is_break()
         );
+    }
+
+    #[test]
+    fn only_the_walks_of_what_is_wanted_are_made() {
+        let only = |photos, videos, other| {
+            listing_walks(Wanted {
+                photos,
+                videos,
+                other,
+                since: 0,
+            })
+        };
+        // a photo or a video sent as a file is a plain document, so that walk always stays
+        assert_eq!(only(true, false, false), vec![0]);
+        assert_eq!(only(false, true, false), vec![0, 1, 4, 5]);
+        assert_eq!(only(false, false, true), vec![0, 2, 3]);
+        assert_eq!(listing_walks(Wanted::default()), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_walk_stops_at_the_start_date_or_at_what_is_known() {
+        assert!(ends_walk(9, 999, 0, 1000), "older than the start date");
+        assert!(!ends_walk(9, 1000, 0, 1000));
+        assert!(ends_walk(9, 5000, 9, 1000), "already known");
+        assert!(!ends_walk(10, 5000, 9, 1000));
     }
 }
