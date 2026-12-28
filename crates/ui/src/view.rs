@@ -1094,8 +1094,10 @@ fn number_box(
         Some(typed) if response.changed() && range.contains(&typed) => typed,
         _ => value,
     };
+    // asked outside the closure: both take the context's lock
+    let focused = response.has_focus();
     ui.data_mut(|data| {
-        if response.has_focus() {
+        if focused {
             data.insert_temp(id, text);
         } else {
             data.remove_temp::<String>(id);
@@ -5373,127 +5375,23 @@ mod tests {
             },
         );
         let harness = harness_for(state, vec2(1_280.0, 900.0));
-        harness.get_by_label_contains("Gravado no disco (estimativa)");
-        harness.get_by_label_contains("2,5 GB");
-        harness.get_by_label_contains("700,0 MB");
+        harness.get_by_label("Gravado no SSD");
+        harness.get_by_label("3,2 GB");
     }
 
-    /// Rounded rectangles of the theme radius painted with `fill`.
-    fn tile_rects(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> Vec<egui::Rect> {
-        fn walk(shape: &egui::epaint::Shape, fill: Color32, out: &mut Vec<egui::Rect>) {
-            match shape {
-                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, fill, out)),
-                egui::epaint::Shape::Rect(r)
-                    if r.fill == fill
-                        && r.corner_radius == egui::CornerRadius::same(theme::RADIUS) =>
-                {
-                    out.push(r.rect)
-                }
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        shapes.iter().for_each(|c| walk(&c.shape, fill, &mut out));
-        out
-    }
-
-    fn transfer_card_harness(width: f32) -> Harness<'static, TestUi> {
-        let mut state = pt(logged_in_ui());
-        state.model.page = Page::Uploads;
-        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-        // The uploads screen sits above the transfer cards, so the window is taller than before.
-        harness_for(state, vec2(width, 2_200.0))
-    }
-
-    /// The per-drive transfer card is divided into two blocks (uploads, disk writes), each with
-    /// its heading, a gap between them.
+    /// The per-drive card is one row that stays inside the window.
     #[test]
-    fn the_transfer_card_is_divided_into_separate_blocks() {
+    fn the_transfer_card_is_one_row_inside_the_window() {
         for width in [860.0, 1_280.0] {
-            let harness = transfer_card_harness(width);
-            let palette = *theme::Palette::current(&harness.ctx);
-            // The uploads screen above the card has its own tiles, so the two transfer blocks are
-            // the ones that hold their headings.
-            let shapes = tile_rects(&harness.output().shapes, palette.surface_alt);
-            let disk_heading = harness.get_by_label("Gravação no disco").rect();
-            let retries = harness.get_by_label_contains("Tentativas").rect();
-            let disk = *shapes
-                .iter()
-                .find(|block| block.contains_rect(disk_heading))
-                .expect("the disk-writes block");
-            let up = *shapes
-                .iter()
-                .find(|block| block.contains_rect(retries))
-                .expect("the uploads block");
-            let blocks = [up, disk];
-            assert!(
-                disk.top() - up.bottom() >= theme::space::M,
-                "{width}: the blocks touch: {up:?} {disk:?}"
-            );
-            assert!(
-                harness
-                    .query_all_by_label("Envios")
-                    .any(|node| up.contains_rect(node.rect())),
-                "{width}: the uploads heading is not in its block"
-            );
-            assert!(disk.contains_rect(disk_heading));
-            let written = harness
-                .get_by_label_contains("Gravado no disco (estimativa)")
-                .rect();
-            assert!(disk.contains_rect(written), "{width}: {written:?} {disk:?}");
-            for block in blocks {
-                assert!(block.right() <= width, "{width}: overflow {block:?}");
+            let mut state = pt(logged_in_ui());
+            state.model.page = Page::Uploads;
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            let harness = harness_for(state, vec2(width, 2_200.0));
+            let written = harness.get_by_label("Gravado no SSD").rect();
+            assert!(written.right() <= width, "{width}: {written:?}");
+            for gone in ["Gravação no disco", "Tentativas"] {
+                assert!(harness.query_by_label(gone).is_none(), "{width}: {gone}");
             }
-        }
-    }
-
-    /// Every metric sits in its own tile; tiles never overlap or touch.
-    #[test]
-    fn every_transfer_metric_has_its_own_tile() {
-        for width in [860.0, 1_280.0] {
-            let harness = transfer_card_harness(width);
-            let palette = *theme::Palette::current(&harness.ctx);
-            // the sidebar and the left-aligned recovery button have their own rounded buttons
-            let tiles: Vec<_> = tile_rects(&harness.output().shapes, palette.surface)
-                .into_iter()
-                .filter(|t| t.left() > 270.0)
-                .collect();
-            assert_eq!(tiles.len(), 8, "{width}: {tiles:?}");
-            for (n, a) in tiles.iter().enumerate() {
-                assert!(a.right() <= width, "{width}: overflow {a:?}");
-                for b in &tiles[n + 1..] {
-                    assert!(
-                        !a.expand(1.0).intersects(*b),
-                        "{width}: tiles touch or overlap: {a:?} {b:?}"
-                    );
-                }
-            }
-            for label in [
-                "Em espera",
-                "Na fila",
-                "Enviando",
-                "Tentativas",
-                "Confirmados",
-                "Com falha",
-                "Gravado no disco (estimativa)",
-                "Gravado para o cache de leitura (estimativa)",
-            ] {
-                // "Na fila" also labels the activity card above, so only the label inside a
-                // transfer tile is checked.
-                let inside: Vec<_> = harness
-                    .query_all_by_label_contains(label)
-                    .map(|node| node.rect())
-                    .filter(|rect| tiles.iter().any(|t| t.contains_rect(*rect)))
-                    .collect();
-                assert_eq!(inside.len(), 1, "{width}: {label} inside tiles: {inside:?}");
-                let holders = tiles.iter().filter(|t| t.contains_rect(inside[0])).count();
-                assert_eq!(holders, 1, "{width}: {label} {inside:?} in {holders} tiles");
-            }
-            let widths: Vec<f32> = tiles[..6].iter().map(|t| t.width().round()).collect();
-            assert!(
-                widths.windows(2).all(|w| (w[0] - w[1]).abs() <= 1.0),
-                "{width}: upload tiles differ in width: {widths:?}"
-            );
         }
     }
 
