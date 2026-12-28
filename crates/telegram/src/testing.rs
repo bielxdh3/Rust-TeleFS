@@ -998,6 +998,22 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
+    async fn send_login_email(&self, _email: &str) -> TgResult<()> {
+        self.enter("send_login_email").await?;
+        if let Some(info) = &mut self.g().code_info {
+            info.via = CodeVia::EmailSetupSent;
+        }
+        Ok(())
+    }
+
+    async fn confirm_login_email(&self, _code: &str) -> TgResult<()> {
+        self.enter("confirm_login_email").await?;
+        if let Some(info) = &mut self.g().code_info {
+            info.via = CodeVia::Email;
+        }
+        Ok(())
+    }
+
     async fn login_token_update(&self) {
         self.update.notified().await;
     }

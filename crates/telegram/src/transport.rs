@@ -46,6 +46,12 @@ pub enum CodeVia {
     App,
     Sms,
     Call,
+    /// The code went to the account's login e-mail.
+    Email,
+    /// Telegram wants a login e-mail before it sends the code.
+    EmailSetup,
+    /// A verification code went to the e-mail being set up.
+    EmailSetupSent,
     Other,
 }
 
@@ -362,6 +368,14 @@ pub trait Transport: Send + Sync + 'static {
     /// `auth.resendCode`: send the pending code again, the way [`CodeInfo::next`] names.
     fn resend_code(&self) -> impl Future<Output = TgResult<()>> + Send {
         async { Err(TgError::Other("the code cannot be sent again".into())) }
+    }
+    /// `account.sendVerifyEmailCode` while [`CodeVia::EmailSetup`] is pending.
+    fn send_login_email(&self, _email: &str) -> impl Future<Output = TgResult<()>> + Send {
+        async { Err(TgError::Other("no login e-mail is being asked".into())) }
+    }
+    /// `account.verifyEmail`; Telegram then sends the login code.
+    fn confirm_login_email(&self, _code: &str) -> impl Future<Output = TgResult<()>> + Send {
+        async { Err(TgError::Other("no login e-mail is being asked".into())) }
     }
     /// SRP check (`auth.checkPassword`).
     fn check_password(&self, password: &str) -> impl Future<Output = TgResult<()>> + Send;

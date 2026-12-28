@@ -382,6 +382,14 @@ pub enum RequestBody {
     AuthCodeInfo,
     /// Send the login code again, the next way Telegram offers.
     AuthResendCode,
+    /// The e-mail to set up when Telegram requires one to sign in.
+    AuthLoginEmail {
+        email: Secret,
+    },
+    /// The code Telegram sent to that e-mail.
+    AuthConfirmLoginEmail {
+        code: Secret,
+    },
     Transfers {
         drive: Option<DriveId>,
     },
@@ -823,6 +831,8 @@ impl RequestBody {
             AuthRequestCode { phone } => s("phone", phone.expose(), 32),
             AuthSubmitCode { code } => s("code", code.expose(), 16),
             AuthSubmitPassword { password } => s("password", password.expose(), MAX_SECRET),
+            AuthLoginEmail { email } => s("email", email.expose(), 254),
+            AuthConfirmLoginEmail { code } => s("code", code.expose(), 16),
             SetEncryption {
                 drive, password, ..
             }
@@ -975,6 +985,9 @@ pub enum CodeVia {
     App,
     Sms,
     Call,
+    Email,
+    EmailSetup,
+    EmailSetupSent,
     Other,
 }
 

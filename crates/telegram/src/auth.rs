@@ -291,6 +291,14 @@ impl<T: Transport> Auth<T> {
         self.transport.resend_code().await.map_err(map_err)
     }
 
+    pub async fn send_login_email(&self, _email: &str) -> Result<(), AuthError> {
+        Err(AuthError::WrongState("not built yet"))
+    }
+
+    pub async fn confirm_login_email(&self, _code: &str) -> Result<(), AuthError> {
+        Err(AuthError::WrongState("not built yet"))
+    }
+
     pub async fn submit_code(&self, code: &str) -> Result<AuthState, AuthError> {
         if self.state() != AuthState::CodeSent {
             return Err(AuthError::WrongState("no code was requested"));

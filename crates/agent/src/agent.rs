@@ -2333,6 +2333,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             Sent::App => CodeVia::App,
             Sent::Sms => CodeVia::Sms,
             Sent::Call => CodeVia::Call,
+            Sent::Email => CodeVia::Email,
+            Sent::EmailSetup => CodeVia::EmailSetup,
+            Sent::EmailSetupSent => CodeVia::EmailSetupSent,
             Sent::Other => CodeVia::Other,
         };
         ResponseBody::CodeDelivery {
@@ -5644,6 +5647,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     Ok(self.code_delivery().await)
                 })
                 .await
+            }
+            AuthLoginEmail { .. } | AuthConfirmLoginEmail { .. } => {
+                Err(err(ErrorCode::Unsupported, "not built yet"))
             }
             AuthLogout => {
                 self.cancel_auth_transitions();

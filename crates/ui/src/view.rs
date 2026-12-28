@@ -581,7 +581,7 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
         CodeVia::App => Some("Sent to your Telegram app."),
         CodeVia::Sms => Some("Sent by SMS."),
         CodeVia::Call => Some("Told in a phone call."),
-        CodeVia::Other => None,
+        CodeVia::Email | CodeVia::EmailSetup | CodeVia::EmailSetupSent | CodeVia::Other => None,
     });
     if let Some(sent) = sent {
         widgets::small_muted(ui, sent);

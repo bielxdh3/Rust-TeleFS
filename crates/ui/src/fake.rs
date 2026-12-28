@@ -350,7 +350,10 @@ impl FakeAgent {
                 ))
             }
             AuthRequestCode { .. } => Ok(self.set_auth(&mut s, AuthInfo::CodeSent)),
-            AuthCodeInfo | AuthResendCode => Ok(ResponseBody::CodeDelivery { delivery: None }),
+            AuthCodeInfo
+            | AuthResendCode
+            | AuthLoginEmail { .. }
+            | AuthConfirmLoginEmail { .. } => Ok(ResponseBody::CodeDelivery { delivery: None }),
             AuthSubmitCode { code } => {
                 if s.auth != AuthInfo::CodeSent {
                     return Err(err(ErrorCode::BadRequest, "request a code first"));

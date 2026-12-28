@@ -2361,6 +2361,30 @@ mod tests {
     use crate::secrets::MemorySecretStore;
 
     #[test]
+    fn an_emailed_code_and_a_required_email_are_told_apart() {
+        let sent = |r#type| tl::types::auth::SentCode {
+            r#type,
+            phone_code_hash: "hash".into(),
+            next_type: None,
+            timeout: None,
+        };
+        let emailed = tl::types::auth::SentCodeTypeEmailCode {
+            apple_signin_allowed: false,
+            google_signin_allowed: false,
+            email_pattern: "a***@b.example".into(),
+            length: 6,
+            reset_available_period: None,
+            reset_pending_date: None,
+        };
+        let required = tl::types::auth::SentCodeTypeSetUpEmailRequired {
+            apple_signin_allowed: false,
+            google_signin_allowed: false,
+        };
+        assert_eq!(code_info(&sent(emailed.into())).via, CodeVia::Email);
+        assert_eq!(code_info(&sent(required.into())).via, CodeVia::EmailSetup);
+    }
+
+    #[test]
     fn a_sent_code_says_how_it_came_and_what_comes_next() {
         let sent = tl::types::auth::SentCode {
             r#type: tl::types::auth::SentCodeTypeApp { length: 5 }.into(),

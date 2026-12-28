@@ -119,6 +119,7 @@ pub struct LoginForm {
     pub method: LoginMethod,
     pub phone: SecretText,
     pub code: SecretText,
+    pub email: SecretText,
     pub password: SecretText,
     pub error: Option<String>,
     /// The normalised number the code was requested for (shown on the code step).
@@ -379,6 +380,7 @@ pub enum Action {
     SubmitPhone,
     SubmitCode,
     ResendCode,
+    SubmitLoginEmail,
     SubmitPassword,
     RestartLogin,
     RefreshQr,
@@ -1481,6 +1483,7 @@ impl Model {
                 self.busy.insert(Busy::Login);
                 self.request(RequestBody::AuthResendCode, Pending::Login);
             }
+            Action::SubmitLoginEmail => {}
             Action::SubmitPassword => {
                 if self.is_busy(&Busy::Login) {
                     return;
