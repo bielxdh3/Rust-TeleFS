@@ -338,12 +338,9 @@ fn a_stored_backup_interval_under_an_hour_becomes_a_day() {
         (3_600, 3_600),
         (172_800, 172_800),
     ] {
-        let record: DriveRecord = serde_json::from_value(serde_json::json!({
-            "id": "d1", "name": "a", "channel_id": 1, "access_hash": 2,
-            "options": {"mount_point": "X:", "label": "a", "cache_limit": 1},
-            "encrypted": false, "snapshot_interval_secs": stored,
-        }))
-        .unwrap();
+        let mut json = serde_json::to_value(rec("d1")).unwrap();
+        json["snapshot_interval_secs"] = stored.into();
+        let record: DriveRecord = serde_json::from_value(json).unwrap();
         assert_eq!(record.snapshot_interval_secs, read, "{stored}");
     }
 }

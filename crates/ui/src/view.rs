@@ -2673,6 +2673,9 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::CopyLogs);
                 }
+                if model.log_copy_confirmation_visible() {
+                    widgets::small_muted(ui, "Copied");
+                }
                 if widgets::button(
                     ui,
                     widgets::Kind::Ghost,
@@ -2683,9 +2686,6 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 .clicked()
                 {
                     actions.push(Action::ClearLogs);
-                }
-                if model.log_copy_confirmation_visible() {
-                    widgets::small_muted(ui, "Copied");
                 }
             });
         });
