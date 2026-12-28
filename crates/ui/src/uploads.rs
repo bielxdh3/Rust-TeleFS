@@ -312,9 +312,8 @@ impl UploadsState {
         });
         let files = &self.files;
         self.real_progress.retain(|key, _| files.contains_key(key));
-        self.canceling.retain(|key| {
-            files.get(key).is_some_and(|file| is_active(file.state))
-        });
+        self.canceling
+            .retain(|key| files.get(key).is_some_and(|file| is_active(file.state)));
         self.pausing.retain(|key| files.contains_key(key));
         self.ensure_selection();
     }
