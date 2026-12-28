@@ -245,6 +245,8 @@ pub struct DocRef {
     pub file_reference: Vec<u8>,
     pub dc: i32,
     pub size: u64,
+    /// Set for an ordinary (compressed) photo: the size type to download. `None`: a document.
+    pub photo_size: Option<String>,
 }
 
 impl std::fmt::Debug for DocRef {

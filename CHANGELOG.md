@@ -22,6 +22,9 @@
 - Cancelling an upload remains available while a large in-flight part finishes pausing.
 - Upload pause and resume controls return to the correct state after reconnecting.
 - Back up the file list once a day at a set time.
+- The automatic file list backup now runs every 24 hours by default, instead of every 15 minutes, and 1 hour is the shortest choice. A saved interval under 1 hour becomes 24 hours, so a restore on another PC can be up to a day behind.
+- Choosing another unit for the backup frequency converts the number shown and keeps the frequency.
+- Importing a chat with "Photos" also brings ordinary (compressed) photos, not only the ones sent as files.
 - Limit the read cache by age as well as size, or set no size limit.
 - Files copied inside a drive reuse the parts already on Telegram instead of uploading them again.
 - Check for updates from the app; the downloaded installer is verified before it is offered.
