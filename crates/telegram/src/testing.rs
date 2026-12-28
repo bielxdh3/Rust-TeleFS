@@ -1141,7 +1141,7 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
-    async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
+    async fn edit_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
         self.enter("set_title").await?;
         let mut g = self.g();
         let c = g
