@@ -275,6 +275,11 @@ impl UploadsState {
             self.confirmed_today_by_drive
                 .insert(id.clone(), drive.confirmed_today);
 
+            // a drive's reply lists all its live uploads: one no longer there was deleted
+            let listed: BTreeSet<u64> = drive.files.iter().map(|file| file.node).collect();
+            self.files.retain(|(of, node), file| {
+                *of != id || listed.contains(node) || !is_active(file.state)
+            });
             for mut file in drive.files {
                 let key = (id.clone(), file.node);
                 let previous = self.files.get(&key).cloned();
@@ -299,14 +304,7 @@ impl UploadsState {
                 {
                     file.bytes_sent = file.bytes_sent.max(previous.bytes_sent);
                 }
-                if matches!(
-                    file.state,
-                    UploadFileState::Queued
-                        | UploadFileState::Sending
-                        | UploadFileState::Pausing
-                        | UploadFileState::Paused
-                        | UploadFileState::Unverified
-                ) {
+                if is_active(file.state) {
                     self.session.insert(key.clone());
                 }
                 self.files.insert(key, file);
@@ -327,33 +325,15 @@ impl UploadsState {
 
         let session = &self.session;
         self.files.retain(|key, file| {
-            let active = matches!(
-                file.state,
-                UploadFileState::Queued
-                    | UploadFileState::Sending
-                    | UploadFileState::Pausing
-                    | UploadFileState::Paused
-                    | UploadFileState::Unverified
-            );
             let finished_recently = file
                 .finished_at_ms
                 .is_some_and(|finished| now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS);
-            active || session.contains(key) || finished_recently
+            is_active(file.state) || session.contains(key) || finished_recently
         });
         let files = &self.files;
         self.real_progress.retain(|key, _| files.contains_key(key));
-        self.canceling.retain(|key| {
-            files.get(key).is_some_and(|file| {
-                matches!(
-                    file.state,
-                    UploadFileState::Queued
-                        | UploadFileState::Sending
-                        | UploadFileState::Pausing
-                        | UploadFileState::Paused
-                        | UploadFileState::Unverified
-                )
-            })
-        });
+        self.canceling
+            .retain(|key| files.get(key).is_some_and(|file| is_active(file.state)));
         self.pausing.retain(|key| files.contains_key(key));
         self.ensure_selection();
     }
@@ -429,6 +409,18 @@ impl UploadsState {
         }
         self.pausing.remove(&(drive.to_owned(), node));
     }
+}
+
+/// Not finished one way or the other.
+fn is_active(state: UploadFileState) -> bool {
+    matches!(
+        state,
+        UploadFileState::Queued
+            | UploadFileState::Sending
+            | UploadFileState::Pausing
+            | UploadFileState::Paused
+            | UploadFileState::Unverified
+    )
 }
 
 /// The agent cancels a part up to this size on pause and finishes a larger one.

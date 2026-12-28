@@ -2739,3 +2739,18 @@ fn no_estimate_is_shown_while_the_speed_is_still_ramping_up() {
     harness.run();
     assert!(harness.query_all_by_label("About 6 min left").count() > 0);
 }
+
+/// Cancelled or deleted in Explorer: the agent stops listing it, so the window must too.
+#[test]
+fn a_file_no_longer_listed_keeps_no_active_row() {
+    for active in [
+        UploadFileState::Queued,
+        UploadFileState::Sending,
+        UploadFileState::Paused,
+    ] {
+        let mut state = UploadsState::default();
+        state.update(vec![drive("d1", vec![file(active)])], 0);
+        state.update(vec![drive("d1", Vec::new())], 1_000);
+        assert!(state.files.is_empty(), "{active:?} stayed listed");
+    }
+}

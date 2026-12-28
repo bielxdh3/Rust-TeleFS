@@ -10352,3 +10352,109 @@ async fn saved_files_stay_readable_by_the_first_release() {
     let drives = read(fx.paths.drives_file());
     serde_json::from_value::<OldOptions>(drives["drives"][0]["options"].clone()).unwrap();
 }
+
+/// Regression: queue reports were read on the runtime's own threads, so a few slow ones left none
+/// to answer the pipe or move uploads.
+#[tokio::test]
+async fn a_slow_upload_report_does_not_stop_the_agent() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Slow", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // a report in progress until the test lets it end (five seconds at the most)
+    let holder = std::thread::spawn(move || {
+        volume.hold_reports(|| {
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        })
+    });
+    held_rx.recv().unwrap();
+    let agent = fx.agent.clone();
+    let progress = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::UploadProgress { drive: None })
+            .await
+    });
+    // this runtime has one thread: a report read on it would keep us here until the report ends
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = release_tx.send(());
+
+    assert!(
+        holder.join().unwrap().unwrap(),
+        "the runtime was stuck behind the report"
+    );
+    progress.await.unwrap().unwrap();
+}
+
+/// A full RAM buffer must still leave room to send several chunks of a part side by side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_ram_buffer_still_uploads_several_chunks_at_once() {
+    const MIB: usize = 1 << 20;
+    let fx =
+        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
+            .await;
+    let drive = add(&fx.agent, "chunks", "X:").await;
+    fx.transport.close_gate("save_file_part");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    let handle = volume.create("/copy.iso").unwrap();
+    let writing = volume.clone();
+    let writer = tokio::spawn(async move {
+        let block = vec![0x62; MIB];
+        for i in 0..32 {
+            writing.write(handle, (i * MIB) as u64, &block).await?;
+        }
+        Ok::<_, telefs_core::error::CoreError>(())
+    });
+    eventually("several chunks of one buffer to be on the wire", || async {
+        volume.memory_staging_stats().0 >= 8 * MIB as u64
+            && fx.transport.in_flight("save_file_part") > 1
+    })
+    .await;
+
+    fx.transport.open_gate("save_file_part");
+    writer.await.unwrap().unwrap();
+    volume.close(handle).unwrap();
+    fx.agent.shutdown().await;
+}
+
+/// Many files must not make the progress reply larger than one IPC frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Many", "X:").await;
+    fx.transport.close_gate("save_file_part");
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let mut folder = String::new();
+    for depth in 0..4 {
+        folder = format!("{folder}/{depth}{}", "d".repeat(200));
+        volume.mkdir(&folder).unwrap();
+    }
+    for i in 0..900 {
+        write_file(&volume, &format!("{folder}/{i}{}", "f".repeat(200)), b"x").await;
+    }
+
+    let reply = ok(
+        &fx.agent,
+        RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        },
+    )
+    .await;
+    let size = serde_json::to_vec(&reply).unwrap().len();
+    fx.transport.open_gate("save_file_part");
+    fx.transport.open_gate("send_document");
+    fx.agent.shutdown().await;
+
+    // the frame also holds the response envelope
+    assert!(size + 1024 <= telefs_ipc::frame::MAX_FRAME, "{size} bytes");
+    let ResponseBody::UploadProgress { drives } = reply else {
+        panic!("expected upload progress");
+    };
+    assert!(!drives[0].files.is_empty());
+}

@@ -78,8 +78,16 @@ fn agent_version_with_suffix(package_version: &str, suffix: &str) -> String {
     format!("{package_version}-{suffix}")
 }
 
+/// The version the window shows: the commit tells builds of one version apart.
+fn with_commit(version: String, commit: &str) -> String {
+    format!("{version} {commit}").trim_end().to_owned()
+}
+
 fn agent_version() -> String {
-    agent_version_with_suffix(env!("CARGO_PKG_VERSION"), env!("TELEFS_BUILD_SUFFIX"))
+    with_commit(
+        agent_version_with_suffix(env!("CARGO_PKG_VERSION"), env!("TELEFS_BUILD_SUFFIX")),
+        env!("TELEFS_BUILD_COMMIT"),
+    )
 }
 
 fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
@@ -145,6 +153,38 @@ fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), St
 
 /// How long renaming a mapped channel may take: the folder sync waits for it.
 const CHANNEL_RENAME_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Chunks of one part sent side by side.
+const UPLOAD_PARALLELISM: usize = 32;
+
+/// Room the file rows of an upload progress reply may take, leaving the rest of the IPC frame to
+/// the totals and the envelope.
+const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
+
+/// Leave out the rows that do not fit one frame. The window drops an active row it is not sent, so
+/// the queued ones, which show no progress, are the first left out.
+fn fit_one_frame(drives: &mut [DriveUploadProgress]) {
+    let size = |file: &UploadFileProgress| serde_json::to_vec(file).map_or(0, |row| row.len() + 1);
+    let total: usize = drives.iter().flat_map(|d| &d.files).map(size).sum();
+    if total <= PROGRESS_ROWS_BYTES {
+        return;
+    }
+    let share = PROGRESS_ROWS_BYTES / drives.len().max(1);
+    for drive in drives {
+        drive.files.sort_by_key(|file| match file.state {
+            UploadFileState::Queued => 2,
+            UploadFileState::Confirmed | UploadFileState::Cancelled => 1,
+            _ => 0,
+        });
+        let mut used = 0;
+        let fits = drive.files.iter().take_while(|file| {
+            used += size(file);
+            used <= share
+        });
+        let keep = fits.count();
+        drive.files.truncate(keep);
+    }
+}
 
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
 const MAX_REMOTE_NAME_UTF16: usize = MAX_COMPONENT_UTF16 - 40;
@@ -678,8 +718,12 @@ impl<T: Transport> Drive<T> {
             known_channels: rec.known_channels.clone(),
         };
         Self {
-            // One maximum chunk's two payload copies must fit while write staging is full.
-            ram_budget: RamBudget::with_upload_headroom(0, 2 * telefs_telegram::ranges::PART_SIZE),
+            // The two payload copies of every chunk one part sends side by side must fit while
+            // write staging is full, or a full buffer uploads one chunk at a time.
+            ram_budget: RamBudget::with_upload_headroom(
+                0,
+                2 * UPLOAD_PARALLELISM as u64 * telefs_telegram::ranges::PART_SIZE,
+            ),
             rec: Mutex::new(rec),
             routing: Arc::new(Mutex::new(routing)),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -1871,6 +1915,17 @@ fn validate_cache_limit(limit: u64) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// Queue reports read the whole queue: they run off the runtime's few threads, which have the
+/// pipe to answer and uploads to move.
+async fn off_runtime<R: Send + 'static>(
+    report: impl FnOnce() -> Result<R, CoreError> + Send + 'static,
+) -> Result<R, ErrorBody> {
+    tokio::task::spawn_blocking(report)
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(core_err)
+}
+
 fn transfer_info(s: &VolumeStats) -> TransferInfo {
     TransferInfo {
         staged: s.queue.staged,
@@ -1944,6 +1999,13 @@ fn queued_upload_parts(files: &[CoreUploadFileProgress]) -> u64 {
             )
         })
         .sum()
+}
+
+/// Add up the files deleted per sample and report the total once a sample brings none: one line
+/// for a whole deletion, however many files it takes.
+fn finished_deletions(pending: &mut u64, sampled: u64) -> Option<u64> {
+    *pending += sampled;
+    (sampled == 0 && *pending > 0).then(|| std::mem::take(pending))
 }
 
 fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {
@@ -2112,6 +2174,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
+            let mut deletions = 0;
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -2129,12 +2192,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let mut in_flight_parts = 0u64;
                 let mut upload_buffers = 0u64;
                 let mut work = UploadWorkTimings::default();
+                let mut deleted = 0;
                 for drive in drives {
                     let volume = drive.run.lock().await.volume.clone();
                     let Some(volume) = volume else {
                         continue;
                     };
-                    if let Ok((files, _)) = volume.upload_progress(day_start_ms) {
+                    deleted += volume.take_deleted_files();
+                    let report = volume.clone();
+                    let progress =
+                        tokio::task::spawn_blocking(move || report.upload_progress(day_start_ms));
+                    if let Ok(Ok((files, _))) = progress.await {
                         queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
                         in_flight_parts = in_flight_parts.saturating_add(
                             files
@@ -2152,6 +2220,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     work.permit_wait_total += timings.permit_wait_total;
                     work.permit_wait_count += timings.permit_wait_count;
                     work.permit_wait_max = work.permit_wait_max.max(timings.permit_wait_max);
+                }
+                if let Some(files) = finished_deletions(&mut deletions, deleted) {
+                    tracing::info!(files, "files deleted");
                 }
                 let stats = agent.transport.upload_stats();
                 let sampled_at = tokio::time::Instant::now();
@@ -3514,7 +3585,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.transport.clone(),
             Self::channel_of(&rec),
             StorageConfig {
-                upload_parallelism: 32,
+                upload_parallelism: UPLOAD_PARALLELISM,
                 upload_ram_budget: Some(Arc::clone(&d.ram_budget)),
                 ..StorageConfig::default()
             },
@@ -3762,7 +3833,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         tracing::warn!("read cache retention on {id_s}: {e}");
                     }
                 }
-                if let Ok(s) = vol.stats() {
+                let report = vol.clone();
+                if let Ok(Ok(s)) = tokio::task::spawn_blocking(move || report.stats()).await {
                     let t = transfer_info(&s);
                     if last != Some(t) {
                         last = Some(t);
@@ -4809,7 +4881,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 continue;
             }
             if let Some(vol) = d.run.lock().await.volume.clone() {
-                let s = vol.stats().map_err(core_err)?;
+                let s = off_runtime(move || vol.stats()).await?;
                 out.push(DriveTransfers {
                     drive: id,
                     stats: transfer_info(&s),
@@ -4843,9 +4915,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let Some(volume) = volume else {
                 continue;
             };
-            let stats = volume.stats().map_err(core_err)?;
-            let (core_files, confirmed_today) =
-                volume.upload_progress(day_start_ms).map_err(core_err)?;
+            let reader = volume.clone();
+            let (stats, (core_files, confirmed_today)) =
+                off_runtime(move || Ok((reader.stats()?, reader.upload_progress(day_start_ms)?)))
+                    .await?;
             // the journal counts a part whole when it is sent: only a fallback for the rate
             let current_bytes = volume.uploaded_bytes().unwrap_or_else(|| {
                 core_files
@@ -4894,6 +4967,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if only.is_some() && out.is_empty() {
             return Err(err(ErrorCode::Conflict, "the drive is not mounted"));
         }
+        fit_one_frame(&mut out);
         Ok(ResponseBody::UploadProgress { drives: out })
     }
 

@@ -82,15 +82,15 @@ impl PipeListener {
     }
 }
 
-/// Connect to the agent's pipe, waiting briefly while all instances are busy, and check that the
-/// server runs as the current user.
+/// Connect to the agent's pipe, waiting up to ten seconds while all instances are busy (an agent
+/// under load is slow to offer the next one), and check that the server runs as the current user.
 pub async fn connect(name: &str) -> io::Result<NamedPipeClient> {
     const ERROR_PIPE_BUSY: i32 = 231;
     let mut tries = 0;
     let client = loop {
         match ClientOptions::new().open(name) {
             Ok(c) => break c,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tries < 50 => {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tries < 500 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -151,6 +151,20 @@ mod tests {
             c.call(RequestBody::Status).await.unwrap(),
             ResponseBody::Ack
         );
+    }
+
+    #[tokio::test]
+    async fn a_client_waits_for_a_server_too_busy_to_offer_the_next_instance() {
+        let name = unique_name();
+        let mut l = PipeListener::bind(&name).unwrap();
+        let _first = connect(&name).await.unwrap(); // takes the only instance
+        let second = {
+            let name = name.clone();
+            tokio::spawn(async move { connect(&name).await })
+        };
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let _accepted = l.accept().await.unwrap();
+        second.await.unwrap().unwrap();
     }
 
     #[tokio::test]

@@ -224,7 +224,6 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // 4. send complete parts from other dirty files if this is a RAM buffer.
         if self.inner.cfg.memory_staging {
-            let mut permanent_failure = None;
             let part_size = self.part_geometry().2;
             for &(other, size, _) in &others {
                 if size < part_size {
@@ -244,14 +243,12 @@ impl<S: RemoteStorage> Volume<S> {
                             Err(self.stopped_waiting(CoreError::Storage(e)))
                         };
                     }
+                    // another file's error is that file's to report, not this writer's
                     Err(CoreError::Storage(e)) => {
-                        permanent_failure.get_or_insert(CoreError::Storage(e));
+                        tracing::warn!(reason = %e, "could not send another file to free RAM");
                     }
                     Err(e) => return Err(e),
                 }
-            }
-            if let Some(error) = permanent_failure {
-                return Err(error);
             }
         }
         // Closed small files can be uploadable only through the queue: they are shorter than a
@@ -278,7 +275,11 @@ impl<S: RemoteStorage> Volume<S> {
                 let Some(job) = self.inner.queue.job(report.node)? else {
                     continue;
                 };
+                let mine = report.node == id;
                 let Some(message) = job.last_error else {
+                    if !mine {
+                        continue;
+                    }
                     return Err(CoreError::Storage(StorageError::permanent(
                         "queued upload failed while freeing RAM",
                     )));
@@ -286,6 +287,9 @@ impl<S: RemoteStorage> Volume<S> {
                 if message.strip_prefix("transient storage error: ").is_some() {
                     self.inner.queue.retry_failed_node(report.node)?;
                     transient_failure = true;
+                } else if !mine {
+                    // it stays failed, with its reason, for the window to show
+                    continue;
                 } else if let Some(message) = message.strip_prefix("permanent storage error: ") {
                     return Err(CoreError::Storage(StorageError::permanent(message)));
                 } else {
