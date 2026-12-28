@@ -10066,3 +10066,41 @@ async fn a_full_ram_buffer_still_uploads_several_chunks_at_once() {
     volume.close(handle).unwrap();
     fx.agent.shutdown().await;
 }
+
+/// Many files must not make the progress reply larger than one IPC frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Many", "X:").await;
+    fx.transport.close_gate("save_file_part");
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let mut folder = String::new();
+    for depth in 0..4 {
+        folder = format!("{folder}/{depth}{}", "d".repeat(200));
+        volume.mkdir(&folder).unwrap();
+    }
+    for i in 0..900 {
+        write_file(&volume, &format!("{folder}/{i}{}", "f".repeat(200)), b"x").await;
+    }
+
+    let reply = ok(
+        &fx.agent,
+        RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        },
+    )
+    .await;
+    let size = serde_json::to_vec(&reply).unwrap().len();
+    fx.transport.open_gate("save_file_part");
+    fx.transport.open_gate("send_document");
+    fx.agent.shutdown().await;
+
+    // the frame also holds the response envelope
+    assert!(size + 1024 <= telefs_ipc::frame::MAX_FRAME, "{size} bytes");
+    let ResponseBody::UploadProgress { drives } = reply else {
+        panic!("expected upload progress");
+    };
+    assert!(!drives[0].files.is_empty());
+}

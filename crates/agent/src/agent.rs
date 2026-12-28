@@ -126,6 +126,35 @@ const CHANNEL_RENAME_DEADLINE: Duration = Duration::from_secs(30);
 /// Chunks of one part sent side by side.
 const UPLOAD_PARALLELISM: usize = 32;
 
+/// Room the file rows of an upload progress reply may take, leaving the rest of the IPC frame to
+/// the totals and the envelope.
+const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
+
+/// Leave out the rows that do not fit one frame. A row the window does not get keeps what it last
+/// showed, so the ones that change go first and the queued ones, which do not, go last.
+fn fit_one_frame(drives: &mut [DriveUploadProgress]) {
+    let size = |file: &UploadFileProgress| serde_json::to_vec(file).map_or(0, |row| row.len() + 1);
+    let total: usize = drives.iter().flat_map(|d| &d.files).map(size).sum();
+    if total <= PROGRESS_ROWS_BYTES {
+        return;
+    }
+    let share = PROGRESS_ROWS_BYTES / drives.len().max(1);
+    for drive in drives {
+        drive.files.sort_by_key(|file| match file.state {
+            UploadFileState::Queued => 2,
+            UploadFileState::Confirmed | UploadFileState::Cancelled => 1,
+            _ => 0,
+        });
+        let mut used = 0;
+        let fits = drive.files.iter().take_while(|file| {
+            used += size(file);
+            used <= share
+        });
+        let keep = fits.count();
+        drive.files.truncate(keep);
+    }
+}
+
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
 const MAX_REMOTE_NAME_UTF16: usize = MAX_COMPONENT_UTF16 - 40;
 
@@ -4845,6 +4874,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if only.is_some() && out.is_empty() {
             return Err(err(ErrorCode::Conflict, "the drive is not mounted"));
         }
+        fit_one_frame(&mut out);
         Ok(ResponseBody::UploadProgress { drives: out })
     }
 
