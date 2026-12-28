@@ -622,6 +622,14 @@ impl PlatformRuntime {
                 .set_group_small_files(on)
                 .map(|()| None)
                 .map_err(|e| e.to_string()),
+            Effect::NotifyUploadFailed(count) => {
+                #[cfg(windows)]
+                self.tray
+                    .notify("TeleFS", &crate::tf!("Uploads that failed: {}", count));
+                #[cfg(not(windows))]
+                let _ = count;
+                Ok(None)
+            }
             Effect::SaveSettings(prefs) => {
                 #[cfg(windows)]
                 if let Some(lang) = prefs.lang {
@@ -1100,6 +1108,33 @@ mod tray_support {
                 actions,
                 current: Vec::new(),
             })
+        }
+
+        /// A Windows notification from the tray icon. Windows may hold it back (focus assist);
+        /// there is nothing to do about a refusal, the Uploads screen shows the same failure.
+        pub fn notify(&self, title: &str, body: &str) {
+            use windows_sys::Win32::UI::Shell::{
+                NIF_INFO, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+            };
+            fn put(into: &mut [u16], text: &str) {
+                let room = into.len() - 1;
+                for (slot, unit) in into[..room].iter_mut().zip(text.encode_utf16()) {
+                    *slot = unit;
+                }
+            }
+            // SAFETY: a plain C struct for which all zeros is valid.
+            let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+            data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = self.icon.window_handle();
+            // shortcut: tray-icon keeps its id private and numbers icons from 1; this is the
+            // only one. A second tray icon would need the id from the library.
+            data.uID = 1;
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_WARNING;
+            put(&mut data.szInfoTitle, title);
+            put(&mut data.szInfo, body);
+            // SAFETY: `data` is initialised, sized, and names the live icon's window.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
         }
 
         pub fn drain(&self) -> Vec<TrayCommand> {

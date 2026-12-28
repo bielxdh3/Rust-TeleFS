@@ -80,6 +80,8 @@ pub struct UiPrefs {
     pub upload_part_size_mb: u16,
     /// "Clear logs" was pressed at this time (as the log writes it): older lines are not shown.
     pub logs_cleared_at: Option<String>,
+    /// Show a Windows notification when an upload fails.
+    pub notify_upload_failures: bool,
 }
 
 impl Default for UiPrefs {
@@ -102,6 +104,7 @@ impl Default for UiPrefs {
             ),
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
             logs_cleared_at: None,
+            notify_upload_failures: true,
         }
     }
 }
@@ -396,6 +399,7 @@ mod tests {
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
             logs_cleared_at: None,
+            notify_upload_failures: false,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);

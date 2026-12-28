@@ -460,6 +460,7 @@ pub enum Action {
     SetAccent(AccentChoice),
     SetZoom(f32),
     SetCloseToTray(bool),
+    SetNotifyUploadFailures(bool),
     SetStartAgent(bool),
     /// Turn start-with-Windows on (an explicit yes) or off (an opt-out that is remembered).
     SetAutostart(bool),
@@ -496,6 +497,8 @@ pub enum Action {
 /// Work for the platform layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// This many uploads just gave up.
+    NotifyUploadFailed(u64),
     OpenPath(String),
     OpenUrl(String),
     PickMountFolder,
@@ -1245,6 +1248,7 @@ impl Model {
                     self.sync.insert(status.drive.clone(), status);
                 }
                 Event::Transfers(t) => {
+                    self.note_failed_uploads(&t.drive, t.stats.failed);
                     self.transfers.insert(t.drive, t.stats);
                 }
                 Event::Notice { drive, message } => {
@@ -2190,6 +2194,10 @@ impl Model {
                     .sanitized_with_cap(self.write_buffer_cap_mb());
                 self.zoom_save_at = Some(self.now + ZOOM_SAVE_DELAY);
             }
+            Action::SetNotifyUploadFailures(b) => {
+                self.prefs.notify_upload_failures = b;
+                self.save_prefs();
+            }
             Action::SetCloseToTray(b) => {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
@@ -2433,6 +2441,18 @@ impl Model {
         });
         if self.toasts.len() > MAX_TOASTS {
             self.toasts.remove(0);
+        }
+    }
+
+    /// Called with a drive's new count before it replaces the known one. The first count of a
+    /// drive is not news.
+    fn note_failed_uploads(&mut self, drive: &str, failed: u64) {
+        let Some(known) = self.transfers.get(drive) else {
+            return;
+        };
+        if failed > known.failed && self.prefs.notify_upload_failures {
+            self.effects
+                .push(Effect::NotifyUploadFailed(failed - known.failed));
         }
     }
 
@@ -2819,6 +2839,9 @@ impl Model {
             (Pending::Transfers, r) => {
                 self.busy.remove(&Busy::Refresh);
                 if let Ok(ResponseBody::Transfers { transfers }) = r {
+                    for t in &transfers {
+                        self.note_failed_uploads(&t.drive, t.stats.failed);
+                    }
                     self.transfers = transfers.into_iter().map(|t| (t.drive, t.stats)).collect();
                 }
             }

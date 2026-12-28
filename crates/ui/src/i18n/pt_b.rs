@@ -448,6 +448,11 @@ pub static PT_B: &[(&str, &str)] = &[
     ("phone ending in {}", "telefone terminado em {}"),
     ("your phone", "seu telefone"),
     // tray and toasts
+    ("Uploads that failed: {}", "Envios que falharam: {}"),
+    (
+        "Notify me when an upload fails",
+        "Avisar quando um envio falhar",
+    ),
     ("Open TeleFS", "Abrir o TeleFS"),
     ("Open {} ({})", "Abrir {} ({})"),
     ("Unmount {}", "Desmontar {}"),
