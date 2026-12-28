@@ -184,3 +184,30 @@ fn the_kept_volume_takes_only_the_catalog_and_pending_files() {
 
     assert!(bytes_under(&old) <= catalog + "dirty".len() as u64);
 }
+
+/// The older release keeps its own note of the head it saw, so a newer head stops its backups.
+#[test]
+fn backup_state_is_not_shared_with_the_old_release() {
+    let drive = tempfile::tempdir().unwrap();
+    let old = drive.path().join("vol");
+    let _writer = old_volume(&old, &old.join("cache"));
+    let legacy = |name: &str| drive.path().join(name);
+    std::fs::write(legacy("snapshot-state.json"), b"cursor").unwrap();
+    std::fs::write(legacy("snapshot-publish.pending.json"), b"pending").unwrap();
+    std::fs::write(legacy("snapshots.json"), b"ledger").unwrap();
+
+    upgrade_volume(drive.path(), None, None).unwrap();
+
+    let read = |name: &str| std::fs::read(legacy(name)).ok();
+    assert_eq!(read("backup-cursor.json"), Some(b"cursor".to_vec()));
+    assert_eq!(read("backup-pending.json"), Some(b"pending".to_vec()));
+    assert_eq!(read("backup-ledger.json"), Some(b"ledger".to_vec()));
+    // the old release still knows the head it saw; without a ledger it deletes no remote part
+    assert_eq!(read("snapshot-state.json"), Some(b"cursor".to_vec()));
+    assert_eq!(read("snapshots.json"), None);
+
+    // what this release saved since is not replaced by what the old one writes later
+    std::fs::write(legacy("snapshot-state.json"), b"older release").unwrap();
+    upgrade_volume(drive.path(), None, None).unwrap();
+    assert_eq!(read("backup-cursor.json"), Some(b"cursor".to_vec()));
+}

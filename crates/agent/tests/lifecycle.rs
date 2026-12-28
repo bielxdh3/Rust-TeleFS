@@ -1921,7 +1921,7 @@ async fn damaged_latest_snapshot_records_the_fallback_head_as_the_restore_cursor
     mount(&agent, &adopted.id).await;
 
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(paths.drive_dir(&adopted.id).join("snapshot-state.json")).unwrap(),
+        &std::fs::read(paths.drive_dir(&adopted.id).join("backup-cursor.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -3381,7 +3381,7 @@ async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
     let hash = blake3::hash(&published_bytes).to_hex().to_string();
     let drive_root = fx.paths.drive_dir(&drive.id);
     std::fs::write(
-        drive_root.join("snapshot-state.json"),
+        drive_root.join("backup-cursor.json"),
         serde_json::to_vec(&serde_json::json!({
             "head_message_id": base_head_id,
             "catalog_hash": base_catalog_hash,
@@ -3393,7 +3393,7 @@ async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
     )
     .unwrap();
     std::fs::write(
-        drive_root.join("snapshot-publish.pending.json"),
+        drive_root.join("backup-pending.json"),
         serde_json::to_vec(&serde_json::json!({
             "version": 1,
             "base_head_id": base_head_id,
@@ -3465,7 +3465,7 @@ async fn a_head_fork_after_pin_keeps_its_snapshot_parts_protected() {
         "the forked snapshot still needs the previous file parts"
     );
     let ledger = telefs_agent::snapshots::Ledger::load(
-        &fx.paths.drive_dir(&drive.id).join("snapshots.json"),
+        &fx.paths.drive_dir(&drive.id).join("backup-ledger.json"),
     );
     assert!(ledger.pending.is_some(), "the head fork is not reconciled");
     fx.agent.shutdown().await;
@@ -4598,7 +4598,7 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
         .unwrap()
         .unwrap()
         .0;
-    std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap();
+    std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap();
 
     let (restored, _mounter) = build(&fx.paths, &fx.transport, fast());
     restored.start().await;
@@ -4633,7 +4633,7 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
         }]
     );
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap(),
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -4756,7 +4756,7 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
     telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
 
     let root = fx.paths.volume_dir(&drive.id);
-    let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("snapshot-state.json"));
+    let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("backup-cursor.json"));
     std::fs::copy(&staged, root.join("catalog.db.restore-pending")).unwrap();
     let journal = serde_json::json!({
         "version": 1,
@@ -4787,7 +4787,7 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
     );
     recovered_vol.close(h).unwrap();
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap(),
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(cursor["head_message_id"].as_i64(), Some(i64::from(head_id)));
@@ -6341,7 +6341,7 @@ async fn removing_a_drive_with_a_missing_or_damaged_snapshot_ledger_deletes_noth
         let d = add(&fx.agent, "v", "X:").await;
         mount(&fx.agent, &d.id).await;
         snapshot_then_unmount(&fx, &d.id).await;
-        let ledger = fx.paths.drive_dir(&d.id).join("snapshots.json");
+        let ledger = fx.paths.drive_dir(&d.id).join("backup-ledger.json");
         assert!(ledger.exists(), "a published snapshot leaves a ledger");
         if damage {
             std::fs::write(&ledger, b"{not json").unwrap();
@@ -9156,7 +9156,7 @@ async fn a_daily_backup_of_a_synced_drive_is_made_after_pending_uploads() {
     said.expect("the window is told why there is no backup");
     assert_eq!(remote_head(&fx.transport, channel).await, None);
     // a postponed backup must not go on holding back the deletion of replaced parts
-    let ledger = std::fs::read(fx.paths.drive_dir(&d.id).join("snapshots.json")).unwrap();
+    let ledger = std::fs::read(fx.paths.drive_dir(&d.id).join("backup-ledger.json")).unwrap();
     let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
     assert!(
         ledger["pending"].is_null(),
@@ -10452,4 +10452,72 @@ async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
         panic!("expected upload progress");
     };
     assert!(!drives[0].files.is_empty());
+}
+
+/// 1.0.1 publishes over any head its `snapshot-state.json` names, so this release must never
+/// write there: after a downgrade the old release has to see a head it does not know.
+#[tokio::test]
+async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "d", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    snapshot_then_unmount(&fx, &drive.id).await;
+    fx.agent.shutdown().await;
+
+    // the folder as 1.0.1 leaves it
+    let drive_dir = fx.paths.drive_dir(&drive.id);
+    std::fs::rename(fx.paths.volume_dir(&drive.id), drive_dir.join("vol")).unwrap();
+    for (new, old) in [
+        ("backup-cursor.json", "snapshot-state.json"),
+        ("backup-ledger.json", "snapshots.json"),
+    ] {
+        if drive_dir.join(new).exists() {
+            std::fs::rename(drive_dir.join(new), drive_dir.join(old)).unwrap();
+        }
+    }
+    let seen_by_old = |drive_dir: &std::path::Path| {
+        let bytes = std::fs::read(drive_dir.join("snapshot-state.json")).unwrap();
+        let cursor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        cursor["head_message_id"].as_i64().unwrap()
+    };
+    let before = seen_by_old(&drive_dir);
+
+    let (upgraded, mounter) = build(&fx.paths, &fx.transport, fast());
+    upgraded.start().await;
+    mount(&upgraded, &drive.id).await;
+    let vol = mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/new.bin", &vec![4u8; 64 << 10]).await;
+    settled(&upgraded, &drive.id).await;
+    ok(
+        &upgraded,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    let record = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].clone();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let head = telefs_telegram::snapshot::SnapshotStore::new(storage, None)
+        .latest()
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_ne!(
+        i64::from(head),
+        before,
+        "this release published a newer head"
+    );
+    assert_eq!(seen_by_old(&drive_dir), before);
+    assert!(!drive_dir.join("snapshots.json").exists());
+    upgraded.shutdown().await;
 }
