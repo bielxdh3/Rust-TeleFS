@@ -123,6 +123,9 @@ fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), St
 /// How long renaming a mapped channel may take: the folder sync waits for it.
 const CHANNEL_RENAME_DEADLINE: Duration = Duration::from_secs(30);
 
+/// Chunks of one part sent side by side.
+const UPLOAD_PARALLELISM: usize = 32;
+
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
 const MAX_REMOTE_NAME_UTF16: usize = MAX_COMPONENT_UTF16 - 40;
 
@@ -638,8 +641,12 @@ impl<T: Transport> Drive<T> {
             known_channels: rec.known_channels.clone(),
         };
         Self {
-            // One maximum chunk's two payload copies must fit while write staging is full.
-            ram_budget: RamBudget::with_upload_headroom(0, 2 * telefs_telegram::ranges::PART_SIZE),
+            // The two payload copies of every chunk one part sends side by side must fit while
+            // write staging is full, or a full buffer uploads one chunk at a time.
+            ram_budget: RamBudget::with_upload_headroom(
+                0,
+                2 * UPLOAD_PARALLELISM as u64 * telefs_telegram::ranges::PART_SIZE,
+            ),
             rec: Mutex::new(rec),
             routing: Arc::new(Mutex::new(routing)),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -3487,7 +3494,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.transport.clone(),
             Self::channel_of(&rec),
             StorageConfig {
-                upload_parallelism: 32,
+                upload_parallelism: UPLOAD_PARALLELISM,
                 upload_ram_budget: Some(Arc::clone(&d.ram_budget)),
                 ..StorageConfig::default()
             },

@@ -10033,3 +10033,36 @@ async fn a_slow_upload_report_does_not_stop_the_agent() {
     );
     progress.await.unwrap().unwrap();
 }
+
+/// A full RAM buffer must still leave room to send several chunks of a part side by side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_ram_buffer_still_uploads_several_chunks_at_once() {
+    const MIB: usize = 1 << 20;
+    let fx =
+        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
+            .await;
+    let drive = add(&fx.agent, "chunks", "X:").await;
+    fx.transport.close_gate("save_file_part");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    let handle = volume.create("/copy.iso").unwrap();
+    let writing = volume.clone();
+    let writer = tokio::spawn(async move {
+        let block = vec![0x62; MIB];
+        for i in 0..32 {
+            writing.write(handle, (i * MIB) as u64, &block).await?;
+        }
+        Ok::<_, telefs_core::error::CoreError>(())
+    });
+    eventually("several chunks of one buffer to be on the wire", || async {
+        volume.memory_staging_stats().0 >= 8 * MIB as u64
+            && fx.transport.in_flight("save_file_part") > 1
+    })
+    .await;
+
+    fx.transport.open_gate("save_file_part");
+    writer.await.unwrap().unwrap();
+    volume.close(handle).unwrap();
+    fx.agent.shutdown().await;
+}
