@@ -1,0 +1,97 @@
+//! "Keep offline": marked files stay whole in the read cache.
+
+mod common;
+
+use common::*;
+use std::time::Duration;
+use telefs_core::cache::FreeSpace;
+use telefs_core::storage::{Fault, Op};
+
+const PART: u64 = 1024;
+
+async fn uploaded(fx: &Fx, path: &str, data: &[u8]) {
+    let h = fx.put_file(path, data).await;
+    fx.upload_all().await;
+    fx.vol.close(h).unwrap();
+}
+
+async fn read_all(fx: &Fx, path: &str, len: usize) -> telefs_core::error::Result<Vec<u8>> {
+    let h = fx.vol.open_file(path)?;
+    let data = fx.vol.read(h, 0, len).await;
+    fx.vol.close(h)?;
+    data
+}
+
+#[tokio::test]
+async fn a_marked_folder_is_downloaded_and_opens_without_the_remote() {
+    // the cache limit is smaller than the marked data: the mark wins over the size limit
+    let mut fx = Fx::new(PART, 512);
+    fx.vol.mkdir("/Trip").unwrap();
+    let data = vec![7u8; 3000];
+    uploaded(&fx, "/Trip/a.bin", &data).await;
+    fx.reopen_with_cold_cache();
+
+    assert_eq!(fx.vol.set_keep_offline("/Trip", true).unwrap(), 0);
+    fx.vol.fetch_offline().await.unwrap();
+    assert_eq!(fx.vol.keep_offline_paths().unwrap(), vec!["/Trip".to_string()]);
+
+    // the mark survives a restart, and nothing is asked of the remote again
+    fx.reopen();
+    fx.storage.fail_always(Op::Get, Fault::Permanent);
+    assert_eq!(read_all(&fx, "/Trip/a.bin", 3000).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn clear_cache_expiry_and_other_files_keep_marked_data() {
+    let mut cfg = config(PART, 4096);
+    cfg.cache_retention = Some(Duration::from_secs(1));
+    let mut fx = Fx::with_config(cfg);
+    let data = vec![1u8; 2048];
+    uploaded(&fx, "/pinned.bin", &data).await;
+    uploaded(&fx, "/other.bin", &vec![2u8; 4096]).await;
+    fx.reopen_with_cold_cache();
+    fx.vol.set_keep_offline("/pinned.bin", true).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+
+    // as large as the whole limit: the marked file is neither evicted nor in its way
+    read_all(&fx, "/other.bin", 4096).await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().cache.clean_bytes, 2048 + 4096);
+    assert_eq!(fx.vol.clear_read_cache().unwrap(), 4096);
+    assert_eq!(fx.vol.expire_read_cache_at(i64::MAX).unwrap(), 0);
+    assert_eq!(fx.vol.stats().unwrap().cache.clean_bytes, 2048);
+
+    // unmarked: the usual rules apply again
+    fx.vol.set_keep_offline("/pinned.bin", false).unwrap();
+    assert!(fx.vol.keep_offline_paths().unwrap().is_empty());
+    assert_eq!(fx.vol.clear_read_cache().unwrap(), 2048);
+}
+
+#[tokio::test]
+async fn a_new_version_of_a_marked_file_is_complete_again() {
+    let fx = Fx::new(PART, 1 << 20);
+    uploaded(&fx, "/a.bin", &vec![1u8; 2000]).await;
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+
+    let h = fx.vol.open_file("/a.bin").unwrap();
+    fx.vol.write(h, 0, &[9u8; 10]).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    fx.vol.close(h).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+
+    fx.storage.fail_always(Op::Get, Fault::Permanent);
+    let mut want = vec![1u8; 2000];
+    want[..10].fill(9);
+    assert_eq!(read_all(&fx, "/a.bin", 2000).await.unwrap(), want);
+}
+
+#[tokio::test]
+async fn marking_reports_how_much_the_cache_disk_is_short() {
+    let mut cfg = config(PART, 1 << 20);
+    cfg.free_space = Some(FreeSpace::new(|| Some((1000, 1_000_000))));
+    let mut fx = Fx::with_config(cfg);
+    uploaded(&fx, "/big.bin", &vec![3u8; 3000]).await;
+    fx.reopen_with_cold_cache();
+
+    assert_eq!(fx.vol.set_keep_offline("/big.bin", true).unwrap(), 2000);
+}
