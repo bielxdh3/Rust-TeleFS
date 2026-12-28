@@ -74,11 +74,10 @@ Um envio fica pendente até o Telegram confirmá-lo. O agente pode continuar a t
 ## Primeiros passos
 
 1. Instale o [WinFsp](https://winfsp.dev/), que fornece o drive virtual do Windows.
-2. Crie seu próprio `api_id` e `api_hash` em [my.telegram.org](https://my.telegram.org), em **API development tools**.
-3. Abra o TeleFS, entre por QR Code ou número de telefone e conclua a verificação em duas etapas se o Telegram solicitar.
-4. Crie um drive, escolha as opções de armazenamento e criptografia e copie arquivos pelo Explorador de Arquivos.
+2. Abra o TeleFS, entre por QR Code ou número de telefone e conclua a verificação em duas etapas se o Telegram solicitar.
+3. Crie um drive, escolha as opções de armazenamento e criptografia e copie arquivos pelo Explorador de Arquivos.
 
-> Use suas próprias credenciais da API do Telegram. Não use credenciais que pertençam a um aplicativo oficial do Telegram.
+> O instalador oficial já vem com a chave da API: é só entrar com a sua conta do Telegram. Se compilar do código, use o seu próprio `api_id` e `api_hash` de [my.telegram.org](https://my.telegram.org), nunca os de um app oficial do Telegram.
 
 ## Requisitos
 
@@ -87,7 +86,6 @@ Um envio fica pendente até o Telegram confirmá-lo. O agente pode continuar a t
 | Sistema | Windows 10 ou 11, 64 bits |
 | Drive virtual | [WinFsp](https://winfsp.dev/) instalado |
 | Conta | Uma conta do Telegram |
-| Credenciais da API | Seu `api_id` e `api_hash` em [my.telegram.org](https://my.telegram.org) |
 
 ## Segurança e privacidade dos dados
 

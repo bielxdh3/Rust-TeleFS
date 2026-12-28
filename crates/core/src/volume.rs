@@ -21,7 +21,7 @@ use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -441,6 +441,10 @@ struct OpenHandle {
 }
 
 struct Inner<S> {
+    /// [`VolumeConfig::part_size`], which can change while the volume is open.
+    part_size: AtomicU64,
+    /// Largest part uploaded from RAM; a part size a person chose raises or lowers it.
+    memory_part_cap: AtomicU64,
     db: Db,
     catalog: Catalog,
     cache: Cache,
@@ -482,6 +486,8 @@ struct Inner<S> {
     bundle_limit: AtomicU64,
     /// See [`Volume::set_bundle_wait`].
     bundle_wait_ms: AtomicU64,
+    /// Longest a bundle goes on reading more files before what it has is sent.
+    bundle_gather_ms: AtomicU64,
     /// Woken when a file is paused: a bundle on its way holding it is stopped.
     paused: tokio::sync::Notify,
     /// One bundle is sent or settled at a time, which bounds its memory to one part.
@@ -501,6 +507,8 @@ struct Inner<S> {
     verify_uploads: AtomicBool,
     /// See [`Volume::set_upload_check_off_file`].
     check_off_file: OnceLock<std::path::PathBuf>,
+    /// Files deleted since the agent last asked, for one summary log line.
+    deleted_files: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -688,7 +696,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Bytes of the parts on the network at once.
 pub(super) struct UploadBytes {
     permits: Semaphore,
-    capacity: u32,
+    capacity: AtomicU32,
 }
 
 impl UploadBytes {
@@ -698,14 +706,22 @@ impl UploadBytes {
         let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
         Self {
             permits: Semaphore::new(capacity as usize),
-            capacity,
+            capacity: AtomicU32::new(capacity),
         }
+    }
+
+    /// Makes room for larger parts; it never shrinks, parts in flight keep their permits.
+    fn grow(&self, capacity: usize) {
+        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+        let old = self.capacity.fetch_max(capacity, Ordering::SeqCst);
+        self.permits
+            .add_permits(capacity.saturating_sub(old) as usize);
     }
 
     /// A part larger than the whole budget takes all of it and so goes alone: a dispatched part
     /// keeps its journaled size, whatever part size the volume was reopened with.
     fn weight(&self, remote_len: u64) -> u32 {
-        remote_len.clamp(1, u64::from(self.capacity)) as u32
+        remote_len.clamp(1, u64::from(self.capacity.load(Ordering::SeqCst))) as u32
     }
 }
 
@@ -909,8 +925,11 @@ impl<S: RemoteStorage> Volume<S> {
                 remote: Semaphore::new(max_remote_concurrency),
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
+                part_size: AtomicU64::new(cfg.part_size),
+                memory_part_cap: AtomicU64::new(spill::MEMORY_STAGING_PART_CAP),
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
+                bundle_gather_ms: AtomicU64::new(5000),
                 paused: tokio::sync::Notify::new(),
                 bundling: tokio::sync::Mutex::default(),
                 sync_lock: tokio::sync::Mutex::default(),
@@ -922,6 +941,7 @@ impl<S: RemoteStorage> Volume<S> {
                 active_upload_parts: AtomicU64::new(0),
                 verify_uploads: AtomicBool::new(false),
                 check_off_file: OnceLock::new(),
+                deleted_files: AtomicU64::new(0),
                 previews,
                 recent_runs: Mutex::default(),
                 cfg,
@@ -1273,17 +1293,28 @@ impl<S: RemoteStorage> Volume<S> {
         self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        if self.inner.catalog.trash(id, within)? {
-            return Ok(());
+        let trashed = self.inner.catalog.trash(id, within)?;
+        if !trashed {
+            match within {
+                Some((parent, top)) => self.inner.catalog.delete_within(id, parent, top)?,
+                None => self.inner.catalog.delete(id)?,
+            }
         }
-        match within {
-            Some((parent, top)) => self.inner.catalog.delete_within(id, parent, top)?,
-            None => self.inner.catalog.delete(id)?,
+        if node.kind == NodeKind::File {
+            self.inner.deleted_files.fetch_add(1, Ordering::Relaxed);
+        }
+        if trashed {
+            return Ok(());
         }
         st.bump_all();
         let removed = self.inner.cache.remove(node.id);
         self.cancel_node(node.id);
         removed
+    }
+
+    /// Files deleted since the previous call.
+    pub fn take_deleted_files(&self) -> u64 {
+        self.inner.deleted_files.swap(0, Ordering::Relaxed)
     }
 
     fn forget(&self, id: NodeId) -> Result<()> {
@@ -3828,6 +3859,22 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
             |r| r.get(0),
         )?;
         Ok(pending > 0)
+    })
+}
+
+/// Does the volume stored in `root` show any file with content, remote or still waiting to
+/// upload? Works while the volume is not open. Without a catalog nothing is known, so `true`.
+pub fn has_stored_data(root: &Path) -> Result<bool> {
+    if !try_holds_a_catalog(root)? || has_unconfirmed_local_data(root)? {
+        return Ok(true);
+    }
+    Db::open(&root.join("catalog.db"))?.with(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM parts p JOIN nodes n ON n.id = p.node
+              WHERE n.deleted = 0 AND p.state IN ('live', 'staged'))",
+            [],
+            |r| r.get(0),
+        )?)
     })
 }
 

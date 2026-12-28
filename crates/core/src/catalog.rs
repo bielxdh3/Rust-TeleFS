@@ -82,7 +82,7 @@ fn ensure_remote_view_directory(c: &Connection, path: &VPath) -> Result<Node> {
         None => mkdir(c, parent.id, name)?,
     };
     c.execute(
-        "UPDATE nodes SET readonly = 1 WHERE id = ?1",
+        "UPDATE nodes SET readonly = 1 WHERE id = ?1 AND readonly = 0",
         [node.id as i64],
     )?;
     c.execute(
@@ -170,7 +170,8 @@ fn replace_remote_tree(
             None => create(c, parent, name)?,
         };
         c.execute(
-            "UPDATE nodes SET size = ?1, readonly = 1 WHERE id = ?2",
+            "UPDATE nodes SET size = ?1, readonly = 1
+             WHERE id = ?2 AND (size <> ?1 OR readonly = 0)",
             (file.size as i64, node.id as i64),
         )?;
         c.execute(
@@ -523,7 +524,8 @@ impl Catalog {
     /// Total size of the live files (confirmed or still pending upload), from a counter the
     /// database keeps; it never walks the nodes.
     pub fn used_bytes(&self) -> Result<u64> {
-        self.db.with(|c| {
+        // Explorer asks while listing and deleting: never queue behind the writer
+        self.db.read(|c| {
             let bytes: i64 =
                 c.query_row("SELECT bytes FROM usage WHERE id = 1", [], |r| r.get(0))?;
             Ok(bytes as u64)
@@ -761,7 +763,7 @@ impl Catalog {
     }
 
     pub fn remote_view_file(&self, id: NodeId) -> Result<Option<RemoteRef>> {
-        self.db.with(|c| {
+        self.db.read(|c| {
             Ok(c.query_row(
                 "SELECT remote_ref FROM remote_view_files WHERE node = ?1",
                 [id as i64],
@@ -782,7 +784,7 @@ impl Catalog {
     }
 
     pub fn in_remote_view(&self, node: &Node) -> Result<bool> {
-        self.db.with(|c| in_remote_view(c, node))
+        self.db.read(|c| in_remote_view(c, node))
     }
 
     /// Reconcile a subtree backed by existing remote documents. Stale local entries are

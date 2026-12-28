@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use telefs_core::catalog::{Node, NodeKind};
-use telefs_core::error::{CoreError, ErrorKind};
+use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{Handle, Volume};
 use winfsp_sys as w;
@@ -29,7 +29,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub api: Api,
     pub sd: Vec<u8>,
     pub created_filetime: u64,
-    pub capacity: u64,
+    /// The drive size Windows is told; it can change while mounted.
+    pub capacity: AtomicU64,
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
@@ -128,17 +129,23 @@ fn run(f: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
 }
 
 fn st(e: &CoreError) -> NTSTATUS {
-    if e.kind() == ErrorKind::NoSpace {
-        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
-    }
-    status::status_of(e.kind())
+    logged(e, status::status_of(e.kind()))
+}
+
+fn st_on_open_file(e: &CoreError) -> NTSTATUS {
+    logged(e, status::status_of_open_file(e.kind()))
 }
 
 fn st_for_create(e: &CoreError) -> NTSTATUS {
-    if e.kind() == ErrorKind::NoSpace {
-        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
+    logged(e, status::status_of_for_create(e.kind()))
+}
+
+fn logged(e: &CoreError, status: NTSTATUS) -> NTSTATUS {
+    if status::is_fault(e.kind()) {
+        let status_hex = format_args!("{status:#010x}");
+        tracing::warn!(reason = %e, status = %status_hex, "returning an error to Windows");
     }
-    status::status_of_for_create(e.kind())
+    status
 }
 
 fn requests_write_access(access: u32) -> bool {
@@ -257,7 +264,7 @@ fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(
     match sh.vol.fstat(c.handle) {
         Ok(node) if node.readonly => Err(w::STATUS_ACCESS_DENIED),
         Ok(_) => Ok(()),
-        Err(e) => Err(st(&e)),
+        Err(e) => Err(st_on_open_file(&e)),
     }
 }
 
@@ -270,7 +277,8 @@ unsafe extern "C" fn get_volume_info<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let used = sh.vol.used_bytes().unwrap_or(0);
-        ((*vi).TotalSize, (*vi).FreeSize) = translate::volume_space(sh.capacity, used);
+        ((*vi).TotalSize, (*vi).FreeSize) =
+            translate::volume_space(sh.capacity.load(Ordering::Relaxed), used);
         let n = sh.label.len().min(32);
         (*vi).VolumeLabelLength = (n * 2) as u16;
         std::ptr::copy_nonoverlapping(sh.label.as_ptr(), (*vi).VolumeLabel.as_mut_ptr(), n);
@@ -574,14 +582,14 @@ unsafe extern "C" fn write<S: RemoteStorage>(
         };
         match append::write(&sh.vol, &sh.rt, &sh.append_locks, c.handle, data, req) {
             Ok(n) => *done = n as u32,
-            Err(e) => return st(&e),
+            Err(e) => return st_on_open_file(&e),
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
@@ -600,14 +608,14 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
         if !c.is_dir()
             && let Err(e) = sh.vol.flush(c.handle)
         {
-            return st(&e);
+            return st_on_open_file(&e);
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
@@ -686,7 +694,7 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
         let target = if set_allocation != 0 {
             match sh.vol.fstat(c.handle) {
                 Ok(n) => translate::allocation_truncates(new_size, n.size),
-                Err(e) => return st(&e),
+                Err(e) => return st_on_open_file(&e),
             }
         } else {
             Some(new_size)
@@ -694,14 +702,14 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
         if let Some(t) = target
             && let Err(e) = sh.rt.block_on(sh.vol.truncate(c.handle, t))
         {
-            return st(&e);
+            return st_on_open_file(&e);
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }

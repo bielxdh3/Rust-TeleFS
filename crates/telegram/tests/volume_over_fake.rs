@@ -1184,3 +1184,41 @@ async fn a_full_mobile_write_buffer_still_uploads_on_the_shared_ram_budget() {
     .await
     .expect("the uploads never got RAM for a chunk: the full buffer is stuck");
 }
+
+/// `saveFilePart` answering `false` means "not saved, send it again": it must never reach the
+/// application that is copying, as an I/O device error.
+#[tokio::test]
+async fn a_refused_file_part_does_not_fail_the_write() {
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let telegram = Arc::new(TelegramStorage::new(
+        t.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    let volume = Volume::open(
+        &dir.path().join("vol"),
+        telegram,
+        VolumeConfig {
+            cache_limit: 16 * MIB,
+            staging_limit: Some(8 * MIB),
+            memory_staging: true,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    t.fail_next(
+        "save_file_part",
+        1,
+        TgError::Other("the server refused a file part".into()),
+    );
+    let handle = volume.create("/large.iso").unwrap();
+    let block = vec![0x5a; MIB as usize];
+    for offset in 0..24 {
+        volume.write(handle, offset * MIB, &block).await.unwrap();
+    }
+    volume.close(handle).unwrap();
+}

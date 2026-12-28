@@ -12,6 +12,8 @@ pub trait MountHandle: Send {
     fn mount_point(&self) -> String;
     /// Stop serving; waits up to `timeout` for open handles. Returns whether all were closed.
     fn unmount(&mut self, timeout: Duration) -> bool;
+    /// Changes the drive size Windows is told, while mounted.
+    fn set_capacity(&mut self, bytes: u64);
 }
 
 pub trait Mounter<S: RemoteStorage>: Send + Sync + 'static {
@@ -74,6 +76,10 @@ mod win {
 
         fn unmount(&mut self, _timeout: Duration) -> bool {
             self.0.unmount().drained
+        }
+
+        fn set_capacity(&mut self, bytes: u64) {
+            self.0.set_capacity(bytes);
         }
     }
 
