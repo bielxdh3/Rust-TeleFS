@@ -487,6 +487,8 @@ struct Inner<S> {
     sync_lock: tokio::sync::Mutex<()>,
     /// Shared documents whose bytes did not match on download: left alone until restart.
     damaged_documents: Mutex<HashSet<String>>,
+    /// Remote parts held for reuse or deletion (see `reuse.rs`).
+    claims: Arc<Mutex<reuse::Claims>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -869,6 +871,7 @@ impl<S: RemoteStorage> Volume<S> {
                 bundling: tokio::sync::Mutex::default(),
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
+                claims: Arc::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
@@ -3322,6 +3325,10 @@ impl<S: RemoteStorage> Volume<S> {
             if snapshot_protected {
                 continue;
             }
+            // held until the rows are gone, so no import picks the part meanwhile
+            let Some(_claim) = self.claim_delete(&remote) else {
+                continue;
+            };
             let result = {
                 let _permit = self
                     .inner
