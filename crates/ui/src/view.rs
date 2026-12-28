@@ -2193,7 +2193,7 @@ fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> Option<String> {
             tf!("{} days ago", days)
         }
     };
-    tf!("Last backup: {} · saved to Telegram", age)
+    Some(tf!("Last backup: {} · saved to Telegram", age))
 }
 
 fn drive_state_label(state: DriveState) -> &'static str {
