@@ -266,4 +266,7 @@
     <string name="code_email">Telegram sent a code to your login e-mail.</string>
     <string name="code_email_setup">Add a login e-mail to this account on another device or on the computer, then ask for a new code.</string>
     <string name="note_open_failed">Couldn’t open the file. Try again.</string>
+    <string name="new_version">New version %1$s</string>
+    <string name="update">Update</string>
+    <string name="update_failed">Couldn’t update. Try again.</string>
 </resources>
