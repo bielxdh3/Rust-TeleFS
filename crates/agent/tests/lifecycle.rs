@@ -9818,7 +9818,7 @@ async fn an_imported_chat_brings_only_what_was_chosen() {
 /// file, the import only what was chosen.
 #[tokio::test]
 async fn a_filtered_import_does_not_narrow_the_same_chat_mapped_as_a_folder() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "shared", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -9864,7 +9864,7 @@ async fn a_filtered_import_does_not_narrow_the_same_chat_mapped_as_a_folder() {
 /// that was deleted since.
 #[tokio::test]
 async fn a_new_import_does_not_reuse_an_older_listing_of_the_chat() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "shared", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
