@@ -167,9 +167,9 @@ const UPLOAD_PARALLELISM: usize = 32;
 /// the totals and the envelope.
 const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
 
-/// Leave out the rows that do not fit one frame. The window drops an active row it is not sent, so
-/// the queued ones, which show no progress, are the first left out.
-fn fit_one_frame(drives: &mut [DriveUploadProgress]) {
+/// Leave out the rows that do not fit one frame, adding them to `omitted`. The window drops an
+/// active row it is not sent, so the queued ones, which show no progress, are the first left out.
+fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
     let size = |file: &UploadFileProgress| serde_json::to_vec(file).map_or(0, |row| row.len() + 1);
     let total: usize = drives.iter().flat_map(|d| &d.files).map(size).sum();
     if total <= PROGRESS_ROWS_BYTES {
@@ -188,7 +188,9 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress]) {
             used <= share
         });
         let keep = fits.count();
-        drive.files.truncate(keep);
+        for file in drive.files.drain(keep..) {
+            drive.omitted.add(&file, now_ms);
+        }
     }
 }
 
@@ -5081,12 +5083,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     bytes_per_sec,
                 },
                 confirmed_today,
+                omitted: Default::default(),
             });
         }
         if only.is_some() && out.is_empty() {
             return Err(err(ErrorCode::Conflict, "the drive is not mounted"));
         }
-        fit_one_frame(&mut out);
+        fit_one_frame(&mut out, sampled_at_ms);
         Ok(ResponseBody::UploadProgress { drives: out })
     }
 

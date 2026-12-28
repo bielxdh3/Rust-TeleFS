@@ -1398,3 +1398,56 @@ fn an_unreadable_ledger_is_not_saved_back_as_unknown() {
     );
     assert!(Ledger::try_load(dir.path()).is_err());
 }
+
+#[test]
+fn rows_cut_to_fit_one_frame_are_totalled() {
+    let row = |node: u64, state, finished_at_ms| UploadFileProgress {
+        node,
+        publication_id: [1; 16],
+        path: "p".repeat(1_000),
+        name: "n".into(),
+        size: 100,
+        part_size_bytes: 25,
+        total_parts: 4,
+        confirmed_parts: 1,
+        in_flight_parts: 0,
+        started_at_ms: None,
+        finished_at_ms,
+        bytes_sent: 25,
+        state,
+        retries: 1,
+    };
+    // either half alone is over one frame, so rows of both are cut
+    let half = (telefs_ipc::frame::MAX_FRAME / 1_000) as u64;
+    let files = (0..half)
+        .map(|node| row(node, UploadFileState::Queued, None))
+        .chain((half..2 * half).map(|node| row(node, UploadFileState::Confirmed, Some(0))))
+        .collect();
+    let mut drives = [DriveUploadProgress {
+        drive: "d1".into(),
+        stats: Default::default(),
+        files,
+        sample: UploadThroughputSample {
+            sampled_at_ms: 0,
+            bytes_per_sec: 0,
+        },
+        confirmed_today: 0,
+        omitted: Default::default(),
+    }];
+
+    fit_one_frame(&mut drives, 0);
+
+    let [drive] = &drives;
+    assert!(serde_json::to_vec(drive).unwrap().len() < telefs_ipc::frame::MAX_FRAME);
+    let mut all = drive.omitted;
+    for file in &drive.files {
+        all.add(file, 0);
+    }
+    assert_eq!(all.files, 2 * half);
+    assert_eq!(all.active, half);
+    assert_eq!(all.finished_files, half);
+    assert_eq!(all.total_bytes, 200 * half);
+    assert_eq!(all.sent_bytes, 125 * half);
+    assert_eq!(all.queued_parts, 3 * half);
+    assert_eq!(all.retrying, half);
+}

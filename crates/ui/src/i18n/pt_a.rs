@@ -272,6 +272,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Bytes sent", "Enviado"),
     ("Time left", "Tempo restante"),
     ("Files", "Arquivos"),
+    ("{} more not listed", "Mais {} fora da lista"),
     ("File details", "Detalhes do arquivo"),
     ("No uploads yet", "Nenhum envio ainda"),
     ("No file selected", "Nenhum arquivo selecionado"),
