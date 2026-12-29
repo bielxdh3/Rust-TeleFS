@@ -339,6 +339,12 @@ class AppModel(
             cancel.close()
             if (done.isSuccess && sending.remove(id) != null) {
                 keepSends()
+                attempt { sentByBackup(send.saved) }
+                val old = send.saved.replaces
+                // On another drive by now, both stay.
+                if (old != null && repository.openDrive == send.saved.drive) {
+                    attempt { swap(old, send.saved.parent, send.saved.name) }
+                }
                 change()
             }
             // Resumed while it was still stopping.
@@ -463,7 +469,7 @@ class AppModel(
                     val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
                     seen += folder
                     val done = attempt {
-                        Backup(phone, backups).run(folder, backupDrive(drive), wanted = { folder in backups.folders })
+                        Backup(phone, backups).run(folder, backupDrive(drive, folder.tree), wanted = { folder in backups.folders })
                     }
                     queued += done.getOrDefault(0)
                 }
@@ -501,7 +507,17 @@ class AppModel(
         }
     }
 
-    private fun backupDrive(drive: String) = object : BackupDrive {
+    /** A large file of a backup is on the drive now: with its number kept, a move can delete it. */
+    private fun sentByBackup(sent: SavedSend) {
+        val path = sent.path ?: return
+        if (repository.openDrive != sent.drive) return
+        val folder = backups.folders.find { it.drive == sent.drive && it.tree == sent.tree } ?: return
+        val node = repository.entries.find { it.parent == sent.parent && !it.isFolder && it.name == sent.name } ?: return
+        backups.mark(folder, nodeKey(path), node.id.toString())
+    }
+
+    /** With [tree], the folder of the phone that is being backed up through this. */
+    private fun backupDrive(drive: String, tree: String? = null) = object : BackupDrive {
         private val into = repository.destination()
 
         override val entries get() = repository.entries
@@ -514,7 +530,9 @@ class AppModel(
             // As for picked files: whole while that leaves as much room again, otherwise in parts.
             if (file.size <= room() / 2) return phone.open(file.source).use { into.add(parent, name, it) }
             if (!maySend()) throw java.io.IOException("Held until the phone may send")
-            sendInParts(SavedSend(drive, parent, name, file.size, file.source), into) { sends.open(file.source) }
+            val path = tree?.let { file.path }
+            val saved = SavedSend(drive, parent, name, file.size, file.source, tree = tree, path = path)
+            sendInParts(saved, into) { sends.open(file.source) }
         }
     }
 
@@ -606,7 +624,11 @@ class AppModel(
     /** A sign-in step is out: a second tap must not send another. */
     private var asking = false
 
-    private fun <T> telegram(call: suspend (Login, Cancellation) -> T, then: (T) -> Unit) {
+    private fun <T> telegram(
+        call: suspend (Login, Cancellation) -> T,
+        unreachable: () -> Unit = { set(state.copy(connectionFailed = true)) },
+        then: (T) -> Unit,
+    ) {
         val login = login ?: return
         if (asking || state.offline) return
         asking = true
@@ -617,7 +639,7 @@ class AppModel(
             if (session0 !== mine) return@launch
             result.fold(then) { failure ->
                 when ((failure as? BridgeException.Failed)?.code) {
-                    "network_timeout", "network_transient" -> set(state.copy(connectionFailed = true))
+                    "network_timeout", "network_transient" -> unreachable()
                     "invalid_phone" -> fail(SignInError.PhoneInvalid)
                     "code_invalid" -> fail(SignInError.CodeWrong)
                     "code_expired" -> fail(SignInError.CodeExpired)
@@ -639,7 +661,24 @@ class AppModel(
     }
 
     /** A new process: the stored session may still sign in. */
-    fun start() = telegram({ login, cancel -> login.check(cancel) }, ::reached)
+    fun start() {
+        if (state.offline) return openLocal()
+        telegram({ login, cancel -> login.check(cancel) }, unreachable = ::openLocal, then = ::reached)
+    }
+
+    /**
+     * Without a network, a phone that was signed in still shows its drives, and on them what is kept
+     * here. Signing out and signing in anew both empty that list.
+     */
+    private fun openLocal() {
+        if (login == null || state.screen != Screen.Phone) return
+        val drives = repository.drives
+        if (drives.isEmpty()) {
+            set(state.copy(connectionFailed = true))
+        } else {
+            set(state.copy(screen = Screen.Drives, drives = drives, connectionFailed = false, error = null))
+        }
+    }
 
     /** [phone] is what was typed, after the country's [prefix]. */
     fun sendCode(phone: String, prefix: String = "") {
@@ -677,7 +716,7 @@ class AppModel(
     }
 
     fun submitCode(code: String) = when {
-        login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, ::reached)
+        login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, then = ::reached)
         code == FakeRepository.CODE -> show(Screen.Password)
         else -> fail(SignInError.CodeWrong)
     }
@@ -1397,7 +1436,12 @@ class AppModel(
 
     /** To the recycle bin, folders with what is inside. */
     fun deleteSelected() {
-        val chosen = state.entries.filter { it.id in state.selected }
+        val picked = state.selected
+        val above = { at: Int? -> state.entries.find { it.id == at }?.parent }
+        // What is in a chosen folder goes with it: deleted again in the bin, it would be gone for good.
+        val chosen = state.entries.filter { entry ->
+            entry.id in picked && generateSequence(entry.parent, above).none { it in picked }
+        }
         set(state.copy(selected = emptySet()))
         if (state.readOnly || chosen.isEmpty()) return
         if (login != null) {
@@ -1532,20 +1576,22 @@ class AppModel(
                     // Removed once: a second file of that name in the batch is numbered.
                     val replaced = old.remove(file.name.lowercase())
                     if (replaced != null && choice == Duplicate.Skip) continue
-                    if (replaced != null && choice == Duplicate.Replace) {
-                        // To the recycle bin, so it can be had back if the send fails.
-                        repository.delete(replaced.id)
-                        taken -= file.name.lowercase()
-                    }
+                    val replacing = replaced?.id?.takeIf { choice == Duplicate.Replace }
+                    // The old file stays until the new one is whole on the drive, so the new one is numbered.
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
                     // Copied whole while that leaves as much room again, so the original can go at once.
                     val descriptor = file.descriptor
                     val drive = repository.openDrive
                     if (descriptor != null && drive != null && file.size > room() / 2) {
-                        sendInParts(SavedSend(drive, folder, name, file.size, file.source), into, descriptor)
+                        val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replacing)
+                        sendInParts(saved, into, descriptor)
                     } else {
                         content().use { into.add(folder, name, it) }
+                        if (replacing != null) {
+                            swap(replacing, folder, name)
+                            taken -= name.lowercase()
+                        }
                     }
                 }
             }
@@ -1555,6 +1601,16 @@ class AppModel(
             queue()
             onUploadAction(true)
         }
+    }
+
+    /** The file [old] goes to the recycle bin and [sent], now whole beside it, takes its name. */
+    private fun swap(old: Int, parent: Int?, sent: String) {
+        val there = repository.entries.filter { it.parent == parent && !it.isFolder }
+        // Gone or moved meanwhile, or the new one not listed: nothing is removed.
+        val before = there.find { it.id == old } ?: return
+        val new = there.find { it.name == sent && it.id != old } ?: return
+        repository.delete(old)
+        repository.move(new.id, parent, before.name)
     }
 
     private fun add(

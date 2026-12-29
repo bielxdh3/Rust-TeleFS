@@ -26,6 +26,13 @@ private class SavedDrive : BackupDrive {
         entries += Entry(entries.size + 1, name, parent, folder, size, LocalDate.EPOCH, false)
     }
 
+    /** As the real drive deletes: the file keeps its number and goes under ".Trash". */
+    fun bin(name: String) {
+        entry(null, ".Trash", folder = true, size = 0)
+        val into = entries.last().id
+        entries.replaceAll { if (it.name == name) it.copy(parent = into) else it }
+    }
+
     fun paths(): List<String> = entries.filter { !it.isFolder }.map { path(it) }.sorted()
 
     private fun path(entry: Entry): String =
@@ -82,6 +89,20 @@ class BackupTest {
         drive.confirmed = true
         move()
         assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
+    }
+
+    @Test
+    fun aMoveFolderKeepsOnThePhoneWhatWentToTheRecycleBin() {
+        val moving = camera.copy(move = true)
+        val move = { runBlocking { Backup(phone, record).run(moving, drive) } }
+        phone.put("a.jpg", 10)
+        move()
+
+        drive.bin("a.jpg")
+        drive.confirmed = true
+        move()
+
+        assertEquals(emptyList<String>(), phone.deleted)
     }
 
     @Test

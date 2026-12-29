@@ -48,11 +48,11 @@ fun AppState.used(): Used {
 }
 
 /** In the order they were starred; what is gone from the drive is left out. */
-fun AppState.favorites(): List<Entry> = stars.mapNotNull { id -> entries.find { it.id == id } }
+fun AppState.favorites(): List<Entry> = live().let { there -> stars.mapNotNull { id -> there.find { it.id == id } } }
 
 /** Opened files first, the latest first, then the newest of the rest. */
 fun AppState.recent(): List<Recent> {
-    val byId = entries.filter { !it.isFolder }.associateBy { it.id }
+    val byId = live().filter { !it.isFolder }.associateBy { it.id }
     val used = opened.mapNotNull { (id, day) -> byId[id]?.let { Recent(it, day, true) } }
     val seen = used.map { it.entry.id }.toSet()
     val others = byId.values.filter { it.id !in seen }.sortedByDescending { it.modified }

@@ -14,13 +14,20 @@ private val extensions = mapOf(
 
 fun category(name: String) = extensions[name.substringAfterLast('.', "").lowercase()] ?: Category.Other
 
+/** The entries outside the recycle bin. */
+fun AppState.live(): List<Entry> {
+    val gone = binned(entries)
+    return if (gone.isEmpty()) entries else entries.filterNot { it.id in gone }
+}
+
 /** The whole drive's files of one kind, newest first. */
 fun AppState.gallery(of: Category): List<Entry> =
-    entries.filter { !it.isFolder && (of == Category.All || category(it.name) == of) }
+    live().filter { !it.isFolder && (of == Category.All || category(it.name) == of) }
         .sortedByDescending { it.modified }
 
 /** The folders that hold files, with how many, by name. */
 fun AppState.albums(): List<Pair<Entry, Int>> {
+    val entries = live()
     val counts = entries.filter { !it.isFolder }.groupingBy { it.parent }.eachCount()
     return entries.filter { it.isFolder }.mapNotNull { folder -> counts[folder.id]?.let { folder to it } }
         .sortedBy { it.first.name.lowercase() }

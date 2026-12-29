@@ -34,4 +34,23 @@ class GalleryTest {
         val albums = state.albums().map { it.first.name to it.second }
         assertEquals(listOf("Documentos" to 1, "Fotos" to 13), albums)
     }
+
+    @Test
+    fun whatIsInTheRecycleBinIsNotAmongThePhotosOrTheRecent() {
+        fun entry(id: Int, name: String, parent: Int?, folder: Boolean = false) =
+            Entry(id, name, parent, folder, 1, java.time.LocalDate.EPOCH, false)
+        val state = AppState(
+            entries = listOf(
+                entry(1, ".Trash", null, folder = true),
+                entry(2, "Old", 1, folder = true),
+                entry(3, "gone.jpg", 2),
+                entry(4, "here.jpg", null),
+            ),
+            opened = listOf(3 to java.time.LocalDate.EPOCH),
+        )
+
+        assertEquals(listOf("here.jpg"), state.gallery(Category.All).map { it.name })
+        assertEquals(emptyList<Entry>(), state.albums().map { it.first })
+        assertEquals(listOf("here.jpg"), state.recent().map { it.entry.name })
+    }
 }

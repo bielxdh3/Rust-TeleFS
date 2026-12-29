@@ -895,6 +895,47 @@ async fn encryption_is_turned_on_and_the_password_changed_from_the_phone() {
         .unwrap();
 }
 
+/// The new key is in use once it is wrapped: a publish that fails after that is sent by the next
+/// sync, and must not read as "nothing changed".
+#[tokio::test]
+async fn a_password_that_took_effect_is_not_reported_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let phone = registry(&dir.path().join("a"), &fake);
+    let cancel = Cancellation::new();
+    let record = phone.create("Secret", &cancel).unwrap();
+    let keys = MemoryKeyStore::new();
+    let refused = || TgError::rpc(400, "MEDIA_INVALID", None);
+
+    fake.fail_next("send_document", 1, refused());
+    phone
+        .enable_encryption(&record.id, &keys, "first-password", &cancel)
+        .unwrap();
+    assert!(phone.drives().unwrap()[0].encrypted);
+
+    fake.fail_next("send_document", 1, refused());
+    phone
+        .change_password(
+            &record.id,
+            &keys,
+            "first-password",
+            "second-password",
+            &cancel,
+        )
+        .unwrap();
+
+    phone.sync(&record.id, &cancel).unwrap();
+    let other = registry(&dir.path().join("b"), &fake);
+    other.adopt(record.channel_id, &cancel).unwrap();
+    other
+        .open(
+            &record.id,
+            Some((&MemoryKeyStore::new(), "second-password")),
+            &cancel,
+        )
+        .unwrap();
+}
+
 #[test]
 fn a_drive_without_a_name_is_not_made() {
     let dir = tempfile::tempdir().unwrap();
