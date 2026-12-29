@@ -69,7 +69,7 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
     }
 }
 
-private class FakeFile(private val node: Node) : OpenFile(NoHandle) {
+private class FakeFile(private val node: Node, private val closed: (ULong) -> Unit = {}) : OpenFile(NoHandle) {
     var written = ByteArray(0)
     var complete = false
 
@@ -82,6 +82,7 @@ private class FakeFile(private val node: Node) : OpenFile(NoHandle) {
 
     override fun closeFile() {
         complete = true
+        closed(written.size.toULong())
     }
 
     override fun close() = Unit
@@ -134,8 +135,11 @@ private class FakeDrive : RemoteDrive(NoHandle) {
         nodes.remove(id)
     }
 
-    override fun createFile(parent: ULong, name: String): OpenFile =
-        FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
+    override fun createFile(parent: ULong, name: String): OpenFile {
+        val made = node(parent, name, NodeKind.FILE)
+        // As the real drive does, the file then has the size of what was written.
+        return FakeFile(made) { size -> nodes[made.id]?.let { nodes[made.id] = it.copy(size = size) } }.also { files += it }
+    }
 
     override fun open(id: ULong): OpenFile = FakeFile(nodes.getValue(id))
 
