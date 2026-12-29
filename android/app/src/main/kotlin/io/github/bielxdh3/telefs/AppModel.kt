@@ -630,6 +630,21 @@ class AppModel(
             },
         )
         discover()
+        showAccount()
+    }
+
+    /** Shown in the settings; without an answer the row is left out. */
+    private fun showAccount() {
+        val login = login ?: return
+        if (state.offline) return
+        val mine = session0
+        scope.launch {
+            val info = attempt { Cancellation().use { login.account(it) } }.getOrNull() ?: return@launch
+            if (session0 !== mine) return@launch
+            val digits = info.phone
+            val shown = if (digits.length > 8) digits.take(4) + "••••" + digits.takeLast(4) else digits
+            set(state.copy(account = Account(info.name, "+$shown")))
+        }
     }
 
     /** The search whose answer is wanted, and the session an addition belongs to. */

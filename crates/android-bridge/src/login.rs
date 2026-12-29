@@ -10,7 +10,7 @@
 //! it across in, and not what the Telegram client copies from it.
 
 use crate::error::BridgeError;
-use crate::ffi::CodeDelivery;
+use crate::ffi::{AccountInfo, CodeDelivery};
 use crate::runtime::{Cancellation, run};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,6 +25,7 @@ type Result<T> = std::result::Result<T, BridgeError>;
 
 pub struct Login<T> {
     auth: Arc<Auth<T>>,
+    transport: Arc<T>,
     /// Held by the step that is running.
     turn: Arc<tokio::sync::Mutex<()>>,
     /// Stops the latest QR code.
@@ -39,6 +40,7 @@ impl<T: Transport> Login<T> {
         clock: Clock,
     ) -> Self {
         Self {
+            transport: transport.clone(),
             auth: Arc::new(Auth::new(transport, creds, secrets, clock)),
             turn: Arc::default(),
             qr: Mutex::default(),
@@ -57,6 +59,20 @@ impl<T: Transport> Login<T> {
     pub async fn check(&self, cancel: &Cancellation) -> Result<AuthState> {
         let auth = self.auth.clone();
         self.step(cancel, async move { auth.check().await }).await
+    }
+
+    /// Who is signed in. Read-only, so it does not wait for a turn.
+    pub async fn account(&self, cancel: &Cancellation) -> Result<AccountInfo> {
+        let (transport, token) = (self.transport.clone(), cancel.token());
+        run(async move {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(BridgeError::from(AuthError::Cancelled)),
+                account = transport.account() => account.map_err(BridgeError::from),
+            }
+        })
+        .await
+        .map(|(name, phone)| AccountInfo { name, phone })
     }
 
     /// Returns where the code was sent.

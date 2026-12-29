@@ -163,6 +163,12 @@ impl From<uploads::Upload> for Upload {
 
 /// One file in the recycle bin. `path` is where it was, relative to the drive.
 #[derive(uniffi::Record)]
+pub struct AccountInfo {
+    pub name: String,
+    pub phone: String,
+}
+
+#[derive(uniffi::Record)]
 pub struct TrashItem {
     pub id: u64,
     pub path: String,
@@ -644,6 +650,7 @@ trait LoginOps: Send + Sync {
         cancel: &'a runtime::Cancellation,
     ) -> Pending<'a, CodeDelivery>;
     fn resend_code<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, CodeDelivery>;
+    fn account<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, AccountInfo>;
     fn submit_code<'a>(
         &'a self,
         code: String,
@@ -673,6 +680,10 @@ impl<T: Transport> LoginOps for login::Login<T> {
         cancel: &'a runtime::Cancellation,
     ) -> Pending<'a, CodeDelivery> {
         Box::pin(async move { Ok(self.request_code(phone, cancel).await?) })
+    }
+
+    fn account<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, AccountInfo> {
+        Box::pin(async move { Ok(self.account(cancel).await?) })
     }
 
     fn resend_code<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, CodeDelivery> {
@@ -740,6 +751,11 @@ impl Login {
         cancel: Arc<Cancellation>,
     ) -> Result<CodeDelivery> {
         self.0.request_code(phone, &cancel.0).await
+    }
+
+    /// The signed-in account's name and phone.
+    pub async fn account(&self, cancel: Arc<Cancellation>) -> Result<AccountInfo> {
+        self.0.account(&cancel.0).await
     }
 
     /// Send the pending code again, the next way Telegram offers. Returns where it went.

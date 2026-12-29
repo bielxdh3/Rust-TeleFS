@@ -94,6 +94,14 @@ async fn a_requested_code_says_how_it_was_delivered() {
 }
 
 #[tokio::test]
+async fn the_account_gives_the_name_and_phone_for_the_settings() {
+    let (_, _, login) = login();
+    let account = login.account(&Cancellation::new()).await.unwrap();
+    assert_eq!(account.name, "Test Account");
+    assert_eq!(account.phone, "10000000000");
+}
+
+#[tokio::test]
 async fn a_code_can_be_sent_again_and_says_where_it_went() {
     let (transport, _, login) = login();
     let cancel = Cancellation::new();
