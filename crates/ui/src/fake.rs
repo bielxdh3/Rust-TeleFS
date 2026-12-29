@@ -414,6 +414,10 @@ impl FakeAgent {
                 }
                 Ok(ResponseBody::Ack)
             }
+            ResumeUploadPack { drive, .. } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::Ack)
+            }
             PauseAllUploads { drive } => {
                 if let Some(drive) = drive {
                     Self::find(&mut s, &drive)?;

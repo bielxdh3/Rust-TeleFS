@@ -263,6 +263,23 @@ impl Queue {
         })
     }
 
+    /// Resume every paused job of package `pack`, a failed one starting over.
+    pub(crate) fn resume_pack(&self, pack: u64) -> Result<u64> {
+        self.db.tx_durable(|c| {
+            Ok(c.execute(
+                "UPDATE upload_jobs SET paused = 0,
+                     state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
+                     attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END,
+                     next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
+                     last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
+                     updated_at = ?1
+                 WHERE pack = ?2 AND paused = 1
+                   AND state IN ('staged', 'queued', 'uploading', 'failed')",
+                (now_ms(), pack as i64),
+            )? as u64)
+        })
+    }
+
     /// Persistently pause every active upload and return the nodes whose state changed.
     pub(crate) fn pause_all(&self) -> Result<Vec<NodeId>> {
         self.db.tx_durable(|c| {

@@ -2875,6 +2875,7 @@ fn packed_state() -> UploadsState {
         sent_bytes: sent_files * 2_000,
         sending: 1_000 - sent_files,
         paused: 0,
+        rows: 0,
     };
     let mut reply = drive("d1", Vec::new());
     reply.packs = vec![pack(1, 400), pack(2, 0)];
@@ -2949,4 +2950,150 @@ fn clicking_a_package_asks_for_its_files() {
 
 fn uploads_harness_with(state: UploadsState) -> Harness<'static, UploadsState> {
     harness_with(1_280.0, state)
+}
+
+/// A window on `state` that keeps what the clicks ask for.
+fn acting_harness(
+    state: UploadsState,
+) -> (Harness<'static, UploadsState>, Rc<RefCell<Vec<Action>>>) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                seen.borrow_mut()
+                    .extend(render(ui, state, &[], 120_000, 0, 0, WriteMode::SaveSsd));
+            },
+            state,
+        );
+    harness.run_steps(10);
+    (harness, actions)
+}
+
+/// The requests the window sends for what was clicked over `state`.
+fn requests_for(state: UploadsState, actions: &[Action]) -> Vec<telefs_ipc::protocol::RequestBody> {
+    let mut model = Model::new(
+        UiPrefs::default(),
+        Default::default(),
+        std::time::Instant::now(),
+        120,
+    );
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model.uploads = state;
+    for action in actions {
+        model.act(action.clone());
+    }
+    model
+        .take_requests()
+        .into_iter()
+        .map(|(_, request)| request)
+        .collect()
+}
+
+/// The second package on screen, its one listed file paused.
+fn paused_pack_state() -> UploadsState {
+    let mut state = packed_state();
+    for pack in state.packs.get_mut("d1").unwrap() {
+        pack.paused = pack.sending;
+        pack.sending = 0;
+    }
+    state.open_pack = Some(OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 0,
+        total: 1,
+        files: vec![file(UploadFileState::Paused)],
+    });
+    state
+}
+
+#[test]
+fn a_paused_package_can_be_resumed() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(paused_pack_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Resume package")
+        .click();
+    harness.run();
+
+    let sent = requests_for(paused_pack_state(), &actions.borrow());
+    assert!(
+        matches!(
+            &sent[..],
+            [telefs_ipc::protocol::RequestBody::ResumeUploadPack { drive, pack: 2 }] if drive == "d1"
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_paused_file_of_a_package_can_be_resumed() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(paused_pack_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Resume upload")
+        .click();
+    harness.run();
+
+    let sent = requests_for(paused_pack_state(), &actions.borrow());
+    assert!(
+        matches!(
+            &sent[..],
+            [telefs_ipc::protocol::RequestBody::SetUploadPaused {
+                node: 7,
+                paused: false,
+                ..
+            }]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn pause_all_reaches_the_agent_when_there_are_only_packages() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(packed_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Pause all")
+        .click();
+    harness.run();
+
+    let sent = requests_for(packed_state(), &actions.borrow());
+    assert!(
+        matches!(
+            &sent[..],
+            [telefs_ipc::protocol::RequestBody::PauseAllUploads { drive: None }]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_failed_packaged_file_is_not_counted_twice_in_what_is_listed() {
+    set_lang(Lang::EnUs);
+    let mut reply = drive("d1", vec![file(UploadFileState::Failed)]);
+    reply.packs = vec![UploadPack {
+        pack: 1,
+        number: 1,
+        of: 1,
+        files: 3,
+        rows: 1,
+        ..UploadPack::default()
+    }];
+    // the other two files of the package, and five that are listed nowhere
+    reply.omitted = UploadTotals {
+        files: 7,
+        ..UploadTotals::default()
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+
+    let harness = uploads_harness_with(state);
+
+    harness.get_by_label("5 more not listed");
 }

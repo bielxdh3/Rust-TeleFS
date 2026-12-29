@@ -73,6 +73,14 @@ impl<S: RemoteStorage> Volume<S> {
     /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
+        self.progress_of(day_start_ms, None)
+    }
+
+    fn progress_of(
+        &self,
+        day_start_ms: i64,
+        only_pack: Option<u64>,
+    ) -> Result<(Vec<UploadFileProgress>, u64)> {
         let (_, _, part_size) = self.part_geometry();
         // A write gives the file a new publication while parts sent under the old one are still
         // on the wire: those count too, or a copy in progress shows nothing at all.
@@ -96,6 +104,7 @@ impl<S: RemoteStorage> Volume<S> {
                      FROM upload_jobs j JOIN nodes n ON n.id = j.node
                      WHERE n.deleted = 0 AND n.kind = 1
                        AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
+                       AND (?2 IS NULL OR j.pack = ?2)
                  ), paths(node, parent, path) AS (
                      SELECT node, parent, name FROM jobs
                      UNION ALL
@@ -141,7 +150,7 @@ impl<S: RemoteStorage> Volume<S> {
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node"
                     .replace("ON_THE_WIRE", &on_the_wire),
             )?;
-            let rows = statement.query_map([day_start_ms], |row| {
+            let rows = statement.query_map((day_start_ms, only_pack.map(|pack| pack as i64)), |row| {
                 Ok((
                     row.get::<_, i64>(0)? as u64,
                     row.get::<_, String>(1)?,
@@ -345,6 +354,7 @@ impl<S: RemoteStorage> Volume<S> {
         // nothing else holds two node guards, so taking them all cannot deadlock
         let guards: Vec<_> = ids.iter().map(|&id| self.guard(id)).collect();
         let mut states: Vec<_> = guards.iter().map(|guard| lock(guard)).collect();
+        // the cached bytes go only once this has committed: a failed commit keeps them
         let cancelled = self.inner.db.tx_durable(|c| {
             let obsolete_at = crate::db::next_retention_timestamp_tx(c)?;
             let mut cancelled = Vec::new();
@@ -390,6 +400,21 @@ impl<S: RemoteStorage> Volume<S> {
         }
         discarded?;
         Ok(cancelled.len() as u64)
+    }
+
+    /// Resume every paused file of package `pack`.
+    pub fn resume_upload_pack(&self, pack: u64) -> Result<u64> {
+        self.require_writable()?;
+        self.inner.queue.resume_pack(pack)
+    }
+
+    /// [`Self::upload_progress`] for the files of one package.
+    pub fn upload_pack_progress(
+        &self,
+        day_start_ms: i64,
+        pack: u64,
+    ) -> Result<Vec<UploadFileProgress>> {
+        Ok(self.progress_of(day_start_ms, Some(pack))?.0)
     }
 
     /// Pause active upload jobs for every mounted file in this volume.

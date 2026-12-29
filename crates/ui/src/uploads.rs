@@ -1017,7 +1017,10 @@ fn page(
             widgets::title(ui, "Files", 16.0);
             // every row not drawn here is still counted in the figures above
             let listed = visible_files.len() as u64
-                + shown_packs.iter().map(|(_, pack)| pack.files).sum::<u64>();
+                + shown_packs
+                    .iter()
+                    .map(|(_, pack)| pack.files.saturating_sub(pack.rows))
+                    .sum::<u64>();
             let hidden = totals.files.saturating_sub(listed);
             if hidden > 0 {
                 widgets::muted(ui, trf("{} more not listed", &[hidden.to_string()]));
@@ -1067,7 +1070,7 @@ fn page(
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
                 let height = match opened {
-                    Some((_, pack)) => pack_panel(ui, &tones, pack),
+                    Some((drive, pack)) => pack_panel(ui, &tones, drive, pack, &mut actions),
                     None => detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions),
                 };
                 remember(ui, &mut state.detail_height, height);
@@ -1098,7 +1101,7 @@ fn page(
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             let height = match opened {
-                Some((_, pack)) => pack_panel(ui, &tones, pack),
+                Some((drive, pack)) => pack_panel(ui, &tones, drive, pack, &mut actions),
                 None => detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions),
             };
             remember(ui, &mut state.detail_height, height);
@@ -2025,13 +2028,32 @@ fn pack_files(
             for file in &open.files {
                 let key = (open.drive.clone(), file.node);
                 file_row(ui, tones, &key, file, false, now_ms);
+                let icon = widgets::icon::PLAY;
+                if effective_state(file) == UploadFileState::Paused
+                    && upload_action_button(ui, Kind::Secondary, icon, "Resume upload", true)
+                        .clicked()
+                {
+                    actions.push(Action::SetUploadPaused {
+                        drive: open.drive.clone(),
+                        node: file.node,
+                        path: file.path.clone(),
+                        publication_id: file.publication_id,
+                        paused: false,
+                    });
+                }
                 ui.add_space(6.0);
             }
         });
 }
 
 /// The package on screen: its own ring, with what Windows handed over beside it.
-fn pack_panel(ui: &mut Ui, tones: &Tones, pack: &UploadPack) -> f32 {
+fn pack_panel(
+    ui: &mut Ui,
+    tones: &Tones,
+    drive: &DriveId,
+    pack: &UploadPack,
+    actions: &mut Vec<Action>,
+) -> f32 {
     let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
     let batch = Batch {
         sent_bytes: pack.sent_bytes,
@@ -2060,6 +2082,17 @@ fn pack_panel(ui: &mut Ui, tones: &Tones, pack: &UploadPack) -> f32 {
                     );
                 });
             });
+            if pack.paused > 0 {
+                ui.add_space(theme::space::M);
+                let icon = widgets::icon::PLAY;
+                if upload_action_button(ui, Kind::Secondary, icon, "Resume package", true).clicked()
+                {
+                    actions.push(Action::ResumePack {
+                        drive: drive.clone(),
+                        pack: pack.pack,
+                    });
+                }
+            }
         },
     );
     rect.height()

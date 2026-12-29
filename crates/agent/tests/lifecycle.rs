@@ -7567,6 +7567,12 @@ async fn waiting_small_files_are_reported_as_a_package_and_cancelled_with_the_re
     )
     .await;
     assert_eq!(progress().await.packs[0].paused, 3);
+    let resume = RequestBody::ResumeUploadPack {
+        drive: drive.id.clone(),
+        pack: pack.pack,
+    };
+    ok(&fx.agent, resume).await;
+    assert_eq!(progress().await.packs[0].paused, 0);
     ok(&fx.agent, RequestBody::CancelAllUploads { drive: all }).await;
     let after = progress().await;
     assert!(

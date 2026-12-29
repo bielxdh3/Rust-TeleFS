@@ -165,24 +165,40 @@ const UPLOAD_PARALLELISM: usize = 32;
 /// the totals and the envelope.
 const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
 
-/// Leave out the rows that do not fit one frame, adding them to `omitted`. The window drops an
+/// Leave out the packages and rows that do not fit one frame, adding the rows to `omitted` (a
+/// packaged file is there already). Finished packages are the first left out. The window drops an
 /// active row it is not sent, so the queued ones, which show no progress, are the first left out.
 fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
-    let size = |file: &UploadFileProgress| serde_json::to_vec(file).map_or(0, |row| row.len() + 1);
-    let total: usize = drives.iter().flat_map(|d| &d.files).map(size).sum();
+    fn size(item: &impl serde::Serialize) -> usize {
+        serde_json::to_vec(item).map_or(0, |json| json.len() + 1)
+    }
+    let total: usize = drives
+        .iter()
+        .map(|d| d.files.iter().map(size).sum::<usize>() + d.packs.iter().map(size).sum::<usize>())
+        .sum();
     if total <= PROGRESS_ROWS_BYTES {
         return;
     }
     let share = PROGRESS_ROWS_BYTES / drives.len().max(1);
     for drive in drives {
+        let mut used = 0;
+        drive
+            .packs
+            .sort_by_key(|pack| pack.sending == 0 && pack.paused == 0);
+        let fits = drive.packs.iter().take_while(|pack| {
+            used += size(*pack);
+            used <= share
+        });
+        let keep = fits.count();
+        drive.packs.truncate(keep);
+        drive.packs.sort_by_key(|pack| pack.pack);
         drive.files.sort_by_key(|file| match file.state {
             UploadFileState::Queued => 2,
             UploadFileState::Confirmed | UploadFileState::Cancelled => 1,
             _ => 0,
         });
-        let mut used = 0;
         let fits = drive.files.iter().take_while(|file| {
-            used += size(file);
+            used += size(*file);
             used <= share
         });
         let keep = fits.count();
@@ -223,6 +239,7 @@ fn group_packs(
                 pack.sent_bytes += if done { file.size } else { file.bytes_sent };
                 pack.sending += u64::from(matches!(file.state, State::Queued | State::Sending));
                 pack.paused += u64::from(matches!(file.state, State::Paused | State::Pausing));
+                pack.rows += u64::from(kept);
                 *recent |= !done
                     || file
                         .finished_at_ms
@@ -5121,10 +5138,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             })
             .div_euclid(86_400_000)
             * 86_400_000;
-        let (mut files, _) = off_runtime(move || volume.upload_progress(day_start_ms)).await?;
-        files.retain(|file| {
-            file.size <= BUNDLE_MAX_FILE && file.pack.is_some_and(|(of, _)| of == pack)
-        });
+        let mut files =
+            off_runtime(move || volume.upload_pack_progress(day_start_ms, pack)).await?;
+        files.retain(|file| file.size <= BUNDLE_MAX_FILE);
         files.sort_by_key(|file| file.node);
         let total = files.len() as u64;
         let files = files
@@ -5139,6 +5155,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             total,
             files,
         })
+    }
+
+    async fn resume_upload_pack(
+        &self,
+        drive: String,
+        pack: u64,
+    ) -> Result<ResponseBody, ErrorBody> {
+        let (_, volume) = self.volume_of(&drive).await?;
+        off_runtime(move || volume.resume_upload_pack(pack)).await?;
+        Ok(ResponseBody::Ack)
     }
 
     async fn pause_all_uploads(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
@@ -6246,6 +6272,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
             }
             PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
+            ResumeUploadPack { drive, pack } => self.resume_upload_pack(drive, pack).await,
             CancelAllUploads { drive } => self.cancel_all_uploads(drive).await,
             SetCacheOptions { drive, cache_limit } => {
                 validate_cache_limit(cache_limit)?;
