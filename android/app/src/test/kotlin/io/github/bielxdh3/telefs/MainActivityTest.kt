@@ -107,6 +107,21 @@ class MainActivityTest {
         assertFalse(model.state.offline)
     }
 
+    // Nobody watches the network once the screen is gone: what was lost then must not hold the queue.
+    @Test
+    fun aNetworkLostBeforeLeavingDoesNotHoldTheUploads() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        idle()
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        val network = connectivity.activeNetwork!!
+        shadowOf(connectivity).networkCallbacks.forEach { it.onLost(network) }
+        idle()
+
+        controller.pause().stop()
+
+        assertEquals(true, UploadHost.policy.maySend())
+    }
+
     @Test
     fun comingToTheForegroundStartsTheServiceForWhatIsQueued() {
         executor.add("a.mp4", 100)

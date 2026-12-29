@@ -68,6 +68,13 @@ class ViewerTest {
     }
 
     @Test
+    fun aLongTextSaysThatOnlyItsStartIsShown() {
+        open(temp("big.log").apply { writeText(("x".repeat(999) + "\n").repeat(300)) })
+        val notice = "Only the start of the file is shown."
+        rule.waitUntil { rule.onAllNodesWithText(notice).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test
     fun aVideoAndASongPlayInTheApp() {
         open(temp("clip.mp4").apply { writeText("x") })
         rule.onNodeWithContentDescription("Play").assertExists()
