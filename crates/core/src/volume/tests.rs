@@ -2944,3 +2944,56 @@ async fn writing_on_does_not_fail_the_duplicate_check_of_an_earlier_part() {
     let b = v.open_file("/b.bin").unwrap();
     assert_eq!(v.read(b, 0, data.len()).await.unwrap(), data);
 }
+
+// ---------- part size and buffer changed while a file is being written ----------
+
+/// Write a file eight times the RAM buffer, calling `change` halfway, then upload it. The file
+/// keeps the part size it started with (`part` blocks), so every write succeeds and the content
+/// arrives; a file started afterwards gets `next` blocks.
+async fn settings_change_mid_file(part: u64, next: u64, change: fn(&Vol)) {
+    const BLOCK: u64 = 256;
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 * BLOCK);
+    fx.cfg.block_size = BLOCK;
+    fx.cfg.stall_timeout = Duration::from_secs(10);
+    let v = fx.open("A");
+    v.set_part_size(part * BLOCK);
+    let data = pattern((64 * BLOCK) as usize);
+    let h = v.create("/big").unwrap();
+    let mut shown = 0;
+    for (i, chunk) in data.chunks(BLOCK as usize).enumerate() {
+        if i == 32 {
+            change(&v);
+            shown = v.upload_progress(0).unwrap().0.remove(0).part_size_bytes;
+        }
+        v.write(h, i as u64 * BLOCK, chunk).await.unwrap();
+    }
+    v.close(h).unwrap();
+    upload_all(&v).await;
+    assert_eq!(v.stats().unwrap().queue.failed, 0);
+    let h = v.open_file("/big").unwrap();
+    assert_eq!(v.read(h, 0, data.len()).await.unwrap(), data);
+    assert_eq!(shown, part * BLOCK);
+
+    let h = v.create("/next").unwrap();
+    v.write(h, 0, b"x").await.unwrap();
+    v.close(h).unwrap();
+    let progress = v.upload_progress(0).unwrap().0.remove(0);
+    assert_eq!(progress.part_size_bytes, next * BLOCK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_larger_part_size_chosen_mid_file_applies_to_the_next_file() {
+    settings_change_mid_file(2, 4, |v| v.set_part_size(4 * 256)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smaller_part_size_chosen_mid_file_applies_to_the_next_file() {
+    settings_change_mid_file(4, 2, |v| v.set_part_size(2 * 256)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_buffer_shrunk_below_the_part_size_mid_file_does_not_fail_it() {
+    settings_change_mid_file(4, 1, |v| v.set_staging_limit(2 * 256)).await;
+}
