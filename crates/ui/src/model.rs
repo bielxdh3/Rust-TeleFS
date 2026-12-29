@@ -855,7 +855,10 @@ fn engine_message(message: &str) -> Option<String> {
         return Some(if detail.ends_with("(os error 112)") {
             tr("This PC's disk is full. Free some space and try again.").into_owned()
         } else {
-            tf!("TeleFS could not read or write a file on this PC: {}", detail)
+            tf!(
+                "TeleFS could not read or write a file on this PC: {}",
+                detail
+            )
         });
     }
     if let Some(detail) = message.strip_prefix("database error: ") {
@@ -865,7 +868,9 @@ fn engine_message(message: &str) -> Option<String> {
         ));
     }
     if message.starts_with("transient storage error: ") {
-        return Some(tr("Could not reach Telegram. Check the connection and try again.").into_owned());
+        return Some(
+            tr("Could not reach Telegram. Check the connection and try again.").into_owned(),
+        );
     }
     message
         .strip_prefix("permanent storage error: ")
