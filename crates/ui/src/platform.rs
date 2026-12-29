@@ -155,6 +155,20 @@ impl Drop for GlobalMemoryLock {
     }
 }
 
+/// For text selected on screen; a clipboard held by another program just misses this copy.
+pub fn copy_to_system_clipboard(text: &str) {
+    #[cfg(windows)]
+    {
+        let mut clipboard = WindowsClipboardWriter {
+            // SAFETY: called on the UI thread while its TeleFS window is active.
+            owner: unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() },
+        };
+        let _ = clipboard.write_text(text);
+    }
+    #[cfg(not(windows))]
+    let _ = text;
+}
+
 #[cfg(windows)]
 struct WindowsClipboardWriter {
     owner: windows_sys::Win32::Foundation::HWND,

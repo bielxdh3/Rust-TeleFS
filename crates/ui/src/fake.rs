@@ -402,6 +402,12 @@ impl FakeAgent {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::Ack)
             }
+            CancelAllUploads { drive } => {
+                if let Some(drive) = drive {
+                    Self::find(&mut s, &drive)?;
+                }
+                Ok(ResponseBody::Ack)
+            }
             PauseAllUploads { drive } => {
                 if let Some(drive) = drive {
                     Self::find(&mut s, &drive)?;

@@ -4,6 +4,7 @@ use super::{Volume, lock};
 use crate::error::Result;
 use crate::queue::JobState;
 use crate::storage::{RemoteStorage, UploadId};
+use rusqlite::OptionalExtension;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadFileState {
@@ -306,6 +307,68 @@ impl<S: RemoteStorage> Volume<S> {
     /// `(files only in RAM, of which wait for the user)`: what stopping now would lose.
     pub fn ram_only_uploads(&self) -> Result<(u64, u64)> {
         self.inner.queue.ram_only()
+    }
+
+    /// Cancel everything not sent yet, in one transaction however many files there are. A file
+    /// never sent leaves the drive; an edited one goes back to what was sent.
+    pub fn cancel_all_uploads(&self) -> Result<u64> {
+        const UNSENT: &str = "SELECT n.version FROM upload_jobs j JOIN nodes n ON n.id = j.node
+             WHERE j.node = ?1 AND n.deleted = 0 AND n.kind = 1
+               AND j.state IN ('staged', 'queued', 'uploading', 'failed')";
+        self.require_writable()?;
+        let ids: Vec<u64> = self.inner.db.with(|c| {
+            let mut statement = c.prepare("SELECT node FROM upload_jobs ORDER BY node")?;
+            let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|node| node as u64)
+                .collect())
+        })?;
+        // nothing else holds two node guards, so taking them all cannot deadlock
+        let guards: Vec<_> = ids.iter().map(|&id| self.guard(id)).collect();
+        let mut states: Vec<_> = guards.iter().map(|guard| lock(guard)).collect();
+        let cancelled = self.inner.db.tx_durable(|c| {
+            let obsolete_at = crate::db::next_retention_timestamp_tx(c)?;
+            let mut cancelled = Vec::new();
+            for (at, &id) in ids.iter().enumerate() {
+                // confirmed meanwhile: it was sent, and stays
+                let version: Option<i64> = c
+                    .prepare_cached(UNSENT)?
+                    .query_row([id as i64], |row| row.get(0))
+                    .optional()?;
+                let Some(version) = version else {
+                    continue;
+                };
+                self.inner.cache.drop_entry(c, id)?;
+                if version == 0 {
+                    crate::catalog::delete(c, id)?;
+                } else {
+                    c.execute("DELETE FROM upload_jobs WHERE node = ?1", [id as i64])?;
+                    c.execute(
+                        "UPDATE parts SET state = 'obsolete', obsolete_at = ?1
+                         WHERE node = ?2 AND state = 'staged'",
+                        (obsolete_at, id as i64),
+                    )?;
+                    let sent: i64 = c.query_row(
+                        "SELECT COALESCE(SUM(len), 0) FROM parts
+                         WHERE node = ?1 AND version = ?2 AND state = 'live'",
+                        (id as i64, version),
+                        |row| row.get(0),
+                    )?;
+                    crate::catalog::set_size_tx(c, id, sent as u64)?;
+                }
+                cancelled.push(at);
+            }
+            Ok(cancelled)
+        })?;
+        for &at in &cancelled {
+            states[at].bump_all();
+            states[at].staged = false;
+            states[at].unsynced = false;
+            self.cancel_node(ids[at]);
+        }
+        Ok(cancelled.len() as u64)
     }
 
     /// Pause active upload jobs for every mounted file in this volume.

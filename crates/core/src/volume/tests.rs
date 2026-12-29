@@ -2726,3 +2726,38 @@ async fn upload_progress_keeps_a_part_on_the_wire_while_the_copy_goes_on() {
     assert_eq!((file.in_flight_parts, file.bytes_sent), (1, 256 * 1024));
     fx.storage.resume_puts();
 }
+
+/// Cancel all: a file never sent leaves the drive, one already sent keeps what was sent, and
+/// hundreds of files cost one durable commit.
+#[tokio::test]
+async fn cancelling_every_upload_keeps_what_was_sent_and_commits_once() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = v.create("/sent").unwrap();
+    v.write(h, 0, &pattern(100)).await.unwrap();
+    v.close(h).unwrap();
+    assert_eq!(
+        v.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    let h = v.open_file("/sent").unwrap();
+    v.write(h, 100, &pattern(50)).await.unwrap();
+    v.close(h).unwrap();
+    for index in 0..200 {
+        let h = v.create(&format!("/waiting-{index}")).unwrap();
+        v.write(h, 0, &[1; 10]).await.unwrap();
+        v.close(h).unwrap();
+    }
+    let still_copying = v.create("/copying").unwrap();
+    v.write(still_copying, 0, &[1; 10]).await.unwrap();
+
+    let commits = v.inner.db.durable_commits();
+    assert_eq!(v.cancel_all_uploads().unwrap(), 202);
+    assert_eq!(v.inner.db.durable_commits(), commits + 1);
+
+    assert_eq!(v.stat("/sent").unwrap().size, 100);
+    assert!(v.stat("/waiting-0").is_err());
+    assert!(v.stat("/copying").is_err());
+    assert!(v.upload_progress(i64::MAX).unwrap().0.is_empty());
+    assert!(v.process_next().await.unwrap().is_none());
+}
