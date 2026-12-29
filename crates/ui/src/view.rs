@@ -6701,6 +6701,7 @@ mod tests {
                 bytes_sent: 0,
                 state: telefs_ipc::protocol::UploadFileState::Sending,
                 retries: 0,
+                error: None,
             },
         );
         harness_for(state, vec2(1_160.0, 1_600.0))

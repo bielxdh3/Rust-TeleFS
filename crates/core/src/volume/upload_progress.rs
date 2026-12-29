@@ -37,6 +37,8 @@ pub struct UploadFileProgress {
     pub bytes_sent: u64,
     pub state: UploadFileState,
     pub retries: u32,
+    /// Why a `Failed` upload failed, as the queue recorded it.
+    pub error: Option<String>,
 }
 
 impl<S: RemoteStorage> Volume<S> {
@@ -204,6 +206,7 @@ impl<S: RemoteStorage> Volume<S> {
                     bytes_sent: confirmed_bytes.saturating_add(in_flight_bytes).min(size),
                     state,
                     retries,
+                    error: None,
                 });
             }
             Ok((files, confirmed_today))
