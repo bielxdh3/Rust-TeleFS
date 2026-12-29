@@ -3411,6 +3411,7 @@ impl eframe::App for DesktopApp {
         }
 
         let actions = render(ui, &mut self.controller.model, &mut self.cache);
+        crate::copy::menu(&ctx);
         for action in actions {
             self.controller.act(action);
         }

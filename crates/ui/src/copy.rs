@@ -33,44 +33,8 @@ impl egui::Plugin for CopySelected {
     }
 
     fn on_begin_pass(&mut self, ui: &mut Ui) {
-        let (primary, secondary, escape, pointer) = ui.input(|input| {
-            (
-                input.pointer.primary_pressed(),
-                input.pointer.secondary_clicked(),
-                input.key_pressed(Key::Escape),
-                input.pointer.interact_pos(),
-            )
-        });
-        if secondary
-            && !self.selected.is_empty()
-            && ui
-                .ctx()
-                .plugin::<LabelSelectionState>()
-                .lock()
-                .has_selection()
-            && let Some(at) = pointer
-        {
-            self.menu = Some((at, self.selected.clone()));
-        }
-        if let Some((at, text)) = &self.menu {
-            let shown = egui::Area::new(Id::unique("copy-menu"))
-                .order(Order::Tooltip)
-                .fixed_pos(*at)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style())
-                        .show(ui, |ui| ui.button(tr("Copy")).clicked())
-                        .inner
-                });
-            let outside = primary && pointer.is_none_or(|p| !shown.response.rect.contains(p));
-            if shown.inner {
-                ui.ctx().copy_text(text.clone());
-            }
-            if shown.inner || outside || escape {
-                self.menu = None;
-            }
-        }
         // a new press starts a new selection
-        if primary {
+        if ui.input(|input| input.pointer.primary_pressed()) {
             self.selected.clear();
         }
     }
@@ -83,6 +47,52 @@ impl egui::Plugin for CopySelected {
                 _ => {}
             }
         }
+    }
+}
+
+/// The right-click menu, drawn by the window each frame. It cannot be drawn by the plugin:
+/// egui reaches every plugin while it creates the widget under the pointer.
+pub fn menu(ctx: &Context) {
+    let Some(plugin) = ctx.plugin_opt::<CopySelected>() else {
+        return;
+    };
+    let (primary, secondary, escape, pointer) = ctx.input(|input| {
+        (
+            input.pointer.primary_pressed(),
+            input.pointer.secondary_clicked(),
+            input.key_pressed(Key::Escape),
+            input.pointer.interact_pos(),
+        )
+    });
+    let selection = ctx.plugin::<LabelSelectionState>().lock().has_selection();
+    let open = {
+        let mut plugin = plugin.lock();
+        if secondary
+            && selection
+            && !plugin.selected.is_empty()
+            && let Some(at) = pointer
+        {
+            plugin.menu = Some((at, plugin.selected.clone()));
+        }
+        plugin.menu.clone()
+    };
+    let Some((at, text)) = open else {
+        return;
+    };
+    let shown = egui::Area::new(Id::unique("copy-menu"))
+        .order(Order::Tooltip)
+        .fixed_pos(at)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style())
+                .show(ui, |ui| ui.button(tr("Copy")).clicked())
+                .inner
+        });
+    let outside = primary && pointer.is_none_or(|p| !shown.response.rect.contains(p));
+    if shown.inner {
+        ctx.copy_text(text);
+    }
+    if shown.inner || outside || escape {
+        plugin.lock().menu = None;
     }
 }
 
@@ -108,6 +118,7 @@ mod tests {
             })
             .build_ui(|ui| {
                 ui.label(TEXT);
+                menu(ui.ctx());
             });
         harness.run();
         let rect = harness.get_by_label(TEXT).rect();
