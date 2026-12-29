@@ -4589,7 +4589,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             drive: watch_id.clone(),
                         });
                         let now = folder_watch::load(&drive_dir);
-                        state.remove_originals(&watch_volume, now.as_ref(), &drive_dir);
+                        state
+                            .remove_originals(&watch_volume, now.as_ref(), &drive_dir)
+                            .await;
                         continue;
                     }
                     // the originals wait for a later try
@@ -4943,7 +4945,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.require_login()?;
         validate_cache_limit(a.options.cache_limit)?;
         validate_cache_location(a.options.cache_dir.as_deref())?;
-        self.check_cache_apart_from_watched(a.options.cache_dir.as_deref())?;
+        if let Some(cache) = a.options.cache_dir.as_deref() {
+            self.check_cache_apart_from_watched(&[Path::new(cache)])?;
+        }
         // One place decides which id form a request used; everything below sees the raw id.
         a.channel = a.channel.map(raw_channel_id).transpose()?;
         if Self::mount_point_taken(&lock(&self.drives), &a.options.mount_point) {
@@ -5576,15 +5580,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     /// A move deletes what is in a watched folder, so no cache goes into or around one.
-    fn check_cache_apart_from_watched(&self, cache_dir: Option<&str>) -> Result<(), ErrorBody> {
-        let Some(cache) = cache_dir else {
-            return Ok(());
-        };
+    fn check_cache_apart_from_watched(&self, caches: &[&Path]) -> Result<(), ErrorBody> {
         let drives: Vec<String> = lock(&self.drives).keys().cloned().collect();
         let watched = drives
             .iter()
             .filter_map(|id| folder_watch::load(&self.paths.drive_dir(id)))
-            .any(|watch| overlap(Path::new(&watch.path), Path::new(cache)));
+            .any(|watch| {
+                let watch = Path::new(&watch.path);
+                caches.iter().any(|cache| overlap(watch, cache))
+            });
         if watched {
             return Err(err(
                 ErrorCode::Conflict,
@@ -6589,9 +6593,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             } => {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
-                self.check_cache_apart_from_watched(cache_dir.as_deref())?;
                 let d = self.need_drive(&drive)?;
                 let current = lock(&d.rec).options.clone();
+                // a location already in use was accepted by check_watch_folder: only a new one
+                // is checked, by the folders this drive would use in it
+                if current.cache_dir != cache_dir
+                    && let Some(cache) = cache_dir.as_deref()
+                {
+                    let base = Path::new(cache).join(&drive);
+                    let used = telefs_core::upgrade::custom_cache_dir(&base);
+                    self.check_cache_apart_from_watched(&[&base, &used])?;
+                }
                 // read when the drive is mounted; the size alone is applied to the running drive
                 let remount = current.cache_limit != cache_limit
                     || current.read_cache != read_cache
