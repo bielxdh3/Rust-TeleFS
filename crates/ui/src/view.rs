@@ -6898,6 +6898,22 @@ mod tests {
         );
     }
 
+    /// Review 6550924143: the dialog says where the files go.
+    #[test]
+    fn the_watched_folder_dialog_says_where_the_files_go() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::WatchFolder {
+            drive: "a".into(),
+            name: "Archive".into(),
+            path: r"C:\Users\you\Camera".into(),
+            remove: true,
+            watching: true,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("Files go to /Backup/Camera on the drive.");
+    }
+
     #[test]
     fn clear_cache_is_translated() {
         let mut state = pt(logged_in_ui());
