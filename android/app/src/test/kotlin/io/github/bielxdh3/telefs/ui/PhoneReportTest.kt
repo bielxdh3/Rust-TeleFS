@@ -1,0 +1,146 @@
+package io.github.bielxdh3.telefs.ui
+
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import io.github.bielxdh3.telefs.AppLock
+import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.Tab
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/** What a run on a real phone found. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w360dp-h640dp")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class PhoneReportTest {
+    @get:Rule
+    val rule = createAndroidComposeRule<ComponentActivity>()
+
+    private val model = AppModel()
+
+    private fun show(content: @Composable (AppState) -> Unit) {
+        var state by mutableStateOf(model.state)
+        model.onChange = { state = it }
+        rule.setContent { TeleFsTheme(false) { content(state) } }
+    }
+
+    private fun app(tab: Tab) {
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        model.select(tab)
+        show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
+    }
+
+    // The list followed the item that was on top, hiding what moved above it.
+    @Test
+    fun anotherOrderStartsTheListFromTheTop() {
+        app(Tab.Files)
+
+        rule.runOnIdle { model.toggleSort() }
+
+        rule.onNodeWithText("Documentos").assertIsDisplayed()
+    }
+
+    @Test
+    fun aSearchShowsItsFirstResult() {
+        app(Tab.Files)
+
+        rule.runOnIdle { model.search("img") }
+
+        rule.onNodeWithText("IMG_2041.jpg").assertIsDisplayed()
+    }
+
+    @Test
+    fun aNewFolderIsInSight() {
+        app(Tab.Files)
+
+        rule.runOnIdle { model.createFolder("Zebra") }
+
+        rule.onNodeWithText("Zebra").assertIsDisplayed()
+    }
+
+    @Test
+    fun backFromAPhotoOfTheGalleryReturnsToTheGallery() {
+        app(Tab.Gallery)
+        rule.onNodeWithText("Photos").performClick()
+        rule.onNodeWithContentDescription("IMG_2041.jpg").performClick()
+
+        rule.runOnIdle { model.back() }
+
+        rule.runOnIdle { assertEquals(Tab.Gallery, model.state.tab) }
+        // The filter is still the one chosen.
+        rule.onNodeWithText("Size: Medium").assertExists()
+    }
+
+    @Test
+    fun theGalleryTitleStaysPutWhateverTheFilter() {
+        app(Tab.Gallery)
+        val title = { rule.onNode(hasText("Gallery") and androidx.compose.ui.test.isHeading()).getUnclippedBoundsInRoot().top }
+        val before = title()
+
+        rule.onNodeWithText("Albums").performClick()
+
+        assertEquals(before, title())
+    }
+
+    @Test
+    fun theSearchCanBeCleared() {
+        app(Tab.Files)
+        rule.runOnIdle { model.search("img") }
+
+        rule.onNodeWithContentDescription("Clear search").performClick()
+
+        rule.runOnIdle { assertEquals("", model.state.query) }
+    }
+
+    // Above the keyboard: right under the field, not at the foot of the screen.
+    @Test
+    fun theUnlockButtonSitsUnderThePasswordField() {
+        model.qrScanned()
+        model.openDrive(model.state.drives.first { it.encrypted }.id)
+        show { SignInScreen(model, it) }
+
+        val field = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
+        val button = rule.onNodeWithText("Unlock").getUnclippedBoundsInRoot()
+
+        assertTrue("${button.top} after ${field.bottom}", (button.top - field.bottom).value < 64)
+    }
+
+    @Test
+    fun todayIsNotCapitalisedInTheMiddleOfALine() {
+        app(Tab.Files)
+        rule.runOnIdle {
+            model.openFile(model.state.entries.first { it.name == "IMG_2041.jpg" }.id)
+            model.select(Tab.Home)
+        }
+
+        rule.onNodeWithText("Opened today").assertExists()
+    }
+
+    @Test
+    fun theVersionShownNamesTheBuild() {
+        app(Tab.Settings)
+        val build = System.getenv("GITHUB_SHA")?.let { "-r ${it.take(7)}" }.orEmpty()
+
+        rule.onNodeWithText("TeleFS 2.0.0-dev$build").assertExists()
+    }
+}
