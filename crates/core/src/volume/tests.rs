@@ -2625,11 +2625,11 @@ async fn settings_change_mid_file(part: u64, next: u64, change: fn(&Vol)) {
     v.set_part_size(part * BLOCK);
     let data = pattern((64 * BLOCK) as usize);
     let h = v.create("/big").unwrap();
+    let mut shown = 0;
     for (i, chunk) in data.chunks(BLOCK as usize).enumerate() {
         if i == 32 {
             change(&v);
-            let progress = v.upload_progress(0).unwrap().0.remove(0);
-            assert_eq!(progress.part_size_bytes, part * BLOCK);
+            shown = v.upload_progress(0).unwrap().0.remove(0).part_size_bytes;
         }
         v.write(h, i as u64 * BLOCK, chunk).await.unwrap();
     }
@@ -2638,6 +2638,7 @@ async fn settings_change_mid_file(part: u64, next: u64, change: fn(&Vol)) {
     assert_eq!(v.stats().unwrap().queue.failed, 0);
     let h = v.open_file("/big").unwrap();
     assert_eq!(v.read(h, 0, data.len()).await.unwrap(), data);
+    assert_eq!(shown, part * BLOCK);
 
     put(&v, "/next", b"x").await;
     let progress = v.upload_progress(0).unwrap().0.remove(0);
