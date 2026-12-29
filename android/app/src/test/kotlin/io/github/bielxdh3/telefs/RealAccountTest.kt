@@ -39,7 +39,10 @@ import uniffi.telefs_android_bridge.Upload as Queued
 private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(NoHandle) {
     val calls = mutableListOf<String>()
 
-    override suspend fun check(cancel: Cancellation) = stored
+    var reachable = true
+
+    override suspend fun check(cancel: Cancellation) =
+        if (reachable) stored else throw BridgeException.Failed("network_transient", null)
 
     var delivery = CodeDelivery.PHONE
 
@@ -154,7 +157,7 @@ private class FakeDrive : RemoteDrive(NoHandle) {
     ): Node {
         sent += source to name
         importing(progress)
-        return mkdir(parent, name)
+        return node(parent, name, NodeKind.FILE)
     }
 
     var importing: suspend (TransferProgress) -> Unit = {}
@@ -360,6 +363,70 @@ class RealAccountTest {
         model.answerDuplicates(Duplicate.Replace)
         assertEquals(setOf("a.mp4", "a (2).mp4"), names().toSet())
         assertEquals(false, first in drive.nodes)
+    }
+
+    @Test
+    fun aReplacementThatDoesNotCopyLeavesTheOldFile() {
+        onTheDrive()
+        model.addFiles {
+            listOf(PickedFile("a.mp4", 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } })
+        }
+        val first = drive.files.single().stat().id
+
+        model.addFiles {
+            listOf(PickedFile("a.mp4", 2).also { it.content = { throw java.io.IOException("gone") } })
+        }
+        model.answerDuplicates(Duplicate.Replace)
+
+        assertEquals("a.mp4", drive.nodes[first]?.name)
+        assertEquals(listOf("a.mp4"), names())
+    }
+
+    @Test
+    fun aReplacementSentInPartsRemovesTheOldFileOnlyOnceItIsSent() {
+        val model = withSends()
+        model.sendsTheLargeFile()
+        val first = drive.nodes.values.single { it.name == "big" }.id
+        drive.importing = { throw BridgeException.Failed("offline", null) }
+        fun again() {
+            model.addFiles {
+                listOf(
+                    PickedFile("big", 100).also {
+                        it.content = { ByteArrayInputStream(ByteArray(1)) }
+                        it.descriptor = { 7 }
+                        it.source = "content://big"
+                    },
+                )
+            }
+            model.answerDuplicates(Duplicate.Replace)
+        }
+
+        again()
+        assertEquals(true, first in drive.nodes)
+
+        drive.importing = {}
+        model.retryUpload(model.state.uploads.single().id)
+
+        assertEquals(false, first in drive.nodes)
+        assertEquals(listOf("big"), drive.nodes.values.map { it.name })
+    }
+
+    @Test
+    fun withoutANetworkASignedInPhoneStillReachesItsDrives() {
+        onTheDrive()
+        login.reachable = false
+
+        val again = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login)
+        again.start()
+
+        assertEquals(Screen.Drives, again.state.screen)
+        assertEquals(1, again.state.drives.size)
+
+        val offline = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login)
+        offline.setOffline(true, holdUploads = false)
+        offline.start()
+
+        assertEquals(Screen.Drives, offline.state.screen)
     }
 
     @Test
