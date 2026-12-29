@@ -11290,6 +11290,26 @@ async fn a_move_does_not_back_up_the_file_list_for_every_file() {
     fx.agent.shutdown().await;
 }
 
+/// Review 6550924143: the whole folder is not gone through every tick.
+#[tokio::test]
+async fn a_watched_folder_is_not_looked_at_every_tick() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let asked = Instant::now();
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the copy", || async {
+        volume.stat("/Backup/Camera/a.jpg").is_ok()
+    })
+    .await;
+    // two looks, each 6 ticks of 20 ms after the one before
+    assert!(
+        asked.elapsed() >= Duration::from_millis(240),
+        "{:?}",
+        asked.elapsed()
+    );
+    fx.agent.shutdown().await;
+}
+
 /// Review 6550924143: a file that cannot be sent is said, not only logged.
 #[tokio::test]
 async fn a_watched_file_that_cannot_be_sent_is_said() {

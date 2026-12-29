@@ -2025,7 +2025,7 @@ const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memor
 const EDITS_UPLOADED: &str = "Everything is uploaded. Unmount this drive again to finish.";
 
 /// The watched folder is looked at once per this many ticks (half a minute in production).
-const WATCH_EVERY_TICKS: u32 = 6;
+const WATCH_EVERY_TICKS: u32 = 1;
 /// A move backs up the file list at most once per this many ticks (five minutes in production).
 const MOVE_PUBLISH_EVERY_TICKS: u32 = 60;
 
@@ -5563,7 +5563,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let chosen = PathBuf::from(folder.to_string_lossy().to_lowercase());
         let target = real(folder);
-        let target = PathBuf::from(target.to_string_lossy().trim_start_matches(r"\\?\"));
+        let target = PathBuf::from(target.to_string_lossy().trim_start_matches("\\\\?\\"));
         let on_a_drive = records.iter().any(|rec| {
             let mount = rec.options.mount_point.to_lowercase();
             let mount = mount.trim_end_matches('\\');
