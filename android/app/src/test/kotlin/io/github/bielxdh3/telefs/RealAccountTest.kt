@@ -296,6 +296,18 @@ class RealAccountTest {
     }
 
     @Test
+    fun refreshingBringsInWhatAnotherDeviceChanged() {
+        onTheDrive()
+        drive.mkdir(1uL, "FromThePc")
+        val before = registry.syncs
+
+        model.refreshDrive()
+
+        assertEquals(listOf("FromThePc"), names())
+        assertEquals(before + 1, registry.syncs)
+    }
+
+    @Test
     fun aRestoredFileLeavesTheRecycleBinForTheDrive() {
         withADeletedFile()
 

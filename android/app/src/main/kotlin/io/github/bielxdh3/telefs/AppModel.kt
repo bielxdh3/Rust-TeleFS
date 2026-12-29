@@ -829,6 +829,9 @@ class AppModel(
         }
     }
 
+    /** Brings in what another device changed on the open drive. */
+    fun refreshDrive() = change()
+
     private fun show(drive: Drive, entries: List<Entry>) {
         // A catalog read anew has none of the finished uploads yet; a kept one has them.
         if (!repository.demo) listed.clear()

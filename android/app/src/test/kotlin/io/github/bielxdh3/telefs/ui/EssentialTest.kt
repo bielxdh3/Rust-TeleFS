@@ -7,12 +7,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Screen
+import io.github.bielxdh3.telefs.Tab
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -48,5 +50,15 @@ class EssentialTest {
         rule.onNodeWithText("Sign in").performClick()
 
         assertEquals(Screen.Code, model.state.screen)
+    }
+
+    @Test
+    fun aRealDriveCanBeRefreshedFromItsFiles() {
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        model.select(Tab.Files)
+        show { FilesScreen(model, it.copy(demo = false)) }
+
+        rule.onNodeWithContentDescription("Refresh").assertExists()
     }
 }

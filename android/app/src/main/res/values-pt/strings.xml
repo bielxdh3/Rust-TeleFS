@@ -4,6 +4,7 @@
     <string name="tab_uploads">Envios</string>
     <string name="tab_settings">Ajustes</string>
     <string name="back">Voltar</string>
+    <string name="refresh">Atualizar</string>
     <string name="offline">Sem conexão. Mostrando o que está no celular.</string>
     <string name="qr_text">No Telegram de outro aparelho, abra Configurações, Dispositivos, Conectar dispositivo e leia este código.</string>
     <string name="qr_sample">QR code de exemplo</string>

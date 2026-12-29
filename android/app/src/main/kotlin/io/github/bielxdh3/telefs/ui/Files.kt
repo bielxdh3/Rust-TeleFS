@@ -262,6 +262,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             }
             Title(state.folder?.name ?: stringResource(R.string.my_drive), Modifier.weight(1f))
             if (!state.catalogError) {
+                if (!state.demo) {
+                    IconButton(model::refreshDrive) { Icon(Icons.refresh, stringResource(R.string.refresh)) }
+                }
                 IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
             }
             if (state.folder != null && !state.catalogError) {
