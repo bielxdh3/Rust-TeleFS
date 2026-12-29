@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -345,7 +347,18 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         }
         // One saved scroll position for each folder.
         lists.SaveableStateProvider("${state.drive?.id}/${state.folderId}") {
-            LazyColumn(Modifier.weight(1f).then(if (state.photoGrid) Modifier.pinchTiles(tiles) else Modifier)) {
+            // A keyed list follows the item on top: after another order, search or new folder, it has
+            // to start from the top again, or what moved above that item is out of sight.
+            val list = rememberLazyListState()
+            val order = "${state.byName}|${state.query}|${entries.filter { it.isFolder }.map { it.id }}"
+            var shown by rememberSaveable { mutableStateOf(order) }
+            LaunchedEffect(order) {
+                if (order != shown) {
+                    shown = order
+                    list.scrollToItem(0)
+                }
+            }
+            LazyColumn(Modifier.weight(1f).then(if (state.photoGrid) Modifier.pinchTiles(tiles) else Modifier), list) {
                 if (short) {
                     item(key = "header") { header() }
                     item(key = "search") { search() }
