@@ -59,7 +59,9 @@ private class ChosenPhone : PhoneFolders {
         onDelete()
     }
 
-    override fun open(source: String) = content.getValue(source).byteInputStream()
+    var reads = 0
+
+    override fun open(source: String) = content.getValue(source).byteInputStream().also { reads++ }
 
     fun put(path: String, size: Long, modified: Long = 1) {
         content["content://camera/$path"] = "$path $size $modified"
@@ -88,6 +90,14 @@ class BackupTest {
     private val camera = BackupFolder("home", "content://camera", "Camera")
 
     private fun run() = runBlocking { Backup(phone, record).run(camera, drive) }
+
+    @Test
+    fun withNoRecordToKeepAFileIsNotReadForAProof() {
+        phone.put("a.jpg", 10)
+
+        assertEquals(1, runBlocking { Backup(phone, NoBackups).run(camera, drive) })
+        assertEquals(0, phone.reads)
+    }
 
     @Test
     fun aMoveFolderDeletesFromThePhoneOnlyWhatTheDriveHasConfirmed() {
