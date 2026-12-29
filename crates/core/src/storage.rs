@@ -253,6 +253,7 @@ struct Inner {
     next_id: u64,
     calls: [u64; 3],
     check_requests: u64,
+    check_gate: Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>,
     rules: Vec<Rule>,
     corrupt_gets: u32,
     latency: Duration,
@@ -421,6 +422,18 @@ impl MemoryStorage {
     /// Release every call held by [`close_gate`](MemoryStorage::close_gate).
     pub fn open_gate(&self, op: Op) {
         if let Some(gate) = self.inner().gates[op as usize].as_ref() {
+            gate.send_replace(true);
+        }
+    }
+
+    /// Make every existence check wait, already counted, until
+    /// [`open_check_gate`](MemoryStorage::open_check_gate): a check the remote holds back.
+    pub fn close_check_gate(&self) {
+        self.inner().check_gate = Some(std::sync::Arc::new(tokio::sync::watch::channel(false).0));
+    }
+
+    pub fn open_check_gate(&self) {
+        if let Some(gate) = self.inner().check_gate.take() {
             gate.send_replace(true);
         }
     }
@@ -643,7 +656,14 @@ impl RemoteStorage for MemoryStorage {
 
     async fn check_parts(&self, refs: &[RemoteRef]) -> Vec<Result<(), StorageError>> {
         // Telegram takes 100 messages per request
-        self.inner().check_requests += refs.len().div_ceil(100) as u64;
+        let gate = {
+            let mut i = self.inner();
+            i.check_requests += refs.len().div_ceil(100) as u64;
+            i.check_gate.as_ref().map(|gate| gate.subscribe())
+        };
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|open| *open).await;
+        }
         refs.iter()
             .map(|r| {
                 if self.contains(r) {

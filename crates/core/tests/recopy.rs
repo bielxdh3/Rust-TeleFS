@@ -140,3 +140,55 @@ async fn copies_arriving_one_at_a_time_are_not_checked_one_at_a_time() {
     // six seconds of copying: at most about one request a second
     assert!(asked <= 8, "{asked} requests to check 40 copies");
 }
+
+/// Copies `count` deleted files in again and uploads them, with the question about them held
+/// back by the remote, as during a flood wait. Returns once the question is asked.
+async fn copies_waiting_for_their_check(
+    count: u32,
+) -> (Fx, tokio::task::JoinHandle<telefs_core::error::Result<()>>) {
+    let fx = uploaded(count).await;
+    delete_all(&fx, "/d", count);
+    for i in 0..count {
+        put(&fx, "/d", i).await;
+    }
+    let asked = fx.storage.check_requests();
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(2).await.map(drop) });
+    while fx.storage.check_requests() == asked {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (fx, uploading)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_copy_check_does_not_hold_other_files_back() {
+    let (fx, uploading) = copies_waiting_for_their_check(3).await;
+    let puts = fx.storage.calls(Op::Put);
+    for i in 100..103 {
+        put(&fx, "/d", i).await;
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fx.storage.calls(Op::Put) == puts {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("new files are sent while the check waits");
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 3).await;
+}
+
+/// Deleting the files takes them off the upload list at once, even while their check waits.
+#[tokio::test(start_paused = true)]
+async fn files_deleted_while_their_check_waits_leave_nothing_pending() {
+    let (fx, uploading) = copies_waiting_for_their_check(3).await;
+    delete_all(&fx, "/d", 3);
+    assert!(fx.vol.upload_progress(i64::MAX).unwrap().0.is_empty());
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+    assert!(fx.vol.upload_progress(i64::MAX).unwrap().0.is_empty());
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
