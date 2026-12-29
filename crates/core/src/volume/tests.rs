@@ -2589,7 +2589,7 @@ async fn writing_on_does_not_fail_the_duplicate_check_of_an_earlier_part() {
 
     let b = v.create("/b.bin").unwrap();
     let node = v.node_of(b).unwrap();
-    let checks = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (v2, seen) = (v.clone(), checks.clone());
     v.set_hook(move |p| {
         if p == "spill.reuse" {
