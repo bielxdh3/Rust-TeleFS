@@ -611,7 +611,11 @@ class AppModel(
     /** A sign-in step is out: a second tap must not send another. */
     private var asking = false
 
-    private fun <T> telegram(call: suspend (Login, Cancellation) -> T, then: (T) -> Unit) {
+    private fun <T> telegram(
+        call: suspend (Login, Cancellation) -> T,
+        unreachable: () -> Unit = { set(state.copy(connectionFailed = true)) },
+        then: (T) -> Unit,
+    ) {
         val login = login ?: return
         if (asking || state.offline) return
         asking = true
@@ -622,7 +626,7 @@ class AppModel(
             if (session0 !== mine) return@launch
             result.fold(then) { failure ->
                 when ((failure as? BridgeException.Failed)?.code) {
-                    "network_timeout", "network_transient" -> set(state.copy(connectionFailed = true))
+                    "network_timeout", "network_transient" -> unreachable()
                     "invalid_phone" -> fail(SignInError.PhoneInvalid)
                     "code_invalid" -> fail(SignInError.CodeWrong)
                     "code_expired" -> fail(SignInError.CodeExpired)
@@ -644,7 +648,24 @@ class AppModel(
     }
 
     /** A new process: the stored session may still sign in. */
-    fun start() = telegram({ login, cancel -> login.check(cancel) }, ::reached)
+    fun start() {
+        if (state.offline) return openLocal()
+        telegram({ login, cancel -> login.check(cancel) }, unreachable = ::openLocal, then = ::reached)
+    }
+
+    /**
+     * Without a network, a phone that was signed in still shows its drives, and on them what is kept
+     * here. Signing out and signing in anew both empty that list.
+     */
+    private fun openLocal() {
+        if (login == null || state.screen != Screen.Phone) return
+        val drives = repository.drives
+        if (drives.isEmpty()) {
+            set(state.copy(connectionFailed = true))
+        } else {
+            set(state.copy(screen = Screen.Drives, drives = drives, connectionFailed = false, error = null))
+        }
+    }
 
     /** [phone] is what was typed, after the country's [prefix]. */
     fun sendCode(phone: String, prefix: String = "") {
@@ -682,7 +703,7 @@ class AppModel(
     }
 
     fun submitCode(code: String) = when {
-        login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, ::reached)
+        login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, then = ::reached)
         code == FakeRepository.CODE -> show(Screen.Password)
         else -> fail(SignInError.CodeWrong)
     }
