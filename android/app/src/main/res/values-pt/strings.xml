@@ -264,6 +264,7 @@
     <string name="open_file">Abrir</string>
     <string name="open_elsewhere">Abrir com outro app</string>
     <string name="cannot_show">Este arquivo não pode ser mostrado aqui.</string>
+    <string name="text_cut">Só o início do arquivo é mostrado.</string>
     <string name="page_number">Página %1$d</string>
     <string name="play_media">Reproduzir</string>
     <string name="pause_media">Pausar</string>

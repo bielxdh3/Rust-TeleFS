@@ -139,6 +139,7 @@ private fun Zip(file: File) {
 /** The start of a text file, read as UTF-8. */
 @Composable
 private fun Plain(file: File) {
+    val cut = remember(file) { file.length() > MAX_TEXT }
     val lines = read(file) {
         file.inputStream().use { input ->
             val start = ByteArray(minOf(file.length(), MAX_TEXT).toInt())
@@ -154,7 +155,10 @@ private fun Plain(file: File) {
     lines.fold(
         { list ->
             SelectionContainer {
-                LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp)) { items(list) { Text(it) } }
+                LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                    if (cut) item { Text(stringResource(R.string.text_cut), style = MaterialTheme.typography.labelLarge) }
+                    items(list) { Text(it) }
+                }
             }
         },
         { Unreadable() },
