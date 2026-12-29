@@ -3025,6 +3025,20 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             false,
                         );
                     }
+                    Dialog::CancelAll { files, .. } => {
+                        widgets::muted(ui, tf!("Files to cancel: {}", files));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "What was not sent leaves the drive. Files already sent stay.");
+                        ui.add_space(theme::space::L);
+                        ui.horizontal_wrapped(|ui| {
+                            if widgets::button(ui, widgets::Kind::Ghost, None, "Keep uploading", true).clicked() {
+                                actions.push(Action::CloseDialog);
+                            }
+                            if widgets::button(ui, widgets::Kind::Danger, None, "Cancel all uploads", true).clicked() {
+                                actions.push(Action::ConfirmCancelAll);
+                            }
+                        });
+                    }
                     Dialog::CancelUpload { path, .. } => {
                         widgets::muted(ui, tf!("Stop uploading {}?", path));
                         ui.add_space(theme::space::S);
@@ -3236,6 +3250,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::Restore { .. } => "Restore from a backup?",
         Dialog::UnmountBeforeRestore { .. } => "Unmount before restore?",
         Dialog::FolderMapping { .. } => "Choose a channel for a folder",
+        Dialog::CancelAll { .. } => "Cancel all uploads?",
         Dialog::CancelUpload { .. } => "Cancel this upload?",
         Dialog::Logout => "Sign out?",
         Dialog::StopAgent { .. } => "Stop the agent?",
@@ -3258,7 +3273,9 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
         Dialog::StopAgent { .. } => Busy::Shutdown,
-        Dialog::CancelUpload { .. } | Dialog::CloseHint => return false,
+        Dialog::CancelAll { .. } | Dialog::CancelUpload { .. } | Dialog::CloseHint => {
+            return false;
+        }
     };
     busy.contains(&key)
 }

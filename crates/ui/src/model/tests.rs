@@ -3040,3 +3040,19 @@ fn the_import_choice_goes_with_the_request() {
         }]
     );
 }
+
+#[test]
+fn cancel_all_asks_first_and_then_sends_one_request() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::AskCancelAll {
+        drive: None,
+        files: 30_000,
+    });
+    assert!(r.sent().is_empty(), "nothing before the confirmation");
+    r.act(Action::ConfirmCancelAll);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::CancelAllUploads { drive: None }]
+    );
+}

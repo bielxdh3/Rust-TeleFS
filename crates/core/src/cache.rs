@@ -816,7 +816,7 @@ impl Cache {
     /// The file goes at once, even inside a transaction that may still roll back and bring the
     /// rows of a clean entry back. A clean entry without its file is therefore obsolete as a
     /// whole, and its file must never be recreated around those rows (they would read as zeros).
-    fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
+    pub(crate) fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;

@@ -1152,6 +1152,16 @@ pub static PT_B: &[(&str, &str)] = &[
         "could not delete the local files of the removed drive: {}",
         "Não foi possível apagar os arquivos locais do drive removido: {}",
     ),
+    ("Cancel all", "Cancelar tudo"),
+    ("Cancel all uploads?", "Cancelar todos os envios?"),
+    ("Cancel all uploads", "Cancelar todos os envios"),
+    ("Keep uploading", "Continuar enviando"),
+    ("Files to cancel: {}", "Arquivos a cancelar: {}"),
+    (
+        "What was not sent leaves the drive. Files already sent stay.",
+        "O que não foi enviado sai do drive. Os arquivos já enviados ficam.",
+    ),
+    ("Copy", "Copiar"),
     ("Clear logs", "Limpar logs"),
     (
         "nothing was chosen to import",
