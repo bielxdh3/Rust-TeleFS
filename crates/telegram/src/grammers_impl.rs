@@ -2101,6 +2101,24 @@ impl Transport for GrammersTransport {
         Ok(messages_of(r).into_iter().find_map(message_from))
     }
 
+    async fn get_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<Vec<Message>> {
+        let r = self
+            .client()
+            .invoke(&tl::functions::channels::GetMessages {
+                channel: input_channel(channel),
+                id: ids
+                    .iter()
+                    .map(|&id| tl::types::InputMessageId { id }.into())
+                    .collect(),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(messages_of(r)
+            .into_iter()
+            .filter_map(message_from)
+            .collect())
+    }
+
     async fn get_dialog_message(&self, dialog: i64, id: i32) -> TgResult<Option<Message>> {
         let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
         let peer = self.dialog_peer(dialog, deadline).await?;

@@ -325,6 +325,7 @@ impl<T: Transport> Inner<T> {
     async fn recover(
         &self,
         e: &TgError,
+        op: &str,
         st: &mut Retry,
         cancelable: bool,
     ) -> Result<(), StorageError> {
@@ -363,7 +364,7 @@ impl<T: Transport> Inner<T> {
                 }
                 // the only long wait with nothing in flight and no timeout: say so in the log
                 tracing::warn!(
-                    "Telegram asked to wait {secs} s; the request is sent again after it"
+                    "Telegram asked to wait {secs} s on {op}; the request is sent again after it"
                 );
                 self.sleep(wait + jitter(1000), cancelable).await
             }
@@ -444,7 +445,7 @@ impl<T: Transport> Inner<T> {
             st.active += started.elapsed();
             match response {
                 Ok(v) => return Ok(v),
-                Err(e) => self.recover(&e, &mut st, true).await?,
+                Err(e) => self.recover(&e, op, &mut st, true).await?,
             }
         }
     }
@@ -584,7 +585,7 @@ impl<T: Transport> Inner<T> {
                 // Cancelling a wait is safe: a publication that was accepted is found by its
                 // marker afterwards, and nothing is sent again.
                 Err(error) => {
-                    if let Err(e) = self.recover(&error, &mut st, true).await {
+                    if let Err(e) = self.recover(&error, "publish", &mut st, true).await {
                         if self.cancel.is_cancelled() {
                             return self.settle_cancelled(channel, expect).await;
                         }
@@ -729,7 +730,7 @@ async fn fetch_cell_into<T: Transport>(
                         .await?;
                     reauths += 1;
                 }
-                _ => inner.recover(&e, &mut st, true).await?,
+                _ => inner.recover(&e, "get_file", &mut st, true).await?,
             },
         }
     }
@@ -1616,6 +1617,55 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         };
         self.inner.refresh_from(source.0, source.1).await?;
         Ok(())
+    }
+
+    async fn check_parts(&self, refs: &[RemoteRef]) -> Vec<Result<(), StorageError>> {
+        let mut answers: Vec<Result<(), StorageError>> = refs.iter().map(|_| Ok(())).collect();
+        // (position in `refs`, message) of the parts that can be asked for together
+        let mut by_channel: Vec<(ChannelRef, Vec<(usize, i32)>)> = Vec::new();
+        for (at, r) in refs.iter().enumerate() {
+            match decode_ref(r) {
+                Some((channel, message)) if self.allows(channel) && self.check_held().is_ok() => {
+                    match by_channel.iter_mut().find(|(c, _)| *c == channel) {
+                        Some((_, list)) => list.push((at, message)),
+                        None => by_channel.push((channel, vec![(at, message)])),
+                    }
+                }
+                _ => answers[at] = self.check_part(r).await,
+            }
+        }
+        for (channel, list) in by_channel {
+            for chunk in list.chunks(100) {
+                let ids: Vec<i32> = chunk.iter().map(|&(_, message)| message).collect();
+                let (transport, wanted) = (&self.inner.t, ids.as_slice());
+                let found = self
+                    .inner
+                    .call("get_messages", move || {
+                        transport.get_messages(channel, wanted)
+                    })
+                    .await;
+                for &(at, id) in chunk {
+                    answers[at] = match &found {
+                        Err(e) => Err(e.clone()),
+                        Ok(found) => match found
+                            .iter()
+                            .find(|m| m.id == id)
+                            .and_then(|m| m.doc.clone())
+                        {
+                            Some(doc) => {
+                                let source = MessageSource::Channel(channel);
+                                self.inner.remember_from(source, id, doc);
+                                Ok(())
+                            }
+                            None => Err(permanent(format!(
+                                "message {id} is gone or has no document"
+                            ))),
+                        },
+                    };
+                }
+            }
+        }
+        answers
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {

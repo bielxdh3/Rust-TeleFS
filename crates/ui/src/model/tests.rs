@@ -1020,16 +1020,6 @@ fn encryption_can_be_changed_while_the_drive_is_mounted() {
 }
 
 #[test]
-fn a_larger_part_size_in_ram_mode_warns_when_it_is_chosen() {
-    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
-    r.act(Action::SetUploadPartSizeMb(128));
-    let toasts = r.toast_texts();
-    assert_eq!(toasts.len(), 1, "{toasts:?}");
-    assert_eq!(toasts[0].0, ToastKind::Info);
-    assert!(toasts[0].1.contains("ancel"), "{toasts:?}");
-}
-
-#[test]
 fn turning_encryption_off_only_affects_new_uploads_and_asks_first() {
     let mut d = drive("d1", DriveState::Stopped);
     d.encrypted = true;
@@ -2119,7 +2109,7 @@ fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: previous_buffer_limit,
-            upload_part_size_mb: r.m().prefs.upload_part_size_mb,
+            upload_part_size_mb: None,
         }]
     );
     r.reply(
@@ -2145,7 +2135,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         }]
     );
     assert!(r.effects().is_empty());
@@ -2172,7 +2162,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: 9999,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         }]
     );
     r.reply(
@@ -2183,34 +2173,6 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
     assert!(matches!(
         r.effects().as_slice(),
         [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == 9999
-    ));
-}
-
-#[test]
-fn upload_part_size_change_is_sent_and_persisted_after_ack() {
-    let mut r = Rig::logged_in(vec![]);
-    r.act(Action::SetUploadPartSizeMb(64));
-    let request = r.sent().remove(0);
-    assert!(matches!(
-        request,
-        RequestBody::SetWriteMode {
-            upload_part_size_mb: 64,
-            ..
-        }
-    ));
-    assert_eq!(
-        r.m().prefs.upload_part_size_mb,
-        telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB
-    );
-
-    r.reply(
-        |body| matches!(body, RequestBody::SetWriteMode { .. }),
-        Ok(ResponseBody::Ack),
-    );
-    assert_eq!(r.m().prefs.upload_part_size_mb, 64);
-    assert!(matches!(
-        r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.upload_part_size_mb == 64
     ));
 }
 
@@ -2550,7 +2512,7 @@ fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 16384,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         }]
     );
 }
