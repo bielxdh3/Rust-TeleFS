@@ -9,7 +9,10 @@ use crate::forms::{self, AddDriveForm};
 use crate::i18n::{Lang, tr};
 use crate::settings::{ThemeChoice, UiPrefs};
 use crate::tf;
-use crate::{format, phone, uploads::UploadsState};
+use crate::{
+    format, phone,
+    uploads::{OpenPack, UploadsState},
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -373,6 +376,7 @@ pub enum Action {
         pack: u64,
         offset: u64,
     },
+    ClosePack,
     AskCancelAll {
         drive: Option<DriveId>,
         files: u64,
@@ -526,6 +530,7 @@ enum Pending {
     ListDrives,
     Transfers,
     UploadProgress,
+    UploadPackFiles(DriveId),
     CancelUpload(DriveId, u64, [u8; 16]),
     SetUploadPaused(DriveId, u64, [u8; 16], bool),
     PauseAllUploads(Option<DriveId>),
@@ -1488,7 +1493,20 @@ impl Model {
                     );
                 }
             }
-            Action::OpenPack { .. } => {}
+            Action::OpenPack {
+                drive,
+                pack,
+                offset,
+            } => {
+                self.uploads.open_pack = Some(OpenPack {
+                    drive,
+                    pack,
+                    offset,
+                    ..OpenPack::default()
+                });
+                self.load_pack_files();
+            }
+            Action::ClosePack => self.uploads.open_pack = None,
             Action::AskCancelAll { drive, files } => {
                 self.dialog = Some(Dialog::CancelAll { drive, files });
             }
@@ -2559,6 +2577,26 @@ impl Model {
         );
     }
 
+    /// The page of the package on screen, unless one is already on its way.
+    fn load_pack_files(&mut self) {
+        let Some(open) = &self.uploads.open_pack else {
+            return;
+        };
+        let request = RequestBody::UploadPackFiles {
+            drive: open.drive.clone(),
+            pack: open.pack,
+            offset: open.offset,
+        };
+        let drive = open.drive.clone();
+        if !self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::UploadPackFiles(_)))
+        {
+            self.request(request, Pending::UploadPackFiles(drive));
+        }
+    }
+
     fn drive_name(&self, id: &str) -> String {
         self.drive(id)
             .map_or_else(|| id.to_owned(), |d| d.name.clone())
@@ -2827,6 +2865,27 @@ impl Model {
             (Pending::UploadProgress, Ok(ResponseBody::UploadProgress { drives })) => {
                 self.uploads
                     .update(drives, self.unix_now.saturating_mul(1_000));
+                self.load_pack_files();
+            }
+            (
+                Pending::UploadPackFiles(drive),
+                Ok(ResponseBody::UploadPackFiles {
+                    pack,
+                    offset,
+                    total,
+                    files,
+                }),
+            ) => {
+                match &mut self.uploads.open_pack {
+                    Some(open)
+                        if open.drive == drive && open.pack == pack && open.offset == offset =>
+                    {
+                        open.total = total;
+                        open.files = files;
+                    }
+                    // another page was asked for meanwhile
+                    _ => self.load_pack_files(),
+                }
             }
             (Pending::CancelUpload(drive, node, publication_id), result) => {
                 self.uploads.canceling.remove(&(drive.clone(), node));
