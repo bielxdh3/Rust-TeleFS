@@ -372,7 +372,7 @@ fn changed_since_copy(drive_dir: &Path, copy: &Path) -> Option<PathBuf> {
         .ok()?
         .query_map([part], |r| r.get::<_, String>(0))
         .ok()?
-        .any(|item| item.map_or(true, |item| !copied_pending.contains(item.as_str())));
+        .any(|item| !item.is_ok_and(|item| copied_pending.contains(item.as_str())));
     let changed = number(&c, NEWEST_NODE).ok()? > node || new_content;
     changed.then_some(source)
 }
