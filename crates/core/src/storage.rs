@@ -79,6 +79,11 @@ pub trait RemoteStorage: Send + Sync + 'static {
         None
     }
 
+    /// Time left of a wait the remote asked for before it takes more requests.
+    fn wait_remaining(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Maximum chunk requests one part upload starts in parallel. The volume uses this to keep
     /// enough ready parts available for backends that split each part into concurrent requests.
     fn upload_chunks_per_part(&self) -> usize {

@@ -5021,6 +5021,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     bytes_per_sec,
                 },
                 confirmed_today,
+                telegram_wait_secs: volume.wait_remaining().map_or(0, |left| {
+                    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+                }),
                 omitted: Default::default(),
             });
         }

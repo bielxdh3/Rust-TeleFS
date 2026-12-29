@@ -1407,6 +1407,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
             bytes_per_sec: 0,
         },
         confirmed_today: 0,
+        telegram_wait_secs: 0,
         omitted: Default::default(),
     }];
 

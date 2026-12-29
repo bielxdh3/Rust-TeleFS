@@ -157,6 +157,8 @@ struct Inner<T> {
     cancel: CancellationToken,
     /// Answers of the chunk uploads, to tell a slow uplink from a stuck one.
     chunk_progress: crate::lanes::Progress,
+    /// When the latest flood wait answered to a request here ends.
+    waiting_until: Mutex<Option<tokio::time::Instant>>,
     /// Bytes of upload chunks Telegram acknowledged, for the speed shown while parts are sent.
     uploaded_bytes: std::sync::atomic::AtomicU64,
     /// Data centers that already accept the account's copied authorization. Held across the
@@ -337,6 +339,14 @@ impl<T: Transport> Inner<T> {
             Action::Flood(secs) => {
                 let wait = Duration::from_secs(u64::from(secs));
                 st.floods += 1;
+                {
+                    let until = tokio::time::Instant::now() + wait;
+                    let mut latest = self
+                        .waiting_until
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *latest = (*latest).max(Some(until));
+                }
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
                     return Err(StorageError::transient_after(
                         format!("flood wait of {secs} s: {e}"),
@@ -837,6 +847,7 @@ impl<T: Transport> TelegramStorage<T> {
                 }),
                 cancel,
                 chunk_progress: crate::lanes::Progress::default(),
+                waiting_until: Mutex::default(),
                 uploaded_bytes: Default::default(),
                 dc_auth: tokio::sync::Mutex::new(HashSet::new()),
             }),
@@ -1417,6 +1428,18 @@ impl<T: Transport> TelegramStorage<T> {
 impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     fn max_part_size(&self) -> u64 {
         ranges::max_file_size(self.inner.premium.load(Ordering::Relaxed))
+    }
+
+    fn wait_remaining(&self) -> Option<Duration> {
+        let until = *self
+            .inner
+            .waiting_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let own = until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(tokio::time::Instant::now())
+        });
+        Some(own.max(self.inner.t.flood_wait_remaining())).filter(|left| !left.is_zero())
     }
 
     fn upload_chunks_per_part(&self) -> usize {

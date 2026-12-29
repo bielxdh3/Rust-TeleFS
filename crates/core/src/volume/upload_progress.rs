@@ -53,6 +53,11 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.storage.uploaded_bytes()
     }
 
+    /// See [`RemoteStorage::wait_remaining`].
+    pub fn wait_remaining(&self) -> Option<std::time::Duration> {
+        self.inner.storage.wait_remaining()
+    }
+
     /// Test support: run `f` while the connection that reports read from is taken.
     #[doc(hidden)]
     pub fn hold_reports<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
