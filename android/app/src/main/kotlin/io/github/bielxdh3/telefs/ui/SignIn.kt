@@ -224,7 +224,10 @@ private fun FieldError(error: SignInError) {
     )
 }
 
-/** One field of five digits, drawn as five boxes. */
+// Telegram sends five digits; its e-mail codes have six, and it may lengthen either.
+private const val MAX_CODE = 8
+
+/** One field of digits, drawn as boxes: five until more are typed. */
 @Composable
 private fun CodeBoxes(value: String, onValue: (String) -> Unit, error: SignInError?, onDone: () -> Unit) {
     val name = stringResource(R.string.code_label)
@@ -242,8 +245,8 @@ private fun CodeBoxes(value: String, onValue: (String) -> Unit, error: SignInErr
                 Column {
                     Text(name, style = MaterialTheme.typography.labelMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        repeat(5) { i ->
-                            Column(Modifier.width(40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        repeat(maxOf(5, value.length)) { i ->
+                            Column(Modifier.weight(1f, false).width(40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 Box(Modifier.heightIn(min = 54.dp), contentAlignment = Alignment.Center) {
                                     Text(
                                         value.getOrNull(i)?.toString().orEmpty(),
@@ -331,7 +334,7 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     Text(stringResource(sent), color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (state.demo) Fine(stringResource(R.string.demo_code, FakeRepository.CODE))
     val type = { value: String ->
-        code = value.filter(Char::isDigit).take(5)
+        code = value.filter(Char::isDigit).take(MAX_CODE)
         model.editing()
     }
     CodeBoxes(code, type, state.error, send)
