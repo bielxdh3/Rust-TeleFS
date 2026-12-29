@@ -4,6 +4,7 @@
     <string name="tab_uploads">Envios</string>
     <string name="tab_settings">Ajustes</string>
     <string name="back">Voltar</string>
+    <string name="refresh">Atualizar</string>
     <string name="offline">Sem conexão. Mostrando o que está no celular.</string>
     <string name="qr_text">No Telegram de outro aparelho, abra Configurações, Dispositivos, Conectar dispositivo e leia este código.</string>
     <string name="qr_sample">QR code de exemplo</string>
@@ -67,6 +68,7 @@
     <string name="resume">Retomar</string>
     <string name="cancel">Cancelar</string>
     <string name="cancel_named">Cancelar envio de %1$s</string>
+    <string name="cancel_download_named">Cancelar download de %1$s</string>
     <string name="cancel_title">Cancelar o envio?</string>
     <string name="cancel_text">“%1$s” será removido do drive. Para enviar de novo, começa do zero.</string>
     <string name="cancel_keep">Continuar enviando</string>

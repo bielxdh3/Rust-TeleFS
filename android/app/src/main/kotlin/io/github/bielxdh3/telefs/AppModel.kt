@@ -87,7 +87,8 @@ private const val MOST_OPENED = 100
 
 /** What the app shows without another app. */
 val PLAYABLE = setOf("mp4", "webm", "mkv", "3gp", "mp3", "m4a", "ogg", "wav", "flac")
-private val VIEWABLE = setOf("jpg", "jpeg", "png", "webp", "gif", "pdf", "zip") + PLAYABLE
+val TEXT = setOf("txt", "md", "log", "csv")
+private val VIEWABLE = setOf("jpg", "jpeg", "png", "webp", "gif", "pdf", "zip") + TEXT + PLAYABLE
 
 /** A file in the recycle bin; [path] is where it was. */
 data class Trashed(val id: Int, val path: String, val size: Long)
@@ -829,6 +830,9 @@ class AppModel(
         }
     }
 
+    /** Brings in what another device changed on the open drive. */
+    fun refreshDrive() = change()
+
     private fun show(drive: Drive, entries: List<Entry>) {
         // A catalog read anew has none of the finished uploads yet; a kept one has them.
         if (!repository.demo) listed.clear()
@@ -996,6 +1000,12 @@ class AppModel(
         val pause = !control.paused.value
         download(key) { it.copy(status = if (pause) DownloadStatus.Paused else DownloadStatus.Active) }
         control.paused.value = pause
+    }
+
+    /** Stops a download; what it had written is deleted, and the file stays on the drive. */
+    fun cancelDownload(key: Int) {
+        downloading.remove(key)?.second?.cancel()
+        set(state.copy(downloads = state.downloads.filterNot { it.key == key }))
     }
 
     /** Opens a finished download in another app. */
@@ -1175,9 +1185,11 @@ class AppModel(
     fun toggleSort() = set(state.copy(byName = !state.byName))
 
     fun setOffline(offline: Boolean) {
+        if (offline == state.offline) return
         set(state.copy(offline = offline))
         onOffline(offline)
         if (!offline) discover()
+        if (!offline && state.screen == Screen.Phone) start()
         if (!offline && state.current != null) onUploadAction(false)
     }
 

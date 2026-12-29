@@ -60,6 +60,16 @@ class DownloadsTest {
     }
 
     @Test
+    fun aCancelledDownloadStopsAndLeavesTheList() {
+        download()
+        model.cancelDownload(only().key)
+        more.complete(Unit)
+
+        assertEquals(10L, reached)
+        assertEquals(emptyList<Download>(), model.state.downloads)
+    }
+
+    @Test
     fun onlyAFinishedDownloadOpens() {
         val opened = mutableListOf<String>()
         model.onOpenDownload = { opened += it.document }

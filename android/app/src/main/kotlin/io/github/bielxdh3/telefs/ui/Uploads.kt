@@ -154,6 +154,9 @@ private fun DownloadRow(model: AppModel, download: Download, narrow: Boolean) {
                         "${stringResource(if (paused) R.string.resume else R.string.pause)}: ${download.name}",
                     )
                 }
+                IconButton({ model.cancelDownload(download.key) }) {
+                    Icon(Icons.close, stringResource(R.string.cancel_download_named, download.name))
+                }
             }
             DownloadStatus.Done -> TextButton({ model.openDownload(download.key) }) {
                 Text(stringResource(R.string.download_open))
