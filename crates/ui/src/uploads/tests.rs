@@ -33,6 +33,7 @@ fn file(state: UploadFileState) -> UploadFileProgress {
         bytes_sent: 375,
         state,
         retries: 0,
+        error: None,
     }
 }
 
@@ -59,6 +60,7 @@ fn parts(
         bytes_sent: 0,
         state,
         retries: 0,
+        error: None,
     }
 }
 
@@ -2781,4 +2783,81 @@ fn a_telegram_wait_is_shown_with_the_time_left_and_goes_when_it_ends() {
             .query_by_role_and_label(Role::Status, line)
             .is_none()
     );
+}
+
+#[test]
+fn a_failed_upload_says_why_and_offers_another_try() {
+    set_lang(Lang::EnUs);
+    let mut state = sample_state();
+    let mut failed = file(UploadFileState::Failed);
+    failed.error = Some("permanent storage error: FILE_PART_INVALID".into());
+    state.files.insert(("d1".into(), 7), failed);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = actions.clone();
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                captured.borrow_mut().extend(render(
+                    ui,
+                    state,
+                    &[],
+                    120_000,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                ));
+            },
+            state,
+        );
+    harness.run_steps(10);
+
+    let reason = "Telegram refused the operation: FILE_PART_INVALID";
+    // once on the row, once in the details of the selected file
+    harness.get_by_label(&format!("Failed: {reason}"));
+    harness.get_by_label(reason);
+    harness
+        .get_by_role_and_label(Role::Button, "Try again")
+        .click();
+    harness.run();
+    assert_eq!(
+        actions.borrow().as_slice(),
+        [Action::SetUploadPaused {
+            drive: "d1".into(),
+            node: 7,
+            path: "/notes.txt".into(),
+            publication_id: [1; 16],
+            paused: false,
+        }]
+    );
+}
+
+#[test]
+fn trying_a_failed_upload_again_reaches_the_agent() {
+    let mut model = Model::new(
+        UiPrefs::default(),
+        Default::default(),
+        std::time::Instant::now(),
+        120,
+    );
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model
+        .uploads
+        .files
+        .insert(("d1".into(), 7), file(UploadFileState::Failed));
+    model.act(Action::SetUploadPaused {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: [1; 16],
+        paused: false,
+    });
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::SetUploadPaused { paused: false, .. }
+    )));
 }

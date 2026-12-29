@@ -1054,6 +1054,9 @@ pub struct UploadFileProgress {
     pub bytes_sent: u64,
     pub state: UploadFileState,
     pub retries: u32,
+    /// Why a `Failed` upload failed, in the engine's words.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

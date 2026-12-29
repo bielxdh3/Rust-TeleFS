@@ -230,8 +230,8 @@ impl Queue {
         })
     }
 
-    /// Persist a pause or resume only for the selected publication. Failed paused jobs can be
-    /// resumed as a fresh attempt; all other job state stays intact.
+    /// Persist a pause or resume only for the selected publication. A resume also tries a failed
+    /// job again, as a fresh attempt; all other job state stays intact.
     pub(crate) fn set_paused(
         &self,
         node: NodeId,
@@ -253,7 +253,7 @@ impl Queue {
                          next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
                          last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
                          updated_at = ?1
-                     WHERE node = ?2 AND upload_id = ?3 AND paused = 1
+                     WHERE node = ?2 AND upload_id = ?3 AND (paused = 1 OR state = 'failed')
                        AND state IN ('staged', 'queued', 'uploading', 'failed')",
                     (now_ms(), node as i64, upload_id.as_bytes().as_slice()),
                 )?

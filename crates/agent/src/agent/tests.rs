@@ -151,6 +151,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             bytes_sent: 5,
             state: CoreUploadFileState::Sending,
             retries: 0,
+            error: None,
         },
         CoreUploadFileProgress {
             node: 2,
@@ -167,6 +168,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             bytes_sent: 0,
             state: CoreUploadFileState::Queued,
             retries: 0,
+            error: None,
         },
         CoreUploadFileProgress {
             node: 3,
@@ -183,6 +185,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             bytes_sent: 5,
             state: CoreUploadFileState::Confirmed,
             retries: 0,
+            error: None,
         },
     ];
 
@@ -1389,6 +1392,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         bytes_sent: 25,
         state,
         retries: 1,
+        error: None,
     };
     // either half alone is over one frame, so rows of both are cut
     let half = (telefs_ipc::frame::MAX_FRAME / 1_000) as u64;

@@ -1183,6 +1183,11 @@ pub static PT_B: &[(&str, &str)] = &[
         "Não foi possível falar com o Telegram. Verifique a conexão e tente de novo.",
     ),
     (
+        "The copy of this file on this PC is damaged: {}",
+        "A cópia deste arquivo neste PC está danificada: {}",
+    ),
+    ("Failed: {}", "Com falha: {}"),
+    (
         "Telegram refused the operation: {}",
         "O Telegram recusou a operação: {}",
     ),
@@ -1195,6 +1200,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ("database error: ", "erro no banco de dados: "),
     ("transient storage error: ", "erro temporário do Telegram: "),
     ("permanent storage error: ", "erro do Telegram: "),
+    (
+        "integrity check failed: ",
+        "falha na verificação de integridade: ",
+    ),
     ("Clear logs", "Limpar logs"),
     (
         "nothing was chosen to import",

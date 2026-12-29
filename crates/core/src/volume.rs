@@ -441,6 +441,8 @@ struct Inner<S> {
     sync_lock: tokio::sync::Mutex<()>,
     /// Shared documents whose bytes did not match on download: left alone until restart.
     damaged_documents: Mutex<HashSet<String>>,
+    /// When the grouper last asked the remote about the messages of copies.
+    copies_asked: Mutex<Option<tokio::time::Instant>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -808,6 +810,7 @@ impl<S: RemoteStorage> Volume<S> {
                 live_bundles: Mutex::default(),
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
+                copies_asked: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),

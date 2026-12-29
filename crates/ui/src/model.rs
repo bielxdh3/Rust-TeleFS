@@ -856,6 +856,26 @@ pub(crate) fn localized_message(message: &str) -> String {
 
 /// The agent passes the drive engine's errors on as they are written for developers.
 fn engine_message(message: &str) -> Option<String> {
+    // The uploader files a failure of this PC under "storage" too: that one is not Telegram's.
+    if let Some(detail) = message
+        .strip_prefix("transient storage error: ")
+        .or_else(|| message.strip_prefix("permanent storage error: "))
+        && [
+            "i/o error: ",
+            "database error: ",
+            "integrity check failed: ",
+        ]
+        .iter()
+        .any(|local| detail.starts_with(local))
+    {
+        return engine_message(detail);
+    }
+    if let Some(detail) = message.strip_prefix("integrity check failed: ") {
+        return Some(tf!(
+            "The copy of this file on this PC is damaged: {}",
+            detail
+        ));
+    }
     if message == "cache is full of unconfirmed data" {
         return Some(tr("The cache is full of files that are not uploaded yet. Let uploads finish, then try again.").into_owned());
     }
@@ -1426,7 +1446,10 @@ impl Model {
                                 UploadFileState::Queued | UploadFileState::Sending
                             )
                         } else {
-                            file.state == UploadFileState::Paused
+                            matches!(
+                                file.state,
+                                UploadFileState::Paused | UploadFileState::Failed
+                            )
                         }
                 });
                 if can_change && self.uploads.pausing.insert(key) {
