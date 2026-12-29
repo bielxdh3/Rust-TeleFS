@@ -1201,6 +1201,47 @@ fn a_scrolling_file_list_keeps_a_gutter_between_names_and_its_scrollbar() {
 }
 
 #[test]
+fn a_long_file_list_draws_only_the_rows_near_the_viewport_and_still_reaches_the_last() {
+    let mut state = sample_state();
+    for node in 8..3_008 {
+        let name = format!("queued-{node}.txt");
+        let file = parts(node, &name, UploadFileState::Queued, 2, 0, 0);
+        state.files.insert(("d1".into(), node), file);
+    }
+    let mut harness = harness_with(1_280.0, state);
+    let drawn = |harness: &Harness<'static, UploadsState>| {
+        harness
+            .query_all_by_label_contains("queued-")
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .count()
+    };
+    let near_top = drawn(&harness);
+    assert!(
+        (1..40).contains(&near_top),
+        "{near_top} of 3000 rows were drawn"
+    );
+
+    let over_list = harness.get_by_label("queued-8.txt").rect().center();
+    harness.event(egui::Event::PointerMoved(over_list));
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -1_000_000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Default::default(),
+    });
+    harness.run_steps(120);
+    assert!(drawn(&harness) < 40);
+    let last = harness
+        .query_all_by_label("queued-3007.txt")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("the last row is drawn after scrolling to the end")
+        .rect()
+        .center();
+    click_at(&mut harness, last);
+    assert_eq!(harness.state().selected, Some(("d1".into(), 3_007)));
+}
+
+#[test]
 fn a_file_row_is_one_click_target_that_selects_the_file() {
     let mut state = sample_state();
     state.files.insert(
