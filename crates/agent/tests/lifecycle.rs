@@ -10899,3 +10899,57 @@ async fn an_upgrade_keeps_an_older_folder_changed_since_it_was_copied() {
     );
     fx.agent.shutdown().await;
 }
+
+/// Owner, 27/12: a watched folder on the PC is sent to the drive; on a move the original goes
+/// once the drive has it.
+#[tokio::test]
+async fn a_watched_folder_is_sent_and_a_move_deletes_the_original() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let out = tempfile::tempdir().unwrap();
+    let camera = out.path().join("Camera");
+    std::fs::create_dir_all(camera.join("trip")).unwrap();
+    std::fs::write(camera.join("trip").join("a.jpg"), b"picture").unwrap();
+    let watch = |remove_originals| RequestBody::SetWatchFolder {
+        drive: drive.id.clone(),
+        folder: Some(telefs_ipc::protocol::WatchFolder {
+            path: camera.to_string_lossy().into_owned(),
+            remove_originals,
+        }),
+    };
+    let on_drive = |path: &str, size: u64| volume.stat(path).is_ok_and(|n| n.size == size);
+
+    ok(&fx.agent, watch(false)).await;
+    eventually("the copy", || async {
+        on_drive("/Backup/Camera/trip/a.jpg", 7)
+    })
+    .await;
+    assert!(camera.join("trip").join("a.jpg").exists());
+
+    ok(&fx.agent, watch(true)).await;
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    eventually("the move", || async { !camera.join("b.jpg").exists() }).await;
+    assert!(on_drive("/Backup/Camera/b.jpg", 6));
+    // what a copy had already sent is left where it is
+    assert!(camera.join("trip").join("a.jpg").exists());
+}
+
+#[tokio::test]
+async fn telefs_data_is_not_a_folder_to_watch() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    let data = fx.paths.drive_dir(&drive.id);
+    let refused = fx
+        .agent
+        .handle(RequestBody::SetWatchFolder {
+            drive: drive.id.clone(),
+            folder: Some(telefs_ipc::protocol::WatchFolder {
+                path: data.to_string_lossy().into_owned(),
+                remove_originals: true,
+            }),
+        })
+        .await;
+    assert!(refused.is_err());
+}

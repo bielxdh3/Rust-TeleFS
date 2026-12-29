@@ -331,6 +331,15 @@ pub enum FolderSyncState {
     Error,
 }
 
+/// A folder of this PC whose new and changed files are sent to a drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFolder {
+    pub path: String,
+    /// Delete each original once the drive holds it and its file list is backed up.
+    #[serde(default)]
+    pub remove_originals: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RequestBody {
@@ -447,6 +456,14 @@ pub enum RequestBody {
         keep: bool,
     },
     ListKeepOffline {
+        drive: DriveId,
+    },
+    /// Watch a folder of this PC into a drive, or (`None`) stop.
+    SetWatchFolder {
+        drive: DriveId,
+        folder: Option<WatchFolder>,
+    },
+    GetWatchFolder {
         drive: DriveId,
     },
     SetCacheOptions {
@@ -640,6 +657,7 @@ impl RequestBody {
             | GetCacheOptions { drive }
             | ClearCache { drive }
             | ListKeepOffline { drive }
+            | GetWatchFolder { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
             ImportChat { options, .. } if !(options.photos || options.videos || options.other) => {
@@ -702,6 +720,13 @@ impl RequestBody {
                     Err("folder must be one top-level directory outside /Telegram".into())
                 } else {
                     Ok(())
+                }
+            }
+            SetWatchFolder { drive, folder } => {
+                d(drive)?;
+                match folder {
+                    Some(folder) => s("folder", &folder.path, MAX_STRING),
+                    None => Ok(()),
                 }
             }
             SetKeepOffline { drive, path, .. } => {
@@ -1310,6 +1335,9 @@ pub enum ResponseBody {
     KeepOffline {
         paths: Vec<String>,
         short_bytes: u64,
+    },
+    WatchFolder {
+        folder: Option<WatchFolder>,
     },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),

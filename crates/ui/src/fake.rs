@@ -35,6 +35,7 @@ struct State {
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     kept: std::collections::BTreeSet<(DriveId, String)>,
+    watched: BTreeMap<DriveId, WatchFolder>,
     passwords: BTreeMap<DriveId, String>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
@@ -117,6 +118,7 @@ impl FakeAgent {
             imported_chats: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
             kept: Default::default(),
+            watched: BTreeMap::new(),
             passwords: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
@@ -469,6 +471,20 @@ impl FakeAgent {
                     s.kept.remove(&(drive.clone(), path));
                 }
                 Ok(kept(&s, &drive))
+            }
+            SetWatchFolder { drive, folder } => {
+                Self::find(&mut s, &drive)?;
+                match &folder {
+                    Some(folder) => s.watched.insert(drive, folder.clone()),
+                    None => s.watched.remove(&drive),
+                };
+                Ok(ResponseBody::WatchFolder { folder })
+            }
+            GetWatchFolder { drive } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::WatchFolder {
+                    folder: s.watched.get(&drive).cloned(),
+                })
             }
             ListKeepOffline { drive } => {
                 Self::find(&mut s, &drive)?;

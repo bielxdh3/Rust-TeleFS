@@ -5,6 +5,7 @@ pub mod agent;
 pub mod config;
 pub mod distribution;
 pub mod drive;
+mod folder_watch;
 mod listing;
 pub mod logging;
 pub mod mounter;

@@ -10,6 +10,7 @@ use crate::drive::{
     custom_cache_base, is_portuguese, load_drives, load_write_settings, local_data_dirs,
     new_drive_id, read_sidecar, save_drives, volume_config, write_file_atomically,
 };
+use crate::folder_watch;
 use crate::listing::Listings;
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -5272,6 +5273,32 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
     }
 
+    /// A folder that is safe to read from and, on a move, to delete from: not a whole disk, not
+    /// TeleFS's own data and not one of the drives.
+    fn check_watch_folder(&self, path: &str) -> Result<(), ErrorBody> {
+        let folder = Path::new(path);
+        let refuse = |why: &str| Err(err(ErrorCode::BadRequest, why));
+        if !folder.is_absolute() || !folder.is_dir() {
+            return refuse("Choose a folder that exists, with its full path.");
+        }
+        if folder.parent().is_none() {
+            return refuse("Choose a folder, not a whole disk.");
+        }
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let (chosen, data) = (lower(folder), lower(self.paths.root()));
+        if chosen.starts_with(&data) || data.starts_with(&chosen) {
+            return refuse("That folder holds TeleFS's own data.");
+        }
+        let on_a_drive = lock(&self.drives).values().any(|d| {
+            let mount = lock(&d.rec).options.mount_point.to_lowercase();
+            chosen.starts_with(mount.trim_end_matches('\\'))
+        });
+        if on_a_drive {
+            return refuse("Choose a folder outside the TeleFS drives.");
+        }
+        Ok(())
+    }
+
     async fn volume_of(&self, id: &str) -> Result<(Arc<Drive<T>>, Vol<T>), ErrorBody> {
         let d = self.need_drive(id)?;
         let vol = d
@@ -6103,6 +6130,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let short_bytes = volume.set_keep_offline(&path, keep).map_err(core_err)?;
                 let paths = volume.keep_offline_paths().map_err(core_err)?;
                 Ok(ResponseBody::KeepOffline { paths, short_bytes })
+            }
+            SetWatchFolder { drive, folder } => {
+                self.need_drive(&drive)?;
+                if let Some(folder) = &folder {
+                    self.check_watch_folder(&folder.path)?;
+                }
+                folder_watch::save(&self.paths.drive_dir(&drive), folder.as_ref())
+                    .map_err(|e| err(ErrorCode::Internal, e))?;
+                Ok(ResponseBody::WatchFolder { folder })
+            }
+            GetWatchFolder { drive } => {
+                self.need_drive(&drive)?;
+                Ok(ResponseBody::WatchFolder {
+                    folder: folder_watch::load(&self.paths.drive_dir(&drive)),
+                })
             }
             ListKeepOffline { drive } => {
                 let (_, volume) = self.volume_of(&drive).await?;
