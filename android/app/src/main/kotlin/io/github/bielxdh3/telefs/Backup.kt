@@ -60,6 +60,19 @@ interface BackupDrive {
 
 private const val ROOT = "Backup"
 
+/** The ids of the recycle bin's folder and of all in it. A deleted file keeps its number there. */
+fun binned(entries: List<Entry>): Set<Int> {
+    val gone = entries.filter { it.parent == null && it.isFolder && it.name.equals(".Trash", ignoreCase = true) }
+        .mapTo(mutableSetOf()) { it.id }
+    if (gone.isEmpty()) return gone
+    val inside = entries.groupBy { it.parent }
+    val walk = ArrayDeque(gone)
+    while (walk.isNotEmpty()) {
+        for (child in inside[walk.removeFirst()].orEmpty()) if (gone.add(child.id)) walk += child.id
+    }
+    return gone
+}
+
 /** Under it the drive's id for a file sent from [path] is kept. No path has a line break. */
 private fun nodeKey(path: String) = "$path\nnode"
 
@@ -92,7 +105,8 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
             if (before == stamp) {
                 // Only a file this app sent itself is deleted: a match by name and size proves nothing.
                 val node = if (folder.move) store.sent(folder, nodeKey(file.path))?.toIntOrNull() else null
-                if (node != null && drive.entries.any { it.id == node && !it.isFolder && it.size == file.size } && safe) {
+                val there = if (node == null) emptyList() else drive.entries
+                if (there.any { it.id == node && !it.isFolder && it.size == file.size } && node !in binned(there) && safe) {
                     runCatching { phone.delete(file.source) }
                 }
                 continue
