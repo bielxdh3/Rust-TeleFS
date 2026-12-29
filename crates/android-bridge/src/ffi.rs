@@ -830,6 +830,9 @@ trait DriveRegistryOps: Send + Sync {
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
     fn rename(&self, id: &str, name: &str, cancel: &runtime::Cancellation) -> Result<()>;
     fn forget(&self) -> Result<()>;
+    fn set_verify_uploads(&self, on: bool);
+    fn set_read_cache_limit(&self, bytes: u64) -> Result<()>;
+    fn clear_read_cache(&self) -> Result<u64>;
     fn enable_encryption(
         &self,
         id: &str,
@@ -876,6 +879,18 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
 
     fn forget(&self) -> Result<()> {
         Ok(drives::Registry::forget(self)?)
+    }
+
+    fn set_verify_uploads(&self, on: bool) {
+        drives::Registry::set_verify_uploads(self, on)
+    }
+
+    fn set_read_cache_limit(&self, bytes: u64) -> Result<()> {
+        Ok(drives::Registry::set_read_cache_limit(self, bytes)?)
+    }
+
+    fn clear_read_cache(&self) -> Result<u64> {
+        Ok(drives::Registry::clear_read_cache(self)?)
     }
 
     fn enable_encryption(
@@ -964,6 +979,21 @@ impl DriveRegistry {
     /// Forget which drives this phone has; see `Registry::forget`.
     pub fn forget(&self) -> Result<()> {
         self.0.forget()
+    }
+
+    /// See `Registry::set_verify_uploads`.
+    pub fn set_verify_uploads(&self, on: bool) {
+        self.0.set_verify_uploads(on)
+    }
+
+    /// See `Registry::set_read_cache_limit`.
+    pub fn set_read_cache_limit(&self, bytes: u64) -> Result<()> {
+        self.0.set_read_cache_limit(bytes)
+    }
+
+    /// See `Registry::clear_read_cache`.
+    pub fn clear_read_cache(&self) -> Result<u64> {
+        self.0.clear_read_cache()
     }
 
     /// Give a drive a password; see `Registry::enable_encryption`.

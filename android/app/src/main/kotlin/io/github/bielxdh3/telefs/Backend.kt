@@ -97,6 +97,8 @@ object Backend {
             executor.drive = drive?.let(::BridgeUploadExecutor)
             TeleFsDocumentsProvider.changed(app)
         }
+        drives.setVerifyUploads(prefs.getBoolean(MainActivity.VERIFY_UPLOADS, true))
+        drives.setReadCacheLimit(cacheBytes(prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB)))
         ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
         ExportHost.openDrive = { drives.openDrive }
         login = backend.login()

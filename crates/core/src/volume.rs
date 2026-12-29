@@ -3819,6 +3819,17 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.cache.clear_clean()
     }
 
+    /// Keep at most `bytes` of published files cached, from now on and at once; returns the
+    /// bytes freed.
+    pub fn set_read_cache_limit(&self, bytes: u64) -> Result<u64> {
+        self.inner.cache.set_clean_limit(bytes)
+    }
+
+    /// Bring the read cache back within its limit, which confirmed uploads may pass.
+    pub fn trim_read_cache(&self) -> Result<u64> {
+        self.inner.cache.trim_clean()
+    }
+
     /// Drop cached files not opened within `cache_retention`; returns the bytes freed.
     pub fn expire_read_cache(&self) -> Result<u64> {
         self.expire_read_cache_at(now_ms())

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
@@ -31,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, BridgeError>;
 
 const LIST_VERSION: u32 = 1;
+const DEFAULT_READ_CACHE: u64 = 2 << 30;
 
 /// What the app reads from the phone before opening drives.
 #[derive(Debug, Clone, Copy, uniffi::Record)]
@@ -141,6 +143,8 @@ pub struct Registry<T: Transport> {
     list: Mutex<()>,
     /// Only one password is derived at a time (Argon2id takes 64 MiB).
     deriving: Mutex<()>,
+    verify_uploads: AtomicBool,
+    read_cache_limit: AtomicU64,
 }
 
 impl<T: Transport> Registry<T> {
@@ -162,6 +166,8 @@ impl<T: Transport> Registry<T> {
             opening: Mutex::default(),
             list: Mutex::default(),
             deriving: Mutex::default(),
+            verify_uploads: AtomicBool::new(true),
+            read_cache_limit: AtomicU64::new(DEFAULT_READ_CACHE),
         }
     }
 
@@ -344,17 +350,39 @@ impl<T: Transport> Registry<T> {
         }
     }
 
-    /// Whether what is sent is read back before it counts.
-    pub fn set_verify_uploads(&self, _on: bool) {}
+    /// Whether what is sent is read back before it counts, on open drives and later ones.
+    pub fn set_verify_uploads(&self, on: bool) {
+        let open = lock(&self.open);
+        self.verify_uploads.store(on, Ordering::SeqCst);
+        for opened in open.values() {
+            opened.volume.set_verify_uploads(on);
+        }
+    }
 
-    /// The most each drive keeps of files already sent, to open them again.
-    pub fn set_read_cache_limit(&self, _bytes: u64) -> Result<()> {
+    /// The most each drive keeps of files already sent, to open them again. It applies at once.
+    pub fn set_read_cache_limit(&self, bytes: u64) -> Result<()> {
+        let open = lock(&self.open);
+        self.read_cache_limit.store(bytes, Ordering::SeqCst);
+        for opened in open.values() {
+            opened.volume.set_read_cache_limit(self.read_cache_room())?;
+        }
         Ok(())
     }
 
-    /// Drop what is kept to open files again; returns the bytes freed.
+    /// What was chosen, but never more than half of what was free.
+    fn read_cache_room(&self) -> u64 {
+        let chosen = self.read_cache_limit.load(Ordering::SeqCst);
+        chosen.min(self.free_bytes / 2)
+    }
+
+    /// Drop what the open drives keep to open files again; returns the bytes freed.
+    /// shortcut: a drive not opened since the app started keeps its cache until it is.
     pub fn clear_read_cache(&self) -> Result<u64> {
-        Ok(0)
+        let mut freed = 0;
+        for opened in lock(&self.open).values() {
+            freed += opened.volume.clear_read_cache()?;
+        }
+        Ok(freed)
     }
 
     /// Forget which drives this phone has, for whoever signs in next. Their folders stay: the
@@ -483,6 +511,9 @@ impl<T: Transport> Registry<T> {
     pub fn drive_config(&self) -> VolumeConfig {
         let mut config = self.volume_config();
         config.staging_limit = config.staging_limit.max(Some(self.free_bytes / 2));
+        // Unsent data is held by the staging limit and sent files by the read cache's size,
+        // which can be changed while the drive is open: the shared limit must not cut either.
+        config.cache_limit = config.cache_limit.max(self.free_bytes);
         config
     }
 
@@ -590,7 +621,13 @@ impl<T: Transport> Registry<T> {
             read_only,
         };
         let drive = opened.drive();
-        lock(&self.open).insert(record.id, opened);
+        let mut open = lock(&self.open);
+        // Under the lock, so that a switch changed meanwhile is not missed.
+        opened
+            .volume
+            .set_verify_uploads(self.verify_uploads.load(Ordering::SeqCst));
+        opened.volume.set_read_cache_limit(self.read_cache_room())?;
+        open.insert(record.id, opened);
         Ok(drive)
     }
 

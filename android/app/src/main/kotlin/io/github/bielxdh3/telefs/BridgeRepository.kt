@@ -269,6 +269,14 @@ class BridgeRepository(
         return Cancellation().use { registry.sync(id, it) } == SyncState.READ_ONLY
     }
 
+    override fun setVerifyUploads(on: Boolean) = registry.setVerifyUploads(on)
+
+    override fun setReadCacheLimit(bytes: Long) = registry.setReadCacheLimit(bytes.toULong())
+
+    override fun clearReadCache() {
+        registry.clearReadCache()
+    }
+
     override var asksDrivePassword: Boolean
         get() = passwords?.ask ?: true
         set(value) {
