@@ -207,6 +207,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Uploads", "Envios"),
     ("Pause upload", "Pausar envio"),
     ("Resume upload", "Retomar envio"),
+    ("Resume package", "Retomar pacote"),
     ("Pause all", "Pausar tudo"),
     ("Pausing...", "Pausando..."),
     ("Resuming...", "Retomando..."),

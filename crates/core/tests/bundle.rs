@@ -1507,3 +1507,64 @@ async fn a_lost_original_among_many_copies_is_sent_again() {
     );
     assert_reads(&mut fx, &copies).await;
 }
+
+fn progress_of(fx: &Fx, path: &str) -> telefs_core::volume::UploadFileProgress {
+    let files = fx.vol.upload_progress(0).unwrap().0;
+    files.into_iter().find(|f| f.path == path).unwrap()
+}
+
+/// A queue paused by a release that did not number packages is numbered when opened, and the
+/// whole package can be resumed.
+#[tokio::test]
+async fn a_package_paused_before_it_was_numbered_can_be_resumed() {
+    let mut fx = bundling(&THREE).await;
+    assert_eq!(fx.vol.pause_all_uploads().unwrap(), 3);
+    rusqlite::Connection::open(fx.root().join("catalog.db"))
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER upload_jobs_pack;
+             DROP INDEX upload_jobs_unsent_pack;
+             DROP TABLE upload_pack_cursor;
+             ALTER TABLE upload_jobs DROP COLUMN pack;
+             ALTER TABLE upload_jobs DROP COLUMN pack_first;",
+        )
+        .unwrap();
+    fx.reopen();
+    fx.vol.set_bundle_limit(MIB);
+    let (pack, _) = progress_of(&fx, "/a").pack.unwrap();
+
+    assert_eq!(fx.vol.resume_upload_pack(pack).unwrap(), 3);
+    fx.vol.run_uploads(1).await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_reads(&mut fx, &THREE).await;
+}
+
+#[tokio::test]
+async fn the_progress_of_one_package_holds_only_its_files() {
+    let fx = bundling(&THREE).await;
+    fill(&fx, &[("/large", 4, MIB as usize + 1)]).await;
+    let (pack, _) = progress_of(&fx, "/a").pack.unwrap();
+
+    let mut paths: Vec<_> = fx.vol.upload_pack_progress(0, pack).unwrap();
+    paths.sort_by(|a, b| a.path.cmp(&b.path));
+    let paths: Vec<_> = paths.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["/a", "/b", "/c"]);
+}
+
+/// "Cancel all" that cannot commit must leave every file as it was, bytes included.
+#[tokio::test]
+async fn a_cancel_all_that_fails_loses_no_data() {
+    let mut fx = bundling(&THREE).await;
+    let last = progress_of(&fx, "/c").node;
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF deleted ON nodes WHEN OLD.id = {last}
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+    ))
+    .unwrap();
+
+    assert!(fx.vol.cancel_all_uploads().is_err());
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+    assert_reads(&mut fx, &THREE).await;
+}

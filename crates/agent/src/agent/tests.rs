@@ -151,6 +151,8 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             bytes_sent: 5,
             state: CoreUploadFileState::Sending,
             retries: 0,
+            error: None,
+            pack: None,
         },
         CoreUploadFileProgress {
             node: 2,
@@ -167,6 +169,8 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             bytes_sent: 0,
             state: CoreUploadFileState::Queued,
             retries: 0,
+            error: None,
+            pack: None,
         },
         CoreUploadFileProgress {
             node: 3,
@@ -183,6 +187,8 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             bytes_sent: 5,
             state: CoreUploadFileState::Confirmed,
             retries: 0,
+            error: None,
+            pack: None,
         },
     ];
 
@@ -1414,6 +1420,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         bytes_sent: 25,
         state,
         retries: 1,
+        error: None,
     };
     // either half alone is over one frame, so rows of both are cut
     let half = (telefs_ipc::frame::MAX_FRAME / 1_000) as u64;
@@ -1432,6 +1439,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        packs: Vec::new(),
     }];
 
     fit_one_frame(&mut drives, 0);
@@ -1449,4 +1457,66 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
     assert_eq!(all.sent_bytes, 125 * half);
     assert_eq!(all.queued_parts, 3 * half);
     assert_eq!(all.retrying, half);
+}
+
+#[test]
+fn package_totals_count_against_the_frame() {
+    let count = (telefs_ipc::frame::MAX_FRAME / 100) as u64;
+    let packs = (0..count)
+        .map(|pack| UploadPack {
+            pack,
+            number: pack + 1,
+            of: count,
+            files: 1_000,
+            paused: u64::from(pack + 1 == count),
+            ..UploadPack::default()
+        })
+        .collect();
+    let mut drives = [DriveUploadProgress {
+        drive: "d1".into(),
+        stats: Default::default(),
+        files: Vec::new(),
+        sample: UploadThroughputSample {
+            sampled_at_ms: 0,
+            bytes_per_sec: 0,
+        },
+        confirmed_today: 0,
+        telegram_wait_secs: 0,
+        omitted: Default::default(),
+        packs,
+    }];
+
+    fit_one_frame(&mut drives, 0);
+
+    let [drive] = &drives;
+    assert!(serde_json::to_vec(drive).unwrap().len() < telefs_ipc::frame::MAX_FRAME);
+    // what needs the user stays
+    assert!(drive.packs.iter().any(|pack| pack.paused > 0));
+}
+
+#[test]
+fn a_failed_packaged_file_is_marked_as_having_its_own_row() {
+    let failed = CoreUploadFileProgress {
+        node: 1,
+        publication_id: [1; 16],
+        path: "/a".into(),
+        name: "a".into(),
+        size: 10,
+        part_size_bytes: 10,
+        total_parts: 1,
+        confirmed_parts: 0,
+        in_flight_parts: 0,
+        started_at_ms: None,
+        finished_at_ms: None,
+        bytes_sent: 0,
+        state: CoreUploadFileState::Failed,
+        retries: 1,
+        error: None,
+        pack: Some((1, 1)),
+    };
+
+    let (rows, packs) = group_packs(vec![failed], &mut UploadTotals::default(), 0);
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!((packs[0].files, packs[0].rows), (1, 1));
 }

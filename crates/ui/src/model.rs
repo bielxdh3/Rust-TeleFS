@@ -9,7 +9,10 @@ use crate::forms::{self, AddDriveForm};
 use crate::i18n::{Lang, tr};
 use crate::settings::{AccentChoice, ThemeChoice, UiPrefs};
 use crate::tf;
-use crate::{format, phone, uploads::UploadsState};
+use crate::{
+    format, phone,
+    uploads::{OpenPack, UploadsState},
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -322,6 +325,10 @@ pub enum Dialog {
         chat_id: Option<i64>,
         error: Option<String>,
     },
+    CancelAll {
+        drive: Option<DriveId>,
+        files: u64,
+    },
     CancelUpload {
         drive: DriveId,
         node: u64,
@@ -388,6 +395,22 @@ pub enum Action {
     PauseAllUploads {
         drive: Option<DriveId>,
     },
+    ResumePack {
+        drive: DriveId,
+        pack: u64,
+    },
+    /// Show one page of a package's files.
+    OpenPack {
+        drive: DriveId,
+        pack: u64,
+        offset: u64,
+    },
+    ClosePack,
+    AskCancelAll {
+        drive: Option<DriveId>,
+        files: u64,
+    },
+    ConfirmCancelAll,
     Reconnect,
     StartAgent,
     // login
@@ -560,9 +583,12 @@ enum Pending {
     ListDrives,
     Transfers,
     UploadProgress,
+    UploadPackFiles(DriveId),
     CancelUpload(DriveId, u64, [u8; 16]),
     SetUploadPaused(DriveId, u64, [u8; 16], bool),
     PauseAllUploads(Option<DriveId>),
+    ResumeUploadPack,
+    CancelAllUploads,
     AuthStatus,
     Login,
     CodeDelivery,
@@ -916,6 +942,26 @@ pub(crate) fn localized_message(message: &str) -> String {
 
 /// The agent passes the drive engine's errors on as they are written for developers.
 fn engine_message(message: &str) -> Option<String> {
+    // The uploader files a failure of this PC under "storage" too: that one is not Telegram's.
+    if let Some(detail) = message
+        .strip_prefix("transient storage error: ")
+        .or_else(|| message.strip_prefix("permanent storage error: "))
+        && [
+            "i/o error: ",
+            "database error: ",
+            "integrity check failed: ",
+        ]
+        .iter()
+        .any(|local| detail.starts_with(local))
+    {
+        return engine_message(detail);
+    }
+    if let Some(detail) = message.strip_prefix("integrity check failed: ") {
+        return Some(tf!(
+            "The copy of this file on this PC is damaged: {}",
+            detail
+        ));
+    }
     if message == "cache is full of unconfirmed data" {
         return Some(tr("The cache is full of files that are not uploaded yet. Let uploads finish, then try again.").into_owned());
     }
@@ -934,6 +980,17 @@ fn engine_message(message: &str) -> Option<String> {
         return Some(tf!(
             "TeleFS could not read or save the drive's file list: {}",
             detail
+        ));
+    }
+    // Telegram's own wait is not a connection problem, and it says how long it is.
+    if let Some(seconds) = message
+        .strip_prefix("transient storage error: flood wait of ")
+        .and_then(|rest| rest.split_once(" s: "))
+        .and_then(|(seconds, _)| seconds.parse().ok())
+    {
+        return Some(tf!(
+            "Telegram asked to wait {} before trying again.",
+            crate::format::duration_secs(seconds)
         ));
     }
     if message.starts_with("transient storage error: ") {
@@ -1511,7 +1568,13 @@ impl Model {
                 paused,
             } => {
                 let key = (drive.clone(), node);
-                let can_change = self.uploads.files.get(&key).is_some_and(|file| {
+                // a packaged file has no row of its own: it is in the open package
+                let file = self.uploads.files.get(&key).or_else(|| {
+                    let open = self.uploads.open_pack.as_ref()?;
+                    let mut files = open.files.iter();
+                    files.find(|file| open.drive == drive && file.node == node)
+                });
+                let can_change = file.is_some_and(|file| {
                     file.publication_id == publication_id
                         && if paused {
                             matches!(
@@ -1519,7 +1582,10 @@ impl Model {
                                 UploadFileState::Queued | UploadFileState::Sending
                             )
                         } else {
-                            file.state == UploadFileState::Paused
+                            matches!(
+                                file.state,
+                                UploadFileState::Paused | UploadFileState::Failed
+                            )
                         }
                 });
                 if can_change && self.uploads.pausing.insert(key) {
@@ -1535,20 +1601,58 @@ impl Model {
                     );
                 }
             }
+            Action::ResumePack { drive, pack } => {
+                self.request(
+                    RequestBody::ResumeUploadPack { drive, pack },
+                    Pending::ResumeUploadPack,
+                );
+            }
             Action::PauseAllUploads { drive } => {
+                let shown = |id: &DriveId| drive.as_ref().is_none_or(|selected| selected == id);
                 let has_active = self.uploads.files.iter().any(|((id, _), file)| {
-                    drive.as_ref().is_none_or(|selected| selected == id)
+                    shown(id)
                         && matches!(
                             file.state,
                             UploadFileState::Queued | UploadFileState::Sending
                         )
-                });
+                }) || self
+                    .uploads
+                    .packs
+                    .iter()
+                    .any(|(id, packs)| shown(id) && packs.iter().any(|pack| pack.sending > 0));
                 if has_active {
                     self.request(
                         RequestBody::PauseAllUploads {
                             drive: drive.clone(),
                         },
                         Pending::PauseAllUploads(drive),
+                    );
+                }
+            }
+            Action::OpenPack {
+                drive,
+                pack,
+                offset,
+            } => {
+                self.uploads.open_pack = Some(OpenPack {
+                    drive,
+                    pack,
+                    offset,
+                    ..OpenPack::default()
+                });
+                self.load_pack_files();
+            }
+            Action::ClosePack => self.uploads.open_pack = None,
+            Action::AskCancelAll { drive, files } => {
+                self.dialog = Some(Dialog::CancelAll { drive, files });
+            }
+            Action::ConfirmCancelAll => {
+                if let Some(Dialog::CancelAll { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    self.dialog = None;
+                    self.request(
+                        RequestBody::CancelAllUploads { drive },
+                        Pending::CancelAllUploads,
                     );
                 }
             }
@@ -2827,6 +2931,26 @@ impl Model {
         );
     }
 
+    /// The page of the package on screen, unless one is already on its way.
+    fn load_pack_files(&mut self) {
+        let Some(open) = &self.uploads.open_pack else {
+            return;
+        };
+        let request = RequestBody::UploadPackFiles {
+            drive: open.drive.clone(),
+            pack: open.pack,
+            offset: open.offset,
+        };
+        let drive = open.drive.clone();
+        if !self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::UploadPackFiles(_)))
+        {
+            self.request(request, Pending::UploadPackFiles(drive));
+        }
+    }
+
     fn drive_name(&self, id: &str) -> String {
         self.drive(id)
             .map_or_else(|| id.to_owned(), |d| d.name.clone())
@@ -3117,6 +3241,27 @@ impl Model {
             (Pending::UploadProgress, Ok(ResponseBody::UploadProgress { drives })) => {
                 self.uploads
                     .update(drives, self.unix_now.saturating_mul(1_000));
+                self.load_pack_files();
+            }
+            (
+                Pending::UploadPackFiles(drive),
+                Ok(ResponseBody::UploadPackFiles {
+                    pack,
+                    offset,
+                    total,
+                    files,
+                }),
+            ) => {
+                match &mut self.uploads.open_pack {
+                    Some(open)
+                        if open.drive == drive && open.pack == pack && open.offset == offset =>
+                    {
+                        open.total = total;
+                        open.files = files;
+                    }
+                    // another page was asked for meanwhile
+                    _ => self.load_pack_files(),
+                }
             }
             (Pending::CancelUpload(drive, node, publication_id), result) => {
                 self.uploads.canceling.remove(&(drive.clone(), node));
@@ -3157,10 +3302,14 @@ impl Model {
                     self.uploads.pausing.remove(&(drive, node));
                 }
             },
-            (Pending::PauseAllUploads(_drive), result) => match result {
+            (Pending::PauseAllUploads(_) | Pending::ResumeUploadPack, result) => match result {
                 Ok(ResponseBody::Ack) => self.load_upload_progress(),
                 Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                 Ok(_) => {}
+            },
+            (Pending::CancelAllUploads, result) => match result {
+                Ok(_) => self.load_upload_progress(),
+                Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
             },
             (Pending::WriteMode(mode, buffer_limit_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);

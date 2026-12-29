@@ -3611,6 +3611,69 @@ async fn drives_survive_a_restart_and_auto_mount() {
     agent2.shutdown().await;
 }
 
+/// After a restart, an auto-mount drive whose password this PC remembers needs nothing from the
+/// user: it mounts, so what was waiting to upload goes on.
+#[tokio::test]
+async fn a_remembered_encrypted_drive_auto_mounts_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let start = || async {
+        let mounter = FakeMounter::default();
+        let agent = Agent::new(AgentDeps {
+            transport: transport.clone(),
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: secrets.clone(),
+            mounter: mounter.clone(),
+            paths: paths.clone(),
+            timings: fast(),
+        })
+        .unwrap();
+        agent.start().await;
+        (agent, mounter)
+    };
+
+    let (agent, _) = start().await;
+    let mut o = opts("X:");
+    o.auto_mount = true;
+    o.remember_password = true;
+    let ResponseBody::Drive(d) = ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "secret".into(),
+            channel: None,
+            options: o,
+        }),
+    )
+    .await
+    else {
+        panic!()
+    };
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: d.id,
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    agent.shutdown().await;
+
+    let (agent, mounter) = start().await;
+    assert_eq!(
+        mounter.mounted.lock().unwrap().len(),
+        1,
+        "the remembered drive is mounted at start"
+    );
+    agent.shutdown().await;
+}
+
 /// A saved login that cannot be checked because the PC is offline is retried in the background
 /// (without holding up the start) and the auto-mount drives mount once Telegram answers.
 #[tokio::test]
@@ -7580,6 +7643,84 @@ async fn removing_an_import_survives_a_failure_between_its_two_writes() {
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[2].1.clone();
     assert!(volume.stat(&root).is_err());
+    fx.agent.shutdown().await;
+}
+
+/// With grouping on, small files are reported as packages, never one by one, and "Pause all" and
+/// "Cancel all" reach them.
+#[tokio::test]
+async fn waiting_small_files_are_reported_as_a_package_and_cancelled_with_the_rest() {
+    let fx = fixture(fast(), true).await;
+    fx.agent.set_bundle_limit(1 << 20);
+    let drive = add(&fx.agent, "packages", "X:").await;
+    fx.transport.close_gate("save_file_part");
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/large.bin", &vec![1u8; (1 << 20) + 1]).await;
+    for i in 0..3 {
+        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+    }
+    let progress = || async {
+        let request = RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        };
+        match ok(&fx.agent, request).await {
+            ResponseBody::UploadProgress { mut drives } => drives.remove(0),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let listed = progress().await;
+    let names: Vec<_> = listed.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["large.bin"]);
+    assert_eq!(listed.omitted.files, 3);
+    let [pack] = &listed.packs[..] else {
+        panic!("{:?}", listed.packs);
+    };
+    assert_eq!(
+        (pack.number, pack.of, pack.files, pack.bytes),
+        (1, 1, 3, 12)
+    );
+
+    let page = ok(
+        &fx.agent,
+        RequestBody::UploadPackFiles {
+            drive: drive.id.clone(),
+            pack: pack.pack,
+            offset: 1,
+        },
+    )
+    .await;
+    let ResponseBody::UploadPackFiles { total, files, .. } = page else {
+        panic!("{page:?}");
+    };
+    assert_eq!(total, 3);
+    let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["small-1.txt", "small-2.txt"]);
+
+    let all = Some(drive.id.clone());
+    ok(
+        &fx.agent,
+        RequestBody::PauseAllUploads { drive: all.clone() },
+    )
+    .await;
+    assert_eq!(progress().await.packs[0].paused, 3);
+    let resume = RequestBody::ResumeUploadPack {
+        drive: drive.id.clone(),
+        pack: pack.pack,
+    };
+    ok(&fx.agent, resume).await;
+    assert_eq!(progress().await.packs[0].paused, 0);
+    ok(&fx.agent, RequestBody::CancelAllUploads { drive: all }).await;
+    let after = progress().await;
+    assert!(
+        after.packs.is_empty() && after.files.is_empty(),
+        "{after:?}"
+    );
+
+    fx.transport.open_gate("save_file_part");
+    fx.transport.open_gate("send_document");
     fx.agent.shutdown().await;
 }
 

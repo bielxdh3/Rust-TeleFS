@@ -153,10 +153,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "Clipboard text is not valid Unicode",
         "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
     ),
-    (
-        "No log lines loaded. Select Refresh to request diagnostics from the agent.",
-        "Nenhuma linha de log carregada. Use Atualizar para pedir o diagnóstico ao agente.",
-    ),
+    ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
     (
         "Remove {} from this computer?",
@@ -164,7 +161,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     (
         "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.",
-        "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
+        "Só este computador é afetado: o drive sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o drive de novo.",
     ),
     ("Clear cache", "Limpar cache"),
     ("Clear the cache of {}?", "Limpar o cache de {}?"),
@@ -174,22 +171,22 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Freed {}", "Liberado {}"),
     ("Keep offline", "Manter offline"),
-    ("File or folder on the drive", "Arquivo ou pasta no disco"),
+    ("File or folder on the drive", "Arquivo ou pasta no drive"),
     (
         "Not enough room on the cache disk: {} more needed.",
         "Falta espaço no disco do cache: faltam {}.",
     ),
     (
         "files are still waiting to upload; mount the drive and let them finish first",
-        "Ainda há arquivos esperando para subir. Monte o disco e deixe terminar primeiro.",
+        "Ainda há arquivos esperando para subir. Monte o drive e deixe terminar primeiro.",
     ),
     (
         "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
-        "A lista mais recente de arquivos do disco ainda não está salva no Telegram. Monte o disco e salve um snapshot primeiro.",
+        "A lista mais recente de arquivos do drive ainda não está salva no Telegram. Monte o drive e salve um snapshot primeiro.",
     ),
     (
         "mount the drive first to clear its cache",
-        "Monte o disco primeiro para limpar o cache dele.",
+        "Monte o drive primeiro para limpar o cache dele.",
     ),
     (
         "Mount {} before clearing its cache.",
@@ -982,7 +979,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Once a day at a set time", "Uma vez por dia em um horário"),
     ("Hour", "Hora"),
     ("Minute", "Minuto"),
-    ("Apply time", "Aplicar horário"),
     ("daily at {}", "todo dia às {}"),
     (
         "the sync time must be within one day",
@@ -1196,19 +1192,19 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     (
         "the drive is not upgraded yet; free disk space and restart TeleFS to remove it",
-        "a unidade ainda não foi atualizada; libere espaço em disco e reinicie o TeleFS para removê-la",
+        "o drive ainda não foi atualizado; libere espaço em disco e reinicie o TeleFS para removê-lo",
     ),
     (
         "the drive is not upgraded yet: free disk space and restart TeleFS",
-        "a unidade ainda não foi atualizada: libere espaço em disco e reinicie o TeleFS",
+        "o drive ainda não foi atualizado: libere espaço em disco e reinicie o TeleFS",
     ),
     (
         "copy your files with the older TeleFS version, delete this folder, then remove the drive: {}",
-        "copie seus arquivos com a versão antiga do TeleFS, apague esta pasta e depois remova a unidade: {}",
+        "copie seus arquivos com a versão antiga do TeleFS, apague esta pasta e depois remova o drive: {}",
     ),
     (
         "the drive could not be upgraded, nothing was changed: {}",
-        "não foi possível atualizar a unidade, nada foi alterado: {}",
+        "não foi possível atualizar o drive, nada foi alterado: {}",
     ),
     (
         "an older TeleFS version added files after the upgrade; they are not shown here and stay in {}",
@@ -1255,6 +1251,25 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Green", "Verde"),
     ("Purple", "Roxo"),
     ("Orange", "Laranja"),
+    ("Cancel all", "Cancelar tudo"),
+    ("Package {} of {}", "Pacote {} de {}"),
+    ("{} of {} files sent", "{} de {} arquivos enviados"),
+    (
+        "Received from Windows: {} files · {}",
+        "Recebido do Windows: {} arquivos · {}",
+    ),
+    ("Sent: {} files · {}", "Enviado: {} arquivos · {}"),
+    ("All packages", "Todos os pacotes"),
+    ("Previous", "Anterior"),
+    ("Cancel all uploads?", "Cancelar todos os envios?"),
+    ("Cancel all uploads", "Cancelar todos os envios"),
+    ("Keep uploading", "Continuar enviando"),
+    ("Files to cancel: {}", "Arquivos a cancelar: {}"),
+    (
+        "What was not sent leaves the drive. Files already sent stay.",
+        "O que não foi enviado sai do drive. Os arquivos já enviados ficam.",
+    ),
+    ("Copy", "Copiar"),
     (
         "The cache is full of files that are not uploaded yet. Let uploads finish, then try again.",
         "O cache está cheio de arquivos que ainda não foram enviados. Espere os envios terminarem e tente de novo.",
@@ -1276,6 +1291,19 @@ pub static PT_B: &[(&str, &str)] = &[
         "Não foi possível falar com o Telegram. Verifique a conexão e tente de novo.",
     ),
     (
+        "The copy of this file on this PC is damaged: {}",
+        "A cópia deste arquivo neste PC está danificada: {}",
+    ),
+    ("Failed: {}", "Com falha: {}"),
+    (
+        "Telegram asked to wait {} before trying again.",
+        "O Telegram pediu para esperar {} antes de tentar de novo.",
+    ),
+    (
+        "transient storage error: flood wait of ",
+        "erro temporário do Telegram: espera pedida de ",
+    ),
+    (
         "Telegram refused the operation: {}",
         "O Telegram recusou a operação: {}",
     ),
@@ -1288,6 +1316,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ("database error: ", "erro no banco de dados: "),
     ("transient storage error: ", "erro temporário do Telegram: "),
     ("permanent storage error: ", "erro do Telegram: "),
+    (
+        "integrity check failed: ",
+        "falha na verificação de integridade: ",
+    ),
     ("Clear logs", "Limpar logs"),
     (
         "nothing was chosen to import",

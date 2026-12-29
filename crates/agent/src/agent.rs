@@ -168,24 +168,40 @@ const UPLOAD_PARALLELISM: usize = 32;
 /// the totals and the envelope.
 const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
 
-/// Leave out the rows that do not fit one frame, adding them to `omitted`. The window drops an
+/// Leave out the packages and rows that do not fit one frame, adding the rows to `omitted` (a
+/// packaged file is there already). Finished packages are the first left out. The window drops an
 /// active row it is not sent, so the queued ones, which show no progress, are the first left out.
 fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
-    let size = |file: &UploadFileProgress| serde_json::to_vec(file).map_or(0, |row| row.len() + 1);
-    let total: usize = drives.iter().flat_map(|d| &d.files).map(size).sum();
+    fn size(item: &impl serde::Serialize) -> usize {
+        serde_json::to_vec(item).map_or(0, |json| json.len() + 1)
+    }
+    let total: usize = drives
+        .iter()
+        .map(|d| d.files.iter().map(size).sum::<usize>() + d.packs.iter().map(size).sum::<usize>())
+        .sum();
     if total <= PROGRESS_ROWS_BYTES {
         return;
     }
     let share = PROGRESS_ROWS_BYTES / drives.len().max(1);
     for drive in drives {
+        let mut used = 0;
+        drive
+            .packs
+            .sort_by_key(|pack| pack.sending == 0 && pack.paused == 0);
+        let fits = drive.packs.iter().take_while(|pack| {
+            used += size(*pack);
+            used <= share
+        });
+        let keep = fits.count();
+        drive.packs.truncate(keep);
+        drive.packs.sort_by_key(|pack| pack.pack);
         drive.files.sort_by_key(|file| match file.state {
             UploadFileState::Queued => 2,
             UploadFileState::Confirmed | UploadFileState::Cancelled => 1,
             _ => 0,
         });
-        let mut used = 0;
         let fits = drive.files.iter().take_while(|file| {
-            used += size(file);
+            used += size(*file);
             used <= share
         });
         let keep = fits.count();
@@ -193,6 +209,77 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
             drive.omitted.add(&file, now_ms);
         }
     }
+}
+
+/// Takes the small files of a drive that groups them out of the rows: a packaged one is summed
+/// into its package, one still being copied is only counted. A failed one keeps its row too, for
+/// its retry. What leaves the rows is added to `omitted`.
+fn group_packs(
+    files: Vec<CoreUploadFileProgress>,
+    omitted: &mut UploadTotals,
+    now_ms: i64,
+) -> (Vec<CoreUploadFileProgress>, Vec<UploadPack>) {
+    use CoreUploadFileState as State;
+    let mut rows = Vec::new();
+    // per package: its copy, its sums and whether it is still worth showing
+    let mut packs = BTreeMap::<u64, (u64, UploadPack, bool)>::new();
+    for file in files {
+        let small = file.size <= BUNDLE_MAX_FILE;
+        let kept = matches!(file.state, State::Failed | State::Unverified);
+        match file.pack {
+            Some((id, first)) if small => {
+                let (_, pack, recent) = packs.entry(id).or_insert_with(|| {
+                    let pack = UploadPack {
+                        pack: id,
+                        ..UploadPack::default()
+                    };
+                    (first, pack, false)
+                });
+                let done = file.state == State::Confirmed;
+                pack.files += 1;
+                pack.bytes += file.size;
+                pack.sent_files += u64::from(done);
+                pack.sent_bytes += if done { file.size } else { file.bytes_sent };
+                pack.sending += u64::from(matches!(file.state, State::Queued | State::Sending));
+                pack.paused += u64::from(matches!(file.state, State::Paused | State::Pausing));
+                pack.rows += u64::from(kept);
+                *recent |= !done
+                    || file
+                        .finished_at_ms
+                        .is_some_and(|at| now_ms.saturating_sub(at) <= RECENT_FINISHED_MS);
+            }
+            None if small && file.state == State::Queued => {}
+            _ => {
+                rows.push(file);
+                continue;
+            }
+        }
+        if kept {
+            rows.push(file);
+        } else {
+            omitted.add(&upload_file_info(file), now_ms);
+        }
+    }
+    // a copy stays whole on screen while any of it is unsent or just sent
+    let shown: BTreeSet<u64> = packs
+        .values()
+        .filter(|(_, _, recent)| *recent)
+        .map(|(first, _, _)| *first)
+        .collect();
+    let mut last = BTreeMap::<u64, u64>::new();
+    for (id, (first, _, _)) in &packs {
+        last.insert(*first, *id);
+    }
+    let packs = packs
+        .into_values()
+        .filter(|(first, _, _)| shown.contains(first))
+        .map(|(first, mut pack, _)| {
+            pack.number = (pack.pack + 1).saturating_sub(first);
+            pack.of = (last[&first] + 1).saturating_sub(first);
+            pack
+        })
+        .collect();
+    (rows, packs)
 }
 
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
@@ -2020,6 +2107,7 @@ fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
             CoreUploadFileState::Unverified => UploadFileState::Unverified,
         },
         retries: file.retries,
+        error: file.error,
     }
 }
 
@@ -2363,7 +2451,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.shutting_down.clone()
     }
 
-    /// Check the stored session and mount every auto-mount drive that needs no password.
+    /// Check the stored session and mount every auto-mount drive that needs no password typed.
     ///
     /// A timed-out check lets existing local volumes mount while the check retries in the
     /// background. Reaching Telegram is still required before mounting from a remote snapshot.
@@ -2719,13 +2807,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let r = lock(&d.rec);
                 (r.options.auto_mount, r.encrypted)
             };
+            // a password this PC remembers has already opened the drive
+            let locked = enc && d.run.lock().await.key.is_none();
             let can_mount_from_pending = allow_pending_local
                 && self
                     .session_pending
                     .load(std::sync::atomic::Ordering::SeqCst)
                 && try_holds_a_catalog(&self.paths.volume_dir(&id)).unwrap_or(false);
             if auto
-                && !enc
+                && !locked
                 && (self.auth.state() == AuthState::LoggedIn || can_mount_from_pending)
                 && let Err(e) = self.do_mount(&d, allow_pending_local).await
                 // cancelled or overtaken by a sign-out: the drive is not in error
@@ -5185,6 +5275,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     }
                 })
             };
+            let mut omitted = UploadTotals::default();
+            let (core_files, packs) = if volume.bundle_limit() > 0 {
+                group_packs(core_files, &mut omitted, sampled_at_ms)
+            } else {
+                (core_files, Vec::new())
+            };
             let mut files: Vec<_> = core_files.into_iter().map(upload_file_info).collect();
             for ((cached_drive, node), file) in lock(&self.cancelled_uploads).iter() {
                 if cached_drive == &id && !files.iter().any(|active| active.node == *node) {
@@ -5203,7 +5299,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telegram_wait_secs: volume.wait_remaining().map_or(0, |left| {
                     left.as_secs() + u64::from(left.subsec_nanos() > 0)
                 }),
-                omitted: Default::default(),
+                omitted,
+                packs,
             });
         }
         if only.is_some() && out.is_empty() {
@@ -5211,6 +5308,50 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         fit_one_frame(&mut out, sampled_at_ms);
         Ok(ResponseBody::UploadProgress { drives: out })
+    }
+
+    /// One page of a package of small files, in the order they were copied.
+    async fn upload_pack_files(
+        &self,
+        drive: String,
+        pack: u64,
+        offset: u64,
+    ) -> Result<ResponseBody, ErrorBody> {
+        let (_, volume) = self.volume_of(&drive).await?;
+        let day_start_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                duration.as_millis().min(i64::MAX as u128) as i64
+            })
+            .div_euclid(86_400_000)
+            * 86_400_000;
+        let mut files =
+            off_runtime(move || volume.upload_pack_progress(day_start_ms, pack)).await?;
+        files.retain(|file| file.size <= BUNDLE_MAX_FILE);
+        files.sort_by_key(|file| file.node);
+        let total = files.len() as u64;
+        let files = files
+            .into_iter()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(UPLOAD_PACK_PAGE)
+            .map(upload_file_info)
+            .collect();
+        Ok(ResponseBody::UploadPackFiles {
+            pack,
+            offset,
+            total,
+            files,
+        })
+    }
+
+    async fn resume_upload_pack(
+        &self,
+        drive: String,
+        pack: u64,
+    ) -> Result<ResponseBody, ErrorBody> {
+        let (_, volume) = self.volume_of(&drive).await?;
+        off_runtime(move || volume.resume_upload_pack(pack)).await?;
+        Ok(ResponseBody::Ack)
     }
 
     async fn pause_all_uploads(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
@@ -5227,6 +5368,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             if let Some(volume) = drive.run.lock().await.volume.clone() {
                 volume.pause_all_uploads().map_err(core_err)?;
             }
+        }
+        Ok(ResponseBody::Ack)
+    }
+
+    async fn cancel_all_uploads(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
+        let volumes = if let Some(id) = only {
+            vec![self.volume_of(&id).await?.1]
+        } else {
+            let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+            let mut volumes = Vec::new();
+            for drive in drives {
+                volumes.extend(drive.run.lock().await.volume.clone());
+            }
+            volumes
+        };
+        for volume in volumes {
+            off_runtime(move || volume.cancel_all_uploads()).await?;
         }
         Ok(ResponseBody::Ack)
     }
@@ -6217,6 +6375,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             Transfers { drive } => self.transfers(drive).await,
             UploadProgress { drive } => self.upload_progress(drive).await,
+            UploadPackFiles {
+                drive,
+                pack,
+                offset,
+            } => self.upload_pack_files(drive, pack, offset).await,
             ListUnverified { drive } => self.list_unverified(&drive).await,
             ListTrash { drive } => {
                 let (_, vol) = self.volume_of(&drive).await?;
@@ -6405,6 +6568,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
             }
             PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
+            ResumeUploadPack { drive, pack } => self.resume_upload_pack(drive, pack).await,
+            CancelAllUploads { drive } => self.cancel_all_uploads(drive).await,
             SetCacheOptions { drive, cache_limit } => {
                 validate_cache_limit(cache_limit)?;
                 let d = self.need_drive(&drive)?;

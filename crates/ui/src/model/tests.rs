@@ -3300,6 +3300,43 @@ fn keep_offline_keeps_the_typed_path_until_it_is_accepted() {
 }
 
 #[test]
+fn cancel_all_asks_first_and_then_sends_one_request() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::AskCancelAll {
+        drive: None,
+        files: 30_000,
+    });
+    assert!(r.sent().is_empty(), "nothing before the confirmation");
+    r.act(Action::ConfirmCancelAll);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::CancelAllUploads { drive: None }]
+    );
+}
+
+#[test]
+fn opening_a_package_asks_for_its_page_and_closing_forgets_it() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 100,
+    });
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::UploadPackFiles {
+            drive: "d1".into(),
+            pack: 2,
+            offset: 100,
+        }]
+    );
+    r.act(Action::ClosePack);
+    assert!(r.m().uploads.open_pack.is_none());
+}
+
+#[test]
 fn errors_from_the_drive_engine_are_explained_in_both_languages() {
     use crate::i18n::{Lang, set_lang};
     let cases = [
@@ -3416,4 +3453,48 @@ fn a_watched_folder_is_shown_and_saved() {
         r.take_sent().as_slice(),
         [RequestBody::SetWatchFolder { folder: None, .. }]
     ));
+}
+
+#[test]
+fn local_failures_are_not_blamed_on_telegram() {
+    use crate::i18n::{Lang, set_lang};
+    let cases = [
+        (
+            "transient storage error: i/o error: There is not enough space on the disk. (os error 112)",
+            "This PC's disk is full. Free some space and try again.",
+            "O disco deste PC está cheio. Libere espaço e tente de novo.",
+        ),
+        (
+            "transient storage error: database error: database is locked",
+            "TeleFS could not read or save the drive's file list: database is locked",
+            "O TeleFS não conseguiu ler ou salvar a lista de arquivos do drive: database is locked",
+        ),
+        (
+            "permanent storage error: integrity check failed: part 0 is missing",
+            "The copy of this file on this PC is damaged: part 0 is missing",
+            "A cópia deste arquivo neste PC está danificada: part 0 is missing",
+        ),
+    ];
+    for (raw, en, pt) in cases {
+        set_lang(Lang::EnUs);
+        assert_eq!(super::localized_message(raw), en);
+        set_lang(Lang::PtBr);
+        assert_eq!(super::localized_message(raw), pt);
+    }
+}
+
+#[test]
+fn a_flood_wait_says_how_long_instead_of_blaming_the_connection() {
+    use crate::i18n::{Lang, set_lang};
+    let raw = "transient storage error: flood wait of 125 s: rpc error 420 FLOOD_WAIT (125)";
+    set_lang(Lang::EnUs);
+    assert_eq!(
+        super::localized_message(raw),
+        "Telegram asked to wait 2 min 5 s before trying again."
+    );
+    set_lang(Lang::PtBr);
+    assert_eq!(
+        super::localized_message(raw),
+        "O Telegram pediu para esperar 2 min 5 s antes de tentar de novo."
+    );
 }

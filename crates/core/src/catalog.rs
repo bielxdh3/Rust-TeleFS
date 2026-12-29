@@ -423,7 +423,7 @@ fn in_remote_view(c: &Connection, node: &Node) -> Result<bool> {
     .map_err(CoreError::from)
 }
 
-fn delete(c: &Connection, id: NodeId) -> Result<()> {
+pub(crate) fn delete(c: &Connection, id: NodeId) -> Result<()> {
     if id == ROOT_ID {
         return Err(CoreError::InvalidMove("the root cannot be deleted"));
     }
