@@ -878,6 +878,7 @@ impl<S: RemoteStorage> Volume<S> {
                     upload_id,
                 }),
             )?;
+            self.hook("spill.reuse");
             match source.drain() {
                 Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
                 Err(_) if lock(&guard).changed(epoch, offset, end) => {

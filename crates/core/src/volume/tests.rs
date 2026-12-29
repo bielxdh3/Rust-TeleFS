@@ -2570,3 +2570,40 @@ async fn another_files_queued_upload_error_does_not_fail_this_writer() {
     let error = v.write(mine, 0, b"x").await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NoSpace, "{error}");
 }
+
+/// A copy of a file already on the drive hashes each part before sending it. The program goes on
+/// writing further into the file meanwhile, which says nothing about that part: the copy must not
+/// fail with "content changed during the upload".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writing_on_does_not_fail_the_duplicate_check_of_an_earlier_part() {
+    let budget = crate::cache::RamBudget::new(8 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let data = pattern((6 * MIB) as usize);
+    let a = v.create("/a.bin").unwrap();
+    for (i, block) in data.chunks(MIB as usize).enumerate() {
+        v.write(a, i as u64 * MIB, block).await.unwrap();
+    }
+    v.close(a).unwrap();
+    upload_all(&v).await;
+
+    let b = v.create("/b.bin").unwrap();
+    let node = v.node_of(b).unwrap();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let (v2, seen) = (v.clone(), checks.clone());
+    v.set_hook(move |p| {
+        if p == "spill.reuse" {
+            seen.fetch_add(1, Ordering::SeqCst);
+            // what a write past every part under check does to the file's state
+            lock(&v2.guard(node)).bump(100 * MIB, 101 * MIB);
+        }
+    });
+    for (i, block) in data.chunks(MIB as usize).enumerate() {
+        v.write(b, i as u64 * MIB, block).await.unwrap();
+    }
+    assert!(checks.load(Ordering::SeqCst) > 0, "no part was checked");
+    v.close(b).unwrap();
+    upload_all(&v).await;
+    let b = v.open_file("/b.bin").unwrap();
+    assert_eq!(v.read(b, 0, data.len()).await.unwrap(), data);
+}
