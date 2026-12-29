@@ -886,6 +886,17 @@ fn engine_message(message: &str) -> Option<String> {
             detail
         ));
     }
+    // Telegram's own wait is not a connection problem, and it says how long it is.
+    if let Some(seconds) = message
+        .strip_prefix("transient storage error: flood wait of ")
+        .and_then(|rest| rest.split_once(" s: "))
+        .and_then(|(seconds, _)| seconds.parse().ok())
+    {
+        return Some(tf!(
+            "Telegram asked to wait {} before trying again.",
+            crate::format::duration_secs(seconds)
+        ));
+    }
     if message.starts_with("transient storage error: ") {
         return Some(
             tr("Could not reach Telegram. Check the connection and try again.").into_owned(),

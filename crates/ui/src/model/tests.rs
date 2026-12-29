@@ -3079,3 +3079,19 @@ fn local_failures_are_not_blamed_on_telegram() {
         assert_eq!(super::localized_message(raw), pt);
     }
 }
+
+#[test]
+fn a_flood_wait_says_how_long_instead_of_blaming_the_connection() {
+    use crate::i18n::{Lang, set_lang};
+    let raw = "transient storage error: flood wait of 125 s: rpc error 420 FLOOD_WAIT (125)";
+    set_lang(Lang::EnUs);
+    assert_eq!(
+        super::localized_message(raw),
+        "Telegram asked to wait 2 min 5 s before trying again."
+    );
+    set_lang(Lang::PtBr);
+    assert_eq!(
+        super::localized_message(raw),
+        "O Telegram pediu para esperar 2 min 5 s antes de tentar de novo."
+    );
+}
