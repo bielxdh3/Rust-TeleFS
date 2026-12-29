@@ -3526,6 +3526,28 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_unit_change_keeps_the_drive_size_within_what_the_unit_allows() {
+        use crate::forms::{DriveSize, SizeUnit};
+        let mut harness = Harness::new_ui_state(
+            |ui, size: &mut DriveSize| super::drive_size_field(ui, size),
+            DriveSize {
+                value: 100,
+                unit: SizeUnit::Gb,
+            },
+        );
+        for (value, unit, kept) in [
+            (100, SizeUnit::Pb, 8),
+            (9000, SizeUnit::Tb, 8192),
+            (100, SizeUnit::Tb, 100),
+        ] {
+            *harness.state_mut() = DriveSize { value, unit };
+            harness.run();
+            assert_eq!(harness.state().value, kept, "{value} {}", unit.label());
+            assert!(harness.state().bytes().is_ok());
+        }
+    }
+
     use super::*;
     use crate::i18n::Lang;
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
