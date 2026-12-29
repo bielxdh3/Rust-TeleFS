@@ -929,6 +929,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Days", "Dias"),
     ("Weeks", "Semanas"),
     ("Cache folder", "Pasta do cache"),
+    (
+        "That folder is on a hard disk (HD): opening files is slower.",
+        "Essa pasta está em um HD: abrir arquivos fica mais lento.",
+    ),
     ("Every so often", "De tempos em tempos"),
     ("Once a day at a set time", "Uma vez por dia em um horário"),
     ("Hour", "Hora"),

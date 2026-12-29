@@ -2898,6 +2898,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         .cloned()
         .collect();
     let buffer_cap = model.write_buffer_cap_mb();
+    let on_hard_disk = model.on_hard_disk;
     let buffer_automatic = model.drive_buffer_mb(None);
     let other_buffers = match &model.dialog {
         Some(Dialog::DriveSettings { drive, .. }) => model.write_buffers_mb(Some(drive)),
@@ -3079,6 +3080,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                     false,
                                     4096,
                                 );
+                                if on_hard_disk(cache_dir.trim()) {
+                                    widgets::small_muted(
+                                        ui,
+                                        "That folder is on a hard disk (HD): opening files is slower.",
+                                    );
+                                }
                             });
                             if drive_settings_mounted {
                                 ui.add_space(theme::space::S);
