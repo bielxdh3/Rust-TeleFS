@@ -135,4 +135,12 @@ class PhoneReportTest {
 
         rule.onNodeWithText("Opened today").assertExists()
     }
+
+    @Test
+    fun theVersionShownNamesTheBuild() {
+        app(Tab.Settings)
+        val build = System.getenv("GITHUB_SHA")?.let { "-r ${it.take(7)}" }.orEmpty()
+
+        rule.onNodeWithText("2.0.0-dev$build").assertExists()
+    }
 }
