@@ -11,6 +11,12 @@ interface MarkStore {
 
     /** The folders kept offline. */
     var folders: List<String>
+
+    /** The files chosen one by one: switching their folder off leaves their copies. */
+    var kept: List<String>
+
+    /** The files let go one by one: their folder does not copy them again. */
+    var left: List<String>
 }
 
 class MemoryMarks : MarkStore {
@@ -18,6 +24,8 @@ class MemoryMarks : MarkStore {
     override var opened = emptyList<String>()
     override var downloads = emptyList<String>()
     override var folders = emptyList<String>()
+    override var kept = emptyList<String>()
+    override var left = emptyList<String>()
 }
 
 class PrefMarks(context: Context) : MarkStore {
@@ -34,6 +42,14 @@ class PrefMarks(context: Context) : MarkStore {
     override var folders
         get() = read("keptFolders")
         set(value) = write("keptFolders", value)
+
+    override var kept
+        get() = read("keptFiles")
+        set(value) = write("keptFiles", value)
+
+    override var left
+        get() = read("leftFiles")
+        set(value) = write("leftFiles", value)
 
     override var downloads
         get() = read("downloads")
@@ -59,6 +75,12 @@ fun AppState.used(): Used {
     val photos = sizes[Category.Photos] ?: 0
     val videos = sizes[Category.Videos] ?: 0
     return Used(photos, videos, sizes.values.sum() - photos - videos)
+}
+
+/** The files under [folder], at any depth, outside the recycle bin. */
+fun AppState.filesIn(folder: Int): List<Entry> {
+    val above = { at: Int? -> entries.find { it.id == at }?.parent }
+    return live().filter { !it.isFolder && generateSequence(it.parent, above).any { at -> at == folder } }
 }
 
 /** In the order they were starred; what is gone from the drive is left out. */

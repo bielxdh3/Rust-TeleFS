@@ -307,5 +307,7 @@
     <string name="keep_offline">Manter offline</string>
     <string name="keep_offline_unencrypted">A cópia neste telefone não fica protegida pela senha do drive.</string>
     <string name="note_keep_failed">Não deu para manter no telefone.</string>
+    <string name="keep_folder_failed">Alguns arquivos não puderam ser mantidos no telefone.</string>
+    <string name="remove_download_named">Tirar %1$s da lista</string>
     <string name="code_resent">Código reenviado.</string>
 </resources>

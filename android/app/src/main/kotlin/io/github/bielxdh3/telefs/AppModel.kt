@@ -205,6 +205,8 @@ data class AppState(
     val stars: List<Int> = emptyList(),
     /** The folders of the open drive kept offline, with what arrives in them later. */
     val keptFolders: List<Int> = emptyList(),
+    /** The files of kept folders whose last copy to the phone failed. */
+    val unkept: Set<Int> = emptySet(),
     /** The open file was tapped in the gallery: back leads there. */
     val fromGallery: Boolean = false,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
@@ -1092,7 +1094,7 @@ class AppModel(
     fun switchDrive() {
         if (state.screen != Screen.Main) return
         preparing = null
-        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, opening = false, cancelled = null, addNote = null, searchFailed = false))
+        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, opening = false, cancelled = null, addNote = null, searchFailed = false, unkept = emptySet()))
         discover()
     }
 
@@ -1397,6 +1399,9 @@ class AppModel(
         downloading.values.toList().forEach { it.second?.cancel() }
         downloading.clear()
         marks.downloads = emptyList()
+        // No copy stays, so no choice about one does.
+        marks.kept = emptyList()
+        marks.left = emptyList()
         place = null
         preparing = null
         search = null
@@ -1429,6 +1434,9 @@ class AppModel(
         val drive = repository.openDrive ?: return
         val file = state.entries.find { it.id == id && !it.isFolder } ?: return
         fun flagged(on: Boolean) = state.entries.map { if (it.id == id) it.copy(onPhone = on) else it }
+        val mark = "${markPrefix()}$id"
+        marks.kept = if (keep) marks.kept - mark + mark else marks.kept - mark
+        marks.left = if (keep) marks.left - mark else marks.left - mark + mark
         if (!keep) {
             kept.drop(drive, file)
             return set(state.copy(entries = flagged(false)))
@@ -1456,42 +1464,57 @@ class AppModel(
         val mark = "${markPrefix()}$id"
         marks.folders = if (keep) marks.folders - mark + mark else marks.folders - mark
         set(marked(state))
-        if (keep) return keepMarked()
-        // What another kept folder also holds stays.
-        val still = state.keptFolders.flatMapTo(mutableSetOf()) { id -> filesIn(id).map { it.id } }
-        val gone = filesIn(id).filter { it.id !in still }
+        val prefix = markPrefix()
+        if (keep) {
+            // Asked for again as a whole: what was let go one by one comes back.
+            marks.left = marks.left - state.filesIn(id).map { "$prefix${it.id}" }.toSet()
+            return keepMarked()
+        }
+        // What another kept folder also holds stays, and so does what was chosen by itself.
+        val still = state.keptFolders.flatMapTo(mutableSetOf()) { folder -> state.filesIn(folder).map { it.id } }
+        val gone = state.filesIn(id).filter { it.id !in still && "$prefix${it.id}" !in marks.kept }
         gone.forEach { kept.drop(drive, it) }
         val dropped = gone.mapTo(mutableSetOf()) { it.id }
         set(state.copy(entries = state.entries.map { if (it.id in dropped) it.copy(onPhone = false) else it }))
     }
 
-    /** The files under [folder], at any depth, outside the recycle bin. */
-    private fun filesIn(folder: Int): List<Entry> {
-        val above = { at: Int? -> state.entries.find { it.id == at }?.parent }
-        return state.live().filter { !it.isFolder && generateSequence(it.parent, above).any { at -> at == folder } }
+    /** The ids the kept folders ask a copy of. */
+    private fun wanted(): List<Entry> {
+        val prefix = markPrefix()
+        val left = marks.left.toSet()
+        return state.keptFolders.flatMap(state::filesIn).filter { "$prefix${it.id}" !in left }
     }
 
-    /** Copies to the phone, one at a time, what the kept folders still lack. */
-    private fun keepMarked() {
+    /**
+     * Copies to the phone, one at a time, what the kept folders still lack. [failed] is skipped until
+     * the next round. [onMobile]: the round was asked for over mobile data, so it goes on there.
+     */
+    private fun keepMarked(onMobile: Boolean = metered(), failed: Set<Int> = emptySet()) {
         val drive = repository.openDrive ?: return
-        if (state.offline || state.keeping != null) return
-        val file = state.keptFolders.flatMap(::filesIn).firstOrNull { !it.onPhone } ?: return
+        if (state.offline || state.keeping != null || (!onMobile && metered())) return
+        val file = wanted().firstOrNull { !it.onPhone && it.id !in failed } ?: return
         val mine = session0
-        set(state.copy(keeping = file.id, handOutNote = null))
+        val earlier = if (failed.isEmpty()) null else state.handOutNote
+        set(state.copy(keeping = file.id, handOutNote = earlier))
         scope.launch {
             val result = attempt { kept.keep(drive, file) }
             // Signed out while copying: what was written goes too.
             if (session0 !== mine) return@launch kept.clear()
             val here = repository.openDrive == drive
-            val entries = if (here && result.isSuccess) {
+            // Switched off while copying: neither a copy nor a failure.
+            val asked = !here || wanted().any { it.id == file.id }
+            if (!asked) kept.drop(drive, file)
+            val done = asked && result.isSuccess
+            val broken = asked && result.isFailure
+            val entries = if (here && done) {
                 state.entries.map { if (it.id == file.id) it.copy(onPhone = true) else it }
             } else {
                 state.entries
             }
-            val note = if (result.isFailure) FileNote.KeepFailed else state.handOutNote
-            set(state.copy(keeping = null, entries = entries, handOutNote = note))
-            // A failure waits for the next refresh; it is not retried in a loop.
-            if (result.isSuccess && here) keepMarked()
+            val note = if (broken) FileNote.KeepFailed else state.handOutNote
+            val unkept = if (broken) state.unkept + file.id else state.unkept - file.id
+            set(state.copy(keeping = null, entries = entries, handOutNote = note, unkept = unkept))
+            if (here) keepMarked(onMobile, if (broken) failed + file.id else failed)
         }
     }
 
