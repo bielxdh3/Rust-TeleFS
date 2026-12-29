@@ -281,7 +281,27 @@ impl<S: RemoteStorage> Volume<S> {
             .acquire()
             .await
             .map_err(|_| CoreError::Cancelled)?;
-        let _alone = self.inner.bundling.lock().await;
+        let (overhead, block_size, room) = self.part_geometry();
+        // what the remote receives is longer than the files when they are sealed
+        let stored = |len: u64| len + len.div_ceil(block_size) * overhead;
+        // the buffer is charged to the RAM budget, which writers leave a share of free for it
+        let budget = self.inner.cfg.ram_budget.as_ref();
+        let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
+        // each document takes its part of the share, so several are on the way at once; a share
+        // too small to split still holds one of the largest files
+        let slots = self.inner.max_upload_parts.max(1) as u64;
+        let most = |share: u64| (share / slots).max(share.min(stored(limit)));
+        let _alone = loop {
+            let alone = self.inner.bundling.lock().await;
+            let Some(budget) = budget else { break alone };
+            let mut released = budget.releases();
+            if budget.bundle_room() >= most(budget.bundle_share()) {
+                break alone;
+            }
+            // not while holding the lock: a failed send takes it before it gives its room back
+            drop(alone);
+            released.changed().await.map_err(|_| CoreError::Cancelled)?;
+        };
         let settling = std::time::Instant::now();
         if let Err(e) = self.settle_bundles().await {
             reports.push(self.finish_attempt(first, Err(e))?);
@@ -308,18 +328,12 @@ impl<S: RemoteStorage> Volume<S> {
             });
             return Ok(Gathered::Nothing);
         }
-        let (overhead, block_size, room) = self.part_geometry();
-        // what the remote receives is longer than the files when they are sealed
-        let stored = |len: u64| len + len.div_ceil(block_size) * overhead;
-        // the buffer is charged to the RAM budget, which writers leave a share of free for it
-        let budget = self.inner.cfg.ram_budget.as_ref();
         let largest = self
             .inner
             .storage
             .max_part_size()
-            .min(budget.map_or(u64::MAX, |b| b.bundle_share()));
+            .min(budget.map_or(u64::MAX, |b| most(b.bundle_share())));
         let mut charged = Vec::new();
-        let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
         let first_node = match self.inner.catalog.get(first) {
             Ok(node) => node,
             // deleted while this worker waited: nothing is left to send
@@ -368,7 +382,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             if let Some(budget) = budget {
                 let size = stored(self.inner.catalog.get(id).map_or(0, |n| n.size));
-                match budget.try_reserve_owned(size) {
+                match budget.try_reserve_bundle(size) {
                     Some(charge) if size <= largest => charged.push(charge),
                     // no room to copy it: the ordinary path streams it
                     _ if id == first => return Ok(Gathered::Alone(id)),

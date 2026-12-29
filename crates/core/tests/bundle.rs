@@ -1350,3 +1350,41 @@ async fn a_bundle_that_reads_back_wrong_is_sent_again() {
     assert_eq!(fx.storage.calls(Op::Put), 2);
     assert_reads(&mut fx, &THREE).await;
 }
+
+/// Regression: each document was bounded on its own, so several together took the RAM kept free
+/// for the chunks of an upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn documents_on_the_way_leave_the_upload_headroom_free() {
+    // as the app and Telegram: 32 chunks of 1 MiB at once
+    let budget = telefs_core::cache::RamBudget::with_upload_headroom(64 * MIB, 32 * MIB);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(64 * MIB);
+    cfg.block_size = 4096;
+    cfg.ram_budget = Some(budget.clone());
+    let fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    // 55 of the 56 MiB that writers may fill
+    for i in 0..880 {
+        let mut content = vec![7; 64 * 1024];
+        content[..2].copy_from_slice(&(i as u16).to_le_bytes());
+        fx.put_file(&format!("/f{i}"), &content).await;
+    }
+    assert_eq!(fx.storage.calls(Op::Put), 0);
+    fx.storage.close_gate(Op::Put);
+    let worker = fx.vol.clone();
+    let uploading = tokio::spawn(async move { worker.run_uploads(4).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 4).await;
+
+    let free = budget.limit() - budget.used();
+    assert!(free >= 32 * MIB, "{free} bytes left for upload chunks");
+
+    fx.storage.open_gate(Op::Put);
+    let reports = uploading.await.unwrap().unwrap();
+    assert_eq!(reports.len(), 880);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+}
