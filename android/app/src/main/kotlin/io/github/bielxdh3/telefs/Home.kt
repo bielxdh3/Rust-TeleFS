@@ -7,11 +7,17 @@ import java.time.LocalDate
 interface MarkStore {
     var stars: List<String>
     var opened: List<String>
+    var downloads: List<String>
+
+    /** The folders kept offline. */
+    var folders: List<String>
 }
 
 class MemoryMarks : MarkStore {
     override var stars = emptyList<String>()
     override var opened = emptyList<String>()
+    override var downloads = emptyList<String>()
+    override var folders = emptyList<String>()
 }
 
 class PrefMarks(context: Context) : MarkStore {
@@ -24,6 +30,14 @@ class PrefMarks(context: Context) : MarkStore {
     override var stars
         get() = read("stars")
         set(value) = write("stars", value)
+
+    override var folders
+        get() = read("keptFolders")
+        set(value) = write("keptFolders", value)
+
+    override var downloads
+        get() = read("downloads")
+        set(value) = write("downloads", value)
 
     override var opened
         get() = read("opened")

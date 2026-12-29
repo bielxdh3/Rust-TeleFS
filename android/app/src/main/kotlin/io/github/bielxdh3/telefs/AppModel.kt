@@ -203,6 +203,8 @@ data class AppState(
     val downloads: List<Download> = emptyList(),
     /** The open drive's starred files and folders, and the files opened on it. */
     val stars: List<Int> = emptyList(),
+    /** The folders of the open drive kept offline, with what arrives in them later. */
+    val keptFolders: List<Int> = emptyList(),
     /** The open file was tapped in the gallery: back leads there. */
     val fromGallery: Boolean = false,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
@@ -254,8 +256,13 @@ data class AppState(
         }
         // A search looks through the whole drive; without one, the open folder is shown.
         val wanted = query.trim()
-        return entries.filter { if (wanted.isEmpty()) it.parent == folderId else it.name.contains(wanted, ignoreCase = true) }
-            .sortedWith(compareByDescending<Entry> { it.isFolder }.then(order))
+        // Deleted from a search, a file already in the recycle bin would be gone for good.
+        val shown = if (wanted.isEmpty()) {
+            entries.filter { it.parent == folderId }
+        } else {
+            live().filter { it.name.contains(wanted, ignoreCase = true) }
+        }
+        return shown.sortedWith(compareByDescending<Entry> { it.isFolder }.then(order))
     }
 }
 
@@ -292,6 +299,7 @@ class AppModel(
             passwordHint = repository.passwordHint,
             askPassword = repository.asksDrivePassword,
             resumeOnAdd = sends.resumeOnAdd,
+            downloads = marks.downloads.mapIndexedNotNull(::savedDownload),
         )
 
     private class Sending(var saved: SavedSend) {
@@ -601,6 +609,10 @@ class AppModel(
     }
 
     private fun set(new: AppState) {
+        // Progress is not written, so this changes only when the list or a status does.
+        // shortcut: the last 50; Android caps the lasting permissions an app holds.
+        val listedDownloads = new.downloads.takeLast(50).map(::savedLine)
+        if (listedDownloads != state.downloads.takeLast(50).map(::savedLine)) marks.downloads = listedDownloads
         state = new
         if (repository.demo && new.screen == Screen.Main) new.drive?.let { catalogs[it.id] = new.entries }
         onChange(new)
@@ -1026,6 +1038,8 @@ class AppModel(
             val trash = state.trash?.let { bin?.getOrNull() ?: it }
             val trashRead = state.trashRead || bin?.isSuccess == true
             set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
+            // On its own only off mobile data.
+            if (!metered()) keepMarked()
         }
     }
 
@@ -1123,6 +1137,7 @@ class AppModel(
         fun mine(all: List<String>) = all.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }
         return state.copy(
             stars = mine(marks.stars).mapNotNull(String::toIntOrNull),
+            keptFolders = mine(marks.folders).mapNotNull(String::toIntOrNull),
             opened = mine(marks.opened).mapNotNull {
                 val id = it.substringBefore('/').toIntOrNull() ?: return@mapNotNull null
                 val day = it.substringAfter('/').toLongOrNull() ?: return@mapNotNull null
@@ -1192,7 +1207,7 @@ class AppModel(
 
     /** The downloads still running, to pause them or to stop them on sign out. */
     private val downloading = mutableMapOf<Int, Pair<SaveControl, Job?>>()
-    private var nextDownload = 1
+    private var nextDownload = state.downloads.size + 1
 
     private fun download(key: Int, change: (Download) -> Download) {
         if (state.downloads.none { it.key == key }) return
@@ -1381,6 +1396,7 @@ class AppModel(
     fun signOut() {
         downloading.values.toList().forEach { it.second?.cancel() }
         downloading.clear()
+        marks.downloads = emptyList()
         place = null
         preparing = null
         search = null
@@ -1432,6 +1448,50 @@ class AppModel(
                     handOutNote = if (result.isFailure) FileNote.KeepFailed else state.handOutNote,
                 ),
             )
+        }
+    }
+
+    fun keepFolderOffline(id: Int, keep: Boolean) {
+        val drive = repository.openDrive ?: return
+        val mark = "${markPrefix()}$id"
+        marks.folders = if (keep) marks.folders - mark + mark else marks.folders - mark
+        set(marked(state))
+        if (keep) return keepMarked()
+        // What another kept folder also holds stays.
+        val still = state.keptFolders.flatMapTo(mutableSetOf()) { id -> filesIn(id).map { it.id } }
+        val gone = filesIn(id).filter { it.id !in still }
+        gone.forEach { kept.drop(drive, it) }
+        val dropped = gone.mapTo(mutableSetOf()) { it.id }
+        set(state.copy(entries = state.entries.map { if (it.id in dropped) it.copy(onPhone = false) else it }))
+    }
+
+    /** The files under [folder], at any depth, outside the recycle bin. */
+    private fun filesIn(folder: Int): List<Entry> {
+        val above = { at: Int? -> state.entries.find { it.id == at }?.parent }
+        return state.live().filter { !it.isFolder && generateSequence(it.parent, above).any { at -> at == folder } }
+    }
+
+    /** Copies to the phone, one at a time, what the kept folders still lack. */
+    private fun keepMarked() {
+        val drive = repository.openDrive ?: return
+        if (state.offline || state.keeping != null) return
+        val file = state.keptFolders.flatMap(::filesIn).firstOrNull { !it.onPhone } ?: return
+        val mine = session0
+        set(state.copy(keeping = file.id, handOutNote = null))
+        scope.launch {
+            val result = attempt { kept.keep(drive, file) }
+            // Signed out while copying: what was written goes too.
+            if (session0 !== mine) return@launch kept.clear()
+            val here = repository.openDrive == drive
+            val entries = if (here && result.isSuccess) {
+                state.entries.map { if (it.id == file.id) it.copy(onPhone = true) else it }
+            } else {
+                state.entries
+            }
+            val note = if (result.isFailure) FileNote.KeepFailed else state.handOutNote
+            set(state.copy(keeping = null, entries = entries, handOutNote = note))
+            // A failure waits for the next refresh; it is not retried in a loop.
+            if (result.isSuccess && here) keepMarked()
         }
     }
 

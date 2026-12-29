@@ -53,4 +53,21 @@ class GalleryTest {
         assertEquals(emptyList<Entry>(), state.albums().map { it.first })
         assertEquals(listOf("here.jpg"), state.recent().map { it.entry.name })
     }
+
+    @Test
+    fun aSearchDoesNotFindWhatIsInTheRecycleBin() {
+        fun entry(id: Int, name: String, parent: Int?, folder: Boolean = false) =
+            Entry(id, name, parent, folder, 1, java.time.LocalDate.EPOCH, false)
+        val state = AppState(
+            entries = listOf(
+                entry(1, ".Trash", null, folder = true),
+                entry(2, "gone.jpg", 1),
+                entry(3, "here.jpg", null),
+            ),
+        )
+
+        assertEquals(listOf("here.jpg"), state.copy(query = "jpg").visible().map { it.name })
+        // Opened as a folder, the bin still shows what is in it.
+        assertEquals(listOf("gone.jpg"), state.copy(folderId = 1).visible().map { it.name })
+    }
 }

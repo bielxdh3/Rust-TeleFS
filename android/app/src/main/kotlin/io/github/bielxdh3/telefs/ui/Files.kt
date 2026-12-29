@@ -2,6 +2,8 @@
 
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.material3.Switch
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.border
 import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.combinedClickable
@@ -357,6 +359,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
                 IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
             }
+            if (!state.demo) KeepFolder(model, state, state.folder!!.id)
         }
     }
     val search: @Composable () -> Unit = {
@@ -608,3 +611,30 @@ fun PhotoTile(
 
 @Composable
 fun RowIcon(icon: ImageVector) = Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+
+@Composable
+private fun KeepFolder(model: AppModel, state: AppState, folder: Int) {
+    var warning by rememberSaveable { mutableStateOf(false) }
+    if (warning) {
+        ConfirmDialog(
+            stringResource(R.string.keep_offline),
+            stringResource(R.string.keep_offline_unencrypted),
+            { warning = false },
+        ) { model.keepFolderOffline(folder, true) }
+    }
+    val on = folder in state.keptFolders
+    Row(
+        Modifier.fillMaxWidth()
+            .toggleable(on, enabled = on || !state.offline, role = Role.Switch) {
+                // The copies are not under the drive's password: asked before they are made.
+                if (it && state.drive?.encrypted == true) warning = true
+                else model.keepFolderOffline(folder, it)
+            }
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(stringResource(R.string.keep_offline), Modifier.weight(1f))
+        Switch(on, null)
+    }
+}

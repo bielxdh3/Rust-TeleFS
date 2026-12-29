@@ -29,3 +29,21 @@ class SaveControl(private val report: (Long) -> Unit) : AbstractCoroutineContext
         paused.first { !it }
     }
 }
+
+/** [download] as a line to keep across restarts. */
+fun savedLine(download: Download) = listOf(
+    download.status.name,
+    download.size,
+    download.document,
+    download.name.replace('\t', ' ').replace('\n', ' '),
+).joinToString("\t")
+
+/** A kept line again: what had not finished when the app closed did not finish. */
+fun savedDownload(index: Int, line: String): Download? {
+    val parts = line.split('\t')
+    if (parts.size != 4) return null
+    val size = parts[1].toLongOrNull() ?: return null
+    val done = parts[0] == DownloadStatus.Done.name
+    val status = if (done) DownloadStatus.Done else DownloadStatus.Failed
+    return Download(index + 1, parts[3], size, parts[2], if (done) size else 0, status)
+}

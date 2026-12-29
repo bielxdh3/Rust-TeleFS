@@ -137,6 +137,8 @@ class MainActivity : ComponentActivity() {
         }
         val app = applicationContext
         val from = viewModel.savingFrom
+        // So that the downloads list can still open it after a restart.
+        runCatching { app.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         viewModel.model.saving(id, document.toString()) { saveDocument(app, id, document, from) }
     }
 
