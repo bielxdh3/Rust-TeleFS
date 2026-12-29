@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +50,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.PLAYABLE
+import io.github.bielxdh3.telefs.TEXT
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.formatSize
 import io.github.bielxdh3.telefs.upright
@@ -63,6 +65,9 @@ private const val MAX_SIDE = 2048
 /** The most ZIP entries listed: a hostile archive can name millions. */
 private const val MAX_ENTRIES = 1000
 
+/** The most of a text file that is shown. */
+private const val MAX_TEXT = 256L * 1024
+
 @Composable
 fun ViewerScreen(model: AppModel, copy: File) {
     Column(Modifier.fillMaxSize()) {
@@ -75,6 +80,7 @@ fun ViewerScreen(model: AppModel, copy: File) {
             when (copy.extension.lowercase()) {
                 "pdf" -> Pdf(copy)
                 "zip" -> Zip(copy)
+                in TEXT -> Plain(copy)
                 in PLAYABLE -> Player(copy)
                 else -> Photo(copy)
             }
@@ -124,6 +130,31 @@ private fun Zip(file: File) {
                     }
                     HorizontalDivider()
                 }
+            }
+        },
+        { Unreadable() },
+    )
+}
+
+/** The start of a text file, read as UTF-8. */
+@Composable
+private fun Plain(file: File) {
+    val lines = read(file) {
+        file.inputStream().use { input ->
+            val start = ByteArray(minOf(file.length(), MAX_TEXT).toInt())
+            var done = 0
+            while (done < start.size) {
+                val read = input.read(start, done, start.size - done)
+                if (read < 0) break
+                done += read
+            }
+            start.decodeToString(0, done).lines()
+        }
+    } ?: return
+    lines.fold(
+        { list ->
+            SelectionContainer {
+                LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp)) { items(list) { Text(it) } }
             }
         },
         { Unreadable() },
