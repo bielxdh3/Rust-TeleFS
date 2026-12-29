@@ -2458,8 +2458,10 @@ impl Model {
                     self.act(Action::AskUnlock(id));
                 }
                 TrayCommand::Quit => {
-                    self.window_visible = true;
-                    self.effects.push(Effect::ShowWindow);
+                    if !self.window_visible {
+                        self.window_visible = true;
+                        self.effects.push(Effect::ShowWindow);
+                    }
                     self.act(Action::AskStopAgent);
                 }
             },

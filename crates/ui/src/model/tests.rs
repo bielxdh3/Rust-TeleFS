@@ -3191,6 +3191,7 @@ fn a_second_x_hides_the_window_instead_of_repeating_the_tray_hint() {
 #[test]
 fn tray_quit_shows_the_window_with_its_confirmation() {
     let mut r = Rig::logged_in(vec![]);
+    r.c.model.set_window_visible(false);
 
     r.act(Action::Tray(TrayCommand::Quit));
 
