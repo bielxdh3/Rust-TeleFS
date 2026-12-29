@@ -2434,8 +2434,8 @@ async fn a_copy_of_the_volume_taken_in_the_middle_of_an_upload_recovers() {
     fx.storage.hold_each(Op::Put);
     let vol = fx.vol.clone();
     let task = tokio::spawn(async move { vol.process_next().await });
-    // All four parts on the way, two of them accepted and recorded, two still unanswered.
-    wait_until(|| fx.storage.calls(Op::Put) == 4).await;
+    // The three complete parts go out together (the tail follows them): accept two.
+    wait_until(|| fx.storage.calls(Op::Put) == 3).await;
     fx.storage.let_through(Op::Put, 2);
     let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
     wait_until(|| {
