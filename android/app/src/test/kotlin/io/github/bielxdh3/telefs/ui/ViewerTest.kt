@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -47,6 +48,13 @@ class ViewerTest {
             model.openWith()
             model.sharing(file) { copy }
         }
+    }
+
+    @Test
+    fun aTextFileIsReadInTheApp() {
+        open(temp("note.txt").apply { writeText("first line\nsecond line") })
+        rule.waitUntil { rule.onAllNodesWithText("second line").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(emptyList<File>(), handedOut)
     }
 
     @Test

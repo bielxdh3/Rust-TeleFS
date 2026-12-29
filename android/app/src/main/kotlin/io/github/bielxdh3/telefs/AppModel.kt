@@ -829,6 +829,8 @@ class AppModel(
         }
     }
 
+    fun refreshDrive() = Unit
+
     private fun show(drive: Drive, entries: List<Entry>) {
         // A catalog read anew has none of the finished uploads yet; a kept one has them.
         if (!repository.demo) listed.clear()
@@ -997,6 +999,8 @@ class AppModel(
         download(key) { it.copy(status = if (pause) DownloadStatus.Paused else DownloadStatus.Active) }
         control.paused.value = pause
     }
+
+    fun cancelDownload(key: Int) = Unit
 
     /** Opens a finished download in another app. */
     var onOpenDownload: (Download) -> Unit = {}
