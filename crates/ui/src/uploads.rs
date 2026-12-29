@@ -63,6 +63,8 @@ const LIST_HEADING_HEIGHT: f32 = 24.0;
 /// The file card never gets shorter than this, even before the details panel has been measured.
 const LIST_MIN_HEIGHT: f32 = 120.0;
 const LIST_STACKED_HEIGHT: f32 = 360.0;
+/// Rows this far outside the list are still drawn, so that Tab can move on to them.
+const ROW_OVERSCAN: f32 = 200.0;
 /// Text sizes of the page: step titles, step details, captions and the tile labels.
 const TEXT_STEP: f32 = 15.0;
 const TEXT_BODY: f32 = 14.0;
@@ -215,6 +217,16 @@ impl DampedEta {
     }
 }
 
+/// What each file row measured when last drawn, so that rows out of sight only take their room.
+#[derive(Debug, Default)]
+struct RowHeights {
+    by_row: BTreeMap<(DriveId, u64), f32>,
+    /// For rows never drawn.
+    last: Option<f32>,
+    /// A new width wraps the captions differently.
+    width: f32,
+}
+
 #[derive(Debug, Default)]
 pub struct UploadsState {
     pub files: BTreeMap<(DriveId, u64), UploadFileProgress>,
@@ -249,6 +261,7 @@ pub struct UploadsState {
     pub header_content: [f32; 3],
     /// Height of the details panel in the last frame; the file card fills the same height.
     pub detail_height: f32,
+    row_heights: RowHeights,
     /// Height of the text beside the ring in the last frame; the next frame centres it on the ring.
     pub ring_text_height: f32,
 }
@@ -351,6 +364,9 @@ impl UploadsState {
         });
         let files = &self.files;
         self.real_progress.retain(|key, _| files.contains_key(key));
+        self.row_heights
+            .by_row
+            .retain(|key, _| files.contains_key(key));
         self.canceling
             .retain(|key| files.get(key).is_some_and(|file| is_active(file.state)));
         self.pausing.retain(|key| files.contains_key(key));
@@ -908,7 +924,6 @@ fn page(
                 .as_ref()
                 .is_none_or(|selected| selected == drive)
         })
-        .map(|(key, file)| (key.clone(), file.clone()))
         .collect();
     if write_mode == WriteMode::SaveSsd
         && visible_files.iter().any(|(_, file)| {
@@ -1093,7 +1108,15 @@ fn page(
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(LIST_WIDTH);
-                file_list(ui, &tones, state, &visible_files, now_ms, column_height);
+                file_list(
+                    ui,
+                    &tones,
+                    &visible_files,
+                    &mut state.selected,
+                    &mut state.row_heights,
+                    now_ms,
+                    column_height,
+                );
             });
             // The horizontal item spacing is part of the gap, so the column gap comes out as designed.
             ui.add_space(COLUMN_GAP - ui.spacing().item_spacing.x);
@@ -1111,7 +1134,15 @@ fn page(
         } else {
             0.0
         };
-        file_list(ui, &tones, state, &visible_files, now_ms, height);
+        file_list(
+            ui,
+            &tones,
+            &visible_files,
+            &mut state.selected,
+            &mut state.row_heights,
+            now_ms,
+            height,
+        );
         ui.add_space(theme::space::L);
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
@@ -1862,8 +1893,9 @@ fn empty_message(ui: &mut Ui, text: &str, height: f32) {
 fn file_list(
     ui: &mut Ui,
     tones: &Tones,
-    state: &mut UploadsState,
-    files: &[((DriveId, u64), UploadFileProgress)],
+    files: &[(&(DriveId, u64), &UploadFileProgress)],
+    selected: &mut Option<(DriveId, u64)>,
+    heights: &mut RowHeights,
     now_ms: i64,
     column_height: f32,
 ) {
@@ -1888,17 +1920,45 @@ fn file_list(
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        for ((drive, node), file) in files {
-                            let key = (drive.clone(), *node);
-                            let selected = state.selected.as_ref() == Some(&key);
-                            if file_row(ui, tones, &key, file, selected, now_ms) {
-                                state.selected = Some(key);
+                        let width = ui.available_width();
+                        if heights.width != width {
+                            *heights = RowHeights {
+                                width,
+                                ..RowHeights::default()
+                            };
+                        }
+                        let near = ui.clip_rect().expand2(vec2(0.0, ROW_OVERSCAN));
+                        for &(key, file) in files {
+                            let id = row_id(ui, key);
+                            let top = ui.cursor().top();
+                            match heights.by_row.get(key).copied().or(heights.last) {
+                                // a focused row stays, or the keyboard would lose its place
+                                Some(height)
+                                    if (top > near.bottom() || top + height < near.top())
+                                        && !ui.memory(|memory| memory.has_focus(id)) =>
+                                {
+                                    ui.allocate_space(vec2(width, height));
+                                }
+                                _ => {
+                                    let is_selected = selected.as_ref() == Some(key);
+                                    let row = file_row(ui, tones, key, file, is_selected, now_ms);
+                                    let height = row.rect.height();
+                                    heights.by_row.insert(key.clone(), height);
+                                    heights.last = Some(height);
+                                    if row.clicked() {
+                                        *selected = Some(key.clone());
+                                    }
+                                }
                             }
                             ui.add_space(6.0);
                         }
                     });
             });
     });
+}
+
+fn row_id(ui: &Ui, key: &(DriveId, u64)) -> egui::Id {
+    ui.scope_id().with(("upload-row", key.0.as_str(), key.1))
 }
 
 /// One file as a single click target: the icon, name and status are plain labels inside it.
@@ -1909,7 +1969,7 @@ fn file_row(
     file: &UploadFileProgress,
     selected: bool,
     now_ms: i64,
-) -> bool {
+) -> egui::Response {
     let background = ui.painter().add(Shape::Noop);
     let state = effective_state(file);
     let icon_color = match state {
@@ -1949,11 +2009,7 @@ fn file_row(
         });
     });
     let rect = content.response.rect;
-    let response = ui.interact(
-        rect,
-        ui.scope_id().with(("upload-row", key.0.as_str(), key.1)),
-        Sense::click(),
-    );
+    let response = ui.interact(rect, row_id(ui, key), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, file.name.as_str()));
     let response = response.on_hover_text(file.name.as_str());
     let (fill, stroke) = row_style(selected, response.hovered(), response.has_focus(), tones);
@@ -1967,7 +2023,7 @@ fn file_row(
             StrokeKind::Inside,
         ),
     );
-    response.clicked()
+    response
 }
 
 struct Detail<'a> {

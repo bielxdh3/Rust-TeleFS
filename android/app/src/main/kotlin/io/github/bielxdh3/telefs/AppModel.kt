@@ -90,6 +90,10 @@ data class Entry(
     val changedMs: Long = 0,
 )
 
+const val DEFAULT_CACHE_GB = 2
+
+fun cacheBytes(gigabytes: Int) = gigabytes.toLong() shl 30
+
 // The part size and the drawing limit of the phone profile.
 private const val PART = 8L * 1024 * 1024
 private const val MAX_MARKS = 40
@@ -941,6 +945,17 @@ class AppModel(
     fun setResumeOnAdd(resume: Boolean) {
         sends.resumeOnAdd = resume
         set(state.copy(resumeOnAdd = resume))
+    }
+
+    fun setVerifyUploads(on: Boolean) = storage { repository.setVerifyUploads(on) }
+
+    fun setReadCacheSize(gigabytes: Int) = storage { repository.setReadCacheLimit(cacheBytes(gigabytes)) }
+
+    fun clearReadCache() = storage { repository.clearReadCache() }
+
+    /** Changing the cache deletes files: not on the main thread. */
+    private fun storage(act: () -> Unit) {
+        scope.launch { withContext(io) { runCatching(act) } }
     }
 
     fun setAskPassword(ask: Boolean) {

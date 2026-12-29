@@ -60,7 +60,11 @@ impl<S: RemoteStorage> Drive<S> {
             return Ok(false);
         }
         let (volume, token) = (self.volume.clone(), cancel.token());
-        run(async move { volume.run_uploads_cancellable(UPLOAD_JOBS, &token).await }).await?;
+        let pass =
+            run(async move { volume.run_uploads_cancellable(UPLOAD_JOBS, &token).await }).await;
+        // What was just confirmed is read cache now.
+        self.volume.trim_read_cache()?;
+        pass?;
         Ok(true)
     }
 

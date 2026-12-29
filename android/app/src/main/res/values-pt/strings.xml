@@ -168,6 +168,9 @@
         <item quantity="other">%1$d envios não concluídos serão perdidos.</item>
     </plurals>
     <string name="mobile_data">Enviar usando dados móveis</string>
+    <string name="verify_uploads">Conferir após o envio</string>
+    <string name="read_cache">Cache para abrir arquivos (no disco)</string>
+    <string name="clear_cache">Limpar cache</string>
     <string name="hide_name">Ocultar nomes de arquivos na tela de bloqueio</string>
     <string name="new_folder">Nova pasta</string>
     <string name="rename_folder">Renomear pasta</string>

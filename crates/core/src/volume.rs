@@ -445,6 +445,10 @@ struct Inner<S> {
     part_size: AtomicU64,
     /// Largest part uploaded from RAM; a part size a person chose raises or lowers it.
     memory_part_cap: AtomicU64,
+    /// The part size each file being uploaded started with: a new setting is for later files.
+    pinned_parts: Mutex<HashMap<NodeId, u64>>,
+    /// The RAM buffer asked for. The cache's cap stays at least one pinned part above zero.
+    staging_wanted: AtomicU64,
     db: Db,
     catalog: Catalog,
     cache: Cache,
@@ -921,8 +925,11 @@ impl<S: RemoteStorage> Volume<S> {
         let max_upload_bytes = max_upload_part_bytes
             .saturating_mul(max_upload_parts as u64)
             .clamp(1, u64::from(u32::MAX)) as usize;
+        let staging_wanted = AtomicU64::new(cache.staging_limit());
         let volume = Self {
             inner: Arc::new(Inner {
+                pinned_parts: Mutex::default(),
+                staging_wanted,
                 catalog: Catalog::new(db.clone()),
                 db,
                 cache,
@@ -1347,6 +1354,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Stop every upload of this node that is in flight (it was deleted or replaced).
     fn cancel_node(&self, id: NodeId) {
+        self.unpin_part_size(id);
         if let Some(token) = lock(&self.inner.node_cancels).remove(&id) {
             token.cancel();
         }
@@ -1619,8 +1627,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn set_staging_limit(&self, limit: u64) {
         if self.inner.cfg.memory_staging {
             self.inner
-                .cache
-                .set_staging_limit(limit.min(MAX_MEMORY_STAGING_BYTES));
+                .staging_wanted
+                .store(limit.min(MAX_MEMORY_STAGING_BYTES), Ordering::Relaxed);
+            self.apply_staging_limit(&lock(&self.inner.pinned_parts));
         }
     }
 
@@ -1906,7 +1915,7 @@ impl<S: RemoteStorage> Volume<S> {
         };
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         let mut waiting_logged = false;
-        let part_size = self.part_geometry().2.max(1);
+        let part_size = self.file_geometry(id).2.max(1);
         while *applied < data.len() {
             let written = *applied;
             ensure_running(stop)?;
@@ -2710,7 +2719,12 @@ impl<S: RemoteStorage> Volume<S> {
         };
         self.sync_before_upload(id, epoch0)?;
         // Staged parts of another geometry come back to disk first, so no index is planned twice.
-        let (overhead, bs, ps) = self.part_geometry();
+        let (overhead, bs, ps) = {
+            let _st = lock(&guard);
+            let geometry = self.file_geometry(id);
+            self.pin_part_size(id, geometry.2);
+            geometry
+        };
         if !self
             .regularize_staged(id, &node, epoch0, (ps, bs, overhead))
             .await?
@@ -2737,7 +2751,6 @@ impl<S: RemoteStorage> Volume<S> {
         let rv = self.remote_view(&node, ent.base_len)?;
         let r = ent.res_block.max(1);
 
-        let (overhead, bs, ps) = self.part_geometry();
         let size = node.size;
         let nparts = size.div_ceil(ps);
         if nparts > u64::from(u32::MAX) {
@@ -3284,6 +3297,7 @@ impl<S: RemoteStorage> Volume<S> {
             publish(c, id, node.version, size, nparts as u32)
         })?;
         self.hook("upload.published");
+        self.unpin_part_size(id);
         st.staged = false;
         st.unsynced = false;
         if !self.inner.cache.read_cache_enabled() || self.inner.cache.memory_staging_enabled() {
@@ -3310,6 +3324,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Nothing (more) to upload for `id`: deleted, or no dirty data. Unpublished parts become garbage.
     fn drop_job(&self, id: NodeId) -> Result<UploadOutcome> {
         lock(&self.guard(id)).staged = false;
+        self.unpin_part_size(id);
         self.inner.db.tx(|c| {
             c.execute(
                 "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND state = 'staged'",
@@ -3802,6 +3817,17 @@ impl<S: RemoteStorage> Volume<S> {
     /// dropped files are downloaded again on the next read.
     pub fn clear_read_cache(&self) -> Result<u64> {
         self.inner.cache.clear_clean()
+    }
+
+    /// Keep at most `bytes` of published files cached, from now on and at once; returns the
+    /// bytes freed.
+    pub fn set_read_cache_limit(&self, bytes: u64) -> Result<u64> {
+        self.inner.cache.set_clean_limit(bytes)
+    }
+
+    /// Bring the read cache back within its limit, which confirmed uploads may pass.
+    pub fn trim_read_cache(&self) -> Result<u64> {
+        self.inner.cache.trim_clean()
     }
 
     /// Drop cached files not opened within `cache_retention`; returns the bytes freed.

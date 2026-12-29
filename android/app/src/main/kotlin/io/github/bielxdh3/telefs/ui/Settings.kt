@@ -57,6 +57,10 @@ import io.github.bielxdh3.telefs.PasswordNote
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
 import io.github.bielxdh3.telefs.Thumbnails
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.text.input.KeyboardType
+import io.github.bielxdh3.telefs.DEFAULT_CACHE_GB
 
 @Composable
 fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit, lock: AppLock, ask: Ask) {
@@ -178,6 +182,12 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         // A queue held for Wi-Fi may be asleep: it looks again now.
         PrefRow(prefs, MainActivity.MOBILE_DATA, false, R.string.mobile_data) { model.foregrounded() }
         PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
+        if (!state.demo) {
+            PrefRow(prefs, MainActivity.VERIFY_UPLOADS, true, R.string.verify_uploads) {
+                model.setVerifyUploads(prefs.getBoolean(MainActivity.VERIFY_UPLOADS, true))
+            }
+            ReadCache(prefs, model)
+        }
         if (!state.demo) {
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
                 if (tree == null) return@rememberLauncherForActivityResult
@@ -325,6 +335,32 @@ private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, lab
         Text(stringResource(label), Modifier.weight(1f))
         Switch(on, null)
     }
+}
+
+/** The size is typed, and applies as it is; an empty field changes nothing. */
+@Composable
+private fun ReadCache(prefs: SharedPreferences, model: AppModel) {
+    var size by remember { mutableStateOf(prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB).toString()) }
+    OutlinedTextField(
+        size,
+        { typed ->
+            size = typed.filter { it in '0'..'9' }.take(4)
+            size.toIntOrNull()?.let {
+                prefs.edit().putInt(MainActivity.CACHE_GB, it).apply()
+                model.setReadCacheSize(it)
+            }
+        },
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        label = { Text(stringResource(R.string.read_cache)) },
+        suffix = { Text("GB") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        singleLine = true,
+    )
+    Text(
+        stringResource(R.string.clear_cache),
+        Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::clearReadCache)
+            .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+    )
 }
 
 private val LOCK_DELAYS = listOf(

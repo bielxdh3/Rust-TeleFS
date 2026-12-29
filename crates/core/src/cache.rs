@@ -310,6 +310,8 @@ pub struct Cache {
     limit: u64,
     /// Cap on resident dirty bytes (the write queue), apart from the shared `limit`.
     staging_limit: AtomicU64,
+    /// See [`Cache::set_clean_limit`].
+    clean_limit: AtomicU64,
     /// Share (percent) of the cache disk that dirty data must leave free, and how to ask the disk.
     disk_reserve: Option<(u8, FreeSpace)>,
     /// The last dirty reservation was refused because it would cut into the disk reserve.
@@ -376,6 +378,7 @@ impl Cache {
             dir,
             limit,
             staging_limit: AtomicU64::new(u64::MAX),
+            clean_limit: AtomicU64::new(u64::MAX),
             disk_reserve: None,
             reserve_blocked: AtomicBool::new(false),
             read_cache: true,
@@ -809,6 +812,41 @@ impl Cache {
         })
     }
 
+    /// Cap what is kept of published files (the read cache), apart from the shared `limit`.
+    /// What is over it goes now; dirty and pinned entries are not counted or touched.
+    pub fn set_clean_limit(&self, limit: u64) -> Result<u64> {
+        self.clean_limit.store(limit, Ordering::Relaxed);
+        self.trim_clean()
+    }
+
+    /// Drop the clean entries least recently used until they fit the clean limit; returns the
+    /// bytes freed. Publishing turns dirty entries clean, so this is run after uploads too.
+    pub fn trim_clean(&self) -> Result<u64> {
+        let limit = self.clean_limit.load(Ordering::Relaxed);
+        self.db.with(|c| {
+            let victims = c
+                .prepare(
+                    "SELECT node, bytes FROM cache_entries
+                     WHERE dirty = 0 AND node NOT IN (SELECT id FROM pinned_nodes)
+                     ORDER BY last_access DESC, node DESC",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let (mut kept, mut freed) = (0u64, 0u64);
+            for (node, bytes) in victims {
+                if kept.saturating_add(bytes) <= limit {
+                    kept += bytes;
+                } else {
+                    self.drop_entry(c, node)?;
+                    freed += bytes;
+                }
+            }
+            Ok(freed)
+        })
+    }
+
     /// Drop clean entries last opened before `cutoff_ms` and return the bytes freed. Dirty data
     /// is never touched.
     pub fn expire_clean(&self, cutoff_ms: i64) -> Result<u64> {
@@ -933,7 +971,20 @@ impl Cache {
         } else {
             (others as u64 + bytes).saturating_sub(self.limit)
         };
-        let mut need = over_limit.max(short_of_reserve);
+        let clean_limit = self.clean_limit.load(Ordering::Relaxed);
+        let over_clean = if dirty || pinned || clean_limit == u64::MAX {
+            0
+        } else {
+            let clean: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                 WHERE dirty = 0 AND node <> ?1
+                   AND node NOT IN (SELECT id FROM pinned_nodes)",
+                [node as i64],
+                |r| r.get(0),
+            )?;
+            (clean as u64 + bytes).saturating_sub(clean_limit)
+        };
+        let mut need = over_limit.max(short_of_reserve).max(over_clean);
         if need > 0 {
             let mut victims = Vec::new();
             let mut st = c.prepare(
