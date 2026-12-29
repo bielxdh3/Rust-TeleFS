@@ -68,6 +68,7 @@
     <string name="resume">Retomar</string>
     <string name="cancel">Cancelar</string>
     <string name="cancel_named">Cancelar envio de %1$s</string>
+    <string name="cancel_download_named">Cancelar download de %1$s</string>
     <string name="cancel_title">Cancelar o envio?</string>
     <string name="cancel_text">“%1$s” será removido do drive. Para enviar de novo, começa do zero.</string>
     <string name="cancel_keep">Continuar enviando</string>

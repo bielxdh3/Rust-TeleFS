@@ -68,6 +68,7 @@
     <string name="resume">Resume</string>
     <string name="cancel">Cancel</string>
     <string name="cancel_named">Cancel upload of %1$s</string>
+    <string name="cancel_download_named">Cancel download of %1$s</string>
     <string name="cancel_title">Cancel the upload?</string>
     <string name="cancel_text">“%1$s” will be removed from the drive. To send it again it starts from zero.</string>
     <string name="cancel_keep">Keep uploading</string>

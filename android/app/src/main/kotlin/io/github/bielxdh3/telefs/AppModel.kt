@@ -1001,6 +1001,12 @@ class AppModel(
         control.paused.value = pause
     }
 
+    /** Stops a download; what it had written is deleted, and the file stays on the drive. */
+    fun cancelDownload(key: Int) {
+        downloading.remove(key)?.second?.cancel()
+        set(state.copy(downloads = state.downloads.filterNot { it.key == key }))
+    }
+
     /** Opens a finished download in another app. */
     var onOpenDownload: (Download) -> Unit = {}
 
