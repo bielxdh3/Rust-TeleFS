@@ -884,6 +884,10 @@ impl Transport for FakeTransport {
         self.upload_control.window()
     }
 
+    fn flood_wait_remaining(&self) -> std::time::Duration {
+        self.upload_stats().flood_wait_remaining
+    }
+
     fn upload_stats(&self) -> UploadTransportStats {
         let total_connections = self.upload_control.connections().max(1);
         let (confirmed_bytes, mut round_trips) = {

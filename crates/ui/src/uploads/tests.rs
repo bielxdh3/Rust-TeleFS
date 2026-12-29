@@ -76,6 +76,7 @@ fn drive(id: &str, files: Vec<UploadFileProgress>) -> DriveUploadProgress {
         files,
         sample: sample(0, 0),
         confirmed_today: 0,
+        telegram_wait_secs: 0,
         omitted: Default::default(),
     }
 }
@@ -2812,4 +2813,31 @@ fn rows_cut_from_the_reply_still_count_in_the_overall_figures() {
 
     state.drive_filter = Some("d2".into());
     assert_eq!(state.totals(0), UploadTotals::default());
+}
+
+#[test]
+fn a_telegram_wait_is_shown_with_the_time_left_and_goes_when_it_ends() {
+    set_lang(Lang::EnUs);
+    let mut waiting = drive("d1", vec![]);
+    waiting.telegram_wait_secs = 125;
+    let mut state = UploadsState::default();
+    state.update(vec![waiting, drive("d2", vec![])], 120_000);
+    let line = "Telegram asked to wait: 2 min 5 s left";
+
+    let mut harness = harness_with(860.0, state);
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Status, line)
+            .is_some()
+    );
+
+    harness
+        .state_mut()
+        .update(vec![drive("d1", vec![])], 120_000);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Status, line)
+            .is_none()
+    );
 }

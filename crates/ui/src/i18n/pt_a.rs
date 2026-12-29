@@ -212,6 +212,10 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Resuming...", "Retomando..."),
     ("RAM buffer", "Buffer de RAM"),
     (
+        "Telegram asked to wait: {} left",
+        "O Telegram pediu para esperar: faltam {}",
+    ),
+    (
         "If Explorer is still copying in RAM mode, it waits when the buffer is full.",
         "Se o Explorer ainda estiver copiando no modo RAM, ele espera quando o buffer fica cheio.",
     ),

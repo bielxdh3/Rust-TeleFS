@@ -230,6 +230,8 @@ pub struct UploadsState {
     selected_eta_key: Option<(DriveId, u64)>,
     pub current_speed_bytes_per_sec: u64,
     pub speed_by_drive: BTreeMap<DriveId, u64>,
+    /// Longest wait Telegram asked any drive for, in the last reply.
+    pub telegram_wait_secs: u64,
     pub confirmed_today: u64,
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
     /// Totals of the rows each drive's last reply had no room for.
@@ -262,6 +264,11 @@ impl UploadsState {
         let mut total_speed = 0_u64;
         let mut total_confirmed = 0_u64;
         let mut newest_sample = None;
+        self.telegram_wait_secs = drives
+            .iter()
+            .map(|drive| drive.telegram_wait_secs)
+            .max()
+            .unwrap_or(0);
 
         for drive in drives {
             let id = drive.drive;
@@ -876,6 +883,21 @@ fn page(
         }
     });
     ui.add_space(theme::space::M);
+
+    if state.telegram_wait_secs > 0 {
+        widgets::banner(
+            ui,
+            widgets::Tone::Warning,
+            widgets::icon::WARNING,
+            &trf(
+                "Telegram asked to wait: {} left",
+                &[format_duration(state.telegram_wait_secs)],
+            ),
+            "",
+            |_| {},
+        );
+        ui.add_space(theme::space::M);
+    }
 
     let visible_files: Vec<_> = state
         .files

@@ -1017,6 +1017,30 @@ async fn a_flood_wait_on_a_publication_is_logged_before_it_is_slept() {
     put.await.unwrap().unwrap();
 }
 
+/// The time left of a flood wait is what the upload screen shows; it is gone once it is over.
+#[tokio::test(start_paused = true)]
+async fn the_time_left_of_a_flood_wait_is_reported_until_it_ends() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(2100)),
+    );
+    assert_eq!(s.wait_remaining(), None);
+
+    let upload = s.clone();
+    let put = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    tokio::time::sleep(Duration::from_secs(100)).await;
+
+    let left = s.wait_remaining().expect("a wait is in progress");
+    assert!(
+        left > Duration::from_secs(1990) && left <= Duration::from_secs(2000),
+        "{left:?}"
+    );
+    put.await.unwrap().unwrap();
+    assert_eq!(s.wait_remaining(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_accepted_publication_whose_answer_never_came_is_confirmed_once() {
     let (t, s, _) = setup_with(StorageConfig::default());

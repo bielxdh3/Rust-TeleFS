@@ -339,6 +339,11 @@ pub trait Transport: Send + Sync + 'static {
         UploadTransportStats::default()
     }
 
+    /// Time left of a shared flood pause. Unlike [`Self::upload_stats`], reading it resets nothing.
+    fn flood_wait_remaining(&self) -> Duration {
+        Duration::ZERO
+    }
+
     /// Record time spent waiting for a storage-level upload chunk slot.
     fn record_chunk_permit_wait(&self, _wait: Duration) {}
 

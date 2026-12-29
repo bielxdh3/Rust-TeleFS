@@ -1491,6 +1491,12 @@ impl Transport for GrammersTransport {
         }
     }
 
+    fn flood_wait_remaining(&self) -> Duration {
+        self.lanes
+            .pause_left(crate::lanes::now())
+            .unwrap_or_default()
+    }
+
     fn upload_stats(&self) -> UploadTransportStats {
         let total_connections = self.upload_control.connections().clamp(
             crate::lanes::MIN_UPLOAD_CONNECTIONS,

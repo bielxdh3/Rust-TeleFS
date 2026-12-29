@@ -1165,6 +1165,9 @@ pub struct DriveUploadProgress {
     pub files: Vec<UploadFileProgress>,
     pub sample: UploadThroughputSample,
     pub confirmed_today: u64,
+    /// Seconds left of a wait Telegram asked for, rounded up; 0 when there is none.
+    #[serde(default)]
+    pub telegram_wait_secs: u64,
     /// Totals of the rows left out of `files` to fit one frame.
     #[serde(default)]
     pub omitted: UploadTotals,
