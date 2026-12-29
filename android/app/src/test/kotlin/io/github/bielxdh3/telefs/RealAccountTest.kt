@@ -370,6 +370,20 @@ class RealAccountTest {
     }
 
     @Test
+    fun aFolderOfThePhoneIsSentIntoTheOpenFolderOnce() {
+        val model = backingUp()
+        phone.names = listOf("a.jpg", "sub/b.jpg")
+
+        model.sendFolder("content://trip", "Trip")
+        model.sendFolder("content://trip", "Trip")
+
+        assertEquals(listOf("a.jpg", "b.jpg"), drive.files.map { it.stat().name })
+        val trip = drive.nodes.values.single { it.name == "Trip" }
+        assertEquals(1uL, trip.parent)
+        assertEquals(trip.id, drive.files.first().stat().parent)
+    }
+
+    @Test
     fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
         onTheDrive()
 
