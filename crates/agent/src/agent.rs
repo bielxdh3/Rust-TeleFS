@@ -2216,10 +2216,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     return;
                 };
                 let drives: Vec<_> = lock(&agent.drives).values().cloned().collect();
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |time| time.as_millis().min(i64::MAX as u128) as i64);
-                let day_start_ms = now_ms.div_euclid(86_400_000) * 86_400_000;
                 let mut queued_parts = 0u64;
                 let mut in_flight_parts = 0u64;
                 let mut upload_buffers = 0u64;
@@ -2232,8 +2228,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     };
                     deleted += volume.take_deleted_files();
                     let report = volume.clone();
+                    // only unfinished parts are counted here: leave the confirmed files out
                     let progress =
-                        tokio::task::spawn_blocking(move || report.upload_progress(day_start_ms));
+                        tokio::task::spawn_blocking(move || report.upload_progress(i64::MAX));
                     if let Ok(Ok((files, _))) = progress.await {
                         queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
                         in_flight_parts = in_flight_parts.saturating_add(
