@@ -406,7 +406,23 @@ impl FakeAgent {
                     .collect(),
             }),
             UploadProgress { .. } => Ok(ResponseBody::UploadProgress { drives: vec![] }),
+            UploadPackFiles { pack, offset, .. } => Ok(ResponseBody::UploadPackFiles {
+                pack,
+                offset,
+                total: 0,
+                files: vec![],
+            }),
             SetUploadPaused { drive, .. } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::Ack)
+            }
+            CancelAllUploads { drive } => {
+                if let Some(drive) = drive {
+                    Self::find(&mut s, &drive)?;
+                }
+                Ok(ResponseBody::Ack)
+            }
+            ResumeUploadPack { drive, .. } => {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::Ack)
             }

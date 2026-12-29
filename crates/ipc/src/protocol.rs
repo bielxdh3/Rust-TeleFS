@@ -397,6 +397,12 @@ pub enum RequestBody {
     UploadProgress {
         drive: Option<DriveId>,
     },
+    /// One page of the files of a package of small files, in the order they were copied.
+    UploadPackFiles {
+        drive: DriveId,
+        pack: u64,
+        offset: u64,
+    },
     /// Cancel a queued or active upload by deleting its drive entry.
     CancelUpload {
         drive: DriveId,
@@ -419,6 +425,15 @@ pub enum RequestBody {
     },
     /// Pause all active uploads on one drive, or across all mounted drives.
     PauseAllUploads {
+        drive: Option<DriveId>,
+    },
+    /// Resume every paused file of one package of small files.
+    ResumeUploadPack {
+        drive: DriveId,
+        pack: u64,
+    },
+    /// Cancel everything not sent yet on one drive, or across all mounted drives.
+    CancelAllUploads {
         drive: Option<DriveId>,
     },
     ListUnverified {
@@ -791,9 +806,11 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            Transfers { drive } | UploadProgress { drive } | PauseAllUploads { drive } => {
-                drive.as_deref().map_or(Ok(()), d)
-            }
+            Transfers { drive }
+            | UploadProgress { drive }
+            | PauseAllUploads { drive }
+            | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
+            UploadPackFiles { drive, .. } | ResumeUploadPack { drive, .. } => d(drive),
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;
@@ -1167,6 +1184,9 @@ pub struct UploadFileProgress {
     pub bytes_sent: u64,
     pub state: UploadFileState,
     pub retries: u32,
+    /// Why a `Failed` upload failed, in the engine's words.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1188,6 +1208,31 @@ pub struct DriveUploadProgress {
     /// Totals of the rows left out of `files` to fit one frame.
     #[serde(default)]
     pub omitted: UploadTotals,
+    /// The small files grouped in packages: they are not in `files`, but count in `omitted`.
+    #[serde(default)]
+    pub packs: Vec<UploadPack>,
+}
+
+/// Files in one page of [`RequestBody::UploadPackFiles`].
+pub const UPLOAD_PACK_PAGE: usize = 100;
+
+/// A package of small files, as the upload list shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPack {
+    pub pack: u64,
+    /// "Package `number` of `of`" among the packages of the same copy.
+    pub number: u64,
+    pub of: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub sent_files: u64,
+    pub sent_bytes: u64,
+    /// Files queued or being sent: what "Pause all" acts on.
+    pub sending: u64,
+    pub paused: u64,
+    /// Files of the package that have a row of their own too (failed or waiting for the user).
+    #[serde(default)]
+    pub rows: u64,
 }
 
 /// How long a confirmed upload stays in the window's overall figures.
@@ -1316,6 +1361,13 @@ pub enum ResponseBody {
     },
     UploadProgress {
         drives: Vec<DriveUploadProgress>,
+    },
+    UploadPackFiles {
+        pack: u64,
+        offset: u64,
+        /// Files of the package, all pages.
+        total: u64,
+        files: Vec<UploadFileProgress>,
     },
     UploadCancelled {
         node: u64,

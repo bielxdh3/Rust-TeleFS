@@ -2,12 +2,14 @@
 
 ## 1.2.0
 
+- With small files grouped, Uploads shows one row per package of up to 1000 files, with what Windows has handed over and what has been sent; opening a package shows its files.
 - Going back to 1.0.1 works with no manual step: each drive's previous catalog is kept as it was (one copy at most). Files added after the upgrade do not show in the older version, and it can no longer save its file list to Telegram over a newer one.
 - Removing a drive is refused while the folder of another version holds files that exist only there, and restoring a drive waits until it has been upgraded.
 - Screens and dialogs show much less fixed text, and the technical settings (cache cleanup and folder, thumbnails, memory buffer) sit in a closed Advanced section.
 - Each drive now has its own RAM write buffer (1 GB by default, scaled down so the defaults together stay within 20% of the PC's memory). You can set it per drive, above 4 GB if you want, up to the physical memory; above 20% TeleFS warns but does not block. The installer does not ask for this size.
 - The folder of imported chats is named /Canais in Portuguese and /Channels in English. A drive keeps the name it already has when the language changes.
 - An encrypted drive can remember its password on this PC, so it opens after a restart without asking. It is off by default and anyone using that Windows account can then open the drive; turning it off, removing the drive or signing out deletes it.
+- An encrypted drive with a remembered password and automatic mounting now mounts by itself after a restart, so its pending uploads go on.
 - A file still being created, copied or discarded is no longer synced to other PCs as empty, and another program closing it mid-copy no longer starts its upload.
 - Cancelling an upload now asks first, because it removes the file from the drive.
 - More screens and error messages are translated into Portuguese, with decimal commas, and the window holds up better at its smallest size.

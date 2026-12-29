@@ -160,7 +160,8 @@ impl Queue {
              VALUES (?1, 'staged', ?2, ?3, ?2)
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
                  last_error = NULL, updated_at = ?2, upload_id = ?3, first_byte_at = ?2,
-                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = 0
+                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = 0,
+                 pack = CASE WHEN state = 'failed' THEN pack END
              WHERE state IN ('remote_confirmed', 'failed')",
             (node as i64, at, upload_id.as_bytes().as_slice()),
         )?;
@@ -230,8 +231,8 @@ impl Queue {
         })
     }
 
-    /// Persist a pause or resume only for the selected publication. Failed jobs, paused or not, can be
-    /// resumed as a fresh attempt; all other job state stays intact.
+    /// Persist a pause or resume only for the selected publication. A resume also tries a failed
+    /// job again, as a fresh attempt; all other job state stays intact.
     pub(crate) fn set_paused(
         &self,
         node: NodeId,
@@ -259,6 +260,23 @@ impl Queue {
                 )?
             };
             Ok(changed > 0)
+        })
+    }
+
+    /// Resume every paused job of package `pack`, a failed one starting over.
+    pub(crate) fn resume_pack(&self, pack: u64) -> Result<u64> {
+        self.db.tx_durable(|c| {
+            Ok(c.execute(
+                "UPDATE upload_jobs SET paused = 0,
+                     state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
+                     attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END,
+                     next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
+                     last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
+                     updated_at = ?1
+                 WHERE pack = ?2 AND paused = 1
+                   AND state IN ('staged', 'queued', 'uploading', 'failed')",
+                (now_ms(), pack as i64),
+            )? as u64)
         })
     }
 

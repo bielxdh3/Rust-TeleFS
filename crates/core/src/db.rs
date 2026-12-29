@@ -380,6 +380,57 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// Numbers the small files of the queue in packages of up to 1000, in the order they are queued
+/// (`pack`), for the upload list. `pack_first` is the first package of the same copy: the count
+/// starts over once nothing packaged is left to send. 1048576 is the agent's small-file limit.
+/// Additive like the rest of [`index_upload_queue`]; a queue older than this is packaged once.
+fn package_upload_queue(tx: &Connection) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'pack')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch(
+            "ALTER TABLE upload_jobs ADD COLUMN pack INTEGER;
+             ALTER TABLE upload_jobs ADD COLUMN pack_first INTEGER;
+             CREATE TABLE upload_pack_cursor(
+                 pack INTEGER NOT NULL, filled INTEGER NOT NULL, first INTEGER NOT NULL);
+             WITH pending(node, at) AS (
+                 SELECT j.node, ROW_NUMBER() OVER (ORDER BY j.node) - 1
+                 FROM upload_jobs j JOIN nodes n ON n.id = j.node
+                 WHERE j.state NOT IN ('staged', 'remote_confirmed') AND n.size <= 1048576
+             )
+             UPDATE upload_jobs SET pack = pending.at / 1000 + 1, pack_first = 1
+                 FROM pending WHERE upload_jobs.node = pending.node;
+             INSERT INTO upload_pack_cursor
+                 SELECT COALESCE(MAX(pack), 0),
+                        CASE WHEN MAX(pack) IS NULL THEN 1000 ELSE
+                            (SELECT COUNT(*) FROM upload_jobs
+                             WHERE pack = (SELECT MAX(pack) FROM upload_jobs)) END,
+                        1
+                 FROM upload_jobs;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS upload_jobs_unsent_pack ON upload_jobs(pack)
+             WHERE pack IS NOT NULL AND state <> 'remote_confirmed';
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_pack AFTER UPDATE OF state ON upload_jobs
+         WHEN NEW.state = 'queued' AND NEW.pack IS NULL
+             AND (SELECT size FROM nodes WHERE id = NEW.node) <= 1048576
+         BEGIN
+             UPDATE upload_pack_cursor SET first = pack + 1, filled = 1000
+                 WHERE NOT EXISTS (SELECT 1 FROM upload_jobs
+                                   WHERE pack IS NOT NULL AND state <> 'remote_confirmed');
+             UPDATE upload_pack_cursor SET pack = pack + 1, filled = 0 WHERE filled >= 1000;
+             UPDATE upload_pack_cursor SET filled = filled + 1;
+             UPDATE upload_jobs SET pack = (SELECT pack FROM upload_pack_cursor),
+                 pack_first = (SELECT first FROM upload_pack_cursor) WHERE node = NEW.node;
+         END;",
+    )?;
+    Ok(())
+}
+
 /// Indexes the upload queue. `blocked` mirrors `cache_entries.write_pending` onto the job, so
 /// claiming never walks the jobs being written. Additive, and kept by triggers for releases that
 /// do not know the column, so it takes no schema version.
@@ -405,6 +456,7 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
     if !present {
         tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN listed_id BLOB")?;
     }
+    package_upload_queue(&tx)?;
     // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
     // file whose empty node is not its content (1: bytes lost or discarded, 2: being created,
     // 3: being saved over after 1, 4: being imported).
@@ -879,6 +931,35 @@ mod tests {
             (2, 0, 0, 0)
         );
         assert!(db.export_to(&out).is_err(), "never overwrites");
+    }
+
+    #[test]
+    fn a_pending_queue_from_before_packages_is_packaged_in_copy_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            apply_schema(&c, CURRENT_SCHEMA_VERSION);
+            c.execute_batch(
+                "WITH RECURSIVE i(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM i WHERE n < 1002)
+                 INSERT INTO nodes(id, parent, name, name_key, kind, size, mtime, ctime)
+                     SELECT n, 1, 'f' || n, 'F' || n, 1, 10, 0, 0 FROM i;
+                 INSERT INTO upload_jobs(node, state, updated_at)
+                     SELECT id, 'queued', 0 FROM nodes WHERE id > 1;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let packs: Vec<(i64, i64)> = db
+            .with(|c| {
+                let mut statement = c.prepare(
+                    "SELECT pack, COUNT(*) FROM upload_jobs GROUP BY pack ORDER BY pack",
+                )?;
+                let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(packs, [(1, 1_000), (2, 1)]);
     }
 
     #[test]
