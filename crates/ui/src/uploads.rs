@@ -318,6 +318,31 @@ impl UploadsState {
         totals
     }
 
+    /// Files not sent yet in what is shown, those the last reply had no room for included.
+    pub fn unsent_count(&self) -> u64 {
+        let shown = |drive: &DriveId| self.drive_filter.as_ref().is_none_or(|id| id == drive);
+        let listed = self
+            .files
+            .iter()
+            .filter(|(key, file)| {
+                shown(&key.0)
+                    && !matches!(
+                        file.state,
+                        UploadFileState::Confirmed
+                            | UploadFileState::Cancelled
+                            | UploadFileState::Unverified
+                    )
+            })
+            .count() as u64;
+        let omitted: u64 = self
+            .omitted
+            .iter()
+            .filter(|(drive, _)| shown(drive))
+            .map(|(_, totals)| totals.active)
+            .sum();
+        listed + omitted
+    }
+
     pub fn ensure_selection(&mut self) {
         let selected_visible = self.selected.as_ref().is_some_and(|key| {
             self.files.contains_key(key)
@@ -763,6 +788,7 @@ fn page(
                 UploadFileState::Queued | UploadFileState::Sending
             )
     });
+    let unsent = state.unsent_count();
     ui.horizontal_wrapped(|ui| {
         widgets::title(ui, "Uploads", 22.0);
         if can_pause_all
@@ -771,6 +797,21 @@ fn page(
         {
             actions.push(Action::PauseAllUploads {
                 drive: pause_all_drive,
+            });
+        }
+        if unsent > 0
+            && upload_action_button(
+                ui,
+                Kind::Secondary,
+                widgets::icon::CLOSE,
+                "Cancel all",
+                true,
+            )
+            .clicked()
+        {
+            actions.push(Action::AskCancelAll {
+                drive: state.drive_filter.clone(),
+                files: unsent,
             });
         }
         if let Some(id) = state.drive_filter.as_deref() {

@@ -299,6 +299,10 @@ pub enum Dialog {
         chat_id: Option<i64>,
         error: Option<String>,
     },
+    CancelAll {
+        drive: Option<DriveId>,
+        files: u64,
+    },
     CancelUpload {
         drive: DriveId,
         node: u64,
@@ -363,6 +367,11 @@ pub enum Action {
     PauseAllUploads {
         drive: Option<DriveId>,
     },
+    AskCancelAll {
+        drive: Option<DriveId>,
+        files: u64,
+    },
+    ConfirmCancelAll,
     Reconnect,
     StartAgent,
     // login
@@ -514,6 +523,7 @@ enum Pending {
     CancelUpload(DriveId, u64, [u8; 16]),
     SetUploadPaused(DriveId, u64, [u8; 16], bool),
     PauseAllUploads(Option<DriveId>),
+    CancelAllUploads,
     AuthStatus,
     Login,
     StartQr,
@@ -1480,6 +1490,19 @@ impl Model {
                             drive: drive.clone(),
                         },
                         Pending::PauseAllUploads(drive),
+                    );
+                }
+            }
+            Action::AskCancelAll { drive, files } => {
+                self.dialog = Some(Dialog::CancelAll { drive, files });
+            }
+            Action::ConfirmCancelAll => {
+                if let Some(Dialog::CancelAll { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    self.dialog = None;
+                    self.request(
+                        RequestBody::CancelAllUploads { drive },
+                        Pending::CancelAllUploads,
                     );
                 }
             }
@@ -2852,6 +2875,10 @@ impl Model {
                 Ok(ResponseBody::Ack) => self.load_upload_progress(),
                 Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                 Ok(_) => {}
+            },
+            (Pending::CancelAllUploads, result) => match result {
+                Ok(_) => self.load_upload_progress(),
+                Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
             },
             (Pending::WriteMode(mode, buffer_limit_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);

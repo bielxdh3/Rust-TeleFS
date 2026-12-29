@@ -383,6 +383,10 @@ pub enum RequestBody {
     PauseAllUploads {
         drive: Option<DriveId>,
     },
+    /// Cancel everything not sent yet on one drive, or across all mounted drives.
+    CancelAllUploads {
+        drive: Option<DriveId>,
+    },
     ListUnverified {
         drive: DriveId,
     },
@@ -699,9 +703,10 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            Transfers { drive } | UploadProgress { drive } | PauseAllUploads { drive } => {
-                drive.as_deref().map_or(Ok(()), d)
-            }
+            Transfers { drive }
+            | UploadProgress { drive }
+            | PauseAllUploads { drive }
+            | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;
