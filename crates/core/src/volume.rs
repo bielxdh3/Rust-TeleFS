@@ -414,6 +414,8 @@ struct Inner<S> {
     node_pauses: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
     /// Parts over [`PAUSE_CANCEL_LIMIT`] on the wire, per node: a pause lets them finish.
     finishing_parts: Mutex<HashMap<NodeId, usize>>,
+    /// Parts being sent: `(node, len, remote len, what the reader has handed over)`.
+    sending: Mutex<HashMap<UploadId, SendingPart>>,
     /// Remote reads and deletes.
     remote: Semaphore,
     /// Number of concurrent remote part calls, kept separate so small parts can fill lanes.
@@ -491,6 +493,24 @@ impl Drop for ActiveUploadPart<'_> {
 
 /// Keeps a publication live while one of its puts is in flight. Dropping it, also when the
 /// future that holds it is cancelled, releases the publication again.
+struct SendingPart {
+    node: NodeId,
+    len: u64,
+    remote_len: u64,
+    hashes: Arc<Mutex<PartHashes>>,
+}
+
+struct SendingGuard<'a> {
+    sending: &'a Mutex<HashMap<UploadId, SendingPart>>,
+    id: UploadId,
+}
+
+impl Drop for SendingGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.sending).remove(&self.id);
+    }
+}
+
 struct FinishingPart<'a> {
     parts: &'a Mutex<HashMap<NodeId, usize>>,
     id: NodeId,
@@ -806,6 +826,7 @@ impl<S: RemoteStorage> Volume<S> {
                 node_cancels: Mutex::default(),
                 node_pauses: Mutex::default(),
                 finishing_parts: Mutex::default(),
+                sending: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
                 quiesce: CancellationToken::new(),
@@ -1118,6 +1139,29 @@ impl<S: RemoteStorage> Volume<S> {
     /// Call right before sending a part of `len` bytes, then check that the upload is not paused.
     /// The token stops the send on a pause; a large part gets one nobody cancels and is counted
     /// while the guard lives.
+    /// Call before the attempt is journalled, so progress never takes the part for sent whole.
+    fn track_sending(&self, upload_id: UploadId, part: SendingPart) -> SendingGuard<'_> {
+        lock(&self.inner.sending).insert(upload_id, part);
+        SendingGuard {
+            sending: &self.inner.sending,
+            id: upload_id,
+        }
+    }
+
+    /// Bytes of the node's parts on the wire that have not been handed to the upload yet.
+    fn unsent_bytes(&self, node: NodeId) -> u64 {
+        lock(&self.inner.sending)
+            .values()
+            .filter(|part| part.node == node)
+            .map(|part| {
+                let read = lock(&part.hashes).read.min(part.remote_len);
+                let sent =
+                    u128::from(part.len) * u128::from(read) / u128::from(part.remote_len.max(1));
+                part.len - sent as u64
+            })
+            .sum()
+    }
+
     fn pause_gate(
         &self,
         id: NodeId,
@@ -2686,6 +2730,15 @@ impl<S: RemoteStorage> Volume<S> {
                     drop(permit);
                     return self.superseded(id);
                 }
+                let _sending = self.track_sending(
+                    upload_id,
+                    SendingPart {
+                        node: id,
+                        len,
+                        remote_len,
+                        hashes: hashes.clone(),
+                    },
+                );
                 // Record the attempt as possibly dispatched in one durable commit before the
                 // call. If we crash in the gap before sending, recovery first settles this
                 // identity and safely sends it when the remote has no copy.

@@ -2666,24 +2666,26 @@ async fn a_buffer_shrunk_below_the_part_size_mid_file_does_not_fail_it() {
 #[tokio::test]
 async fn upload_progress_keeps_a_part_on_the_wire_while_the_copy_goes_on() {
     let budget = Arc::new(crate::cache::RamBudget::new(8 * MIB));
-    let fx = ram_fx(&budget);
+    let mut fx = ram_fx(&budget);
+    fx.cfg.block_size = 64 * 1024;
     let v = fx.open("A");
-    fx.storage.close_gate(Op::Put);
+    fx.storage.stall_puts_after(256 * 1024);
     let h = v.create("/big.iso").unwrap();
     let data = vec![7; (2 * MIB) as usize];
     v.write(h, 0, &data).await.unwrap();
     v.start_ready_parts(h, 0, data.len() as u64).await.unwrap();
+    let sent = || v.upload_progress(0).unwrap().0.remove(0).bytes_sent;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fx.storage.calls(Op::Put) == 0 {
+        while sent() != 256 * 1024 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the first part never started");
+    .expect("a part sent a quarter of the way never showed as such");
 
     v.write(h, 2 * MIB, &[7; 1024]).await.unwrap();
 
     let file = v.upload_progress(0).unwrap().0.remove(0);
-    assert_eq!((file.in_flight_parts, file.bytes_sent), (1, MIB));
-    fx.storage.open_gate(Op::Put);
+    assert_eq!((file.in_flight_parts, file.bytes_sent), (1, 256 * 1024));
+    fx.storage.resume_puts();
 }

@@ -78,7 +78,7 @@ impl<S: RemoteStorage> Volume<S> {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let (files, confirmed_today) = self.inner.db.report(|c| {
+        let (mut files, confirmed_today) = self.inner.db.report(|c| {
             let confirmed_today = c.query_row(
                 "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
                 [day_start_ms],
@@ -208,6 +208,10 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok((files, confirmed_today))
         })?;
+        // the journal holds a part whole from the start: take off what is still to go
+        for file in files.iter_mut().filter(|file| file.in_flight_parts > 0) {
+            file.bytes_sent = file.bytes_sent.saturating_sub(self.unsent_bytes(file.node));
+        }
         Ok((files, confirmed_today))
     }
 
