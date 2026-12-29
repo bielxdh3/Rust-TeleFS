@@ -124,9 +124,13 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.bundle_wait_ms.store(ms, Ordering::SeqCst);
     }
 
+    fn bundle_wait(&self) -> Duration {
+        Duration::from_millis(self.inner.bundle_wait_ms.load(Ordering::SeqCst))
+    }
+
     /// Let a small group grow while files keep arriving: they are usually part of one copy.
     async fn await_more_files(&self, limit: u64) -> Result<()> {
-        let wait = Duration::from_millis(self.inner.bundle_wait_ms.load(Ordering::SeqCst));
+        let wait = self.bundle_wait();
         if wait.is_zero() {
             return Ok(());
         }
@@ -354,6 +358,7 @@ impl<S: RemoteStorage> Volume<S> {
         let mut started = std::time::Instant::now();
         let budget_ms = self.inner.bundle_gather_ms.load(Ordering::SeqCst);
         let mut pending = VecDeque::from([first]);
+        let mut waited = false;
         while let Some(id) = pending.pop_front() {
             // reading a thousand files can take minutes on a slow PC: send what is ready
             if members.len() == MAX_MEMBERS
@@ -394,6 +399,13 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
             match self.prepare_member(id, &mut data).await {
+                // This read only showed that `first` groups. It is read again after the wait, so
+                // nothing is held meanwhile and an edit made during it is what gets sent.
+                Ok(Prepared::Member(_)) if !waited && !self.bundle_wait().is_zero() => {
+                    data.clear();
+                    charged.clear();
+                    pending.push_back(first);
+                }
                 Ok(Prepared::Member(member)) => {
                     plain += member.len;
                     members.push(member);
@@ -414,7 +426,8 @@ impl<S: RemoteStorage> Volume<S> {
             }
             // Only now wait for more: a first file that is not bundled (a copy of one already on
             // the drive) has returned above without paying the wait.
-            if id == first {
+            if id == first && !waited {
+                waited = true;
                 self.await_more_files(limit).await?;
                 let others = self.inner.queue.due_small(limit, CANDIDATES)?;
                 pending.extend(others.into_iter().filter(|id| *id != first));
