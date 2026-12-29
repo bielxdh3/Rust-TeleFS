@@ -2968,7 +2968,27 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
                         dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
                     }
-                    Dialog::WatchFolder { .. } => {}
+                    Dialog::WatchFolder {
+                        path,
+                        remove,
+                        watching,
+                        ..
+                    } => {
+                        widgets::field(ui, "Folder on this PC", path, r"C:\Users\you\Pictures", false, 4096);
+                        ui.add_space(theme::space::S);
+                        ui.checkbox(remove, tr("Move: delete from this PC once it is on the drive"));
+                        // the risk is said when it is chosen
+                        if *remove {
+                            widgets::small_muted(ui, "The originals are deleted from this PC.");
+                        }
+                        if *watching {
+                            ui.add_space(theme::space::S);
+                            if widgets::button(ui, widgets::Kind::Ghost, None, "Stop watching", !busy).clicked() {
+                                actions.push(Action::StopWatchFolder);
+                            }
+                        }
+                        dialog_buttons(ui, actions, Action::SubmitWatchFolder, "Watch this folder", busy, false);
+                    }
                     Dialog::KeepOffline { drive, path, .. } => {
                         widgets::field(ui, "File or folder on the drive", path, "/Photos", false, 4096);
                         ui.add_space(theme::space::S);
@@ -3056,6 +3076,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::S);
                         if drive_settings_mounted && widgets::button(ui, widgets::Kind::Secondary, None, "Keep offline", !busy).clicked() {
                             actions.push(Action::ShowKeepOffline(drive.clone()));
+                        }
+                        if drive_settings_mounted && widgets::button(ui, widgets::Kind::Secondary, None, "Watched folder", !busy).clicked() {
+                            actions.push(Action::ShowWatchFolder(drive.clone()));
                         }
                         advanced(ui, |ui| {
                             ui.add_enabled_ui(*read_cache, |ui| {

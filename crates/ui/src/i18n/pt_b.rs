@@ -929,6 +929,34 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Days", "Dias"),
     ("Weeks", "Semanas"),
     ("Cache folder", "Pasta do cache"),
+    ("Watched folder", "Pasta vigiada"),
+    ("Folder on this PC", "Pasta neste PC"),
+    (
+        "Move: delete from this PC once it is on the drive",
+        "Mover: apagar deste PC quando já estiver no drive",
+    ),
+    (
+        "The originals are deleted from this PC.",
+        "Os originais são apagados deste PC.",
+    ),
+    ("Stop watching", "Parar de vigiar"),
+    ("Watch this folder", "Vigiar esta pasta"),
+    (
+        "Choose a folder that exists, with its full path.",
+        "Escolha uma pasta que exista, com o caminho completo.",
+    ),
+    (
+        "Choose a folder, not a whole disk.",
+        "Escolha uma pasta, não um disco inteiro.",
+    ),
+    (
+        "That folder holds TeleFS's own data.",
+        "Essa pasta guarda os dados do próprio TeleFS.",
+    ),
+    (
+        "Choose a folder outside the TeleFS drives.",
+        "Escolha uma pasta fora dos drives do TeleFS.",
+    ),
     (
         "That folder is on a hard disk (HD): opening files is slower.",
         "Essa pasta está em um HD: abrir arquivos fica mais lento.",

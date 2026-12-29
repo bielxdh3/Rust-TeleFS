@@ -2089,9 +2089,56 @@ impl Model {
                     );
                 }
             }
-            Action::ShowWatchFolder(_)
-            | Action::SubmitWatchFolder
-            | Action::StopWatchFolder => {}
+            Action::ShowWatchFolder(id) => {
+                if let Some(d) = self.drive(&id) {
+                    let name = d.name.clone();
+                    self.dialog = Some(Dialog::WatchFolder {
+                        drive: id.clone(),
+                        name,
+                        path: String::new(),
+                        remove: false,
+                        watching: false,
+                    });
+                    self.request(
+                        RequestBody::GetWatchFolder { drive: id.clone() },
+                        Pending::WatchFolder(id, false),
+                    );
+                }
+            }
+            Action::SubmitWatchFolder => {
+                if let Some(Dialog::WatchFolder {
+                    drive,
+                    path,
+                    remove,
+                    ..
+                }) = &self.dialog
+                {
+                    let folder = telefs_ipc::protocol::WatchFolder {
+                        path: path.trim().trim_matches('"').to_owned(),
+                        remove_originals: *remove,
+                    };
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetWatchFolder {
+                            drive: drive.clone(),
+                            folder: Some(folder),
+                        },
+                        Pending::WatchFolder(drive, true),
+                    );
+                }
+            }
+            Action::StopWatchFolder => {
+                if let Some(Dialog::WatchFolder { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetWatchFolder {
+                            drive: drive.clone(),
+                            folder: None,
+                        },
+                        Pending::WatchFolder(drive, true),
+                    );
+                }
+            }
             Action::SetKeepOffline { path, keep } => {
                 if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
                     let sent = keep.then(|| path.clone());
@@ -3199,7 +3246,32 @@ impl Model {
                 Ok(_) => {}
                 Err(e) => self.fail(&id, &e),
             },
-            (Pending::WatchFolder(..), _) => {}
+            (Pending::WatchFolder(id, changed), r) => match r {
+                Ok(ResponseBody::WatchFolder { folder }) => {
+                    let Some(Dialog::WatchFolder {
+                        drive,
+                        path,
+                        remove,
+                        watching,
+                        ..
+                    }) = &mut self.dialog
+                    else {
+                        return;
+                    };
+                    if *drive != id {
+                        return;
+                    }
+                    if changed {
+                        self.dialog = None;
+                    } else if let Some(folder) = folder {
+                        *path = folder.path;
+                        *remove = folder.remove_originals;
+                        *watching = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(&id, &e),
+            },
             (Pending::KeepOffline(id, sent), r) => match r {
                 Ok(ResponseBody::KeepOffline { paths, short_bytes }) => {
                     if short_bytes > 0 {
