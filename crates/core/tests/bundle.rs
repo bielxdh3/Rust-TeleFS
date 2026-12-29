@@ -855,7 +855,7 @@ async fn a_small_group_waits_briefly_for_more_files() {
 /// The wait comes before the bytes that are sent are read: an edit during it goes out once.
 #[tokio::test(start_paused = true)]
 async fn an_edit_of_the_first_file_during_the_wait_is_sent_in_its_group() {
-    let fx = bundling(&[]).await;
+    let mut fx = bundling(&[]).await;
     let first = fx.put_file("/a", &[1; 100]).await;
     fill(&fx, &[("/b", 2, 100)]).await;
     fx.vol.set_bundle_wait(Duration::from_millis(200));
