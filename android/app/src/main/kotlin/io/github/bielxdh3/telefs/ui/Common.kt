@@ -270,3 +270,22 @@ private fun SecretField(value: String, label: Int, onChange: (String) -> Unit) =
         visualTransformation = PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
     )
+
+/** Asked before a switch whose cost has to be said first. */
+@Composable
+fun ConfirmDialog(title: String, text: String, onClose: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(title) },
+        text = { Text(text) },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onClose()
+                    onConfirm()
+                },
+            ) { Text(stringResource(R.string.turn_on)) }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.cancel)) } },
+    )
+}

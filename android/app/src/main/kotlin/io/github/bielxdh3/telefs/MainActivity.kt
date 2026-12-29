@@ -105,7 +105,11 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
             SystemClock::elapsedRealtime,
             prefs.getLong("lockDelay", LOCK_AFTER_MS),
             { prefs.edit().putLong("lockDelay", it).apply() },
-        ) { prefs.edit().putBoolean(MainActivity.APP_LOCK, it).apply() }.also { appLock = it }
+        ) {
+            prefs.edit().putBoolean(MainActivity.APP_LOCK, it).apply()
+            // With "hide the drive" on, the lock changes what the system's picker lists.
+            TeleFsDocumentsProvider.changed(app)
+        }.also { appLock = it }
     }
 
     init {

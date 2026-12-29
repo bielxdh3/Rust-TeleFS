@@ -100,16 +100,8 @@ class DemoTest {
         val model = model(real)
         app(model)
         assertEquals(0, count(R.string.demo_notice))
-        // True only of a real session.
-        rule.onNodeWithText(text(R.string.session_stays)).assertExists()
         signIn(model)
         assertEquals(0, count(R.string.demo_notice))
-    }
-
-    @Test
-    fun theDemoPromisesNoSession() {
-        app(model())
-        assertEquals(0, count(R.string.session_stays))
     }
 
     @Test

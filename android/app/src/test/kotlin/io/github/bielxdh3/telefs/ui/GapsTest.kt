@@ -73,19 +73,11 @@ class GapsTest {
     }
 
     @Test
-    fun theCodeStepSaysThatAPasswordMayFollow() {
-        model.sendCode("11987654321")
-        show { SignInScreen(model, it) }
-        says("With two-step verification, the password comes next.")
-    }
-
-    @Test
     fun thePasswordStepUsesTheMockupsWords() {
         model.sendCode("11987654321")
         model.submitCode(FakeRepository.CODE)
         show { SignInScreen(model, it) }
         says("Enter your password")
-        says("This account uses two-step verification.")
     }
 
     @Test

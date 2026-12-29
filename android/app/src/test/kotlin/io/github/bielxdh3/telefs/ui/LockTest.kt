@@ -132,6 +132,39 @@ class LockTest {
         assertEquals(1, rule.onAllNodes(hasText(text(R.string.app_lock_needs_screen_lock), substring = true)).fetchSemanticsNodes().size)
     }
 
+    @Test
+    fun theLockSwitchCarriesNoFixedExplanation() {
+        show(false)
+        openSettings()
+        switch.performScrollTo()
+        assertEquals(0, rule.onAllNodes(hasText("Ask for the fingerprint", substring = true)).fetchSemanticsNodes().size)
+    }
+
+    // Where the lock also blocks screenshots, that is said when it is switched on, not before.
+    @Test
+    @Config(sdk = [29])
+    fun onAnOlderPhoneScreenshotsAreWarnedOfOnlyWhenTurningTheLockOn() {
+        val lock = show(false)
+        openSettings()
+        val warning = text(R.string.app_lock_screenshots)
+        fun warnings() = rule.onAllNodes(hasText(warning, substring = true)).fetchSemanticsNodes().size
+        switch.performScrollTo()
+        assertEquals(0, warnings())
+
+        switch.performClick()
+        rule.waitForIdle()
+        assertEquals(1, warnings())
+        assertEquals(0, prompts.size)
+
+        rule.onNode(hasText(text(R.string.turn_on))).performClick()
+        rule.waitForIdle()
+        assertEquals(1, prompts.size)
+        assertEquals(0, warnings())
+        rule.runOnUiThread { prompts.last()(true) }
+        rule.waitForIdle()
+        assertTrue(lock.enabled)
+    }
+
     // Before Android 13 the only way to keep the app out of the recent apps picture is a secure window.
     @Test
     @Config(sdk = [29])

@@ -175,7 +175,8 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
         }
         Section(stringResource(R.string.tab_uploads))
-        PrefRow(prefs, MainActivity.MOBILE_DATA, false, R.string.mobile_data)
+        // A queue held for Wi-Fi may be asleep: it looks again now.
+        PrefRow(prefs, MainActivity.MOBILE_DATA, false, R.string.mobile_data) { model.foregrounded() }
         PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
         if (!state.demo) {
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
@@ -398,20 +399,11 @@ fun BackupSection(
         OutlinedButton(onClick = onChoose) { Text(stringResource(R.string.backup_choose)) }
     }
     moving?.let { folder ->
-        AlertDialog(
-            onDismissRequest = { moving = null },
-            title = { Text(stringResource(R.string.backup_move)) },
-            text = { Text(stringResource(R.string.backup_move_warning)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        moving = null
-                        onMove(folder.tree, true)
-                    },
-                ) { Text(stringResource(R.string.backup_move_confirm)) }
-            },
-            dismissButton = { TextButton(onClick = { moving = null }) { Text(stringResource(R.string.cancel)) } },
-        )
+        ConfirmDialog(
+            stringResource(R.string.backup_move),
+            stringResource(R.string.backup_move_warning),
+            { moving = null },
+        ) { onMove(folder.tree, true) }
     }
     leaving?.let { folder ->
         AlertDialog(
@@ -437,10 +429,15 @@ private fun AppLockRow(lock: AppLock, ask: Ask) {
     val title = stringResource(R.string.app_lock)
     // A lock left on after the screen lock was removed can still be switched off.
     val usable = lock.canLock || lock.enabled
+    var warning by remember { mutableStateOf(false) }
+    fun turn(on: Boolean) {
+        if (lock.canLock) ask(title) { if (it) lock.set(on) } else lock.set(on)
+    }
     Row(
         Modifier.fillMaxWidth()
             .toggleable(lock.enabled, enabled = usable, role = Role.Switch) { on ->
-                if (lock.canLock) ask(title) { if (it) lock.set(on) } else lock.set(on)
+                // Before Android 13 the lock also blocks screenshots: said when it is switched on.
+                if (on && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) warning = true else turn(on)
             }
             .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -448,15 +445,19 @@ private fun AppLockRow(lock: AppLock, ask: Ask) {
     ) {
         Column(Modifier.weight(1f)) {
             Text(title)
-            val detail = when {
-                !lock.canLock -> stringResource(R.string.app_lock_needs_screen_lock)
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ->
-                    stringResource(R.string.app_lock_text) + " " + stringResource(R.string.app_lock_screenshots)
-                else -> stringResource(R.string.app_lock_text)
+            // Only why the switch cannot be moved.
+            if (!lock.canLock) {
+                Text(
+                    stringResource(R.string.app_lock_needs_screen_lock),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
-            Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
         Switch(lock.enabled, null, enabled = usable)
+    }
+    if (warning) {
+        ConfirmDialog(title, stringResource(R.string.app_lock_screenshots), { warning = false }) { turn(true) }
     }
 }
 

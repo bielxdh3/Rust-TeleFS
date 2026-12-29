@@ -11,9 +11,7 @@
     <string name="qr_demo">Demo: code scanned</string>
     <string name="use_phone">Use my phone number</string>
     <string name="use_qr">Sign in with a QR code</string>
-    <string name="session_stays">Your session stays on this phone and is left out of backups.</string>
     <string name="phone_title">Sign in to TeleFS</string>
-    <string name="phone_text">Use your Telegram number, the same one as on your computer.</string>
     <string name="phone_label">Phone number</string>
     <string name="country">Country: %1$s (%2$s)</string>
     <string name="country_br">Brazil</string>
@@ -29,7 +27,6 @@
     <string name="resend_code">Send the code again</string>
     <string name="demo_code">Demo: the code is %1$s.</string>
     <string name="password_title">Enter your password</string>
-    <string name="password_text">This account uses two-step verification.</string>
     <string name="password_label">Telegram password</string>
     <string name="demo_password">Demo: any text works. Do not type a real password.</string>
     <string name="error_phone_empty">Enter the area code and the number.</string>
@@ -99,7 +96,6 @@
     <string name="qr_expired">Code expired</string>
     <string name="qr_new">Get a new code</string>
     <string name="unlock_title">Unlock %1$s</string>
-    <string name="unlock_text">This drive is encrypted. The drive password is separate from your Telegram password.</string>
     <string name="drive_password_label">Drive password</string>
     <string name="unlock">Unlock</string>
     <string name="demo_drive_password">Demo: the password is %1$s.</string>
@@ -136,7 +132,6 @@
     </plurals>
     <string name="security">Security</string>
     <string name="app_lock">Lock the app</string>
-    <string name="app_lock_text">Ask for the fingerprint or screen lock of this phone to open TeleFS. Uploads keep running.</string>
     <string name="app_lock_needs_screen_lock">Set a screen lock on this phone to use this.</string>
     <string name="app_lock_screenshots">Screenshots are blocked while the app lock is on.</string>
     <string name="locked_title">TeleFS is locked</string>
@@ -150,7 +145,6 @@
     <string name="send_again">Send again</string>
     <string name="password_hint">Hint: %1$s</string>
     <string name="version_line" translatable="false">TeleFS 2.0</string>
-    <string name="code_next">With two-step verification, the password comes next.</string>
     <string name="today">Today</string>
     <string name="yesterday">Yesterday</string>
     <string name="drive_found">Found in your account</string>
@@ -303,7 +297,7 @@
     <string name="send_folder">Send folder</string>
     <string name="backup_move">Delete from phone after sending</string>
     <string name="backup_move_warning">Files are deleted from this phone once the drive has them.</string>
-    <string name="backup_move_confirm">Turn on</string>
+    <string name="turn_on">Turn on</string>
     <string name="trash_folder">Show the recycle bin as a folder</string>
     <string name="delete_chosen">Delete %1$d items?</string>
     <string name="delete_chosen_folders">Includes everything inside the folders.</string>

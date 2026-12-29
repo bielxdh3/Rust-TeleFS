@@ -11,9 +11,7 @@
     <string name="qr_demo">Demonstração: código lido</string>
     <string name="use_phone">Usar meu número de telefone</string>
     <string name="use_qr">Entrar com QR code</string>
-    <string name="session_stays">A sessão fica neste celular e não entra no backup.</string>
     <string name="phone_title">Entrar no TeleFS</string>
-    <string name="phone_text">Use o seu número do Telegram, o mesmo do computador.</string>
     <string name="phone_label">Número de telefone</string>
     <string name="country">País: %1$s (%2$s)</string>
     <string name="country_br">Brasil</string>
@@ -29,7 +27,6 @@
     <string name="resend_code">Reenviar o código</string>
     <string name="demo_code">Demonstração: o código é %1$s.</string>
     <string name="password_title">Digite a sua senha</string>
-    <string name="password_text">Esta conta usa verificação em duas etapas.</string>
     <string name="password_label">Senha do Telegram</string>
     <string name="demo_password">Demonstração: qualquer texto serve. Não digite uma senha de verdade.</string>
     <string name="error_phone_empty">Digite o DDD e o número.</string>
@@ -97,7 +94,6 @@
     <string name="qr_expired">Código expirado</string>
     <string name="qr_new">Gerar novo código</string>
     <string name="unlock_title">Desbloquear %1$s</string>
-    <string name="unlock_text">Este drive é criptografado. A senha do drive é separada da senha do Telegram.</string>
     <string name="drive_password_label">Senha do drive</string>
     <string name="unlock">Desbloquear</string>
     <string name="demo_drive_password">Demonstração: a senha é %1$s.</string>
@@ -136,7 +132,6 @@
     </plurals>
     <string name="security">Segurança</string>
     <string name="app_lock">Travar o app</string>
-    <string name="app_lock_text">Pedir a digital ou o bloqueio de tela deste celular para abrir o TeleFS. Os envios continuam.</string>
     <string name="app_lock_needs_screen_lock">Defina um bloqueio de tela no celular para usar isto.</string>
     <string name="app_lock_screenshots">Com o bloqueio do app ligado, não dá para capturar a tela.</string>
     <string name="locked_title">TeleFS bloqueado</string>
@@ -149,7 +144,6 @@
     <string name="upload_cancelled">Envio cancelado.</string>
     <string name="send_again">Enviar de novo</string>
     <string name="password_hint">Dica: %1$s</string>
-    <string name="code_next">Com verificação em duas etapas, a senha vem em seguida.</string>
     <string name="today">Hoje</string>
     <string name="yesterday">Ontem</string>
     <string name="drive_found">Encontrados na sua conta</string>
@@ -303,7 +297,7 @@
     <string name="send_folder">Enviar pasta</string>
     <string name="backup_move">Apagar do telefone depois de enviar</string>
     <string name="backup_move_warning">Os arquivos saem deste telefone quando já estiverem no drive.</string>
-    <string name="backup_move_confirm">Ligar</string>
+    <string name="turn_on">Ligar</string>
     <string name="trash_folder">Mostrar a lixeira como pasta</string>
     <string name="delete_chosen">Apagar %1$d itens?</string>
     <string name="delete_chosen_folders">Inclui tudo o que está dentro das pastas.</string>
