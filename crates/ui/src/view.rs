@@ -2364,18 +2364,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             actions.push(Action::SetCloseToTray(close_to_tray));
         }
         ui.add_space(theme::space::S);
-        let mut auto_start_agent = model.prefs.start_agent;
-        if widgets::toggle(
-            ui,
-            &mut auto_start_agent,
-            "Start the agent when it is unavailable",
-            None,
-        )
-        .changed()
-        {
-            actions.push(Action::SetStartAgent(auto_start_agent));
-        }
-        ui.add_space(theme::space::S);
         let mut autostart = model.env.autostart;
         if widgets::toggle(
             ui,
@@ -2513,6 +2501,18 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 .changed()
             {
                 actions.push(Action::SetGroupSmallFiles(group));
+            }
+            ui.add_space(theme::space::S);
+            let mut auto_start_agent = model.prefs.start_agent;
+            if widgets::toggle(
+                ui,
+                &mut auto_start_agent,
+                "Start the agent when it is unavailable",
+                None,
+            )
+            .changed()
+            {
+                actions.push(Action::SetStartAgent(auto_start_agent));
             }
         });
     });
@@ -6050,6 +6050,11 @@ mod tests {
         }
         assert!(harness.query_by_label("RAM buffer limit").is_none());
         assert!(harness.query_by_label("Upload part size").is_none());
+        assert!(
+            harness
+                .query_by_label("Start the agent when it is unavailable")
+                .is_none()
+        );
 
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
