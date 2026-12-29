@@ -68,6 +68,16 @@ impl<S: RemoteStorage> Volume<S> {
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
         let (_, _, part_size) = self.part_geometry();
+        // A write gives the file a new publication while parts sent under the old one are still
+        // on the wire: those count too, or a copy in progress shows nothing at all.
+        let on_the_wire = lock(&self.inner.live)
+            .keys()
+            .map(|id| {
+                let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                format!("x'{hex}'")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         let (files, confirmed_today) = self.inner.db.report(|c| {
             let confirmed_today = c.query_row(
                 "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
@@ -75,7 +85,7 @@ impl<S: RemoteStorage> Volume<S> {
                 |row| row.get::<_, i64>(0),
             )? as u64;
             let mut statement = c.prepare(
-                "WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent) AS (
+                &"WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent) AS (
                      SELECT n.id, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent
                      FROM upload_jobs j JOIN nodes n ON n.id = j.node
                      WHERE n.deleted = 0 AND n.kind = 1
@@ -103,7 +113,8 @@ impl<S: RemoteStorage> Volume<S> {
                                   WHERE a.node = j.node
                                     AND j.paused = 0
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
-                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0)
+                                    AND (a.publication_id = j.upload_id OR a.publication_id IN (ON_THE_WIRE))
+                                    AND a.dispatched = 1), 0)
                           + (SELECT COUNT(*) FROM bundle_members b
                              WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
                                AND b.version = j.version + 1 AND b.publication_id = j.upload_id),
@@ -111,13 +122,15 @@ impl<S: RemoteStorage> Volume<S> {
                                   WHERE a.node = j.node
                                     AND j.paused = 0
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
-                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0)
+                                    AND (a.publication_id = j.upload_id OR a.publication_id IN (ON_THE_WIRE))
+                                    AND a.dispatched = 1), 0)
                           + COALESCE((SELECT SUM(b.len) FROM bundle_members b
                              WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
                                AND b.version = j.version + 1 AND b.publication_id = j.upload_id), 0),
                         COALESCE((SELECT listed_id FROM upload_jobs u WHERE u.node = j.node), j.upload_id)
                  FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
-                 ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node",
+                 ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node"
+                    .replace("ON_THE_WIRE", &on_the_wire),
             )?;
             let rows = statement.query_map([day_start_ms], |row| {
                 Ok((
