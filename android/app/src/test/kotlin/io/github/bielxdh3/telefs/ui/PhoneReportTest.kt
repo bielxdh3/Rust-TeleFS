@@ -161,4 +161,22 @@ class PhoneReportTest {
         rule.onNodeWithContentDescription("Rename folder").assertDoesNotExist()
         rule.onAllNodesWithContentDescription("Move").assertCountEquals(1)
     }
+
+    // Deleting several did not say that a folder takes what is inside with it.
+    @Test
+    fun deletingAChosenFolderSaysItsContentGoesToo() {
+        app(Tab.Files)
+        val folder = model.state.entries.first { f -> f.isFolder && f.parent == null && model.state.entries.any { it.parent == f.id } }
+        val file = model.state.entries.first { !it.isFolder && it.parent == null }
+        val warning = "Includes everything inside the folders."
+        rule.runOnIdle { model.toggleSelect(file.id) }
+        rule.onNodeWithContentDescription("Delete").performClick()
+        rule.onNodeWithText(warning).assertDoesNotExist()
+        rule.onNodeWithText("Cancel").performClick()
+
+        rule.runOnIdle { model.toggleSelect(folder.id) }
+        rule.onNodeWithContentDescription("Delete").performClick()
+
+        rule.onNodeWithText(warning).assertIsDisplayed()
+    }
 }

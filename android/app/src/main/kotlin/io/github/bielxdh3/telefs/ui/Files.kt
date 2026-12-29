@@ -295,6 +295,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             onDismissRequest = { deletingChosen = false },
             shape = RoundedCornerShape(16.dp),
             title = { Text(stringResource(R.string.delete_chosen, state.selected.size)) },
+            text = if (state.entries.none { it.parent in state.selected }) null else ({
+                Text(stringResource(R.string.delete_chosen_folders))
+            }),
             confirmButton = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     MainButton(stringResource(R.string.cancel), { deletingChosen = false })
