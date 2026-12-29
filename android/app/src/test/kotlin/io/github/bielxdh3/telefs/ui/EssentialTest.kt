@@ -86,4 +86,3 @@ class EssentialTest {
         assertEquals(2, model.state.entries.single { it.id == file.id }.parent)
     }
 }
-}
