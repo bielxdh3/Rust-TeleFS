@@ -1190,6 +1190,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ("database error: ", "erro no banco de dados: "),
     ("transient storage error: ", "erro temporário do Telegram: "),
     ("permanent storage error: ", "erro do Telegram: "),
+    (
+        "integrity check failed: ",
+        "falha na verificação de integridade: ",
+    ),
     ("Clear logs", "Limpar logs"),
     (
         "nothing was chosen to import",
