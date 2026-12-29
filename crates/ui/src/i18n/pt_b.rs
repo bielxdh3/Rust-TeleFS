@@ -171,7 +171,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Freed {}", "Liberado {}"),
     ("Keep offline", "Manter offline"),
-    ("File or folder on the drive", "Arquivo ou pasta no disco"),
+    ("File or folder on the drive", "Arquivo ou pasta no drive"),
     (
         "Not enough room on the cache disk: {} more needed.",
         "Falta espaço no disco do cache: faltam {}.",
