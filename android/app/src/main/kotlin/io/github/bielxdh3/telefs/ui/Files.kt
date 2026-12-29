@@ -242,6 +242,8 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     val typing = keyboardOpen()
     var creating by rememberSaveable { mutableStateOf(false) }
     var renaming by rememberSaveable { mutableStateOf(false) }
+    var moving by rememberSaveable { mutableStateOf(false) }
+    if (moving && folder != null) MoveDialog(state, folder, { model.move(folder.id, it) }) { moving = false }
     if (creating) {
         NameDialog(stringResource(R.string.new_folder), "", stringResource(R.string.create), model::createFolder) {
             creating = false
@@ -269,9 +271,12 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 }
                 IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
             }
-            if (state.folder != null && !state.catalogError) {
+        }
+        if (state.folder != null && !state.catalogError) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                 StarButton(model, state, state.folder!!.id)
                 IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
+                IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
                 IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
             }
         }

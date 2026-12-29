@@ -1140,6 +1140,19 @@ class AppModel(
     /** True when the phone has an app chosen for files of this name. */
     var hasDefaultApp: (String) -> Boolean = { false }
 
+    /** Puts a file or folder in [parent], null being the top of the drive. */
+    fun move(id: Int, parent: Int?) {
+        val entry = state.entries.find { it.id == id } ?: return
+        if (state.readOnly || parent == entry.parent) return
+        // A folder cannot go inside itself.
+        if (id in generateSequence(parent) { at -> state.entries.find { it.id == at }?.parent }) return
+        val free = nameIn(parent, entry.name, id)
+        // The open file stays open, now in the folder it went to.
+        if (state.fileId == id) set(state.copy(folderId = parent))
+        if (login != null) return change { repository.move(id, parent, free) }
+        set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(parent = parent, name = free) else it }))
+    }
+
     fun createFolder(name: String) {
         if (!valid(name) || state.readOnly) return
         if (login != null) {

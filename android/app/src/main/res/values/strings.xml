@@ -178,6 +178,8 @@
     <string name="new_folder">New folder</string>
     <string name="rename_folder">Rename folder</string>
     <string name="rename">Rename</string>
+    <string name="move">Move</string>
+    <string name="move_to">Move %1$s to</string>
     <string name="create">Create</string>
     <string name="save">Save</string>
     <string name="name_label">Name</string>
