@@ -880,6 +880,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_queue_from_before_packages_is_packaged_in_copy_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            apply_schema(&c, CURRENT_SCHEMA_VERSION);
+            c.execute_batch(
+                "WITH RECURSIVE i(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM i WHERE n < 1002)
+                 INSERT INTO nodes(id, parent, name, name_key, kind, size, mtime, ctime)
+                     SELECT n, 1, 'f' || n, 'F' || n, 1, 10, 0, 0 FROM i;
+                 INSERT INTO upload_jobs(node, state, updated_at)
+                     SELECT id, 'queued', 0 FROM nodes WHERE id > 1;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let packs: Vec<(i64, i64)> = db
+            .with(|c| {
+                let mut statement = c.prepare(
+                    "SELECT pack, COUNT(*) FROM upload_jobs GROUP BY pack ORDER BY pack",
+                )?;
+                let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(packs, [(1, 1_000), (2, 1)]);
+    }
+
+    #[test]
     fn a_1_0_1_database_is_upgraded_to_the_current_schema_and_keeps_its_queue() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("1.0.1.db");

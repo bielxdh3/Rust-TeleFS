@@ -5020,6 +5020,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     left.as_secs() + u64::from(left.subsec_nanos() > 0)
                 }),
                 omitted: Default::default(),
+                packs: Vec::new(),
             });
         }
         if only.is_some() && out.is_empty() {
@@ -5995,6 +5996,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             Transfers { drive } => self.transfers(drive).await,
             UploadProgress { drive } => self.upload_progress(drive).await,
+            UploadPackFiles { .. } => Err(err(ErrorCode::Conflict, "not implemented")),
             ListUnverified { drive } => self.list_unverified(&drive).await,
             ResolveUnverified { drive, path, keep } => {
                 let (_, vol) = self.volume_of(&drive).await?;

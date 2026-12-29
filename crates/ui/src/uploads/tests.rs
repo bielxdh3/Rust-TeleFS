@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use telefs_ipc::protocol::{
     DriveUploadProgress, ResponseBody, TransferInfo, UploadFileProgress, UploadFileState,
-    UploadThroughputSample, UploadTotals, WriteMode,
+    UploadPack, UploadThroughputSample, UploadTotals, WriteMode,
 };
 
 const MINUTE_MS: i64 = 60_000;
@@ -80,6 +80,7 @@ fn drive(id: &str, files: Vec<UploadFileProgress>) -> DriveUploadProgress {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        packs: Vec::new(),
     }
 }
 
@@ -2860,4 +2861,90 @@ fn trying_a_failed_upload_again_reaches_the_agent() {
         request,
         telefs_ipc::protocol::RequestBody::SetUploadPaused { paused: false, .. }
     )));
+}
+
+/// Two packages of small files, 2500 files copied so far, none of them listed one by one.
+fn packed_state() -> UploadsState {
+    let pack = |number: u64, sent_files: u64| UploadPack {
+        pack: number,
+        number,
+        of: 2,
+        files: 1_000,
+        bytes: 2_000_000,
+        sent_files,
+        sent_bytes: sent_files * 2_000,
+        sending: 1_000 - sent_files,
+        paused: 0,
+    };
+    let mut reply = drive("d1", Vec::new());
+    reply.packs = vec![pack(1, 400), pack(2, 0)];
+    reply.omitted = UploadTotals {
+        files: 2_000,
+        active: 1_600,
+        total_bytes: 4_000_000,
+        sent_bytes: 800_000,
+        finished_files: 400,
+        finished_bytes: 800_000,
+        ..UploadTotals::default()
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    state
+}
+
+#[test]
+fn small_files_show_one_row_per_package_with_received_and_sent() {
+    let harness = uploads_harness_with(packed_state());
+    harness.get_by_label("Package 1 of 2");
+    harness.get_by_label("Package 2 of 2");
+    harness.get_by_label("400 of 1000 files sent");
+    harness.get_by_label("Received from Windows: 2000 files · 4.0 MB");
+    harness.get_by_label("Sent: 400 files · 800.0 KB");
+
+    set_lang(Lang::PtBr);
+    let harness = uploads_harness_with(packed_state());
+    harness.get_by_label("Pacote 1 de 2");
+    harness.get_by_label("400 de 1000 arquivos enviados");
+    harness.get_by_label("Recebido do Windows: 2000 arquivos · 4,0 MB");
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn packaged_files_can_be_paused_and_cancelled_all_at_once() {
+    let harness = uploads_harness_with(packed_state());
+    harness.get_by_label("Pause all");
+    harness.get_by_label("Cancel all");
+    assert_eq!(packed_state().unsent_count(), 1_600);
+}
+
+#[test]
+fn clicking_a_package_asks_for_its_files() {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| crate::fonts::install(ctx))
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                seen.borrow_mut()
+                    .extend(render(ui, state, &[], 120_000, 0, 0, WriteMode::SaveSsd));
+            },
+            packed_state(),
+        );
+    harness.run_steps(10);
+    let at = harness.get_by_label("Package 2 of 2").rect().center();
+    click_at(&mut harness, at);
+    assert!(
+        actions.borrow().contains(&Action::OpenPack {
+            drive: "d1".into(),
+            pack: 2,
+            offset: 0,
+        }),
+        "{:?}",
+        actions.borrow()
+    );
+}
+
+fn uploads_harness_with(state: UploadsState) -> Harness<'static, UploadsState> {
+    harness_with(1_280.0, state)
 }
