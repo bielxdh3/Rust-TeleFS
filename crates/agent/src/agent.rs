@@ -6,9 +6,9 @@
 use crate::config::Paths;
 use crate::distribution;
 use crate::drive::{
-    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes,
-    custom_cache_base, is_portuguese, load_drives, load_write_settings, local_data_dirs,
-    new_drive_id, read_sidecar, save_drives, volume_config, write_file_atomically,
+    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dir_for_drive,
+    cache_dirty_bytes, custom_cache_base, is_portuguese, load_drives, load_write_settings,
+    local_data_dirs, new_drive_id, read_sidecar, save_drives, volume_config, write_file_atomically,
 };
 use crate::folder_watch;
 use crate::listing::Listings;
@@ -1871,6 +1871,31 @@ fn tree_size(path: &Path) -> u64 {
     })
 }
 
+/// `path` with `..` and junctions resolved as far as it exists, for comparing.
+fn real(path: &Path) -> PathBuf {
+    let mut at = path;
+    let mut rest = Vec::new();
+    let mut found = loop {
+        if let Ok(found) = std::fs::canonicalize(at) {
+            break found;
+        }
+        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+            rest.clear();
+            break path.to_path_buf();
+        };
+        rest.push(name);
+        at = parent;
+    };
+    found.extend(rest.into_iter().rev());
+    PathBuf::from(found.to_string_lossy().to_lowercase())
+}
+
+/// Whether one folder is the other or holds it.
+fn overlap(a: &Path, b: &Path) -> bool {
+    let (a, b) = (real(a), real(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
 fn validate_cache_location(path: Option<&str>) -> Result<(), ErrorBody> {
     let Some(path) = path else {
         return Ok(());
@@ -1911,6 +1936,11 @@ async fn keep_uploading<T: Transport>(volume: Vol<T>, token: CancellationToken) 
 const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.";
 /// What [`UNSAVED_EDITS`] turns into once the uploader of the refused stop has sent everything.
 const EDITS_UPLOADED: &str = "Everything is uploaded. Unmount this drive again to finish.";
+
+/// The watched folder is looked at once per this many ticks (half a minute in production).
+const WATCH_EVERY_TICKS: u32 = 6;
+/// A move backs up the file list at most once per this many ticks (five minutes in production).
+const MOVE_PUBLISH_EVERY_TICKS: u32 = 60;
 
 /// A preload pass runs once per this many ticks (one minute in production).
 const PREVIEW_EVERY_TICKS: u32 = 12;
@@ -4426,33 +4456,60 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let drive_dir = self.paths.drive_dir(id);
         let watched_folder = tokio::spawn(async move {
             let mut state = folder_watch::Watching::default();
+            let every = tick.saturating_mul(WATCH_EVERY_TICKS);
+            let publish_every = tick.saturating_mul(MOVE_PUBLISH_EVERY_TICKS);
+            let mut published_at: Option<Instant> = None;
+            let mut said = String::new();
+            let notice = |problem: &str| {
+                let _ = watch_events.send(Event::Notice {
+                    drive: Some(watch_id.clone()),
+                    message: format!("Watched folder: {problem}"),
+                });
+            };
             loop {
                 tokio::select! {
                     () = watch_cancel.cancelled() => return,
-                    () = tokio::time::sleep(tick) => {}
+                    () = tokio::time::sleep(every) => {}
                 }
                 let Some(folder) = folder_watch::load(&drive_dir) else {
                     state = folder_watch::Watching::default();
                     continue;
                 };
-                state.look(&watch_volume, &folder, &watch_cancel).await;
-                if !state.has_originals_to_remove() {
+                for problem in state
+                    .look(&watch_volume, &folder, &drive_dir, &watch_cancel)
+                    .await
+                {
+                    notice(&problem);
+                }
+                // only two backups are kept: the originals are collected, not published one by one
+                if !state.has_originals_to_remove()
+                    || published_at.is_some_and(|at| at.elapsed() < publish_every)
+                {
                     continue;
                 }
                 let published = tokio::select! {
                     () = watch_cancel.cancelled() => return,
                     published = watched.publish() => published,
                 };
-                match published {
+                let problem = match published {
                     Ok(SnapshotPublish::Published(_)) => {
+                        published_at = Some(Instant::now());
+                        said.clear();
                         let _ = watch_events.send(Event::BackupPublished {
                             drive: watch_id.clone(),
                         });
-                        state.remove_originals(&watch_volume);
+                        let now = folder_watch::load(&drive_dir);
+                        state.remove_originals(&watch_volume, now.as_ref(), &drive_dir);
+                        continue;
                     }
                     // the originals wait for a later try
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("backup before a move on {watch_id}: {e}"),
+                    Ok(_) => "the originals stay until the file list is backed up".to_owned(),
+                    Err(e) => format!("backup before a move failed: {e}"),
+                };
+                tracing::warn!("watched folder on {watch_id}: {problem}");
+                if said != problem {
+                    notice(&problem);
+                    said = problem;
                 }
             }
         });
@@ -4796,6 +4853,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.require_login()?;
         validate_cache_limit(a.options.cache_limit)?;
         validate_cache_location(a.options.cache_dir.as_deref())?;
+        self.check_cache_apart_from_watched(a.options.cache_dir.as_deref())?;
         // One place decides which id form a request used; everything below sees the raw id.
         a.channel = a.channel.map(raw_channel_id).transpose()?;
         if Self::mount_point_taken(&lock(&self.drives), &a.options.mount_point) {
@@ -5325,17 +5383,55 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if folder.parent().is_none() {
             return refuse("Choose a folder, not a whole disk.");
         }
-        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-        let (chosen, data) = (lower(folder), lower(self.paths.root()));
-        if chosen.starts_with(&data) || data.starts_with(&chosen) {
+        if overlap(folder, self.paths.root()) {
             return refuse("That folder holds TeleFS's own data.");
         }
-        let on_a_drive = lock(&self.drives).values().any(|d| {
-            let mount = lock(&d.rec).options.mount_point.to_lowercase();
-            chosen.starts_with(mount.trim_end_matches('\\'))
+        let records: Vec<_> = lock(&self.drives)
+            .values()
+            .map(|d| lock(&d.rec).clone())
+            .collect();
+        let holds_a_cache = records.iter().any(|rec| {
+            custom_cache_base(&rec.options, &rec.id).is_some_and(|base| {
+                // the drive's folder, and the ones releases add a suffix to
+                overlap(folder, &base)
+                    || overlap(
+                        folder,
+                        &cache_dir_for_drive(&rec.options, self.paths.root(), &rec.id),
+                    )
+            })
+        });
+        if holds_a_cache {
+            return refuse("That folder holds a drive's cache.");
+        }
+        let chosen = PathBuf::from(folder.to_string_lossy().to_lowercase());
+        let target = real(folder);
+        let target = PathBuf::from(target.to_string_lossy().trim_start_matches(r"\\?\"));
+        let on_a_drive = records.iter().any(|rec| {
+            let mount = rec.options.mount_point.to_lowercase();
+            let mount = mount.trim_end_matches('\\');
+            chosen.starts_with(mount) || target.starts_with(mount)
         });
         if on_a_drive {
             return refuse("Choose a folder outside the TeleFS drives.");
+        }
+        Ok(())
+    }
+
+    /// A move deletes what is in a watched folder, so no cache goes into or around one.
+    fn check_cache_apart_from_watched(&self, cache_dir: Option<&str>) -> Result<(), ErrorBody> {
+        let Some(cache) = cache_dir else {
+            return Ok(());
+        };
+        let drives: Vec<String> = lock(&self.drives).keys().cloned().collect();
+        let watched = drives
+            .iter()
+            .filter_map(|id| folder_watch::load(&self.paths.drive_dir(id)))
+            .any(|watch| overlap(Path::new(&watch.path), Path::new(cache)));
+        if watched {
+            return Err(err(
+                ErrorCode::Conflict,
+                "Choose a cache folder away from the watched folders.",
+            ));
         }
         Ok(())
     }
@@ -6328,6 +6424,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             } => {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
+                self.check_cache_apart_from_watched(cache_dir.as_deref())?;
                 let d = self.need_drive(&drive)?;
                 let current = lock(&d.rec).options.clone();
                 // read when the drive is mounted; the size alone is applied to the running drive
