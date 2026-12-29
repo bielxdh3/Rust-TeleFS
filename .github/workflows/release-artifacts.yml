@@ -1,9 +1,8 @@
 name: release-artifacts
 
+# Installers are built only for a finished version: a tag, or a manual run on request.
 on:
-  pull_request:
   push:
-    branches: [main, "rust/**"]
     tags: ["v*"]
   workflow_dispatch:
 

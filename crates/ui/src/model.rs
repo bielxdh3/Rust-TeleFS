@@ -829,7 +829,7 @@ pub(crate) fn localized_message(message: &str) -> String {
         }
     }
     if let Some(detail) = message.strip_prefix("snapshot failed: ") {
-        return tf!("Backup failed: {}", detail);
+        return tf!("Backup failed: {}", localized_message(detail));
     }
     if let Some(detail) = message.strip_prefix("QR login: ") {
         return tf!("QR sign-in failed: {}", detail);
@@ -852,7 +852,39 @@ pub(crate) fn localized_message(message: &str) -> String {
             count
         );
     }
-    tr(message).into_owned()
+    engine_message(message).unwrap_or_else(|| tr(message).into_owned())
+}
+
+/// The agent passes the drive engine's errors on as they are written for developers.
+fn engine_message(message: &str) -> Option<String> {
+    if message == "cache is full of unconfirmed data" {
+        return Some(tr("The cache is full of files that are not uploaded yet. Let uploads finish, then try again.").into_owned());
+    }
+    if let Some(detail) = message.strip_prefix("i/o error: ") {
+        // ERROR_DISK_FULL
+        return Some(if detail.ends_with("(os error 112)") {
+            tr("This PC's disk is full. Free some space and try again.").into_owned()
+        } else {
+            tf!(
+                "TeleFS could not read or write a file on this PC: {}",
+                detail
+            )
+        });
+    }
+    if let Some(detail) = message.strip_prefix("database error: ") {
+        return Some(tf!(
+            "TeleFS could not read or save the drive's file list: {}",
+            detail
+        ));
+    }
+    if message.starts_with("transient storage error: ") {
+        return Some(
+            tr("Could not reach Telegram. Check the connection and try again.").into_owned(),
+        );
+    }
+    message
+        .strip_prefix("permanent storage error: ")
+        .map(|detail| tf!("Telegram refused the operation: {}", detail))
 }
 
 impl Model {
