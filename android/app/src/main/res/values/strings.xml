@@ -306,6 +306,7 @@
     <string name="backup_move_confirm">Turn on</string>
     <string name="trash_folder">Show the recycle bin as a folder</string>
     <string name="delete_chosen">Delete %1$d items?</string>
+    <string name="delete_chosen_folders">Includes everything inside the folders.</string>
     <string name="keep_offline">Keep offline</string>
     <string name="keep_offline_unencrypted">The copy on this phone is not protected by the drive password.</string>
     <string name="note_keep_failed">Could not keep it on the phone.</string>

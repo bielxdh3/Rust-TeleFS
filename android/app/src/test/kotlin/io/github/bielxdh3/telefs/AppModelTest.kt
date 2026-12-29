@@ -255,6 +255,10 @@ class AppModelTest {
 
     @Test
     fun sizesFollowTheLocale() {
+        assertEquals("0 B", formatSize(0, Locale.US))
+        assertEquals("14 B", formatSize(14, Locale.US))
+        assertEquals("1023 B", formatSize(1023, Locale.US))
+        assertEquals("1 KB", formatSize(1024, Locale.US))
         assertEquals("92 KB", formatSize(92 * 1024, Locale.US))
         assertEquals("4.1 MB", formatSize(4300000, Locale.US))
         assertEquals("4,1 MB", formatSize(4300000, Locale.forLanguageTag("pt-BR")))

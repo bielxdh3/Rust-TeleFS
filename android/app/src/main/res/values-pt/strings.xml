@@ -306,6 +306,7 @@
     <string name="backup_move_confirm">Ligar</string>
     <string name="trash_folder">Mostrar a lixeira como pasta</string>
     <string name="delete_chosen">Apagar %1$d itens?</string>
+    <string name="delete_chosen_folders">Inclui tudo o que está dentro das pastas.</string>
     <string name="keep_offline">Manter offline</string>
     <string name="keep_offline_unencrypted">A cópia neste telefone não fica protegida pela senha do drive.</string>
     <string name="note_keep_failed">Não deu para manter no telefone.</string>

@@ -1849,6 +1849,7 @@ fun itemsQuantity(count: Int) = if (count == 0) 2 else count
 fun formatSize(bytes: Long, locale: Locale): String {
     val kb = bytes / 1024.0
     return when {
+        bytes < 1024 -> String.format(locale, "%d B", bytes)
         kb < 1024 -> String.format(locale, "%.0f KB", kb)
         kb < 1024 * 1024 -> String.format(locale, "%.1f MB", kb / 1024)
         else -> String.format(locale, "%.1f GB", kb / 1024 / 1024)

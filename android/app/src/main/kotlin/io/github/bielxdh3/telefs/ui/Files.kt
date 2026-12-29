@@ -295,6 +295,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             onDismissRequest = { deletingChosen = false },
             shape = RoundedCornerShape(16.dp),
             title = { Text(stringResource(R.string.delete_chosen, state.selected.size)) },
+            text = if (state.entries.none { it.parent in state.selected }) null else ({
+                Text(stringResource(R.string.delete_chosen_folders))
+            }),
             confirmButton = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     MainButton(stringResource(R.string.cancel), { deletingChosen = false })
@@ -347,7 +350,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
             }
         }
-        if (state.folder != null && !state.catalogError) {
+        if (!choosing && state.folder != null && !state.catalogError) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                 StarButton(model, state, state.folder!!.id)
                 IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }

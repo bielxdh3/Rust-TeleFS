@@ -20,6 +20,12 @@ import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Tab
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.compose.ui.test.onRoot
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -142,5 +148,79 @@ class PhoneReportTest {
         val build = System.getenv("GITHUB_SHA")?.let { "-r ${it.take(7)}" }.orEmpty()
 
         rule.onNodeWithText("2.0.0-dev$build").assertExists()
+    }
+
+    // The folder's own bar stayed under the selection's: its trash deleted the whole folder.
+    @Test
+    fun aSelectionInAFolderHidesTheFoldersActions() {
+        app(Tab.Files)
+        val file = model.state.entries.first { !it.isFolder && it.parent != null }
+
+        rule.runOnIdle {
+            model.open(file.parent!!)
+            model.toggleSelect(file.id)
+        }
+
+        rule.onNodeWithContentDescription("Delete folder").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Rename folder").assertDoesNotExist()
+        rule.onAllNodesWithContentDescription("Move").assertCountEquals(1)
+    }
+
+    // Deleting several did not say that a folder takes what is inside with it.
+    @Test
+    fun deletingAChosenFolderSaysItsContentGoesToo() {
+        app(Tab.Files)
+        val folder = model.state.entries.first { f -> f.isFolder && f.parent == null && model.state.entries.any { it.parent == f.id } }
+        val file = model.state.entries.first { !it.isFolder && it.parent == null }
+        val warning = "Includes everything inside the folders."
+        rule.runOnIdle { model.toggleSelect(file.id) }
+        rule.onNodeWithContentDescription("Delete").performClick()
+        rule.onNodeWithText(warning).assertDoesNotExist()
+        rule.onNodeWithText("Cancel").performClick()
+
+        rule.runOnIdle { model.toggleSelect(folder.id) }
+        rule.onNodeWithContentDescription("Delete").performClick()
+
+        rule.onNodeWithText(warning).assertIsDisplayed()
+    }
+
+    // The keyboard covered the main button: only the field being typed in was kept in sight.
+    private fun typeWithTheKeyboardOpen() {
+        rule.onNode(hasSetTextAction()).performClick()
+        rule.runOnUiThread {
+            val keyboard = WindowInsetsCompat.Builder()
+                .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 300))
+                .setVisible(WindowInsetsCompat.Type.ime(), true)
+                .build()
+            ViewCompat.dispatchApplyWindowInsets(rule.activity.window.decorView, keyboard)
+        }
+        rule.waitForIdle()
+    }
+
+    // Not assertIsDisplayed: it passes for the sliver of a button the phone showed.
+    private fun assertWholeAboveTheKeyboard(label: String) {
+        val bottom = rule.onNodeWithText(label).getUnclippedBoundsInRoot().bottom
+        val top = rule.onRoot().getUnclippedBoundsInRoot().bottom - with(rule.density) { 300.toDp() }
+        assertTrue("$label ends at $bottom, the keyboard starts at $top", bottom <= top)
+    }
+
+    @Test
+    fun theKeyboardLeavesSendCodeInSight() {
+        show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
+
+        typeWithTheKeyboardOpen()
+
+        assertWholeAboveTheKeyboard("Send code")
+    }
+
+    @Test
+    fun theKeyboardLeavesUnlockInSight() {
+        model.qrScanned()
+        model.openDrive(model.state.drives.first { it.encrypted }.id)
+        show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
+
+        typeWithTheKeyboardOpen()
+
+        assertWholeAboveTheKeyboard("Unlock")
     }
 }
