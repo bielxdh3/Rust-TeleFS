@@ -268,6 +268,8 @@ struct Inner {
     gates: [Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>; 3],
     /// Per-op turnstile: each call waits (still counted as in flight) for one pass.
     turnstiles: [Option<std::sync::Arc<tokio::sync::Semaphore>>; 3],
+    /// Bytes an identified put reads before it waits for the gate.
+    stall_after: Option<(u64, std::sync::Arc<tokio::sync::watch::Sender<bool>>)>,
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -400,6 +402,19 @@ impl MemoryStorage {
     pub fn let_through(&self, op: Op, n: usize) {
         if let Some(t) = self.inner().turnstiles[op as usize].as_ref() {
             t.add_permits(n);
+        }
+    }
+
+    /// Make every identified put read `bytes` of its stream and then wait until
+    /// [`resume_puts`](MemoryStorage::resume_puts): a part caught half sent.
+    pub fn stall_puts_after(&self, bytes: u64) {
+        let gate = std::sync::Arc::new(tokio::sync::watch::channel(false).0);
+        self.inner().stall_after = Some((bytes, gate));
+    }
+
+    pub fn resume_puts(&self) {
+        if let Some((_, gate)) = self.inner().stall_after.as_ref() {
+            gate.send_replace(true);
         }
     }
 
@@ -540,11 +555,20 @@ impl RemoteStorage for MemoryStorage {
     ) -> Result<RemoteRef, StorageError> {
         self.enter(Op::Put).await?;
         let mut buf = Vec::new();
-        let n = data
-            .take(len)
-            .read_to_end(&mut buf)
+        let mut data = data.take(len);
+        let stall = self.inner().stall_after.clone();
+        if let Some((bytes, gate)) = stall {
+            (&mut data)
+                .take(bytes)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| StorageError::transient(e.to_string()))?;
+            let _ = gate.subscribe().wait_for(|open| *open).await;
+        }
+        data.read_to_end(&mut buf)
             .await
             .map_err(|e| StorageError::transient(e.to_string()))?;
+        let n = buf.len();
         if n as u64 != len {
             return Err(StorageError::permanent(
                 "stream shorter than announced length",
