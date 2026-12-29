@@ -987,6 +987,36 @@ async fn stalls_are_logged_with_what_stalled() {
     assert!(text.contains("get_message got no answer"), "{text}");
 }
 
+/// A wait Telegram asks for can hold every upload for the better part of an hour with no chunk
+/// in flight and nothing else to see, so it is written down when it starts.
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_on_a_publication_is_logged_before_it_is_slept() {
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(2100)),
+    );
+
+    let _scope = tracing::subscriber::set_default(subscriber);
+    let upload = s.clone();
+    let put = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let text =
+        String::from_utf8(log.0.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap();
+    assert!(text.contains("Telegram asked to wait 2100 s"), "{text}");
+    put.await.unwrap().unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_accepted_publication_whose_answer_never_came_is_confirmed_once() {
     let (t, s, _) = setup_with(StorageConfig::default());

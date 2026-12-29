@@ -351,6 +351,10 @@ impl<T: Transport> Inner<T> {
                 } else {
                     st.active += wait;
                 }
+                // the only long wait with nothing in flight and no timeout: say so in the log
+                tracing::warn!(
+                    "Telegram asked to wait {secs} s; the request is sent again after it"
+                );
                 self.sleep(wait + jitter(1000), cancelable).await
             }
             Action::RetryNow => {
