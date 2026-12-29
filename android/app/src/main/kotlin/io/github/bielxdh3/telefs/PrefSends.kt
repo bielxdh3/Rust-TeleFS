@@ -31,6 +31,8 @@ class PrefSends(private val app: Context) : SendStore {
                 if (one.has("replaces")) one.getInt("replaces") else null,
                 if (one.has("tree")) one.getString("tree") else null,
                 if (one.has("path")) one.getString("path") else null,
+                if (one.has("stamp")) one.getString("stamp") else null,
+                if (one.has("hash")) one.getString("hash") else null,
             )
         }
     }.getOrDefault(emptyList())
@@ -40,7 +42,7 @@ class PrefSends(private val app: Context) : SendStore {
         for (send in all) {
             val one = JSONObject().put("drive", send.drive).put("name", send.name)
             list.put(one.put("parent", send.parent).put("size", send.size).put("source", send.source).put("paused", send.paused).put("replaces", send.replaces)
-                .put("tree", send.tree).put("path", send.path))
+                .put("tree", send.tree).put("path", send.path).put("stamp", send.stamp).put("hash", send.hash))
         }
         prefs.edit().putString(KEY, list.toString()).apply()
     }

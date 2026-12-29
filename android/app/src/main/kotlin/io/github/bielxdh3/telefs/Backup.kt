@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs
 
+import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 
 /** A folder of the phone chosen for backup, onto one drive. */
@@ -12,7 +13,16 @@ data class BackupFolder(
 )
 
 /** A file in a chosen folder: [path] is relative to it, with "/" between folders. */
-data class PhoneFile(val path: String, val size: Long, val modified: Long, val source: String)
+data class PhoneFile(
+    val path: String,
+    val size: Long,
+    val modified: Long,
+    val source: String,
+    /** The hash of its content when it was queued; empty if it did not read. */
+    val hash: String = "",
+) {
+    val stamp get() = "$size:$modified"
+}
 
 fun interface PhoneFolders {
     fun files(tree: String): List<PhoneFile>
@@ -73,8 +83,11 @@ fun binned(entries: List<Entry>): Set<Int> {
     return gone
 }
 
-/** Under it the drive's id for a file sent from [path] is kept. No path has a line break. */
+/** Under it the [proof] for a file sent from [path] is kept. No path has a line break. */
 fun nodeKey(path: String) = "$path\nnode"
+
+/** What a move needs to delete an original: the drive's file, as it was, and the content sent to it. */
+fun proof(node: Entry, hash: String) = "${node.id} ${node.changedMs} $hash"
 
 /** Sends what is new or changed in a chosen folder to "Backup/<folder>" on the drive. */
 class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
@@ -96,19 +109,12 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
     ): Int {
         failed = 0
         var queued = 0
-        // Asked at most once, and only if something could be deleted.
-        val safe by lazy { drive.upToDate() }
         for (file in phone.files(folder.tree)) {
             if (!wanted()) break
-            val stamp = "${file.size}:${file.modified}"
+            val stamp = file.stamp
             val before = store.sent(folder, file.path)
             if (before == stamp) {
-                // Only a file this app sent itself is deleted: a match by name and size proves nothing.
-                val node = if (folder.move) store.sent(folder, nodeKey(file.path))?.toIntOrNull() else null
-                val there = if (node == null) emptyList() else drive.entries
-                if (there.any { it.id == node && !it.isFolder && it.size == file.size } && node !in binned(there) && safe) {
-                    runCatching { phone.delete(file.source) }
-                }
+                if (folder.move) runCatching { if (held(folder, drive, file)) phone.delete(file.source) }
                 continue
             }
             try {
@@ -121,10 +127,13 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                     continue
                 }
                 val name = freeName(parts.last(), there.map { it.name.lowercase() }.toSet())
-                drive.add(parent, name, file)
+                val hash = hash(file.source)
+                drive.add(parent, name, file.copy(hash = hash.orEmpty()))
                 // Sent in parts, it is not listed yet, so it stays on the phone.
-                val node = drive.entries.find { it.parent == parent && !it.isFolder && it.name == name }?.id
-                store.mark(folder, nodeKey(file.path), node?.toString().orEmpty())
+                val node = drive.entries.find { it.parent == parent && !it.isFolder && it.name == name }
+                // Changed while it was being read, the drive may hold neither version.
+                val sent = if (node != null && hash != null && hash(file.source) == hash) proof(node, hash) else ""
+                store.mark(folder, nodeKey(file.path), sent)
                 store.mark(folder, file.path, stamp)
                 queued++
             } catch (cancelled: CancellationException) {
@@ -136,6 +145,35 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
         }
         return queued
     }
+
+    /**
+     * Whether the drive provably holds this very content. Only a file this app sent itself can:
+     * a match by name, size or date proves nothing.
+     */
+    private fun held(folder: BackupFolder, drive: BackupDrive, file: PhoneFile): Boolean {
+        val (id, changed, hash) = store.sent(folder, nodeKey(file.path))?.split(' ')?.takeIf { it.size == 3 }
+            ?: return false
+        // Asked first and each time: it brings in what other devices did to the drive's file.
+        if (!drive.upToDate()) return false
+        val there = drive.entries
+        // shortcut: an edit on the drive shows by size or time; the node's content version would be exact.
+        val node = there.find { "${it.id}" == id && !it.isFolder } ?: return false
+        return node.size == file.size && "${node.changedMs}" == changed && node.id !in binned(there) &&
+            hash(file.source) == hash
+    }
+
+    private fun hash(source: String): String? = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(1 shl 16)
+        phone.open(source).use {
+            while (true) {
+                val read = it.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
 
     /** The folder [name] in [parent], made if it is not there. A file of that name is left alone. */
     private fun BackupDrive.folder(parent: Int?, name: String): Int {

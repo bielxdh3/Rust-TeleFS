@@ -145,7 +145,7 @@ class BridgeRepository(
                     if (folder) folders += node.id
                     val changed = Instant.ofEpochMilli(node.mtimeMs).atZone(ZoneId.systemDefault()).toLocalDate()
                     val parent = node.parent?.takeIf { it != ROOT }?.toInt()
-                    all += Entry(node.id.toInt(), node.name, parent, folder, node.size.toLong(), changed, false)
+                    all += Entry(node.id.toInt(), node.name, parent, folder, node.size.toLong(), changed, false, changedMs = node.mtimeMs)
                 }
             }
             return all

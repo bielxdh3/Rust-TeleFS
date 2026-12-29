@@ -11,7 +11,13 @@ private class SavedDrive : BackupDrive {
     var failing = false
     var confirmed = false
 
-    override fun upToDate() = confirmed
+    /** What reading the channel brings in. */
+    var onSync: () -> Unit = {}
+
+    override fun upToDate(): Boolean {
+        onSync()
+        return confirmed
+    }
 
     override fun createFolder(parent: Int?, name: String) {
         entry(parent, name, folder = true, size = 0)
@@ -44,11 +50,19 @@ private class ChosenPhone : PhoneFolders {
 
     val deleted = mutableListOf<String>()
 
+    var onDelete: () -> Unit = {}
+
+    val content = mutableMapOf<String, String>()
+
     override fun delete(source: String) {
         deleted += source
+        onDelete()
     }
 
+    override fun open(source: String) = content.getValue(source).byteInputStream()
+
     fun put(path: String, size: Long, modified: Long = 1) {
+        content["content://camera/$path"] = "$path $size $modified"
         files.removeAll { it.path == path }
         files += PhoneFile(path, size, modified, "content://camera/$path")
     }
@@ -88,6 +102,56 @@ class BackupTest {
 
         drive.confirmed = true
         move()
+        assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
+    }
+
+    private fun move() = runBlocking { Backup(phone, record).run(camera.copy(move = true), drive) }
+
+    @Test
+    fun aFileWithOtherContentUnderTheSameSizeAndDateStaysOnThePhone() {
+        phone.put("a.jpg", 10)
+        move()
+        phone.content["content://camera/a.jpg"] = "edited"
+        drive.confirmed = true
+        move()
+
+        assertEquals(emptyList<String>(), phone.deleted)
+    }
+
+    @Test
+    fun aFileChangedOnTheDriveStaysOnThePhone() {
+        phone.put("a.jpg", 10)
+        move()
+        drive.entries.replaceAll { if (it.name == "a.jpg") it.copy(changedMs = 5) else it }
+        drive.confirmed = true
+        move()
+
+        assertEquals(emptyList<String>(), phone.deleted)
+    }
+
+    @Test
+    fun whatAnotherDeviceThrewAwayIsReadBeforeDeleting() {
+        phone.put("a.jpg", 10)
+        move()
+        drive.confirmed = true
+        drive.onSync = {
+            drive.onSync = {}
+            drive.bin("a.jpg")
+        }
+        move()
+
+        assertEquals(emptyList<String>(), phone.deleted)
+    }
+
+    @Test
+    fun theChannelIsAskedAboutEachDeletion() {
+        phone.put("a.jpg", 10)
+        phone.put("b.jpg", 10)
+        move()
+        drive.confirmed = true
+        phone.onDelete = { drive.confirmed = false }
+        move()
+
         assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
     }
 
