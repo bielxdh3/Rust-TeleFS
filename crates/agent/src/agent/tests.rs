@@ -1411,6 +1411,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        packs: Vec::new(),
     }];
 
     fit_one_frame(&mut drives, 0);

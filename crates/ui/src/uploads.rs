@@ -15,7 +15,7 @@ use egui::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
     DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UploadFileProgress,
-    UploadFileState, UploadThroughputSample, UploadTotals, WriteMode,
+    UploadFileState, UploadPack, UploadThroughputSample, UploadTotals, WriteMode,
 };
 
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
@@ -159,6 +159,16 @@ struct RowHeights {
     width: f32,
 }
 
+/// One page of the package on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenPack {
+    pub drive: DriveId,
+    pub pack: u64,
+    pub offset: u64,
+    pub total: u64,
+    pub files: Vec<UploadFileProgress>,
+}
+
 #[derive(Debug, Default)]
 pub struct UploadsState {
     pub files: BTreeMap<(DriveId, u64), UploadFileProgress>,
@@ -190,6 +200,10 @@ pub struct UploadsState {
     /// Height of the details panel in the last frame; the file card fills the same height.
     pub detail_height: f32,
     row_heights: RowHeights,
+    /// Packages of small files of each drive, from the last reply.
+    pub packs: BTreeMap<DriveId, Vec<UploadPack>>,
+    /// The package whose files are on screen.
+    pub open_pack: Option<OpenPack>,
     /// Height of the text beside the ring in the last frame; the next frame centres it on the ring.
     pub ring_text_height: f32,
 }

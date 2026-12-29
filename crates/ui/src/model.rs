@@ -367,6 +367,12 @@ pub enum Action {
     PauseAllUploads {
         drive: Option<DriveId>,
     },
+    /// Show one page of a package's files.
+    OpenPack {
+        drive: DriveId,
+        pack: u64,
+        offset: u64,
+    },
     AskCancelAll {
         drive: Option<DriveId>,
         files: u64,
@@ -1482,6 +1488,7 @@ impl Model {
                     );
                 }
             }
+            Action::OpenPack { .. } => {}
             Action::AskCancelAll { drive, files } => {
                 self.dialog = Some(Dialog::CancelAll { drive, files });
             }

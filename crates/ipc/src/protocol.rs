@@ -359,6 +359,12 @@ pub enum RequestBody {
     UploadProgress {
         drive: Option<DriveId>,
     },
+    /// One page of the files of a package of small files, in the order they were copied.
+    UploadPackFiles {
+        drive: DriveId,
+        pack: u64,
+        offset: u64,
+    },
     /// Cancel a queued or active upload by deleting its drive entry.
     CancelUpload {
         drive: DriveId,
@@ -707,6 +713,7 @@ impl RequestBody {
             | UploadProgress { drive }
             | PauseAllUploads { drive }
             | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
+            UploadPackFiles { drive, .. } => d(drive),
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;
@@ -1078,6 +1085,28 @@ pub struct DriveUploadProgress {
     /// Totals of the rows left out of `files` to fit one frame.
     #[serde(default)]
     pub omitted: UploadTotals,
+    /// The small files grouped in packages: they are not in `files`, but count in `omitted`.
+    #[serde(default)]
+    pub packs: Vec<UploadPack>,
+}
+
+/// Files in one page of [`RequestBody::UploadPackFiles`].
+pub const UPLOAD_PACK_PAGE: usize = 100;
+
+/// A package of small files, as the upload list shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPack {
+    pub pack: u64,
+    /// "Package `number` of `of`" among the packages of the same copy.
+    pub number: u64,
+    pub of: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub sent_files: u64,
+    pub sent_bytes: u64,
+    /// Files queued or being sent: what "Pause all" acts on.
+    pub sending: u64,
+    pub paused: u64,
 }
 
 /// How long a confirmed upload stays in the window's overall figures.
@@ -1192,6 +1221,13 @@ pub enum ResponseBody {
     },
     UploadProgress {
         drives: Vec<DriveUploadProgress>,
+    },
+    UploadPackFiles {
+        pack: u64,
+        offset: u64,
+        /// Files of the package, all pages.
+        total: u64,
+        files: Vec<UploadFileProgress>,
     },
     UploadCancelled {
         node: u64,
