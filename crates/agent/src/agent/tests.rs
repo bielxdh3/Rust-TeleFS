@@ -152,6 +152,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             state: CoreUploadFileState::Sending,
             retries: 0,
             error: None,
+            pack: None,
         },
         CoreUploadFileProgress {
             node: 2,
@@ -169,6 +170,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             state: CoreUploadFileState::Queued,
             retries: 0,
             error: None,
+            pack: None,
         },
         CoreUploadFileProgress {
             node: 3,
@@ -186,6 +188,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             state: CoreUploadFileState::Confirmed,
             retries: 0,
             error: None,
+            pack: None,
         },
     ];
 
@@ -1411,6 +1414,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        packs: Vec::new(),
     }];
 
     fit_one_frame(&mut drives, 0);

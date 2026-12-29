@@ -124,6 +124,11 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Zero while small files are not grouped.
+    pub fn bundle_limit(&self) -> u64 {
+        self.inner.bundle_limit.load(Ordering::SeqCst)
+    }
+
     /// How long a small group waits for more small files before it is sent (none by default).
     pub fn set_bundle_wait(&self, wait: Duration) {
         let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);

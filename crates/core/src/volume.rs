@@ -719,7 +719,8 @@ impl<S: RemoteStorage> Volume<S> {
                 [now],
             )?;
             c.execute(
-                "UPDATE upload_jobs SET state = 'staged', attempts = 0, next_attempt_at = 0, updated_at = ?1
+                "UPDATE upload_jobs SET state = 'staged', attempts = 0, next_attempt_at = 0, updated_at = ?1,
+                     pack = NULL
                  WHERE state = 'remote_confirmed' AND node IN (SELECT node FROM cache_entries WHERE dirty = 1)",
                 [now],
             )?;

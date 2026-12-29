@@ -40,6 +40,8 @@ pub struct UploadFileProgress {
     pub retries: u32,
     /// Why a `Failed` upload failed, as the queue recorded it.
     pub error: Option<String>,
+    /// `(package, first package of its copy)` of a small file that was queued.
+    pub pack: Option<(u64, u64)>,
 }
 
 impl<S: RemoteStorage> Volume<S> {
@@ -131,7 +133,9 @@ impl<S: RemoteStorage> Volume<S> {
                              WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
                                AND b.version = j.version + 1 AND b.publication_id = j.upload_id), 0),
                         COALESCE((SELECT listed_id FROM upload_jobs u WHERE u.node = j.node), j.upload_id),
-                        j.last_error
+                        j.last_error,
+                        (SELECT pack FROM upload_jobs u WHERE u.node = j.node),
+                        (SELECT pack_first FROM upload_jobs u WHERE u.node = j.node)
                  FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node"
                     .replace("ON_THE_WIRE", &on_the_wire),
@@ -153,6 +157,9 @@ impl<S: RemoteStorage> Volume<S> {
                     row.get::<_, i64>(12)? as u64,
                     row.get::<_, Vec<u8>>(13)?,
                     row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<i64>>(15)?
+                        .zip(row.get::<_, Option<i64>>(16)?)
+                        .map(|(pack, first)| (pack as u64, first as u64)),
                 ))
             })?;
             let mut files = Vec::new();
@@ -173,6 +180,7 @@ impl<S: RemoteStorage> Volume<S> {
                     in_flight_bytes,
                     publication_id,
                     last_error,
+                    pack,
                 ) = row?;
                 let publication_id = UploadId::from_bytes(&publication_id)
                     .ok_or_else(|| crate::error::CoreError::Integrity("invalid upload publication identity".into()))?;
@@ -212,6 +220,7 @@ impl<S: RemoteStorage> Volume<S> {
                     retries,
                     // the journal keeps the last reason through retries: only a failure shows it
                     error: last_error.filter(|_| state == UploadFileState::Failed),
+                    pack,
                 });
             }
             Ok((files, confirmed_today))

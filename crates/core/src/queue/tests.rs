@@ -452,3 +452,40 @@ fn an_upload_in_flight_cannot_take_a_job_out_of_unverified() {
     f.q.requeue(n).unwrap();
     assert_eq!(f.state(n), JobState::Unverified);
 }
+
+/// The package of a job and the first package of its copy.
+fn pack_of(f: &Fx, n: u64) -> (Option<i64>, Option<i64>) {
+    f.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT pack, pack_first FROM upload_jobs WHERE node = ?1",
+            [n as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn small_files_are_packaged_by_the_thousand_in_the_order_they_are_queued() {
+    let f = fx(Duration::ZERO, 3);
+    let large = f.queued("large", (1 << 20) + 1);
+    let small: Vec<u64> = (0..1_001).map(|i| f.queued(&format!("{i}"), 10)).collect();
+    assert_eq!(pack_of(&f, large), (None, None), "large files stay alone");
+    assert_eq!(pack_of(&f, small[0]), (Some(1), Some(1)));
+    assert_eq!(pack_of(&f, small[999]), (Some(1), Some(1)));
+    assert_eq!(pack_of(&f, small[1_000]), (Some(2), Some(1)));
+}
+
+#[test]
+fn a_copy_made_after_everything_was_sent_counts_its_packages_from_one() {
+    let f = fx(Duration::ZERO, 3);
+    let first = f.queued("a", 10);
+    f.db.tx(|c| {
+        c.execute("UPDATE upload_jobs SET state = 'remote_confirmed'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let second = f.queued("b", 10);
+    assert_eq!(pack_of(&f, first), (Some(1), Some(1)));
+    assert_eq!(pack_of(&f, second), (Some(2), Some(2)));
+}

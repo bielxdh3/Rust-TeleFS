@@ -160,7 +160,8 @@ impl Queue {
              VALUES (?1, 'staged', ?2, ?3, ?2)
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
                  last_error = NULL, updated_at = ?2, upload_id = ?3, first_byte_at = ?2,
-                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = 0
+                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = 0,
+                 pack = CASE WHEN state = 'failed' THEN pack END
              WHERE state IN ('remote_confirmed', 'failed')",
             (node as i64, at, upload_id.as_bytes().as_slice()),
         )?;
