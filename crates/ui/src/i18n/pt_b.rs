@@ -1173,6 +1173,11 @@ pub static PT_B: &[(&str, &str)] = &[
         "Não foi possível falar com o Telegram. Verifique a conexão e tente de novo.",
     ),
     (
+        "The copy of this file on this PC is damaged: {}",
+        "A cópia deste arquivo neste PC está danificada: {}",
+    ),
+    ("Failed: {}", "Com falha: {}"),
+    (
         "Telegram refused the operation: {}",
         "O Telegram recusou a operação: {}",
     ),

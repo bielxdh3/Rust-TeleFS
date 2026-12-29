@@ -526,10 +526,18 @@ fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
         UploadFileState::Pausing => tr("Pausing...").into_owned(),
         UploadFileState::Paused => tr("Paused").into_owned(),
         UploadFileState::Confirmed => finished_line(file, now_ms),
-        UploadFileState::Failed => tr("Failed").into_owned(),
+        UploadFileState::Failed => match failure_reason(file) {
+            Some(reason) => trf("Failed: {}", &[reason]),
+            None => tr("Failed").into_owned(),
+        },
         UploadFileState::Cancelled => tr("Cancelled by you").into_owned(),
         UploadFileState::Unverified => tr("Waiting for your decision").into_owned(),
     }
+}
+
+/// Why a failed upload failed, in the person's words.
+fn failure_reason(file: &UploadFileProgress) -> Option<String> {
+    file.error.as_deref().map(crate::model::localized_message)
 }
 
 /// The agent's transition time is the queue entry while queued and the claim time while sending.
@@ -1992,6 +2000,29 @@ fn detail_header(
             });
         }
     });
+    if state == UploadFileState::Failed {
+        if let Some(reason) = failure_reason(file) {
+            widgets::muted(ui, reason);
+        }
+        if upload_action_button(
+            ui,
+            Kind::Secondary,
+            widgets::icon::PLAY,
+            "Try again",
+            !detail.pausing,
+        )
+        .clicked()
+            && let Some((drive, node)) = detail.key.clone()
+        {
+            actions.push(Action::SetUploadPaused {
+                drive,
+                node,
+                path: file.path.clone(),
+                publication_id: file.publication_id,
+                paused: false,
+            });
+        }
+    }
     if undecided {
         widgets::muted(
             ui,

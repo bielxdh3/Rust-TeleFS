@@ -3089,3 +3089,31 @@ fn errors_from_the_drive_engine_are_explained_in_both_languages() {
     }
     set_lang(Lang::EnUs);
 }
+
+#[test]
+fn local_failures_are_not_blamed_on_telegram() {
+    use crate::i18n::{Lang, set_lang};
+    let cases = [
+        (
+            "transient storage error: i/o error: There is not enough space on the disk. (os error 112)",
+            "This PC's disk is full. Free some space and try again.",
+            "O disco deste PC está cheio. Libere espaço e tente de novo.",
+        ),
+        (
+            "transient storage error: database error: database is locked",
+            "TeleFS could not read or save the drive's file list: database is locked",
+            "O TeleFS não conseguiu ler ou salvar a lista de arquivos do drive: database is locked",
+        ),
+        (
+            "permanent storage error: integrity check failed: part 0 is missing",
+            "The copy of this file on this PC is damaged: part 0 is missing",
+            "A cópia deste arquivo neste PC está danificada: part 0 is missing",
+        ),
+    ];
+    for (raw, en, pt) in cases {
+        set_lang(Lang::EnUs);
+        assert_eq!(super::localized_message(raw), en);
+        set_lang(Lang::PtBr);
+        assert_eq!(super::localized_message(raw), pt);
+    }
+}

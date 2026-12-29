@@ -1989,6 +1989,7 @@ fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
             CoreUploadFileState::Unverified => UploadFileState::Unverified,
         },
         retries: file.retries,
+        error: file.error,
     }
 }
 

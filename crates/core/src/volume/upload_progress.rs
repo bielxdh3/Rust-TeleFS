@@ -37,6 +37,8 @@ pub struct UploadFileProgress {
     pub bytes_sent: u64,
     pub state: UploadFileState,
     pub retries: u32,
+    /// Why a `Failed` upload failed, as the queue recorded it.
+    pub error: Option<String>,
 }
 
 impl<S: RemoteStorage> Volume<S> {
@@ -85,8 +87,8 @@ impl<S: RemoteStorage> Volume<S> {
                 |row| row.get::<_, i64>(0),
             )? as u64;
             let mut statement = c.prepare(
-                &"WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent) AS (
-                     SELECT n.id, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent
+                &"WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent, last_error) AS (
+                     SELECT n.id, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent, j.last_error
                      FROM upload_jobs j JOIN nodes n ON n.id = j.node
                      WHERE n.deleted = 0 AND n.kind = 1
                        AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
@@ -127,7 +129,8 @@ impl<S: RemoteStorage> Volume<S> {
                           + COALESCE((SELECT SUM(b.len) FROM bundle_members b
                              WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
                                AND b.version = j.version + 1 AND b.publication_id = j.upload_id), 0),
-                        COALESCE((SELECT listed_id FROM upload_jobs u WHERE u.node = j.node), j.upload_id)
+                        COALESCE((SELECT listed_id FROM upload_jobs u WHERE u.node = j.node), j.upload_id),
+                        j.last_error
                  FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node"
                     .replace("ON_THE_WIRE", &on_the_wire),
@@ -148,6 +151,7 @@ impl<S: RemoteStorage> Volume<S> {
                     row.get::<_, i64>(11)? as u32,
                     row.get::<_, i64>(12)? as u64,
                     row.get::<_, Vec<u8>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
                 ))
             })?;
             let mut files = Vec::new();
@@ -167,6 +171,7 @@ impl<S: RemoteStorage> Volume<S> {
                     in_flight_parts,
                     in_flight_bytes,
                     publication_id,
+                    last_error,
                 ) = row?;
                 let publication_id = UploadId::from_bytes(&publication_id)
                     .ok_or_else(|| crate::error::CoreError::Integrity("invalid upload publication identity".into()))?;
@@ -204,6 +209,8 @@ impl<S: RemoteStorage> Volume<S> {
                     bytes_sent: confirmed_bytes.saturating_add(in_flight_bytes).min(size),
                     state,
                     retries,
+                    // the journal keeps the last reason through retries: only a failure shows it
+                    error: last_error.filter(|_| state == UploadFileState::Failed),
                 });
             }
             Ok((files, confirmed_today))
