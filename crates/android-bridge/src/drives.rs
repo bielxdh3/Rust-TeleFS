@@ -273,7 +273,8 @@ impl<T: Transport> Registry<T> {
         lock(&self.open).remove(id);
         self.republish(id)?;
         self.open(id, Some((store, password)), cancel)?;
-        self.sync(id, cancel)?;
+        // The drive is encrypted now: a list that did not go is posted by the next sync.
+        let _ = self.sync(id, cancel);
         Ok(())
     }
 
@@ -303,7 +304,8 @@ impl<T: Transport> Registry<T> {
             opened.envelope = envelope;
         }
         self.republish(id)?;
-        self.sync(id, cancel)?;
+        // The new password is in use now: a list that did not go is posted by the next sync.
+        let _ = self.sync(id, cancel);
         Ok(())
     }
 
