@@ -2025,6 +2025,17 @@ impl Cache {
         Ok(())
     }
 
+    /// Drop the bytes, in RAM and on disk, of an entry forgotten by a committed transaction.
+    pub(crate) fn discard(&self, node: NodeId) -> Result<()> {
+        if let Some(staging) = &self.memory_staging {
+            staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_node(node);
+        }
+        self.discard_file(node)
+    }
+
     /// Delete the file of an entry already forgotten by a committed transaction. If it cannot
     /// be deleted it is moved to quarantine; a file left behind by a crash is quarantined as a
     /// stray at the next open. Either way it is never read as the node's data again.

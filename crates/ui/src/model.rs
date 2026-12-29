@@ -538,6 +538,7 @@ enum Pending {
     CancelUpload(DriveId, u64, [u8; 16]),
     SetUploadPaused(DriveId, u64, [u8; 16], bool),
     PauseAllUploads(Option<DriveId>),
+    ResumeUploadPack,
     CancelAllUploads,
     AuthStatus,
     Login,
@@ -1464,7 +1465,13 @@ impl Model {
                 paused,
             } => {
                 let key = (drive.clone(), node);
-                let can_change = self.uploads.files.get(&key).is_some_and(|file| {
+                // a packaged file has no row of its own: it is in the open package
+                let file = self.uploads.files.get(&key).or_else(|| {
+                    let open = self.uploads.open_pack.as_ref()?;
+                    let mut files = open.files.iter();
+                    files.find(|file| open.drive == drive && file.node == node)
+                });
+                let can_change = file.is_some_and(|file| {
                     file.publication_id == publication_id
                         && if paused {
                             matches!(
@@ -1491,15 +1498,25 @@ impl Model {
                     );
                 }
             }
-            Action::ResumePack { .. } => {}
+            Action::ResumePack { drive, pack } => {
+                self.request(
+                    RequestBody::ResumeUploadPack { drive, pack },
+                    Pending::ResumeUploadPack,
+                );
+            }
             Action::PauseAllUploads { drive } => {
+                let shown = |id: &DriveId| drive.as_ref().is_none_or(|selected| selected == id);
                 let has_active = self.uploads.files.iter().any(|((id, _), file)| {
-                    drive.as_ref().is_none_or(|selected| selected == id)
+                    shown(id)
                         && matches!(
                             file.state,
                             UploadFileState::Queued | UploadFileState::Sending
                         )
-                });
+                }) || self
+                    .uploads
+                    .packs
+                    .iter()
+                    .any(|(id, packs)| shown(id) && packs.iter().any(|pack| pack.sending > 0));
                 if has_active {
                     self.request(
                         RequestBody::PauseAllUploads {
@@ -2942,7 +2959,7 @@ impl Model {
                     self.uploads.pausing.remove(&(drive, node));
                 }
             },
-            (Pending::PauseAllUploads(_drive), result) => match result {
+            (Pending::PauseAllUploads(_) | Pending::ResumeUploadPack, result) => match result {
                 Ok(ResponseBody::Ack) => self.load_upload_progress(),
                 Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                 Ok(_) => {}
