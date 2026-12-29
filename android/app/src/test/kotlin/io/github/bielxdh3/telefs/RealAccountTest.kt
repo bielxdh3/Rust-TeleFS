@@ -483,6 +483,21 @@ class RealAccountTest {
     }
 
     @Test
+    fun aCodeSentAgainIsConfirmedAndCannotBeAskedForAgainAtOnce() {
+        model.start()
+        model.sendCode("11987654321", "+55")
+
+        model.resendCode()
+        model.resendCode()
+
+        assertEquals(1, login.calls.count { it == "resend" })
+        assertEquals(true, state.codeResent)
+        repeat(RESEND_SECONDS) { model.tick() }
+        model.resendCode()
+        assertEquals(2, login.calls.count { it == "resend" })
+    }
+
+    @Test
     fun aFileMovesIntoAFolder() {
         onTheDrive()
         model.createFolder("Fotos")
