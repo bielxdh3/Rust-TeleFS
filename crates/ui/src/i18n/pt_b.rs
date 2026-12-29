@@ -1152,6 +1152,30 @@ pub static PT_B: &[(&str, &str)] = &[
         "could not delete the local files of the removed drive: {}",
         "Não foi possível apagar os arquivos locais do drive removido: {}",
     ),
+    (
+        "The cache is full of files that are not uploaded yet. Let uploads finish, then try again.",
+        "O cache está cheio de arquivos que ainda não foram enviados. Espere os envios terminarem e tente de novo.",
+    ),
+    (
+        "This PC's disk is full. Free some space and try again.",
+        "O disco deste PC está cheio. Libere espaço e tente de novo.",
+    ),
+    (
+        "TeleFS could not read or write a file on this PC: {}",
+        "O TeleFS não conseguiu ler ou gravar um arquivo neste PC: {}",
+    ),
+    (
+        "TeleFS could not read or save the drive's file list: {}",
+        "O TeleFS não conseguiu ler ou salvar a lista de arquivos do drive: {}",
+    ),
+    (
+        "Could not reach Telegram. Check the connection and try again.",
+        "Não foi possível falar com o Telegram. Verifique a conexão e tente de novo.",
+    ),
+    (
+        "Telegram refused the operation: {}",
+        "O Telegram recusou a operação: {}",
+    ),
     ("Clear logs", "Limpar logs"),
     (
         "nothing was chosen to import",
