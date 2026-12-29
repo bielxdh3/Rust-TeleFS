@@ -855,7 +855,7 @@ async fn a_small_group_waits_briefly_for_more_files() {
 /// The wait comes before the bytes that are sent are read: an edit during it goes out once.
 #[tokio::test(start_paused = true)]
 async fn an_edit_of_the_first_file_during_the_wait_is_sent_in_its_group() {
-    let mut fx = bundling(&[]).await;
+    let fx = bundling(&[]).await;
     let first = fx.put_file("/a", &[1; 100]).await;
     fill(&fx, &[("/b", 2, 100)]).await;
     fx.vol.set_bundle_wait(Duration::from_millis(200));
@@ -1438,7 +1438,7 @@ async fn many(fx: &Fx, prefix: &str, first: usize, n: usize) {
 /// hundred, not one each, and the new files still travel in full groups.
 #[tokio::test]
 async fn thousands_of_copies_neither_flood_the_remote_nor_split_the_groups() {
-    let mut fx = bundling(&[]).await;
+    let fx = bundling(&[]).await;
     many(&fx, "/old", 0, 1200).await;
     fx.vol.run_uploads(8).await.unwrap();
     let puts = fx.storage.calls(Op::Put);
