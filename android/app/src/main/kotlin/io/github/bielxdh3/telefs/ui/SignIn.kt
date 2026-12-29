@@ -383,7 +383,7 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
         }, R.string.drive_password_label, state.error, KeyboardType.Password, unlock,
         transformation = PasswordVisualTransformation(),
     )
-    Spacer(Modifier.weight(1f))
+    // Right under the field: at the foot of the screen the keyboard covers it.
     MainButton(stringResource(R.string.unlock), unlock)
 }
 

@@ -111,4 +111,17 @@ class PhoneReportTest {
 
         rule.runOnIdle { assertEquals("", model.state.query) }
     }
+
+    // Above the keyboard: right under the field, not at the foot of the screen.
+    @Test
+    fun theUnlockButtonSitsUnderThePasswordField() {
+        model.qrScanned()
+        model.openDrive(model.state.drives.first { it.encrypted }.id)
+        show { SignInScreen(model, it) }
+
+        val field = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
+        val button = rule.onNodeWithText("Unlock").getUnclippedBoundsInRoot()
+
+        assertTrue("${button.top} after ${field.bottom}", (button.top - field.bottom).value < 64)
+    }
 }
