@@ -400,6 +400,28 @@ class RealAccountTest {
     }
 
     @Test
+    fun severalItemsAreChosenThenMovedOrDeletedTogether() {
+        onTheDrive()
+        model.createFolder("A")
+        model.createFolder("B")
+        model.createFolder("C")
+        val id = { name: String -> state.entries.single { it.name == name }.id }
+        val c = id("C")
+
+        model.toggleSelect(id("A"))
+        model.toggleSelect(id("B"))
+        model.moveSelected(c)
+        assertEquals(emptySet<Int>(), state.selected)
+        assertEquals(setOf(c), state.entries.filter { it.name != "C" }.map { it.parent }.toSet())
+
+        model.open(c)
+        model.toggleSelect(id("A"))
+        model.toggleSelect(id("B"))
+        model.deleteSelected()
+        assertEquals(listOf("C"), state.entries.map { it.name })
+    }
+
+    @Test
     fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
         onTheDrive()
 
