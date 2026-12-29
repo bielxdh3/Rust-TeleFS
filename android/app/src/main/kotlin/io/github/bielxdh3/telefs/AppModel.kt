@@ -254,8 +254,13 @@ data class AppState(
         }
         // A search looks through the whole drive; without one, the open folder is shown.
         val wanted = query.trim()
-        return entries.filter { if (wanted.isEmpty()) it.parent == folderId else it.name.contains(wanted, ignoreCase = true) }
-            .sortedWith(compareByDescending<Entry> { it.isFolder }.then(order))
+        // Deleted from a search, a file already in the recycle bin would be gone for good.
+        val shown = if (wanted.isEmpty()) {
+            entries.filter { it.parent == folderId }
+        } else {
+            live().filter { it.name.contains(wanted, ignoreCase = true) }
+        }
+        return shown.sortedWith(compareByDescending<Entry> { it.isFolder }.then(order))
     }
 }
 
