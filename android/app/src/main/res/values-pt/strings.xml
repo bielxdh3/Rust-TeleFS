@@ -305,4 +305,5 @@
     <string name="backup_move_warning">Os arquivos saem deste telefone quando já estiverem no drive.</string>
     <string name="backup_move_confirm">Ligar</string>
     <string name="trash_folder">Mostrar a lixeira como pasta</string>
+    <string name="delete_chosen">Apagar %1$d itens?</string>
 </resources>

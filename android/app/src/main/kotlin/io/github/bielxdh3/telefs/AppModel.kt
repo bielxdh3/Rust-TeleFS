@@ -141,6 +141,8 @@ data class AppState(
     val cancelId: Int? = null,
     /** Names picked to send that the folder already has, waiting for an answer. */
     val duplicates: List<String>? = null,
+    /** The files and folders chosen to be moved or deleted together. */
+    val selected: Set<Int> = emptySet(),
     val passwordNote: PasswordNote? = null,
     val qrAge: Int = 0,
     /** False when the sign-in code went to an e-mail, or waits for one. */
@@ -1316,9 +1318,49 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
-    fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
+    fun open(folderId: Int) = set(state.copy(folderId = folderId, query = "", selected = emptySet()))
+
+    fun toggleSelect(id: Int) {
+        if (state.readOnly || state.entries.none { it.id == id }) return
+        set(state.copy(selected = if (id in state.selected) state.selected - id else state.selected + id))
+    }
+
+    fun clearSelection() = set(state.copy(selected = emptySet()))
+
+    fun moveSelected(parent: Int?) {
+        // A folder cannot go inside itself.
+        val into = generateSequence(parent) { at -> state.entries.find { it.id == at }?.parent }.toSet()
+        val chosen = state.entries.filter { it.id in state.selected && it.parent != parent && it.id !in into }
+        set(state.copy(selected = emptySet()))
+        if (state.readOnly || chosen.isEmpty()) return
+        // Named together, so that two of them of one name do not clash.
+        val taken = state.entries.filter { it.parent == parent }.map { it.name.lowercase() }.toMutableSet()
+        val names = chosen.associate { entry ->
+            entry.id to freeName(entry.name, taken).also { taken += it.lowercase() }
+        }
+        if (login != null) return change { for ((id, name) in names) repository.move(id, parent, name) }
+        set(state.copy(entries = state.entries.map { e -> names[e.id]?.let { e.copy(parent = parent, name = it) } ?: e }))
+    }
+
+    /** To the recycle bin, folders with what is inside. */
+    fun deleteSelected() {
+        val chosen = state.entries.filter { it.id in state.selected }
+        set(state.copy(selected = emptySet()))
+        if (state.readOnly || chosen.isEmpty()) return
+        if (login != null) {
+            return change {
+                for (entry in chosen) if (entry.isFolder) repository.deleteFolder(entry.id) else repository.delete(entry.id)
+            }
+        }
+        val gone = chosen.map { it.id }.toMutableSet()
+        do {
+            val more = state.entries.filter { it.parent in gone && it.id !in gone }.map { it.id }
+            gone += more
+        } while (more.isNotEmpty())
+        set(state.copy(entries = state.entries.filterNot { it.id in gone }))
+    }
 
     fun search(query: String) = set(state.copy(query = query))
 
@@ -1343,7 +1385,7 @@ class AppModel(
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
             Screen.Main ->
-                state.tab != Tab.Home || state.trash != null
+                state.tab != Tab.Home || state.trash != null || state.selected.isNotEmpty()
             else -> true
         }
 
@@ -1352,6 +1394,7 @@ class AppModel(
         opening = null
         when {
             state.connectionFailed -> set(state.copy(connectionFailed = false))
+            state.selected.isNotEmpty() -> clearSelection()
             state.screen == Screen.DrivePassword -> {
                 place = null
                 show(Screen.Drives)
