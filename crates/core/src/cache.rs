@@ -881,7 +881,7 @@ impl Cache {
     /// The file goes at once, even inside a transaction that may still roll back and bring the
     /// rows of a clean entry back. A clean entry without its file is therefore obsolete as a
     /// whole, and its file must never be recreated around those rows (they would read as zeros).
-    fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
+    pub(crate) fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
@@ -2109,9 +2109,10 @@ impl Cache {
         Ok(())
     }
 
-    /// Delete the file of an entry already forgotten by a committed transaction. If it cannot
-    /// be deleted it is moved to quarantine; a file left behind by a crash is quarantined as a
-    /// stray at the next open. Either way it is never read as the node's data again.
+    /// Drop the RAM blocks and delete the file of an entry already forgotten by a committed
+    /// transaction. If the file cannot be deleted it is moved to quarantine; a file left behind
+    /// by a crash is quarantined as a stray at the next open. Either way it is never read as the
+    /// node's data again.
     pub(crate) fn discard_file(&self, node: NodeId) -> Result<()> {
         // a RAM-backed entry has no file: its blocks must go back to the budget here
         if let Some(staging) = &self.memory_staging {

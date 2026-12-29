@@ -513,6 +513,8 @@ struct Inner<S> {
     damaged_documents: Mutex<HashSet<String>>,
     /// Remote parts held for reuse or deletion (see `reuse.rs`).
     claims: Arc<Mutex<reuse::Claims>>,
+    /// When the grouper last asked the remote about the messages of copies.
+    copies_asked: Mutex<Option<tokio::time::Instant>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -881,7 +883,8 @@ impl<S: RemoteStorage> Volume<S> {
                 [now],
             )?;
             c.execute(
-                "UPDATE upload_jobs SET state = 'staged', attempts = 0, next_attempt_at = 0, updated_at = ?1
+                "UPDATE upload_jobs SET state = 'staged', attempts = 0, next_attempt_at = 0, updated_at = ?1,
+                     pack = NULL
                  WHERE state = 'remote_confirmed' AND node IN (SELECT node FROM cache_entries WHERE dirty = 1)",
                 [now],
             )?;
@@ -975,6 +978,7 @@ impl<S: RemoteStorage> Volume<S> {
                 offline_retry: Mutex::default(),
                 offline_full: Mutex::default(),
                 claims: Arc::default(),
+                copies_asked: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),

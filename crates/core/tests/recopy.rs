@@ -1,0 +1,142 @@
+//! Grouped small files that are uploaded, deleted from the drive and copied in again. Their
+//! messages stay on the remote for the grace period, so the new files reference them.
+
+mod common;
+
+use common::*;
+use std::time::Duration;
+use telefs_core::storage::Op;
+use telefs_core::volume::UploadOutcome;
+
+const MIB: u64 = 1 << 20;
+const MANY: u32 = 300;
+
+fn content(i: u32) -> Vec<u8> {
+    let mut data = vec![7; 200];
+    data[..4].copy_from_slice(&i.to_le_bytes());
+    data
+}
+
+async fn put(fx: &Fx, dir: &str, i: u32) {
+    let h = fx.put_file(&format!("{dir}/f{i}"), &content(i)).await;
+    fx.vol.close(h).unwrap();
+}
+
+/// `count` small files in `/d`, uploaded as shared documents.
+async fn uploaded(count: u32) -> Fx {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.vol.set_bundle_limit(MIB);
+    fx.vol.mkdir("/d").unwrap();
+    for i in 0..count {
+        put(&fx, "/d", i).await;
+    }
+    fx.vol.run_uploads(2).await.unwrap();
+    fx
+}
+
+fn delete_all(fx: &Fx, dir: &str, count: u32) {
+    for i in 0..count {
+        fx.vol.delete(&format!("{dir}/f{i}")).unwrap();
+    }
+}
+
+async fn assert_all_read(fx: &Fx, dir: &str, count: u32) {
+    fx.vol.clear_read_cache().unwrap();
+    for i in 0..count {
+        let h = fx.vol.open_file(&format!("{dir}/f{i}")).unwrap();
+        assert_eq!(fx.vol.read(h, 0, 200).await.unwrap(), content(i), "f{i}");
+        fx.vol.close(h).unwrap();
+    }
+}
+
+/// Copy the same files in again and upload them: nothing is sent, the documents are asked
+/// about together, and the files survive the collection of the deleted ones.
+async fn copy_again(fx: &Fx) {
+    let (puts, asked) = (fx.storage.calls(Op::Put), fx.storage.check_requests());
+    for i in 0..MANY {
+        put(fx, "/d", i).await;
+    }
+    let reports = fx.vol.run_uploads(2).await.unwrap();
+
+    assert_eq!(reports.len(), MANY as usize);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed),
+        "{reports:?}"
+    );
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_eq!(fx.storage.calls(Op::Put), puts, "nothing is sent again");
+    let asked = fx.storage.check_requests() - asked;
+    assert!(asked <= 3, "{asked} requests to check {MANY} copies");
+    fx.vol.purge_tombstones().unwrap();
+    while fx.vol.process_deletions(100).await.unwrap() > 0 {}
+    assert_all_read(fx, "/d", MANY).await;
+}
+
+#[tokio::test]
+async fn files_deleted_for_good_are_copied_in_again_without_sending() {
+    let fx = uploaded(MANY).await;
+    delete_all(&fx, "/d", MANY);
+    copy_again(&fx).await;
+}
+
+#[tokio::test]
+async fn files_in_the_recycle_bin_are_copied_in_again_without_sending() {
+    let fx = uploaded(MANY).await;
+    fx.vol.mkdir("/$RECYCLE.BIN").unwrap();
+    for i in 0..MANY {
+        fx.vol
+            .rename(&format!("/d/f{i}"), &format!("/$RECYCLE.BIN/f{i}"), false)
+            .unwrap();
+    }
+    copy_again(&fx).await;
+    delete_all(&fx, "/$RECYCLE.BIN", MANY);
+    fx.vol.purge_tombstones().unwrap();
+    while fx.vol.process_deletions(100).await.unwrap() > 0 {}
+    assert_all_read(&fx, "/d", MANY).await;
+}
+
+/// Once the deleted files are collected their messages are gone: the copy sends the bytes.
+#[tokio::test]
+async fn files_collected_from_the_remote_are_sent_again() {
+    let fx = uploaded(20).await;
+    delete_all(&fx, "/d", 20);
+    fx.vol.purge_tombstones().unwrap();
+    while fx.vol.process_deletions(100).await.unwrap() > 0 {}
+    let puts = fx.storage.calls(Op::Put);
+    for i in 0..20 {
+        put(&fx, "/d", i).await;
+    }
+    fx.upload_all().await;
+    assert!(fx.storage.calls(Op::Put) > puts);
+    assert_all_read(&fx, "/d", 20).await;
+}
+
+/// Explorer writes one file after another: copies arriving that way must not ask the remote
+/// once each.
+#[tokio::test(start_paused = true)]
+async fn copies_arriving_one_at_a_time_are_not_checked_one_at_a_time() {
+    let fx = uploaded(40).await;
+    delete_all(&fx, "/d", 40);
+    let (puts, asked) = (fx.storage.calls(Op::Put), fx.storage.check_requests());
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move {
+        loop {
+            vol.run_uploads(2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    for i in 0..40 {
+        put(&fx, "/d", i).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    uploading.abort();
+
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_eq!(fx.storage.calls(Op::Put), puts, "nothing is sent again");
+    let asked = fx.storage.check_requests() - asked;
+    // six seconds of copying: at most about one request a second
+    assert!(asked <= 8, "{asked} requests to check 40 copies");
+}
