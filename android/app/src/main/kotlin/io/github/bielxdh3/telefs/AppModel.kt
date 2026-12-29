@@ -339,6 +339,7 @@ class AppModel(
             cancel.close()
             if (done.isSuccess && sending.remove(id) != null) {
                 keepSends()
+                attempt { sentByBackup(send.saved) }
                 val old = send.saved.replaces
                 // On another drive by now, both stay.
                 if (old != null && repository.openDrive == send.saved.drive) {
@@ -468,7 +469,7 @@ class AppModel(
                     val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
                     seen += folder
                     val done = attempt {
-                        Backup(phone, backups).run(folder, backupDrive(drive), wanted = { folder in backups.folders })
+                        Backup(phone, backups).run(folder, backupDrive(drive, folder.tree), wanted = { folder in backups.folders })
                     }
                     queued += done.getOrDefault(0)
                 }
@@ -506,7 +507,17 @@ class AppModel(
         }
     }
 
-    private fun backupDrive(drive: String) = object : BackupDrive {
+    /** A large file of a backup is on the drive now: with its number kept, a move can delete it. */
+    private fun sentByBackup(sent: SavedSend) {
+        val path = sent.path ?: return
+        if (repository.openDrive != sent.drive) return
+        val folder = backups.folders.find { it.drive == sent.drive && it.tree == sent.tree } ?: return
+        val node = repository.entries.find { it.parent == sent.parent && !it.isFolder && it.name == sent.name } ?: return
+        backups.mark(folder, nodeKey(path), node.id.toString())
+    }
+
+    /** With [tree], the folder of the phone that is being backed up through this. */
+    private fun backupDrive(drive: String, tree: String? = null) = object : BackupDrive {
         private val into = repository.destination()
 
         override val entries get() = repository.entries
@@ -519,7 +530,9 @@ class AppModel(
             // As for picked files: whole while that leaves as much room again, otherwise in parts.
             if (file.size <= room() / 2) return phone.open(file.source).use { into.add(parent, name, it) }
             if (!maySend()) throw java.io.IOException("Held until the phone may send")
-            sendInParts(SavedSend(drive, parent, name, file.size, file.source), into) { sends.open(file.source) }
+            val path = tree?.let { file.path }
+            val saved = SavedSend(drive, parent, name, file.size, file.source, tree = tree, path = path)
+            sendInParts(saved, into) { sends.open(file.source) }
         }
     }
 

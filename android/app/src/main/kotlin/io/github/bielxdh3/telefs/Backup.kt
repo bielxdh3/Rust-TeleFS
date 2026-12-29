@@ -74,7 +74,7 @@ fun binned(entries: List<Entry>): Set<Int> {
 }
 
 /** Under it the drive's id for a file sent from [path] is kept. No path has a line break. */
-private fun nodeKey(path: String) = "$path\nnode"
+fun nodeKey(path: String) = "$path\nnode"
 
 /** Sends what is new or changed in a chosen folder to "Backup/<folder>" on the drive. */
 class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
