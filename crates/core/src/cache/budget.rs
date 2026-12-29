@@ -19,6 +19,8 @@ pub struct RamBudget {
     upload_headroom: u64,
     /// Largest bundle buffer to keep room for; 0 without bundling.
     bundle_max: AtomicU64,
+    /// Held by bundle buffers, all of them together.
+    bundle_used: AtomicU64,
     peak_upload_used: AtomicU64,
     released: watch::Sender<u64>,
     /// Pauses the next successful probe until the test lets it go.
@@ -45,6 +47,7 @@ impl RamBudget {
             staging_used: AtomicU64::new(0),
             upload_headroom,
             bundle_max: AtomicU64::new(0),
+            bundle_used: AtomicU64::new(0),
             peak_upload_used: AtomicU64::new(0),
             released,
             #[cfg(test)]
@@ -93,6 +96,31 @@ impl RamBudget {
         self.bundle_max.load(Ordering::Acquire).min(buffer / 8)
     }
 
+    /// How much of [`Self::bundle_share`] no bundle buffer holds.
+    pub(crate) fn bundle_room(&self) -> u64 {
+        self.bundle_share()
+            .saturating_sub(self.bundle_used.load(Ordering::Acquire))
+    }
+
+    /// Like [`Self::try_reserve_owned`], for a bundle buffer: together they stay within the
+    /// share writers leave free, so the upload headroom stays for the chunks.
+    pub(crate) fn try_reserve_bundle(self: &Arc<Self>, bytes: u64) -> Option<RamBudgetReservation> {
+        let before = self.bundle_used.fetch_add(bytes, Ordering::AcqRel);
+        let reservation = (before.saturating_add(bytes) <= self.bundle_share())
+            .then(|| self.try_reserve_owned(bytes))
+            .flatten();
+        match reservation {
+            Some(mut reservation) => {
+                reservation.bundle = true;
+                Some(reservation)
+            }
+            None => {
+                self.bundle_used.fetch_sub(bytes, Ordering::AcqRel);
+                None
+            }
+        }
+    }
+
     /// All charged RAM, including dirty staging and transient upload payloads.
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
@@ -119,6 +147,7 @@ impl RamBudget {
         Some(RamBudgetReservation {
             budget: self.clone(),
             bytes,
+            bundle: false,
         })
     }
 
@@ -292,10 +321,17 @@ impl RamBudget {
 pub struct RamBudgetReservation {
     budget: Arc<RamBudget>,
     bytes: u64,
+    bundle: bool,
 }
 
 impl Drop for RamBudgetReservation {
     fn drop(&mut self) {
+        // before the release, which wakes whoever waits for room
+        if self.bundle {
+            self.budget
+                .bundle_used
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+        }
         self.budget.release(self.bytes);
     }
 }
