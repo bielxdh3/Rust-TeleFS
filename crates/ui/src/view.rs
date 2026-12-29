@@ -348,10 +348,16 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
                             Some(text) => {
                                 widgets::muted(ui, text);
                                 if !error.detail.is_empty() {
-                                    widgets::small_muted(
-                                        ui,
-                                        format!("{}: {}", crate::i18n::tr("Details"), error.detail),
-                                    );
+                                    advanced(ui, |ui| {
+                                        widgets::small_muted(
+                                            ui,
+                                            format!(
+                                                "{}: {}",
+                                                crate::i18n::tr("Details"),
+                                                error.detail
+                                            ),
+                                        );
+                                    });
                                 }
                             }
                             None => {
@@ -2094,7 +2100,7 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions:
     }
 }
 
-/// Hour and minute fields; the change is sent with its button, not on every step.
+/// Hour and minute fields; the change is sent when a field is left, not on every key.
 fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(u16)) {
     let pending_id = ui.scope_id().with(("daily-sync-pending", drive));
     // an edit belongs to the time it started from: another saved time replaces it
@@ -2106,16 +2112,16 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
         let (mut hour, mut minute) = (minute_of_day / 60, minute_of_day % 60);
         let label = ui.label(tr("Hour"));
         let (response, typed) = number_box(ui, f64::from(hour), 0.0..=23.0, 0, "");
+        let mut left = response.lost_focus();
         response.labelled_by(label.id);
         hour = typed as u16;
         let label = ui.label(tr("Minute"));
         let (response, typed) = number_box(ui, f64::from(minute), 0.0..=59.0, 0, "");
+        left |= response.lost_focus();
         response.labelled_by(label.id);
         minute = typed as u16;
         minute_of_day = hour * 60 + minute;
-        if minute_of_day != saved
-            && widgets::button(ui, widgets::Kind::Secondary, None, "Apply time", true).clicked()
-        {
+        if left && minute_of_day != saved {
             apply(minute_of_day);
         }
     });
@@ -2500,6 +2506,9 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             {
                 actions.push(Action::SetStartAgent(auto_start_agent));
             }
+            if let WinFsp::Installed { dir } = &model.env.winfsp {
+                metric_inline(ui, "WinFsp", dir.clone());
+            }
         });
     });
     ui.add_space(theme::space::M);
@@ -2507,9 +2516,8 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     widgets::card(ui, |ui| {
         widgets::title(ui, "Windows file-system driver", 18.0);
         match &model.env.winfsp {
-            WinFsp::Installed { dir } => {
+            WinFsp::Installed { .. } => {
                 widgets::badge(ui, "WinFsp ready", widgets::Tone::Success);
-                widgets::small_muted(ui, dir);
             }
             WinFsp::Missing => {
                 widgets::badge(ui, "WinFsp not found", widgets::Tone::Warning);
@@ -2712,7 +2720,7 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     if model.logs.is_empty() {
-                        widgets::muted(ui, "No log lines loaded. Select Refresh to request diagnostics from the agent.");
+                        widgets::muted(ui, "No log lines loaded.");
                     } else {
                         for line in &model.logs {
                             let line: String = line.chars().filter(|c| !c.is_control()).collect();
@@ -4438,6 +4446,8 @@ mod tests {
         harness.state_mut().model.drives[0].snapshot_daily_at = Some(3 * 60);
         harness.run_steps(4);
         assert!(harness.query_by_label("Apply time").is_none());
+        let hour = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Hour");
+        assert_eq!(hour.accesskit_node().value().as_deref(), Some("3"));
     }
 
     #[test]
@@ -6510,7 +6520,7 @@ mod tests {
         });
         let harness = harness_for(state, vec2(1_080.0, 1_100.0));
         harness.get_by_label_contains(
-            "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
+            "Só este computador é afetado: o drive sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o drive de novo.",
         );
     }
 
@@ -6729,5 +6739,77 @@ mod tests {
             let button = harness.get_by_role_and_label(egui::accesskit::Role::Button, progress);
             assert!(button.accesskit_node().is_disabled(), "{lang:?}");
         }
+    }
+
+    #[test]
+    fn the_daily_backup_time_is_applied_when_its_field_is_left() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.drives[0].snapshot_daily_at = Some(9 * 60);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Hour")
+            .click();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Hour")
+            .type_text("15");
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+        let sent: Vec<_> = harness
+            .state()
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetSnapshotInterval { daily_at, .. } => *daily_at,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [15 * 60]);
+    }
+
+    #[test]
+    fn settings_show_the_winfsp_folder_only_under_advanced() {
+        const DIR: &str = r"C:\Program Files (x86)\WinFsp";
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state.model.env.winfsp = WinFsp::Installed { dir: DIR.into() };
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.get_by_label("WinFsp ready");
+        assert!(harness.query_by_label(DIR).is_none(), "path not collapsed");
+        open_advanced(&mut harness);
+        harness.get_by_label(DIR);
+    }
+
+    #[test]
+    fn the_raw_start_error_of_a_known_reason_is_under_advanced() {
+        let mut state = logged_in_ui();
+        state.model.connection = Connection::Offline {
+            reason: "The TeleFS agent is not running.".into(),
+        };
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state
+            .model
+            .handle(crate::backend::Incoming::AgentStartError(Some(
+                telefs_ipc::start_error::StartError::new("logging_failed", "os error 5"),
+            )));
+        let mut harness = harness_for(state, vec2(1_080.0, 800.0));
+        assert!(harness.query_by_label("Details: os error 5").is_none());
+        open_advanced(&mut harness);
+        harness.get_by_label("Details: os error 5");
+    }
+
+    #[test]
+    fn the_empty_log_does_not_explain_the_refresh_button() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.get_by_label("No log lines loaded.");
     }
 }
