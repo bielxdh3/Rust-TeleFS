@@ -1435,6 +1435,8 @@ class AppModel(
         }
     }
 
+    fun keepFolderOffline(id: Int, keep: Boolean) = Unit
+
     fun toggleSelect(id: Int) {
         if (state.readOnly || state.entries.none { it.id == id }) return
         set(state.copy(selected = if (id in state.selected) state.selected - id else state.selected + id))

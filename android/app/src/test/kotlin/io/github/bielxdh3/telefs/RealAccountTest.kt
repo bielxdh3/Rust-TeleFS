@@ -616,6 +616,44 @@ class RealAccountTest {
     }
 
     @Test
+    fun aFolderKeptOfflineAlsoKeepsWhatArrivesInItLater() {
+        val held = mutableSetOf<Int>()
+        val store = object : KeptFiles {
+            override fun has(drive: String, file: Entry) = file.id in held
+            override suspend fun keep(drive: String, file: Entry) {
+                held += file.id
+            }
+            override fun drop(drive: String, file: Entry) {
+                held -= file.id
+            }
+            override fun clear() = held.clear()
+        }
+        val model = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, kept = store)
+        fun add(name: String) = model.addFiles {
+            listOf(PickedFile(name, 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } })
+        }
+        fun files() = model.state.entries.filter { !it.isFolder }.associate { it.name to it.onPhone }
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        add("outside.txt")
+        model.createFolder("Trip")
+        val folder = model.state.entries.single { it.isFolder }.id
+        model.open(folder)
+        add("a.txt")
+
+        model.keepFolderOffline(folder, true)
+        assertEquals(mapOf("outside.txt" to false, "a.txt" to true), files())
+        add("b.txt")
+        model.refreshDrive()
+        assertEquals(mapOf("outside.txt" to false, "a.txt" to true, "b.txt" to true), files())
+
+        model.keepFolderOffline(folder, false)
+        assertEquals(mapOf("outside.txt" to false, "a.txt" to false, "b.txt" to false), files())
+        assertEquals(emptySet<Int>(), held)
+    }
+
+    @Test
     fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
         onTheDrive()
 
