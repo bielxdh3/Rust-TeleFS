@@ -9,6 +9,8 @@ data class SavedSend(
     val source: String,
     /** Paused by the person: only they resume it. */
     val paused: Boolean = false,
+    /** The file of the same name that goes to the recycle bin once this one is on the drive. */
+    val replaces: Int? = null,
 )
 
 /** The sends that have not finished, kept across restarts. */

@@ -339,6 +339,11 @@ class AppModel(
             cancel.close()
             if (done.isSuccess && sending.remove(id) != null) {
                 keepSends()
+                val old = send.saved.replaces
+                // On another drive by now, both stay.
+                if (old != null && repository.openDrive == send.saved.drive) {
+                    attempt { swap(old, send.saved.parent, send.saved.name) }
+                }
                 change()
             }
             // Resumed while it was still stopping.
@@ -1532,20 +1537,21 @@ class AppModel(
                     // Removed once: a second file of that name in the batch is numbered.
                     val replaced = old.remove(file.name.lowercase())
                     if (replaced != null && choice == Duplicate.Skip) continue
-                    if (replaced != null && choice == Duplicate.Replace) {
-                        // To the recycle bin, so it can be had back if the send fails.
-                        repository.delete(replaced.id)
-                        taken -= file.name.lowercase()
-                    }
+                    // The old file stays until the new one is whole on the drive, so the new one is numbered.
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
                     // Copied whole while that leaves as much room again, so the original can go at once.
                     val descriptor = file.descriptor
                     val drive = repository.openDrive
                     if (descriptor != null && drive != null && file.size > room() / 2) {
-                        sendInParts(SavedSend(drive, folder, name, file.size, file.source), into, descriptor)
+                        val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replaced?.id)
+                        sendInParts(saved, into, descriptor)
                     } else {
                         content().use { into.add(folder, name, it) }
+                        if (replaced != null) {
+                            swap(replaced.id, folder, name)
+                            taken -= name.lowercase()
+                        }
                     }
                 }
             }
@@ -1555,6 +1561,16 @@ class AppModel(
             queue()
             onUploadAction(true)
         }
+    }
+
+    /** The file [old] goes to the recycle bin and [sent], now whole beside it, takes its name. */
+    private fun swap(old: Int, parent: Int?, sent: String) {
+        val there = repository.entries.filter { it.parent == parent && !it.isFolder }
+        // Gone or moved meanwhile, or the new one not listed: nothing is removed.
+        val before = there.find { it.id == old } ?: return
+        val new = there.find { it.name == sent && it.id != old } ?: return
+        repository.delete(old)
+        repository.move(new.id, parent, before.name)
     }
 
     private fun add(
