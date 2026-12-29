@@ -233,8 +233,7 @@ class BridgeRepository(
         val drive = openId
         if (kept != null && drive != null) {
             val node = drive().stat(id.toULong())
-            val day = Instant.ofEpochMilli(node.mtimeMs).atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay()
-            val copy = kept.copy(drive, id, node.size.toLong(), day)
+            val copy = kept.copy(drive, id, node.size.toLong(), node.mtimeMs)
             if (copy.isFile) {
                 copy.inputStream().use { it.copyTo(FileOutputStream(dest.fileDescriptor)) }
                 return

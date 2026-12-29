@@ -26,15 +26,12 @@ object NoKeptFiles : KeptFiles {
     override fun clear() = Unit
 }
 
-/**
- * Copies in [dir], private to the app and left out of backups. [export] writes a file of the open drive.
- * shortcut: a change that keeps both size and day is not noticed; key on a content version once
- * the bridge gives one.
- */
+/** Copies in [dir], private to the app and left out of backups. [export] writes a file of the open drive. */
 class KeptStore(private val dir: File, private val export: suspend (Int, ParcelFileDescriptor) -> Unit) : KeptFiles {
-    fun copy(drive: String, id: Int, size: Long, day: Long) = File(File(dir, drive), "$id-$size-$day")
+    /** Named after the size and time of the change, so an edited file is not taken for the old copy. */
+    fun copy(drive: String, id: Int, size: Long, changedMs: Long) = File(File(dir, drive), "$id-$size-$changedMs")
 
-    private fun copy(drive: String, file: Entry) = copy(drive, file.id, file.size, file.modified.toEpochDay())
+    private fun copy(drive: String, file: Entry) = copy(drive, file.id, file.size, file.changedMs)
 
     override fun has(drive: String, file: Entry) = copy(drive, file).isFile
 
