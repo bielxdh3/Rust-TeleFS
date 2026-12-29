@@ -161,20 +161,26 @@ async fn copies_waiting_for_their_check(
     (fx, uploading)
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_waiting_copy_check_does_not_hold_other_files_back() {
     let (fx, uploading) = copies_waiting_for_their_check(3).await;
     let puts = fx.storage.calls(Op::Put);
     for i in 100..103 {
         put(&fx, "/d", i).await;
     }
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let sent = tokio::time::timeout(Duration::from_secs(30), async {
         while fx.storage.calls(Op::Put) == puts {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .expect("new files are sent while the check waits");
+    .await;
+    assert!(
+        sent.is_ok(),
+        "new files are sent while the check waits: {:?}, checks {}, pass ended {}",
+        fx.vol.stats().unwrap().queue,
+        fx.storage.check_requests(),
+        uploading.is_finished()
+    );
     fx.storage.open_check_gate();
     uploading.await.unwrap().unwrap();
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
@@ -182,7 +188,7 @@ async fn a_waiting_copy_check_does_not_hold_other_files_back() {
 }
 
 /// Deleting the files takes them off the upload list at once, even while their check waits.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn files_deleted_while_their_check_waits_leave_nothing_pending() {
     let (fx, uploading) = copies_waiting_for_their_check(3).await;
     delete_all(&fx, "/d", 3);
