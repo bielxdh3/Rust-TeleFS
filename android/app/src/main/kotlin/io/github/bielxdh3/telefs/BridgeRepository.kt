@@ -243,6 +243,11 @@ class BridgeRepository(
         }
     }
 
+    override fun upToDate(): Boolean {
+        val id = openId ?: return false
+        return Cancellation().use { registry.sync(id, it) } == SyncState.UP_TO_DATE
+    }
+
     override fun sync(): Boolean {
         val id = openId ?: return false
         return Cancellation().use { registry.sync(id, it) } == SyncState.READ_ONLY

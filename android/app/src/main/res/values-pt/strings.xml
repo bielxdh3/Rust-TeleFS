@@ -301,4 +301,7 @@
     <string name="password_on_pc">Esta se troca no computador.</string>
     <string name="password_failed">Não salvou. Tente de novo.</string>
     <string name="send_folder">Enviar pasta</string>
+    <string name="backup_move">Apagar do telefone depois de enviar</string>
+    <string name="backup_move_warning">Os arquivos saem deste telefone quando já estiverem no drive.</string>
+    <string name="backup_move_confirm">Ligar</string>
 </resources>

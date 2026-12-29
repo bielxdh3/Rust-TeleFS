@@ -9,6 +9,9 @@ import org.junit.Test
 private class SavedDrive : BackupDrive {
     override val entries = mutableListOf<Entry>()
     var failing = false
+    var confirmed = false
+
+    override fun upToDate() = confirmed
 
     override fun createFolder(parent: Int?, name: String) {
         entry(parent, name, folder = true, size = 0)
@@ -31,6 +34,12 @@ private class SavedDrive : BackupDrive {
 
 private class ChosenPhone : PhoneFolders {
     val files = mutableListOf<PhoneFile>()
+
+    val deleted = mutableListOf<String>()
+
+    override fun delete(source: String) {
+        deleted += source
+    }
 
     fun put(path: String, size: Long, modified: Long = 1) {
         files.removeAll { it.path == path }
@@ -58,6 +67,31 @@ class BackupTest {
     private val camera = BackupFolder("home", "content://camera", "Camera")
 
     private fun run() = runBlocking { Backup(phone, record).run(camera, drive) }
+
+    @Test
+    fun aMoveFolderDeletesFromThePhoneOnlyWhatTheDriveHasConfirmed() {
+        val moving = camera.copy(move = true)
+        val move = { runBlocking { Backup(phone, record).run(moving, drive) } }
+        phone.put("a.jpg", 10)
+
+        move()
+        assertEquals(emptyList<String>(), phone.deleted)
+        move()
+        assertEquals(emptyList<String>(), phone.deleted)
+
+        drive.confirmed = true
+        move()
+        assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
+    }
+
+    @Test
+    fun aFolderThatKeepsDeletesNothing() {
+        phone.put("a.jpg", 10)
+        drive.confirmed = true
+        run()
+        run()
+        assertEquals(emptyList<String>(), phone.deleted)
+    }
 
     @Test
     fun newFilesGoUnderBackupWithTheirFolders() {

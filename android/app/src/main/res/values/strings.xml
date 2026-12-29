@@ -301,4 +301,7 @@
     <string name="password_on_pc">Change this one on the computer.</string>
     <string name="password_failed">Not saved. Try again.</string>
     <string name="send_folder">Send folder</string>
+    <string name="backup_move">Delete from phone after sending</string>
+    <string name="backup_move_warning">Files are deleted from this phone once the drive has them.</string>
+    <string name="backup_move_confirm">Turn on</string>
 </resources>

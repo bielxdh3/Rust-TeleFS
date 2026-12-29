@@ -17,13 +17,16 @@ class PrefBackups(app: Context) : BackupStore {
             val all = JSONArray(prefs.getString("folders", "[]"))
             List(all.length()) {
                 val one = all.getJSONObject(it)
-                BackupFolder(one.getString("drive"), one.getString("tree"), one.getString("name"))
+                BackupFolder(one.getString("drive"), one.getString("tree"), one.getString("name"), one.optBoolean("move"))
             }
         }.getOrDefault(emptyList())
         set(value) {
             val list = JSONArray()
             for (folder in value) {
-                list.put(JSONObject().put("drive", folder.drive).put("tree", folder.tree).put("name", folder.name))
+                list.put(
+                    JSONObject().put("drive", folder.drive).put("tree", folder.tree).put("name", folder.name)
+                        .put("move", folder.move),
+                )
             }
             prefs.edit().putString("folders", list.toString()).apply()
         }
@@ -68,6 +71,10 @@ class TreeFolders(private val app: Context) : PhoneFolders {
         }
         list(DocumentsContract.getTreeDocumentId(root), "")
         return found
+    }
+
+    override fun delete(source: String) {
+        DocumentsContract.deleteDocument(app.contentResolver, Uri.parse(source))
     }
 
     override fun open(source: String) =

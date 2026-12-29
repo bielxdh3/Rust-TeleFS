@@ -418,6 +418,16 @@ class AppModel(
         backUp()
     }
 
+    /** Chooses whether [tree] is moved to the drive or only copied. */
+    fun moveBackupFolder(tree: String, move: Boolean) {
+        val drive = repository.openDrive ?: return
+        backups.folders = backups.folders.map {
+            if (it.drive == drive && it.tree == tree) it.copy(move = move) else it
+        }
+        showBackups()
+        if (move) backUp()
+    }
+
     /** Only stops looking at it: nothing on the drive or the phone is touched. */
     fun removeBackupFolder(tree: String) {
         val drive = repository.openDrive ?: return
@@ -485,6 +495,8 @@ class AppModel(
         override val entries get() = repository.entries
 
         override fun createFolder(parent: Int?, name: String) = repository.createFolder(parent, name)
+
+        override fun upToDate() = repository.openDrive == drive && repository.upToDate()
 
         override suspend fun add(parent: Int?, name: String, file: PhoneFile) {
             // As for picked files: whole while that leaves as much room again, otherwise in parts.

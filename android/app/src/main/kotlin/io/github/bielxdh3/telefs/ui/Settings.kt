@@ -178,11 +178,14 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
                 if (tree == null) return@rememberLauncherForActivityResult
                 // Kept past a restart, or the folder could not be read then.
-                activity.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                activity.contentResolver.takePersistableUriPermission(
+                    tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
                 val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
                 model.addBackupFolder(tree.toString(), name.ifBlank { "Phone" })
             }
-            BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder)
+            BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder, model::moveBackupFolder)
         }
         if (!state.demo) {
             var thumbnails by remember { mutableStateOf(prefs.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON) }
@@ -349,8 +352,14 @@ fun AccentChoice() {
 
 /** Off until a folder is chosen. */
 @Composable
-fun BackupSection(folders: List<BackupFolder>, onChoose: () -> Unit, onStop: (String) -> Unit) {
+fun BackupSection(
+    folders: List<BackupFolder>,
+    onChoose: () -> Unit,
+    onStop: (String) -> Unit,
+    onMove: (String, Boolean) -> Unit = { _, _ -> },
+) {
     var leaving by remember { mutableStateOf<BackupFolder?>(null) }
+    var moving by remember { mutableStateOf<BackupFolder?>(null) }
     Section(stringResource(R.string.backup_title))
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (folders.isEmpty()) {
@@ -372,8 +381,34 @@ fun BackupSection(folders: List<BackupFolder>, onChoose: () -> Unit, onStop: (St
                 }
                 TextButton(onClick = { leaving = folder }) { Text(stringResource(R.string.backup_remove)) }
             }
+            Row(
+                Modifier.fillMaxWidth()
+                    .toggleable(folder.move, role = Role.Switch) { if (it) moving = folder else onMove(folder.tree, false) }
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(stringResource(R.string.backup_move), Modifier.weight(1f))
+                Switch(folder.move, null)
+            }
         }
         OutlinedButton(onClick = onChoose) { Text(stringResource(R.string.backup_choose)) }
+    }
+    moving?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { moving = null },
+            title = { Text(stringResource(R.string.backup_move)) },
+            text = { Text(stringResource(R.string.backup_move_warning)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        moving = null
+                        onMove(folder.tree, true)
+                    },
+                ) { Text(stringResource(R.string.backup_move_confirm)) }
+            },
+            dismissButton = { TextButton(onClick = { moving = null }) { Text(stringResource(R.string.cancel)) } },
+        )
     }
     leaving?.let { folder ->
         AlertDialog(
