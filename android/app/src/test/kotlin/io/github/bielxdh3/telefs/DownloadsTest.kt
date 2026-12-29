@@ -82,4 +82,27 @@ class DownloadsTest {
 
         assertEquals(listOf("content://saved/1"), opened)
     }
+
+    @Test
+    fun theListOfDownloadsIsStillThereAfterARestart() {
+        val marks = MemoryMarks()
+        fun started() = AppModel(marks = marks).apply {
+            qrScanned()
+            openDrive(state.drives.first().id)
+        }
+        val before = started()
+        val id = before.state.entries.first { !it.isFolder }.id
+        before.saving(id, "content://saved/1") {}
+        before.saving(id, "content://saved/2") { CompletableDeferred<Unit>().await() }
+
+        val after = started()
+
+        // The one that was still running did not finish, and the list says so.
+        assertEquals(
+            listOf("content://saved/1" to DownloadStatus.Done, "content://saved/2" to DownloadStatus.Failed),
+            after.state.downloads.map { it.document to it.status },
+        )
+        after.signOut()
+        assertEquals(emptyList<Download>(), started().state.downloads)
+    }
 }

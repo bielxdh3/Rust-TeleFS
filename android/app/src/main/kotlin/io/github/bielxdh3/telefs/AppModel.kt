@@ -297,6 +297,7 @@ class AppModel(
             passwordHint = repository.passwordHint,
             askPassword = repository.asksDrivePassword,
             resumeOnAdd = sends.resumeOnAdd,
+            downloads = marks.downloads.mapIndexedNotNull(::savedDownload),
         )
 
     private class Sending(var saved: SavedSend) {
@@ -606,6 +607,10 @@ class AppModel(
     }
 
     private fun set(new: AppState) {
+        // Progress is not written, so this changes only when the list or a status does.
+        // shortcut: the last 50; Android caps the lasting permissions an app holds.
+        val listedDownloads = new.downloads.takeLast(50).map(::savedLine)
+        if (listedDownloads != state.downloads.takeLast(50).map(::savedLine)) marks.downloads = listedDownloads
         state = new
         if (repository.demo && new.screen == Screen.Main) new.drive?.let { catalogs[it.id] = new.entries }
         onChange(new)
@@ -1197,7 +1202,7 @@ class AppModel(
 
     /** The downloads still running, to pause them or to stop them on sign out. */
     private val downloading = mutableMapOf<Int, Pair<SaveControl, Job?>>()
-    private var nextDownload = 1
+    private var nextDownload = state.downloads.size + 1
 
     private fun download(key: Int, change: (Download) -> Download) {
         if (state.downloads.none { it.key == key }) return
@@ -1386,6 +1391,7 @@ class AppModel(
     fun signOut() {
         downloading.values.toList().forEach { it.second?.cancel() }
         downloading.clear()
+        marks.downloads = emptyList()
         place = null
         preparing = null
         search = null
