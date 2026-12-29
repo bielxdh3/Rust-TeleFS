@@ -870,6 +870,37 @@ async fn the_wait_for_more_files_is_bounded() {
     uploading.await.unwrap().unwrap();
 }
 
+/// A copy of a file already on the drive is not sent, so it must not wait for a group either.
+#[tokio::test(start_paused = true)]
+async fn a_copy_of_published_files_does_not_wait_for_a_group() {
+    let fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(8).await.unwrap();
+    let puts = fx.storage.calls(Op::Put);
+    let wait = Duration::from_secs(60);
+    fx.vol.set_bundle_wait(wait);
+    for (path, byte, len) in &EIGHT {
+        fx.put_file(&format!("{path}-copy"), &vec![*byte; *len])
+            .await;
+    }
+
+    let started = tokio::time::Instant::now();
+    let reports = fx.vol.run_uploads(8).await.unwrap();
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < wait,
+        "{elapsed:?} to confirm {} copies",
+        EIGHT.len()
+    );
+    assert_eq!(reports.len(), EIGHT.len());
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    assert_eq!(fx.storage.calls(Op::Put), puts);
+}
+
 const EIGHT: [(&str, u8, usize); 8] = [
     ("/a", 1, 1000),
     ("/b", 2, 1000),
