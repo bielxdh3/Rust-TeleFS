@@ -2431,15 +2431,20 @@ async fn a_copy_of_the_volume_taken_in_the_middle_of_an_upload_recovers() {
     let fx = Fx::new(1000, 1 << 20);
     let data = pattern(3500);
     fx.put_file("/f", &data).await;
-    fx.storage.set_latency(Duration::from_millis(5000));
+    fx.storage.hold_each(Op::Put);
     let vol = fx.vol.clone();
     let task = tokio::spawn(async move { vol.process_next().await });
-    wait_until(|| fx.storage.part_count() >= 2).await;
+    // These parts go out one at a time (1000 is no multiple of the 256 block). With the third
+    // one held, two are recorded and nothing writes the database. A copy beside a commit would
+    // hit SQLite's write lock (Windows error 33), which a crash does not leave behind.
+    fx.storage.let_through(Op::Put, 2);
+    wait_until(|| fx.storage.calls(Op::Put) == 3).await;
+    assert_eq!(fx.storage.part_count(), 2, "the upload is half done");
     let crashed = fx.dir.path().join("crashed");
     copy_dir(&fx.root(), &crashed);
     task.abort();
     let _ = task.await;
-    fx.storage.set_latency(Duration::ZERO);
+    fx.storage.let_through(Op::Put, 100);
     let vol = Volume::open(&crashed, fx.storage.clone(), fx.cfg.clone()).unwrap();
     let state = vol.upload_state("/f").unwrap().unwrap().state;
     assert_eq!(
