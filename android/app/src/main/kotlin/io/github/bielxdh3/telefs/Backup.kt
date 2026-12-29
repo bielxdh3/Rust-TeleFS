@@ -127,7 +127,8 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                     continue
                 }
                 val name = freeName(parts.last(), there.map { it.name.lowercase() }.toSet())
-                val hash = hash(file.source)
+                // With no record kept there is no proof to keep, so the file is read only to be sent.
+                val hash = if (store === NoBackups) null else hash(file.source)
                 drive.add(parent, name, file.copy(hash = hash.orEmpty()))
                 // Sent in parts, it is not listed yet, so it stays on the phone.
                 val node = drive.entries.find { it.parent == parent && !it.isFolder && it.name == name }
