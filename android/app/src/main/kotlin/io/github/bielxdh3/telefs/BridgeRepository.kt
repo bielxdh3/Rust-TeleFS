@@ -42,6 +42,7 @@ class BridgeRepository(
     private val passwords: RememberedPasswords? = null,
     /** Whether the recycle bin's folder shows among the files; the bin itself is there either way. */
     private val showsTrashFolder: () -> Boolean = { true },
+    private val kept: KeptStore? = null,
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
@@ -229,6 +230,16 @@ class BridgeRepository(
 
     /** Writes the drive file [id] into [dest]. */
     suspend fun export(id: Int, dest: ParcelFileDescriptor) {
+        val drive = openId
+        if (kept != null && drive != null) {
+            val node = drive().stat(id.toULong())
+            val day = Instant.ofEpochMilli(node.mtimeMs).atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay()
+            val copy = kept.copy(drive, id, node.size.toLong(), day)
+            if (copy.isFile) {
+                copy.inputStream().use { it.copyTo(FileOutputStream(dest.fileDescriptor)) }
+                return
+            }
+        }
         val file = drive().open(id.toULong())
         try {
             val out = FileOutputStream(dest.fileDescriptor)

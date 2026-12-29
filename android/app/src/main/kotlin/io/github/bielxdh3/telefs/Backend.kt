@@ -39,6 +39,8 @@ object Backend {
         private set
     var metered: () -> Boolean = { false }
         private set
+    var kept: KeptFiles = NoKeptFiles
+        private set
     private var tried = false
 
     /**
@@ -89,7 +91,9 @@ object Backend {
             prefs.getBoolean(MainActivity.APP_LOCK, false) && prefs.getBoolean(MainActivity.HIDE_DRIVE, false)
         }
         val trashFolder = { prefs.getBoolean(MainActivity.TRASH_FOLDER, true) }
-        drives = BridgeRepository(registry, keys, passwords, trashFolder) { drive ->
+        val store = KeptStore(File(private, "offline")) { id, dest -> drives.export(id, dest) }
+        kept = store
+        drives = BridgeRepository(registry, keys, passwords, trashFolder, store) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
             TeleFsDocumentsProvider.changed(app)
         }

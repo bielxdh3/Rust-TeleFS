@@ -57,7 +57,7 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
-enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed }
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed }
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -143,6 +143,8 @@ data class AppState(
     val duplicates: List<String>? = null,
     /** The files and folders chosen to be moved or deleted together. */
     val selected: Set<Int> = emptySet(),
+    /** The file being copied to the phone to be kept there. */
+    val keeping: Int? = null,
     val passwordNote: PasswordNote? = null,
     val qrAge: Int = 0,
     /** False when the sign-in code went to an e-mail, or waits for one. */
@@ -265,6 +267,7 @@ class AppModel(
     /** One of [Thumbnails]. */
     private val thumbnailMode: () -> String = { Thumbnails.ON },
     private val metered: () -> Boolean = { false },
+    private val kept: KeptFiles = NoKeptFiles,
 ) {
     var state = signedOut()
         private set
@@ -912,7 +915,7 @@ class AppModel(
             if (session0 !== mine) return@launch
             result.fold(
                 {
-                    show(drive, it)
+                    show(drive, onPhone(it))
                     showSends()
                     showBackups()
                     change()
@@ -940,7 +943,7 @@ class AppModel(
             val read = attempt { repository.entries }
             val bin = if (state.trash == null) null else attempt { repository.trash() }
             if (session0 !== mine || state.drive != drive) return@launch
-            val entries = read.getOrDefault(state.entries)
+            val entries = read.map(::onPhone).getOrDefault(state.entries)
             val failed = done.isFailure || read.isFailure || bin?.isFailure == true
             // Closed meanwhile, it stays closed.
             val trash = state.trash?.let { bin?.getOrNull() ?: it }
@@ -1308,6 +1311,7 @@ class AppModel(
         catalogs.clear()
         listed.clear()
         set(signedOut().copy(offline = state.offline))
+        kept.clear()
         onSignOut()
         if (login == null) return cancelJobs { true }
         // What is queued stays on the phone for the next sign-in: cancelling would delete the files.
@@ -1321,6 +1325,38 @@ class AppModel(
     fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = "", selected = emptySet()))
+
+    /** [entries] of the open drive, saying which have a copy on the phone. */
+    private fun onPhone(entries: List<Entry>): List<Entry> {
+        val drive = repository.openDrive ?: return entries
+        return entries.map { if (!it.isFolder && kept.has(drive, it)) it.copy(onPhone = true) else it }
+    }
+
+    fun keepOffline(id: Int, keep: Boolean) {
+        val drive = repository.openDrive ?: return
+        val file = state.entries.find { it.id == id && !it.isFolder } ?: return
+        fun flagged(on: Boolean) = state.entries.map { if (it.id == id) it.copy(onPhone = on) else it }
+        if (!keep) {
+            kept.drop(drive, file)
+            return set(state.copy(entries = flagged(false)))
+        }
+        if (state.offline || state.keeping != null) return
+        val mine = session0
+        set(state.copy(keeping = id, handOutNote = null))
+        scope.launch {
+            val result = attempt { kept.keep(drive, file) }
+            // Signed out while copying: what was written goes too.
+            if (session0 !== mine) return@launch kept.clear()
+            val here = repository.openDrive == drive
+            set(
+                state.copy(
+                    keeping = null,
+                    entries = if (here && result.isSuccess) flagged(true) else state.entries,
+                    handOutNote = if (result.isFailure) FileNote.KeepFailed else state.handOutNote,
+                ),
+            )
+        }
+    }
 
     fun toggleSelect(id: Int) {
         if (state.readOnly || state.entries.none { it.id == id }) return

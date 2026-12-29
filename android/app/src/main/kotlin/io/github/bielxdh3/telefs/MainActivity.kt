@@ -79,6 +79,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         marks = Backend.marks,
         thumbnailMode = Backend.thumbnailMode,
         metered = Backend.metered,
+        kept = Backend.kept,
     )
     var state by mutableStateOf(model.state)
         private set

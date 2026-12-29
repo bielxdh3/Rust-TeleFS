@@ -427,6 +427,40 @@ class RealAccountTest {
     }
 
     @Test
+    fun aFileKeptOfflineSaysSoUntilItIsLetGoOrTheAccountSignsOut() {
+        val held = mutableSetOf<Int>()
+        val store = object : KeptFiles {
+            override fun has(drive: String, file: Entry) = file.id in held
+            override suspend fun keep(drive: String, file: Entry) {
+                held += file.id
+            }
+            override fun drop(drive: String, file: Entry) {
+                held -= file.id
+            }
+            override fun clear() = held.clear()
+        }
+        val model = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, kept = store)
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        model.addFiles { listOf(PickedFile("a.mp4", 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } }) }
+        val id = model.state.entries.single().id
+
+        model.keepOffline(id, true)
+        assertEquals(true, model.state.entries.single().onPhone)
+        model.refreshDrive()
+        assertEquals(true, model.state.entries.single().onPhone)
+
+        model.keepOffline(id, false)
+        assertEquals(false, model.state.entries.single().onPhone)
+
+        model.keepOffline(id, true)
+        model.askSignOut()
+        model.signOut()
+        assertEquals(emptySet<Int>(), held)
+    }
+
+    @Test
     fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
         onTheDrive()
 
