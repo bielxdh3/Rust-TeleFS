@@ -84,6 +84,14 @@ interface Repository {
      */
     fun sync(): Boolean = false
 
+    /** Whether what is sent is read back before it counts. */
+    fun setVerifyUploads(on: Boolean) = Unit
+
+    /** The most each drive keeps of files already sent, to open them again. */
+    fun setReadCacheLimit(bytes: Long) = Unit
+
+    fun clearReadCache() = Unit
+
     /** Whether an encrypted drive's password is asked again after the app restarts. */
     var asksDrivePassword: Boolean
         get() = true

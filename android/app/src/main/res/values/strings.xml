@@ -168,6 +168,9 @@
         <item quantity="other">%1$d uploads that have not finished will be lost.</item>
     </plurals>
     <string name="mobile_data">Upload over mobile data</string>
+    <string name="verify_uploads">Check after sending</string>
+    <string name="read_cache">Cache for opening files (on disk)</string>
+    <string name="clear_cache">Clear cache</string>
     <string name="hide_name">Hide file names on the lock screen</string>
     <string name="new_folder">New folder</string>
     <string name="rename_folder">Rename folder</string>

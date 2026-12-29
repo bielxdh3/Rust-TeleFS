@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use telefs_android_bridge::drives::{Device, DriveRecord, Registry, SyncState, storage_config};
 use telefs_android_bridge::error::{BridgeError, ErrorCode};
+use telefs_android_bridge::facade::Drive;
 use telefs_android_bridge::ffi;
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::{ROOT_ID, RemoteViewFile};
@@ -1256,4 +1257,84 @@ fn a_drive_is_renamed_here_and_in_its_channel() {
     assert_eq!(code(blank), ErrorCode::InvalidName);
     let missing = registry.rename("zz", "Music", &cancel);
     assert_eq!(code(missing), ErrorCode::NotFound);
+}
+
+const MIB: u64 = 1 << 20;
+
+/// Writes a file of `len` bytes and sends it; returns its id.
+async fn send(drive: &Drive<TelegramStorage<FakeTransport>>, name: &str, len: u64) -> u64 {
+    let file = drive.create_file(ROOT_ID, name).unwrap();
+    let id = file.stat().unwrap().id;
+    file.write_at(0, vec![7; len as usize], &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+    let sent = drive.run_uploads(|| true, &Cancellation::new()).await;
+    assert!(sent.unwrap());
+    id
+}
+
+#[tokio::test]
+async fn what_is_sent_is_checked_until_the_check_is_switched_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let drive = registry.open("aa", None, &Cancellation::new()).unwrap();
+
+    send(&drive, "checked", 600).await;
+    let downloads = fake.calls("get_file");
+    assert!(downloads > 0, "read back by default");
+
+    // An open drive heeds the switch at once.
+    registry.set_verify_uploads(false);
+    send(&drive, "unchecked", 700).await;
+    assert_eq!(fake.calls("get_file"), downloads);
+
+    registry.set_verify_uploads(true);
+    send(&drive, "checked again", 800).await;
+    assert!(fake.calls("get_file") > downloads);
+}
+
+#[tokio::test]
+async fn the_read_cache_is_held_to_the_chosen_size_and_can_be_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let drive = registry.open("aa", None, &Cancellation::new()).unwrap();
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        ids.push(send(&drive, name, MIB).await);
+    }
+
+    // What is cached beyond the new size goes at once.
+    registry.set_read_cache_limit(2 * MIB).unwrap();
+    let freed = registry.clear_read_cache().unwrap();
+    assert!(freed > 0 && freed <= 2 * MIB, "{freed}");
+    assert_eq!(registry.clear_read_cache().unwrap(), 0);
+
+    for &id in &ids {
+        let file = drive.open(id).unwrap();
+        let read = file.read_at(0, MIB as u32, &Cancellation::new()).await;
+        assert_eq!(read.unwrap().len() as u64, MIB);
+        file.close().unwrap();
+    }
+    let freed = registry.clear_read_cache().unwrap();
+    assert!(freed > 0 && freed <= 2 * MIB, "{freed}");
+
+    // Sent files stay within it too.
+    send(&drive, "d", MIB).await;
+    send(&drive, "e", MIB).await;
+    send(&drive, "f", MIB).await;
+    let freed = registry.clear_read_cache().unwrap();
+    assert!(freed <= 2 * MIB, "{freed}");
+}
+
+#[test]
+fn a_read_cache_larger_than_the_default_has_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry(dir.path(), &Arc::new(FakeTransport::new()));
+    // The test's device has 16 GiB free.
+    assert!(registry.drive_config().cache_limit >= 16 * GIB);
 }

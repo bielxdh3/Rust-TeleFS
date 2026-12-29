@@ -344,6 +344,19 @@ impl<T: Transport> Registry<T> {
         }
     }
 
+    /// Whether what is sent is read back before it counts.
+    pub fn set_verify_uploads(&self, _on: bool) {}
+
+    /// The most each drive keeps of files already sent, to open them again.
+    pub fn set_read_cache_limit(&self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Drop what is kept to open files again; returns the bytes freed.
+    pub fn clear_read_cache(&self) -> Result<u64> {
+        Ok(0)
+    }
+
     /// Forget which drives this phone has, for whoever signs in next. Their folders stay: the
     /// same account finds each again, with what had not been uploaded yet.
     pub fn forget(&self) -> Result<()> {
