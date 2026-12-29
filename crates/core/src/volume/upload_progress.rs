@@ -405,7 +405,13 @@ impl<S: RemoteStorage> Volume<S> {
     /// Resume every paused file of package `pack`.
     pub fn resume_upload_pack(&self, pack: u64) -> Result<u64> {
         self.require_writable()?;
-        self.inner.queue.resume_pack(pack)
+        self.inner.queue.resume(Some(pack))
+    }
+
+    /// Resume every paused file of this volume.
+    pub fn resume_all_uploads(&self) -> Result<u64> {
+        self.require_writable()?;
+        self.inner.queue.resume(None)
     }
 
     /// [`Self::upload_progress`] for the files of one package.
@@ -430,10 +436,5 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         Ok(count)
-    }
-
-    /// Resume every paused upload in this volume; returns how many there were.
-    pub fn resume_all_uploads(&self) -> Result<u64> {
-        self.inner.queue.resume_all()
     }
 }

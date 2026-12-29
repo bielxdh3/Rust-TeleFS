@@ -5376,6 +5376,27 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Ack)
     }
 
+    async fn resume_all_uploads(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
+        let volumes = if let Some(id) = only {
+            vec![self.volume_of(&id).await?.1]
+        } else {
+            let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+            let mut volumes = Vec::new();
+            for drive in drives {
+                volumes.extend(drive.run.lock().await.volume.clone());
+            }
+            volumes
+        };
+        // a drive that refuses does not keep the others paused
+        let mut outcome = Ok(ResponseBody::Ack);
+        for volume in volumes {
+            if let Err(error) = off_runtime(move || volume.resume_all_uploads()).await {
+                outcome = Err(error);
+            }
+        }
+        outcome
+    }
+
     async fn cancel_all_uploads(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
         let volumes = if let Some(id) = only {
             vec![self.volume_of(&id).await?.1]
@@ -6572,6 +6593,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
             }
             PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
+            ResumeAllUploads { drive } => self.resume_all_uploads(drive).await,
             ResumeUploadPack { drive, pack } => self.resume_upload_pack(drive, pack).await,
             CancelAllUploads { drive } => self.cancel_all_uploads(drive).await,
             SetCacheOptions { drive, cache_limit } => {
