@@ -2923,7 +2923,9 @@ fn clicking_a_package_asks_for_its_files() {
     let seen = Rc::clone(&actions);
     let mut harness = Harness::builder()
         .with_size(vec2(1_280.0, 1_000.0))
-        .with_context_setup(|ctx| crate::fonts::install(ctx))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
         .build_ui_state(
             move |ui, state: &mut UploadsState| {
                 seen.borrow_mut()
