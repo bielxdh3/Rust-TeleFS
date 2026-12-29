@@ -127,7 +127,7 @@ class UploadServiceTest {
 
     @Test
     fun theNotificationCountsThePartsOfTheFileBeingSent() {
-        executor.add("a.mp4", 20L * 1024 * 1024)
+        executor.add("a.mp4", 80L * 1024 * 1024)
         val service = create().get()
 
         service.command()
