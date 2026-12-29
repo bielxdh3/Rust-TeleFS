@@ -2691,7 +2691,9 @@ fn no_time_left_is_shown_however_steady_the_speed_is() {
     state.files.insert(("d1".into(), moving.node), moving);
     state.selected = Some(("d1".into(), 7));
     for second in 0..=60_i64 {
-        state.history.push(sample(second * 1_000, 10_000_000), 60_000);
+        state
+            .history
+            .push(sample(second * 1_000, 10_000_000), 60_000);
     }
     let harness = timed_uploads_harness(state, 60_000);
     assert_eq!(harness.query_all_by_label_contains("min left").count(), 0);

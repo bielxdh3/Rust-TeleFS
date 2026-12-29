@@ -2271,12 +2271,7 @@ fn draw_marker(painter: &Painter, rect: Rect, state: StepState, tones: &Tones) {
     }
 }
 
-fn parts_body(
-    ui: &mut Ui,
-    tones: &Tones,
-    file: &UploadFileProgress,
-    grid_columns: &mut usize,
-) {
+fn parts_body(ui: &mut Ui, tones: &Tones, file: &UploadFileProgress, grid_columns: &mut usize) {
     let states = part_states(file.total_parts, file.confirmed_parts, file.in_flight_parts);
     ui.add_space(theme::space::S);
     *grid_columns = part_grid(ui, tones, &states);
