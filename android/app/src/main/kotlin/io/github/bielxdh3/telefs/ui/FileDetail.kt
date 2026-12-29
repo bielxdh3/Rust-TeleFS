@@ -151,6 +151,14 @@ fun FileScreen(model: AppModel, state: AppState) {
     var renaming by rememberSaveable { mutableStateOf(false) }
     var deleting by rememberSaveable { mutableStateOf(false) }
     var moving by rememberSaveable { mutableStateOf(false) }
+    var warning by rememberSaveable { mutableStateOf(false) }
+    if (warning) {
+        ConfirmDialog(
+            stringResource(R.string.keep_offline),
+            stringResource(R.string.keep_offline_unencrypted),
+            { warning = false },
+        ) { model.keepOffline(file.id, true) }
+    }
     if (moving) MoveDialog(state, file, { model.move(file.id, it) }) { moving = false }
     if (renaming) {
         NameDialog(
@@ -210,23 +218,15 @@ fun FileScreen(model: AppModel, state: AppState) {
                     Row(
                         Modifier.fillMaxWidth()
                             .toggleable(file.onPhone, enabled = file.onPhone || !state.offline, role = Role.Switch) {
-                                model.keepOffline(file.id, it)
+                                // The copy is not under the drive's password: asked before it is made.
+                                if (it && state.drive?.encrypted == true) warning = true
+                                else model.keepOffline(file.id, it)
                             }
                             .heightIn(min = 56.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(stringResource(R.string.keep_offline))
-                            // Said where it is chosen: the copy is not under the drive's password.
-                            if (state.drive?.encrypted == true) {
-                                Text(
-                                    stringResource(R.string.keep_offline_unencrypted),
-                                    color = muted,
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                        }
+                        Text(stringResource(R.string.keep_offline), Modifier.weight(1f))
                         Switch(file.onPhone || state.keeping == file.id, null)
                     }
                     if (state.keeping == file.id) LinearProgressIndicator(Modifier.fillMaxWidth())

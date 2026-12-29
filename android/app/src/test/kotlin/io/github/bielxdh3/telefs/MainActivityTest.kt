@@ -10,9 +10,12 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Looper
+import android.provider.DocumentsContract
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.lifecycle.ViewModelProvider
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadExecutor
@@ -88,6 +91,37 @@ class MainActivityTest {
         rule.waitForIdle()
         idle()
         assertEquals(listOf("Viagem.mp4"), executor.uploads().map { it.name })
+    }
+
+    // A queue held for Wi-Fi sleeps up to a minute: the switch has to wake it.
+    @Test
+    fun allowingMobileDataWakesTheWaitingUploadsAtOnce() {
+        val activity = open()
+        activity.addUpload()
+        while (startedService() != null) Unit
+
+        val model = ViewModelProvider(activity)[AppViewModel::class.java].model
+        model.select(Tab.Settings)
+        rule.onNode(isToggleable() and hasText(activity.getString(R.string.mobile_data))).performScrollTo().performClick()
+        rule.waitForIdle()
+        idle()
+
+        assertEquals(service, startedService())
+    }
+
+    // The system keeps the list of drives until told: the lock can hide or show them.
+    @Test
+    fun turningTheAppLockTellsTheSystemTheDrivesChanged() {
+        val activity = open()
+        val lock = ViewModelProvider(activity)[AppViewModel::class.java].lock(activity)
+        val roots = DocumentsContract.buildRootsUri("${app.packageName}.documents")
+        fun told() = shadowOf(app.contentResolver).notifiedUris.count { it.uri == roots }
+        val before = told()
+
+        lock.set(true)
+        assertEquals(before + 1, told())
+        lock.set(false)
+        assertEquals(before + 2, told())
     }
 
     @Test

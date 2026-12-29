@@ -169,7 +169,6 @@ private fun ColumnScope.Qr(model: AppModel, state: AppState) {
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.qr_demo), model::qrScanned)
     OutlineButton(stringResource(R.string.use_phone), model::usePhone)
-    if (!state.demo) Fine(stringResource(R.string.session_stays))
 }
 
 @Composable
@@ -300,7 +299,7 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     var country by rememberSaveable { mutableStateOf(0) }
     var open by remember { mutableStateOf(false) }
     val send = { model.sendCode(number, COUNTRIES[country].second) }
-    Heading(R.string.phone_title, R.string.phone_text)
+    Title(stringResource(R.string.phone_title))
     if (state.demo) Fine(stringResource(R.string.demo_phone))
     LinkButton(stringResource(R.string.country, stringResource(COUNTRIES[country].first), COUNTRIES[country].second), {
         open = true
@@ -338,7 +337,6 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
         )
     }
     AboveKeyboard { MainButton(stringResource(R.string.send_code), send, enabled = !state.offline) }
-    if (!state.demo) Fine(stringResource(R.string.session_stays))
 }
 
 @Composable
@@ -371,7 +369,6 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
     AboveKeyboard { MainButton(stringResource(R.string.sign_in), send) }
-    Fine(stringResource(R.string.code_next))
 }
 
 @Composable
@@ -379,7 +376,7 @@ private fun ColumnScope.Password(model: AppModel, state: AppState) {
     // Not saveable: a password stays out of the saved instance state.
     var password by remember { mutableStateOf("") }
     val send = { model.submitPassword(password) }
-    Heading(R.string.password_title, R.string.password_text)
+    Title(stringResource(R.string.password_title))
     if (state.demo) Fine(stringResource(R.string.demo_password))
     Field(
         password,
@@ -403,7 +400,6 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
     val unlock = { model.unlockDrive(password) }
     IconButton({ model.back() }, Modifier.offset(x = (-12).dp)) { Icon(Icons.back, stringResource(R.string.back)) }
     Title(stringResource(R.string.unlock_title, state.drive?.name.orEmpty()))
-    Text(stringResource(R.string.unlock_text), color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (state.demo) Fine(stringResource(R.string.demo_drive_password, FakeRepository.DRIVE_PASSWORD))
     Field(
         password,
