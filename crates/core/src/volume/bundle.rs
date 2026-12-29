@@ -21,6 +21,8 @@ const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
     SELECT 1 FROM nodes n WHERE n.id = p.node AND n.deleted = 1 AND n.deleted_at <= :cut)";
 /// Most times a small group waits for more files, however steadily they keep coming.
 const MAX_WAITS: u32 = 5;
+/// The least time between two questions about the messages of copies.
+const COPY_CHECK_SPACING: Duration = Duration::from_secs(1);
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
@@ -521,6 +523,15 @@ impl<S: RemoteStorage> Volume<S> {
                 refs.push(remote.clone());
                 refs.len() - 1
             });
+        }
+        // Explorer writes one file after another, so copies arrive one by one: spacing the
+        // questions lets those that came meanwhile share the next one.
+        if !refs.is_empty() {
+            let last = *lock(&self.inner.copies_asked);
+            if let Some(last) = last {
+                tokio::time::sleep_until(last + COPY_CHECK_SPACING).await;
+            }
+            *lock(&self.inner.copies_asked) = Some(tokio::time::Instant::now());
         }
         let answers = self.inner.storage.check_parts(&refs).await;
         for (member, remote) in held {
