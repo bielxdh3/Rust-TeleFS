@@ -389,15 +389,17 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok(cancelled)
         })?;
+        // only now is the data gone for good: a rollback brings the rows back and needs it
         let mut discarded = Ok(());
         for &at in &cancelled {
             states[at].bump_all();
             states[at].staged = false;
             states[at].unsynced = false;
             self.cancel_node(ids[at]);
-            discarded = discarded.and(self.inner.cache.discard(ids[at]));
+            discarded = discarded.and(self.inner.cache.discard_file(ids[at]));
         }
-        discarded.map(|()| cancelled.len() as u64)
+        discarded?;
+        Ok(cancelled.len() as u64)
     }
 
     /// Resume every paused file of package `pack`.
