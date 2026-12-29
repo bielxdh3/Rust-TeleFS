@@ -3056,7 +3056,6 @@ fn cancel_all_asks_first_and_then_sends_one_request() {
         vec![RequestBody::CancelAllUploads { drive: None }]
     );
 }
-}
 
 #[test]
 fn errors_from_the_drive_engine_are_explained_in_both_languages() {
