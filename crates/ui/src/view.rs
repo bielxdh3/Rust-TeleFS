@@ -6785,7 +6785,7 @@ mod tests {
         state.model.prefs.lang = Some(Lang::EnUs);
         state
             .model
-            .handle(crate::model::Incoming::AgentStartError(Some(
+            .handle(crate::backend::Incoming::AgentStartError(Some(
                 telefs_ipc::start_error::StartError::new("logging_failed", "os error 5"),
             )));
         let mut harness = harness_for(state, vec2(1_080.0, 800.0));
