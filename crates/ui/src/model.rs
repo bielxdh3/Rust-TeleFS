@@ -868,6 +868,7 @@ pub(crate) fn localized_message(message: &str) -> String {
         "could not delete the local files of the removed drive: {}",
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
+        "Watched folder: {}",
     ] {
         if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
             return crate::i18n::trf(template, &[localized_message(detail)]);

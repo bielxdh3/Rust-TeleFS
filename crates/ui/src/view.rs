@@ -2975,6 +2975,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ..
                     } => {
                         widgets::field(ui, "Folder on this PC", path, r"C:\Users\you\Pictures", false, 4096);
+                        let chosen = std::path::Path::new(path.trim().trim_matches('"'));
+                        if let Some(name) = chosen.file_name() {
+                            widgets::small_muted(ui, tf!("Files go to /Backup/{} on the drive.", name.to_string_lossy()));
+                        }
                         ui.add_space(theme::space::S);
                         ui.checkbox(remove, tr("Move: delete from this PC once it is on the drive"));
                         // the risk is said when it is chosen
