@@ -14,6 +14,9 @@ data class SavedSend(
     /** Sent by a backup: its folder on the phone and the file's path in it. */
     val tree: String? = null,
     val path: String? = null,
+    /** And which version of it: [PhoneFile.stamp] and [PhoneFile.hash]. */
+    val stamp: String? = null,
+    val hash: String? = null,
 )
 
 /** The sends that have not finished, kept across restarts. */

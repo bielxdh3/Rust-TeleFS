@@ -509,13 +509,16 @@ class AppModel(
         }
     }
 
-    /** A large file of a backup is on the drive now: with its number kept, a move can delete it. */
+    /** A large file of a backup is on the drive now: with its proof kept, a move can delete it. */
     private fun sentByBackup(sent: SavedSend) {
         val path = sent.path ?: return
         if (repository.openDrive != sent.drive) return
         val folder = backups.folders.find { it.drive == sent.drive && it.tree == sent.tree } ?: return
+        // A newer version was queued meanwhile: this send says nothing about it.
+        if (backups.sent(folder, path) != sent.stamp) return
+        val hash = sent.hash?.takeIf { it.isNotEmpty() } ?: return
         val node = repository.entries.find { it.parent == sent.parent && !it.isFolder && it.name == sent.name } ?: return
-        backups.mark(folder, nodeKey(path), node.id.toString())
+        backups.mark(folder, nodeKey(path), proof(node, hash))
     }
 
     /** With [tree], the folder of the phone that is being backed up through this. */
@@ -533,7 +536,10 @@ class AppModel(
             if (file.size <= room() / 2) return phone.open(file.source).use { into.add(parent, name, it) }
             if (!maySend()) throw java.io.IOException("Held until the phone may send")
             val path = tree?.let { file.path }
-            val saved = SavedSend(drive, parent, name, file.size, file.source, tree = tree, path = path)
+            val saved = SavedSend(
+                drive, parent, name, file.size, file.source,
+                tree = tree, path = path, stamp = file.stamp, hash = file.hash,
+            )
             sendInParts(saved, into) { sends.open(file.source) }
         }
     }
