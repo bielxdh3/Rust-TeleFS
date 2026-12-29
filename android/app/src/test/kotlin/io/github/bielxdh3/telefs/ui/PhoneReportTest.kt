@@ -25,6 +25,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.compose.ui.test.onRoot
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -196,13 +197,20 @@ class PhoneReportTest {
         rule.waitForIdle()
     }
 
+    // Not assertIsDisplayed: it passes for the sliver of a button the phone showed.
+    private fun assertWholeAboveTheKeyboard(label: String) {
+        val bottom = rule.onNodeWithText(label).getUnclippedBoundsInRoot().bottom
+        val top = rule.onRoot().getUnclippedBoundsInRoot().bottom - with(rule.density) { 300.toDp() }
+        assertTrue("$label ends at $bottom, the keyboard starts at $top", bottom <= top)
+    }
+
     @Test
     fun theKeyboardLeavesSendCodeInSight() {
         show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
 
         typeWithTheKeyboardOpen()
 
-        rule.onNodeWithText("Send code").assertIsDisplayed()
+        assertWholeAboveTheKeyboard("Send code")
     }
 
     @Test
@@ -213,6 +221,6 @@ class PhoneReportTest {
 
         typeWithTheKeyboardOpen()
 
-        rule.onNodeWithText("Unlock").assertIsDisplayed()
+        assertWholeAboveTheKeyboard("Unlock")
     }
 }
