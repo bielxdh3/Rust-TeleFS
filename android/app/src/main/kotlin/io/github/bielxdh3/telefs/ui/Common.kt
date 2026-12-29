@@ -135,10 +135,11 @@ fun MainButton(text: String, onClick: () -> Unit, enabled: Boolean = true) =
     Button(onClick, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled, shape = RoundedCornerShape(8.dp)) { Text(text) }
 
 @Composable
-fun LinkButton(text: String, onClick: () -> Unit) =
+fun LinkButton(text: String, onClick: () -> Unit, enabled: Boolean = true) =
     TextButton(
         onClick,
         Modifier.heightIn(min = 48.dp),
+        enabled,
         shape = RoundedCornerShape(8.dp),
         // As in the mockup: the text's color and underlined, so a link does not rest on color.
         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),

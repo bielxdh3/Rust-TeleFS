@@ -309,4 +309,5 @@
     <string name="keep_offline">Keep offline</string>
     <string name="keep_offline_unencrypted">The copy on this phone is not protected by the drive password.</string>
     <string name="note_keep_failed">Could not keep it on the phone.</string>
+    <string name="code_resent">Code sent again.</string>
 </resources>

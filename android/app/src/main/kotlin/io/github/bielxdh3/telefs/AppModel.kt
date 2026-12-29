@@ -59,6 +59,9 @@ class DriveNotReady : Exception()
 
 enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed }
 
+/** How long before the sign-in code can be asked for again, in seconds. */
+const val RESEND_SECONDS = 30
+
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
 
@@ -147,6 +150,10 @@ data class AppState(
     val keeping: Int? = null,
     val passwordNote: PasswordNote? = null,
     val qrAge: Int = 0,
+    /** Seconds until the sign-in code may be asked for again. */
+    val resendWait: Int = 0,
+    /** The code was sent again, so the screen says so. */
+    val codeResent: Boolean = false,
     /** False when the sign-in code went to an e-mail, or waits for one. */
     val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
     val connectionFailed: Boolean = false,
@@ -571,7 +578,7 @@ class AppModel(
         if (new.screen == Screen.Main) takeIncoming()
     }
 
-    private fun show(screen: Screen) = set(state.copy(screen = screen, error = null, qrAge = 0))
+    private fun show(screen: Screen) = set(state.copy(screen = screen, error = null, qrAge = 0, resendWait = 0, codeResent = false))
 
     private fun fail(error: SignInError) = set(state.copy(error = error))
 
@@ -657,8 +664,16 @@ class AppModel(
     }
 
     /** Telegram picks the next way it has: another message, a text or a call. */
-    fun resendCode() = telegram({ login, cancel -> login.resendCode(cancel) }) { delivery ->
-        set(state.copy(codeDelivery = delivery, error = null))
+    fun resendCode() {
+        if (state.resendWait > 0 || state.offline) return
+        // The demonstration has nothing to send, and still answers the tap.
+        if (login == null) return set(state.copy(resendWait = RESEND_SECONDS, codeResent = true, error = null))
+        if (asking) return
+        // Waiting from the tap, so a second one cannot go out while this one is.
+        set(state.copy(resendWait = RESEND_SECONDS, codeResent = false))
+        telegram({ login, cancel -> login.resendCode(cancel) }) { delivery ->
+            set(state.copy(codeDelivery = delivery, codeResent = true, error = null))
+        }
     }
 
     fun submitCode(code: String) = when {
@@ -1754,6 +1769,7 @@ class AppModel(
     /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
+        if (state.resendWait > 0) set(state.copy(resendWait = state.resendWait - 1))
         if (state.screen == Screen.Main) refresh()
     }
 }

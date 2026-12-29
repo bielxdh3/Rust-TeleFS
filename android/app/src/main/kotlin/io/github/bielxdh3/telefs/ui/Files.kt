@@ -203,7 +203,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
             Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
                 MainButton(stringResource(R.string.drive_create), { naming = true })
-                if (!state.demo) LinkButton(stringResource(R.string.drive_create_password)) { locking = true }
+                if (!state.demo) LinkButton(stringResource(R.string.drive_create_password), { locking = true })
             }
         }
         for (drive in state.drives) {
