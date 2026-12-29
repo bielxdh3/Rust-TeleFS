@@ -2640,7 +2640,9 @@ async fn settings_change_mid_file(part: u64, next: u64, change: fn(&Vol)) {
     assert_eq!(v.read(h, 0, data.len()).await.unwrap(), data);
     assert_eq!(shown, part * BLOCK);
 
-    put(&v, "/next", b"x").await;
+    let h = v.create("/next").unwrap();
+    v.write(h, 0, b"x").await.unwrap();
+    v.close(h).unwrap();
     let progress = v.upload_progress(0).unwrap().0.remove(0);
     assert_eq!(progress.part_size_bytes, next * BLOCK);
 }
