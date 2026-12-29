@@ -338,6 +338,7 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
         model.editing()
     }
     CodeBoxes(code, type, state.error, send)
+    LinkButton(stringResource(R.string.resend_code), model::resendCode)
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)

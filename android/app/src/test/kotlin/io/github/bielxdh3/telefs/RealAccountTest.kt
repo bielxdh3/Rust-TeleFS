@@ -47,6 +47,11 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
         return delivery
     }
 
+    override suspend fun resendCode(cancel: Cancellation): CodeDelivery {
+        calls += "resend"
+        return delivery
+    }
+
     override suspend fun submitCode(code: String, cancel: Cancellation): LoginState {
         if (code != "24680") throw BridgeException.Failed("code_invalid", null)
         return LoginState.PasswordRequired("a hint")
@@ -305,6 +310,18 @@ class RealAccountTest {
 
         assertEquals(listOf("FromThePc"), names())
         assertEquals(before + 1, registry.syncs)
+    }
+
+    @Test
+    fun theSignInCodeCanBeAskedForAgain() {
+        model.start()
+        model.sendCode("11987654321", "+55")
+        login.delivery = CodeDelivery.EMAIL
+
+        model.resendCode()
+
+        assertEquals("resend", login.calls.last())
+        assertEquals(CodeDelivery.EMAIL, state.codeDelivery)
     }
 
     @Test

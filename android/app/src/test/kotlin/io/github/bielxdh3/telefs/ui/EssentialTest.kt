@@ -61,4 +61,13 @@ class EssentialTest {
 
         rule.onNodeWithContentDescription("Refresh").assertExists()
     }
+
+    @Test
+    fun theCodeScreenOffersToSendItAgain() {
+        model.usePhone()
+        model.sendCode("11987654321")
+        show { SignInScreen(model, it) }
+
+        rule.onNodeWithText("Send the code again").assertExists()
+    }
 }

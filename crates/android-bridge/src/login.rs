@@ -16,7 +16,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telefs_telegram::auth::{Auth, AuthError, AuthState, Clock};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::transport::{CodeVia, Transport};
+use telefs_telegram::transport::{CodeInfo, CodeVia, Transport};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -65,13 +65,17 @@ impl<T: Transport> Login<T> {
         let auth = self.auth.clone();
         self.step(cancel, async move {
             auth.request_code(&phone).await?;
-            let via = auth.code_info().await.map(|info| info.via);
-            Ok(match via {
-                Some(CodeVia::Email) => CodeDelivery::Email,
-                Some(CodeVia::EmailSetupSent) => CodeDelivery::EmailSetupSent,
-                Some(CodeVia::EmailSetup) => CodeDelivery::EmailSetup,
-                _ => CodeDelivery::Phone,
-            })
+            Ok(delivery(auth.code_info().await))
+        })
+        .await
+    }
+
+    /// Send the pending code again, the next way Telegram offers. Returns where it went.
+    pub async fn resend_code(&self, cancel: &Cancellation) -> Result<CodeDelivery> {
+        let auth = self.auth.clone();
+        self.step(cancel, async move {
+            auth.resend_code().await?;
+            Ok(delivery(auth.code_info().await))
         })
         .await
     }
@@ -135,5 +139,14 @@ impl<T: Transport> Login<T> {
 
     fn qr(&self) -> MutexGuard<'_, CancellationToken> {
         self.qr.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn delivery(info: Option<CodeInfo>) -> CodeDelivery {
+    match info.map(|info| info.via) {
+        Some(CodeVia::Email) => CodeDelivery::Email,
+        Some(CodeVia::EmailSetupSent) => CodeDelivery::EmailSetupSent,
+        Some(CodeVia::EmailSetup) => CodeDelivery::EmailSetup,
+        _ => CodeDelivery::Phone,
     }
 }

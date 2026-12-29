@@ -26,6 +26,7 @@
     <string name="code_label">Código</string>
     <string name="sign_in">Entrar</string>
     <string name="change_number">Trocar número</string>
+    <string name="resend_code">Reenviar o código</string>
     <string name="demo_code">Demonstração: o código é %1$s.</string>
     <string name="password_title">Digite a sua senha</string>
     <string name="password_text">Esta conta usa verificação em duas etapas.</string>

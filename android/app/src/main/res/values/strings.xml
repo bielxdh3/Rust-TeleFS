@@ -26,6 +26,7 @@
     <string name="code_label">Code</string>
     <string name="sign_in">Sign in</string>
     <string name="change_number">Change number</string>
+    <string name="resend_code">Send the code again</string>
     <string name="demo_code">Demo: the code is %1$s.</string>
     <string name="password_title">Enter your password</string>
     <string name="password_text">This account uses two-step verification.</string>

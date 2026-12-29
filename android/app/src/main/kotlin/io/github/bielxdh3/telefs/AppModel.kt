@@ -604,6 +604,11 @@ class AppModel(
         }
     }
 
+    /** Telegram picks the next way it has: another message, a text or a call. */
+    fun resendCode() = telegram({ login, cancel -> login.resendCode(cancel) }) { delivery ->
+        set(state.copy(codeDelivery = delivery, error = null))
+    }
+
     fun submitCode(code: String) = when {
         login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, ::reached)
         code == FakeRepository.CODE -> show(Screen.Password)
