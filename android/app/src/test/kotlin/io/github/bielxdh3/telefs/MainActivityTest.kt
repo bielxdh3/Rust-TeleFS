@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Looper
 import androidx.compose.ui.test.hasText
@@ -87,6 +88,23 @@ class MainActivityTest {
         rule.waitForIdle()
         idle()
         assertEquals(listOf("Viagem.mp4"), executor.uploads().map { it.name })
+    }
+
+    @Test
+    fun theAppGoesOfflineWithTheNetworkAndComesBackWithIt() {
+        val activity = open()
+        val model = ViewModelProvider(activity)[AppViewModel::class.java].model
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        val watching = shadowOf(connectivity).networkCallbacks
+        val network = connectivity.activeNetwork!!
+
+        watching.forEach { it.onLost(network) }
+        idle()
+        assertEquals(true, model.state.offline)
+
+        watching.forEach { it.onAvailable(network) }
+        idle()
+        assertFalse(model.state.offline)
     }
 
     @Test

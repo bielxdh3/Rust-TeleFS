@@ -1178,9 +1178,11 @@ class AppModel(
     fun toggleSort() = set(state.copy(byName = !state.byName))
 
     fun setOffline(offline: Boolean) {
+        if (offline == state.offline) return
         set(state.copy(offline = offline))
         onOffline(offline)
         if (!offline) discover()
+        if (!offline && state.screen == Screen.Phone) start()
         if (!offline && state.current != null) onUploadAction(false)
     }
 

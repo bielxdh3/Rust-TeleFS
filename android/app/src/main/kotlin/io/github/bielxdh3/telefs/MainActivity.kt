@@ -6,9 +6,13 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -250,14 +254,26 @@ class MainActivity : ComponentActivity() {
         if (viewModel.model.viewing) viewCopy(this, copy) else sendCopy(this, copy)
     }
 
+    /** Reports on the main thread whether there is a network to reach Telegram with. */
+    private val network = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = viewModel.model.setOffline(false)
+
+        override fun onLost(network: Network) = viewModel.model.setOffline(true)
+    }
+
     override fun onStart() {
         super.onStart()
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        // With no network at all, nothing is ever reported.
+        viewModel.model.setOffline(connectivity.activeNetwork == null)
+        connectivity.registerDefaultNetworkCallback(network, Handler(Looper.getMainLooper()))
         viewModel.lock(this).started(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(APP_LOCK, false))
         viewModel.model.foregrounded()
     }
 
     override fun onStop() {
         super.onStop()
+        getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
         viewModel.lock(this).stopped()
     }
 
