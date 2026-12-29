@@ -323,7 +323,7 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 8,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         },
     )
     .await;
@@ -347,7 +347,7 @@ async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 8,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         },
     )
     .await;
@@ -362,7 +362,7 @@ async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 16,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         },
     )
     .await;
@@ -395,7 +395,7 @@ async fn a_stalled_drive_takes_nothing_from_another_drives_ram_buffer() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 8,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         },
     )
     .await;
@@ -473,7 +473,7 @@ async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: (LIMIT / MIB) as u16,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         },
     )
     .await;
@@ -5393,7 +5393,7 @@ async fn a_new_write_mode_mounts_running_drives_again() {
     let set = |mode| RequestBody::SetWriteMode {
         mode,
         buffer_limit_mb: 256,
-        upload_part_size_mb: 32,
+        upload_part_size_mb: None,
     };
     ok(&fx.agent, set(WriteMode::SaveSsd)).await;
     assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 1, "same mode");
@@ -8877,7 +8877,7 @@ async fn an_upload_cut_by_an_agent_restart_still_syncs_to_the_other_pc() {
     let request = RequestBody::SetWriteMode {
         mode: WriteMode::SaferPowerLoss,
         buffer_limit_mb: 64,
-        upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+        upload_part_size_mb: None,
     };
     ok(&pcs.first.agent, request).await;
     let request = RequestBody::Unmount {
@@ -10162,30 +10162,6 @@ async fn a_new_import_does_not_reuse_an_older_listing_of_the_chat() {
 }
 
 #[tokio::test]
-async fn a_new_upload_part_size_reaches_a_mounted_drive() {
-    let fx = fixture(fast(), true).await;
-    let drive = add(&fx.agent, "Parts", "X:").await;
-    let set = |upload_part_size_mb| RequestBody::SetWriteMode {
-        mode: WriteMode::SaferPowerLoss,
-        buffer_limit_mb: 8,
-        upload_part_size_mb,
-    };
-    ok(&fx.agent, set(32)).await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    ok(&fx.agent, set(128)).await;
-
-    fx.transport.close_gate("send_document");
-    write_file(&volume, "/new.bin", b"new file").await;
-    let (files, _) = volume.upload_progress(0).unwrap();
-    fx.transport.open_gate("send_document");
-    settled(&fx.agent, &drive.id).await;
-    fx.agent.shutdown().await;
-
-    assert_eq!(files[0].part_size_bytes, 128 << 20);
-}
-
-#[tokio::test]
 async fn the_imported_chats_folder_goes_away_with_the_last_import() {
     let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
@@ -10247,7 +10223,7 @@ async fn an_emptied_drive_can_turn_encryption_off() {
 }
 
 #[tokio::test]
-async fn the_chosen_upload_part_size_is_used_in_ram_mode() {
+async fn a_part_size_sent_over_ipc_is_ignored_in_ram_mode() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "Parts", "X:").await;
     ok(
@@ -10255,7 +10231,7 @@ async fn the_chosen_upload_part_size_is_used_in_ram_mode() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 1024,
-            upload_part_size_mb: 128,
+            upload_part_size_mb: Some(128),
         },
     )
     .await;
@@ -10269,7 +10245,7 @@ async fn the_chosen_upload_part_size_is_used_in_ram_mode() {
     settled(&fx.agent, &drive.id).await;
     fx.agent.shutdown().await;
 
-    assert_eq!(files[0].part_size_bytes, 128 << 20);
+    assert_eq!(files[0].part_size_bytes, 32 << 20);
 }
 
 /// 1.0.x refuses fields it does not know, so the files it reads must keep its shape.

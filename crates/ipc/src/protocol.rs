@@ -39,8 +39,7 @@ pub const MIN_WRITE_BUFFER_MB: u16 = 8;
 /// The wire's own bound; what a PC really allows is its physical memory (see `write_buffer`).
 pub const MAX_WRITE_BUFFER_MB: u16 = u16::MAX;
 pub const DEFAULT_WRITE_BUFFER_MB: u16 = 1024;
-pub const DEFAULT_UPLOAD_PART_SIZE_MB: u16 = 32;
-pub const UPLOAD_PART_SIZE_MB_OPTIONS: [u16; 3] = [DEFAULT_UPLOAD_PART_SIZE_MB, 64, 128];
+pub const UPLOAD_PART_SIZE_MB: u16 = 32;
 
 /// How writes from the mounted filesystem are held until the remote confirms them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -196,10 +195,6 @@ fn check_drive_size(bytes: u64) -> Result<(), String> {
     } else {
         Err("The drive size must be between 1 GB and 8 PB.".into())
     }
-}
-
-fn default_upload_part_size_mb() -> u16 {
-    DEFAULT_UPLOAD_PART_SIZE_MB
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,8 +430,9 @@ pub enum RequestBody {
     SetWriteMode {
         mode: WriteMode,
         buffer_limit_mb: u16,
-        #[serde(default = "default_upload_part_size_mb")]
-        upload_part_size_mb: u16,
+        /// Sent by older windows. Ignored: parts are always [`UPLOAD_PART_SIZE_MB`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upload_part_size_mb: Option<u16>,
     },
     /// Turn block encryption on (creates the key under `password`) or off for new uploads.
     SetEncryption {
@@ -693,16 +689,12 @@ impl RequestBody {
                 Ok(())
             }
             SetWriteMode {
-                buffer_limit_mb,
-                upload_part_size_mb,
-                ..
+                buffer_limit_mb, ..
             } => {
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(buffer_limit_mb) {
                     Err(format!(
                         "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB."
                     ))
-                } else if !UPLOAD_PART_SIZE_MB_OPTIONS.contains(upload_part_size_mb) {
-                    Err("Upload part size must be 32, 64, or 128 MiB.".into())
                 } else {
                     Ok(())
                 }
@@ -1554,35 +1546,14 @@ mod tests {
     }
 
     #[test]
-    fn write_settings_accept_only_supported_upload_part_sizes() {
-        for upload_part_size_mb in [32, 64, 128] {
+    fn a_part_size_from_an_older_window_is_accepted_and_ignored() {
+        for size in [32, 64, 128, 48] {
             let body = format!(
-                r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256,"upload_part_size_mb":{upload_part_size_mb}}}"#
+                r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256,"upload_part_size_mb":{size}}}"#
             );
-            let request = serde_json::from_str::<RequestBody>(&body);
-            assert!(request.is_ok(), "{body}: {request:?}");
-            assert!(request.unwrap().validate().is_ok(), "{body}");
+            let request = serde_json::from_str::<RequestBody>(&body).unwrap();
+            assert!(request.validate().is_ok(), "{body}");
         }
-
-        let body = r#"{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256,"upload_part_size_mb":48}"#;
-        let request = serde_json::from_str::<RequestBody>(body).unwrap();
-        assert!(request.validate().is_err(), "{body}");
-    }
-
-    #[test]
-    fn legacy_write_mode_requests_default_to_32_mib_upload_parts() {
-        let request: RequestBody = serde_json::from_str(
-            r#"{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            request,
-            RequestBody::SetWriteMode {
-                mode: WriteMode::SaveSsd,
-                buffer_limit_mb: 256,
-                upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
-            }
-        );
     }
 
     #[test]

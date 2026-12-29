@@ -286,14 +286,9 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Part size: {}", "Tamanho de cada parte: {}"),
     ("Advanced", "Avançado"),
     ("Experimental", "Experimental"),
-    ("Upload part size", "Tamanho das partes de upload"),
     (
         "Group small files into one upload",
         "Agrupar arquivos pequenos em um só envio",
-    ),
-    (
-        "Upload part size must be 32, 64, or 128 MiB.",
-        "O tamanho das partes de upload deve ser 32, 64 ou 128 MiB.",
     ),
     ("{} parts of {}", "{} partes de {}"),
     ("Sending to Telegram", "Enviando para o Telegram"),
