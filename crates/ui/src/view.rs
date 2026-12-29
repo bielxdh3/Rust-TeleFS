@@ -2898,6 +2898,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         .cloned()
         .collect();
     let buffer_cap = model.write_buffer_cap_mb();
+    let on_hard_disk = model.on_hard_disk;
     let buffer_automatic = model.drive_buffer_mb(None);
     let other_buffers = match &model.dialog {
         Some(Dialog::DriveSettings { drive, .. }) => model.write_buffers_mb(Some(drive)),
@@ -2966,6 +2967,27 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
                         dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
+                    }
+                    Dialog::WatchFolder {
+                        path,
+                        remove,
+                        watching,
+                        ..
+                    } => {
+                        widgets::field(ui, "Folder on this PC", path, r"C:\Users\you\Pictures", false, 4096);
+                        ui.add_space(theme::space::S);
+                        ui.checkbox(remove, tr("Move: delete from this PC once it is on the drive"));
+                        // the risk is said when it is chosen
+                        if *remove {
+                            widgets::small_muted(ui, "The originals are deleted from this PC.");
+                        }
+                        if *watching {
+                            ui.add_space(theme::space::S);
+                            if widgets::button(ui, widgets::Kind::Ghost, None, "Stop watching", !busy).clicked() {
+                                actions.push(Action::StopWatchFolder);
+                            }
+                        }
+                        dialog_buttons(ui, actions, Action::SubmitWatchFolder, "Watch this folder", busy, false);
                     }
                     Dialog::KeepOffline { drive, path, .. } => {
                         widgets::field(ui, "File or folder on the drive", path, "/Photos", false, 4096);
@@ -3055,6 +3077,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         if drive_settings_mounted && widgets::button(ui, widgets::Kind::Secondary, None, "Keep offline", !busy).clicked() {
                             actions.push(Action::ShowKeepOffline(drive.clone()));
                         }
+                        if drive_settings_mounted && widgets::button(ui, widgets::Kind::Secondary, None, "Watched folder", !busy).clicked() {
+                            actions.push(Action::ShowWatchFolder(drive.clone()));
+                        }
                         advanced(ui, |ui| {
                             ui.add_enabled_ui(*read_cache, |ui| {
                                 cache_age(ui, retention);
@@ -3079,6 +3104,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                     false,
                                     4096,
                                 );
+                                if on_hard_disk(cache_dir.trim()) {
+                                    widgets::small_muted(
+                                        ui,
+                                        "That folder is on a hard disk (HD): opening files is slower.",
+                                    );
+                                }
                             });
                             if drive_settings_mounted {
                                 ui.add_space(theme::space::S);
@@ -3431,6 +3462,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
         Dialog::KeepOffline { .. } => "Keep offline",
+        Dialog::WatchFolder { .. } => "Watched folder",
         Dialog::DriveSettings { .. } => "Drive settings",
         Dialog::Unlock { .. } => "Unlock drive",
         Dialog::EnableEncryption { .. } => "Enable encryption",
@@ -3456,7 +3488,8 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. }
-        | Dialog::KeepOffline { drive, .. } => Busy::Drive(drive.clone()),
+        | Dialog::KeepOffline { drive, .. }
+        | Dialog::WatchFolder { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
@@ -6356,6 +6389,37 @@ mod tests {
         open_advanced(&mut harness);
         harness.get_by_label("Use cache");
         harness.get_by_label("Cache folder");
+    }
+
+    /// Owner, 27/12: choosing a cache folder on a hard disk says so, at the choice.
+    #[test]
+    fn a_cache_folder_on_a_hard_disk_is_warned_about() {
+        const WARNING: &str = "That folder is on a hard disk (HD): opening files is slower.";
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        state.model.on_hard_disk = |folder| folder.starts_with("H:");
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        open_advanced(&mut harness);
+        for (folder, warned) in [(r"H:\Cache", true), (r"S:\Cache", false), ("", false)] {
+            let Some(Dialog::DriveSettings { cache_dir, .. }) =
+                &mut harness.state_mut().model.dialog
+            else {
+                panic!("no drive settings");
+            };
+            *cache_dir = folder.into();
+            harness.run_steps(4);
+            assert_eq!(
+                harness.query_by_label(WARNING).is_some(),
+                warned,
+                "{folder:?}"
+            );
+        }
     }
 
     #[test]

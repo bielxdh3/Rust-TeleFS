@@ -307,5 +307,7 @@
     <string name="keep_offline">Keep offline</string>
     <string name="keep_offline_unencrypted">The copy on this phone is not protected by the drive password.</string>
     <string name="note_keep_failed">Could not keep it on the phone.</string>
+    <string name="keep_folder_failed">Some files could not be kept on the phone.</string>
+    <string name="remove_download_named">Remove %1$s from the list</string>
     <string name="code_resent">Code sent again.</string>
 </resources>

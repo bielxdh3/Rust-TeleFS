@@ -995,6 +995,72 @@ pub fn refresh_autostart_command() {
     }
 }
 
+/// Whether `folder` is on a spinning disk. Only a drive-letter path is looked at, and a disk
+/// Windows cannot answer for counts as not.
+// shortcut: a volume mounted inside a folder answers for its drive letter
+#[cfg(windows)]
+pub fn on_hard_disk(folder: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+
+    let &[letter, b':', ..] = folder.as_bytes() else {
+        return false;
+    };
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let volume: Vec<u16> = format!(r"\\.\{}:", char::from(letter))
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: a NUL-terminated name; no access is asked, so no elevation is needed.
+    let handle = unsafe {
+        CreateFileW(
+            volume.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut returned = 0;
+    // SAFETY: both buffers are live for the call and passed with their own sizes, and the
+    // handle is closed once.
+    let ok = unsafe {
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::from_ref(&query).cast(),
+            size_of_val(&query) as u32,
+            std::ptr::from_mut(&mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(handle);
+        ok
+    };
+    ok != 0 && answer.IncursSeekPenalty != 0
+}
+
 #[cfg(windows)]
 fn system_language() -> crate::i18n::Lang {
     use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;

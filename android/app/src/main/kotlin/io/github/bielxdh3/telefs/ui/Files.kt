@@ -85,6 +85,7 @@ import io.github.bielxdh3.telefs.NEW_DRIVE_NAME
 import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.fileKind
+import io.github.bielxdh3.telefs.filesIn
 import io.github.bielxdh3.telefs.formatSize
 import io.github.bielxdh3.telefs.itemsQuantity
 import io.github.bielxdh3.telefs.monthLabel
@@ -636,5 +637,12 @@ private fun KeepFolder(model: AppModel, state: AppState, folder: Int) {
     ) {
         Text(stringResource(R.string.keep_offline), Modifier.weight(1f))
         Switch(on, null)
+    }
+    if (on && state.filesIn(folder).any { it.id in state.unkept }) {
+        Text(
+            stringResource(R.string.keep_folder_failed),
+            Modifier.padding(horizontal = 16.dp),
+            color = MaterialTheme.colorScheme.error,
+        )
     }
 }

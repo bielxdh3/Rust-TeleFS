@@ -171,6 +171,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64);
             let mut model = Model::new(prefs, environment, now, unix_now);
+            model.on_hard_disk = telefs_ui::platform::on_hard_disk;
             model.group_small_files = platform.group_small_files();
             model.verify_uploads = platform.verify_uploads();
             model.set_window_visible(!background);

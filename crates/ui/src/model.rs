@@ -257,6 +257,14 @@ pub enum Dialog {
         name: String,
         path: String,
     },
+    WatchFolder {
+        drive: DriveId,
+        name: String,
+        path: String,
+        remove: bool,
+        /// A folder is being watched now.
+        watching: bool,
+    },
     Trash {
         drive: DriveId,
         name: String,
@@ -410,6 +418,9 @@ pub enum Action {
     },
     AskEmptyTrash,
     ShowKeepOffline(DriveId),
+    ShowWatchFolder(DriveId),
+    SubmitWatchFolder,
+    StopWatchFolder,
     /// The switch: keep the file or folder downloaded, or stop doing so.
     SetKeepOffline {
         path: String,
@@ -575,6 +586,8 @@ enum Pending {
     ListTrash(DriveId),
     /// With the text of the path field when this request adds a mark.
     KeepOffline(DriveId, Option<String>),
+    /// True when the request changes what is watched.
+    WatchFolder(DriveId, bool),
     RestoreTrash(DriveId, u64),
     EmptyTrash(DriveId),
     Snapshot(DriveId),
@@ -809,6 +822,8 @@ pub struct Model {
     pub logs: Vec<String>,
     pub update_info: Option<telefs_ipc::protocol::UpdateInfo>,
     pub update_error: Option<String>,
+    /// Whether a folder is on a spinning disk; the window asks Windows, tests answer.
+    pub on_hard_disk: fn(&str) -> bool,
     pub prefs: UiPrefs,
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
@@ -973,6 +988,7 @@ impl Model {
             logs: Vec::new(),
             update_info: None,
             update_error: None,
+            on_hard_disk: |_| false,
             prefs,
             env,
             quitting: false,
@@ -2070,6 +2086,56 @@ impl Model {
                     self.request(
                         RequestBody::ListKeepOffline { drive: id.clone() },
                         Pending::KeepOffline(id, None),
+                    );
+                }
+            }
+            Action::ShowWatchFolder(id) => {
+                if let Some(d) = self.drive(&id) {
+                    let name = d.name.clone();
+                    self.dialog = Some(Dialog::WatchFolder {
+                        drive: id.clone(),
+                        name,
+                        path: String::new(),
+                        remove: false,
+                        watching: false,
+                    });
+                    self.request(
+                        RequestBody::GetWatchFolder { drive: id.clone() },
+                        Pending::WatchFolder(id, false),
+                    );
+                }
+            }
+            Action::SubmitWatchFolder => {
+                if let Some(Dialog::WatchFolder {
+                    drive,
+                    path,
+                    remove,
+                    ..
+                }) = &self.dialog
+                {
+                    let folder = telefs_ipc::protocol::WatchFolder {
+                        path: path.trim().trim_matches('"').to_owned(),
+                        remove_originals: *remove,
+                    };
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetWatchFolder {
+                            drive: drive.clone(),
+                            folder: Some(folder),
+                        },
+                        Pending::WatchFolder(drive, true),
+                    );
+                }
+            }
+            Action::StopWatchFolder => {
+                if let Some(Dialog::WatchFolder { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetWatchFolder {
+                            drive: drive.clone(),
+                            folder: None,
+                        },
+                        Pending::WatchFolder(drive, true),
                     );
                 }
             }
@@ -3180,6 +3246,32 @@ impl Model {
                 Ok(_) => {}
                 Err(e) => self.fail(&id, &e),
             },
+            (Pending::WatchFolder(id, changed), r) => match r {
+                Ok(ResponseBody::WatchFolder { folder }) => {
+                    let Some(Dialog::WatchFolder {
+                        drive,
+                        path,
+                        remove,
+                        watching,
+                        ..
+                    }) = &mut self.dialog
+                    else {
+                        return;
+                    };
+                    if *drive != id {
+                        return;
+                    }
+                    if changed {
+                        self.dialog = None;
+                    } else if let Some(folder) = folder {
+                        *path = folder.path;
+                        *remove = folder.remove_originals;
+                        *watching = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(&id, &e),
+            },
             (Pending::KeepOffline(id, sent), r) => match r {
                 Ok(ResponseBody::KeepOffline { paths, short_bytes }) => {
                     if short_bytes > 0 {
@@ -3687,6 +3779,7 @@ impl Model {
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::Trash { drive, .. }
                 | Dialog::KeepOffline { drive, .. }
+                | Dialog::WatchFolder { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
