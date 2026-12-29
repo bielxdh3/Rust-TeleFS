@@ -359,20 +359,24 @@ impl<T: Transport> Registry<T> {
         }
     }
 
-    /// The most each drive keeps of files already sent, to open them again. It applies at once.
+    /// The most the open drives keep of files already sent, to open them again, all together.
+    /// It applies at once.
     pub fn set_read_cache_limit(&self, bytes: u64) -> Result<()> {
         let open = lock(&self.open);
         self.read_cache_limit.store(bytes, Ordering::SeqCst);
-        for opened in open.values() {
-            opened.volume.set_read_cache_limit(self.read_cache_room())?;
-        }
-        Ok(())
+        self.share_read_cache(&open)
     }
 
-    /// What was chosen, but never more than half of what was free.
-    fn read_cache_room(&self) -> u64 {
+    /// Give each open drive an equal part of what was chosen, but never of more than half of
+    /// what was free: clean files are held by this alone, not by the disk reserve.
+    /// shortcut: equal parts, so an idle drive's part goes unused.
+    fn share_read_cache(&self, open: &HashMap<String, Opened<T>>) -> Result<()> {
         let chosen = self.read_cache_limit.load(Ordering::SeqCst);
-        chosen.min(self.free_bytes / 2)
+        let each = chosen.min(self.free_bytes / 2) / open.len().max(1) as u64;
+        for opened in open.values() {
+            opened.volume.set_read_cache_limit(each)?;
+        }
+        Ok(())
     }
 
     /// Drop what the open drives keep to open files again; returns the bytes freed.
@@ -626,8 +630,8 @@ impl<T: Transport> Registry<T> {
         opened
             .volume
             .set_verify_uploads(self.verify_uploads.load(Ordering::SeqCst));
-        opened.volume.set_read_cache_limit(self.read_cache_room())?;
         open.insert(record.id, opened);
+        self.share_read_cache(&open)?;
         Ok(drive)
     }
 

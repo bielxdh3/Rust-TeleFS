@@ -61,6 +61,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.ui.text.input.KeyboardType
 import io.github.bielxdh3.telefs.DEFAULT_CACHE_GB
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 
 @Composable
 fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit, lock: AppLock, ask: Ask) {
@@ -337,23 +342,31 @@ private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, lab
     }
 }
 
-/** The size is typed, and applies as it is; an empty field changes nothing. */
+/** The size is typed, and applies when editing ends; an empty field changes nothing. */
 @Composable
 private fun ReadCache(prefs: SharedPreferences, model: AppModel) {
     var size by remember { mutableStateOf(prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB).toString()) }
+    val focus = LocalFocusManager.current
+    fun commit() {
+        val typed = size.toIntOrNull() ?: return
+        if (typed == prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB)) return
+        prefs.edit().putInt(MainActivity.CACHE_GB, typed).apply()
+        model.setReadCacheSize(typed)
+    }
+    // Leaving the screen ends the editing too.
+    DisposableEffect(Unit) { onDispose { commit() } }
     OutlinedTextField(
         size,
-        { typed ->
-            size = typed.filter { it in '0'..'9' }.take(4)
-            size.toIntOrNull()?.let {
-                prefs.edit().putInt(MainActivity.CACHE_GB, it).apply()
-                model.setReadCacheSize(it)
-            }
-        },
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        { typed -> size = typed.filter { it in '0'..'9' }.take(4) },
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+            .onFocusChanged { if (!it.isFocused) commit() },
         label = { Text(stringResource(R.string.read_cache)) },
         suffix = { Text("GB") },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = {
+            commit()
+            focus.clearFocus()
+        }),
         singleLine = true,
     )
     Text(
