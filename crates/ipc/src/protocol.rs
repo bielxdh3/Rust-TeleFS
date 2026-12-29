@@ -714,9 +714,7 @@ impl RequestBody {
             Transfers { drive }
             | UploadProgress { drive }
             | PauseAllUploads { drive }
-            | CancelAllUploads { drive } => {
-                drive.as_deref().map_or(Ok(()), d)
-            }
+            | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;

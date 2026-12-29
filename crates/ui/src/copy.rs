@@ -43,7 +43,11 @@ impl egui::Plugin for CopySelected {
         });
         if secondary
             && !self.selected.is_empty()
-            && ui.ctx().plugin::<LabelSelectionState>().lock().has_selection()
+            && ui
+                .ctx()
+                .plugin::<LabelSelectionState>()
+                .lock()
+                .has_selection()
             && let Some(at) = pointer
         {
             self.menu = Some((at, self.selected.clone()));

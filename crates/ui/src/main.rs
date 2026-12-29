@@ -157,9 +157,11 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             fonts::install(&creation.egui_ctx);
-            creation.egui_ctx.add_plugin(telefs_ui::copy::CopySelected::new(
-                telefs_ui::platform::copy_to_system_clipboard,
-            ));
+            creation
+                .egui_ctx
+                .add_plugin(telefs_ui::copy::CopySelected::new(
+                    telefs_ui::platform::copy_to_system_clipboard,
+                ));
             let platform = PlatformRuntime::new(creation.egui_ctx.clone(), instance)
                 .map_err(std::io::Error::other)?;
             let prefs = platform.load_prefs()?;
