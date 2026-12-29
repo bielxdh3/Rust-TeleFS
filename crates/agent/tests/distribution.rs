@@ -1630,6 +1630,17 @@ fn release_build_embeds_the_project_telegram_credentials() {
 }
 
 #[test]
+fn installers_are_built_only_on_request_or_for_a_tag() {
+    let workflow =
+        include_str!("../../../.github/workflows/release-artifacts.yml").replace('\r', "");
+    let triggers = workflow.split("permissions:").next().unwrap();
+    assert!(triggers.contains("workflow_dispatch:"));
+    assert!(triggers.contains("tags: [\"v*\"]"));
+    assert!(!triggers.contains("pull_request"));
+    assert!(!triggers.contains("branches:"));
+}
+
+#[test]
 fn the_desktop_app_reports_start_failures_instead_of_closing_silently() {
     let main = include_str!("../../ui/src/main.rs");
     // Panics and start errors both go through `fail`, which reports unless it restarts on OpenGL.
