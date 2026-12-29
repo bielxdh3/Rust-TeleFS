@@ -177,6 +177,8 @@ data class AppState(
     val downloads: List<Download> = emptyList(),
     /** The open drive's starred files and folders, and the files opened on it. */
     val stars: List<Int> = emptyList(),
+    /** The open file was tapped in the gallery: back leads there. */
+    val fromGallery: Boolean = false,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
@@ -894,7 +896,7 @@ class AppModel(
         val prefix = markPrefix()
         val rest = marks.opened.filterNot { it.startsWith("$prefix$id/") }
         marks.opened = listOf("$prefix$id/${LocalDate.now().toEpochDay()}") + rest.take(MOST_OPENED)
-        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null)))
+        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null, fromGallery = false)))
     }
 
     /** A file is shown in its folder, so that back leads there. */
@@ -903,6 +905,11 @@ class AppModel(
         val folder = if (entry.isFolder) entry.id else entry.parent
         set(state.copy(tab = Tab.Files, folderId = folder, fileId = null, query = ""))
         if (!entry.isFolder) openFile(id)
+    }
+
+    fun openFromGallery(id: Int) {
+        openFromHome(id)
+        if (state.fileId != null) set(state.copy(fromGallery = true))
     }
 
     fun toggleStar(id: Int) {
@@ -1176,7 +1183,7 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
 
@@ -1218,6 +1225,8 @@ class AppModel(
             state.screen != Screen.Main -> show(Screen.Phone)
             state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
+            state.tab == Tab.Files && state.fileId != null && state.fromGallery ->
+                set(state.copy(tab = Tab.Gallery, fileId = null, fromGallery = false, saveNote = null, handOutNote = null))
             state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, handOutNote = null))
             state.tab == Tab.Files && state.folderId != null -> set(state.copy(folderId = state.folder?.parent, query = ""))
             else -> select(Tab.Home)

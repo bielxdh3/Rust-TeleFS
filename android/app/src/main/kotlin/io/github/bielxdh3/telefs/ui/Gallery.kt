@@ -89,7 +89,7 @@ fun GalleryScreen(model: AppModel, state: AppState) {
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             for (file in row) {
-                                PhotoTile(file, state, Modifier.weight(1f)) { model.openFromHome(file.id) }
+                                PhotoTile(file, state, Modifier.weight(1f)) { model.openFromGallery(file.id) }
                             }
                             repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                         }
@@ -104,7 +104,7 @@ fun GalleryScreen(model: AppModel, state: AppState) {
                     ListRow(
                         file.name,
                         formatSize(file.size, locale),
-                        { model.openFromHome(file.id) },
+                        { model.openFromGallery(file.id) },
                         { Thumbnail(file.id, file.name, state.demo) },
                     )
                 }

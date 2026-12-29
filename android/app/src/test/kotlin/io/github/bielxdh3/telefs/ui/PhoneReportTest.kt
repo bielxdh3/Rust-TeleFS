@@ -77,4 +77,17 @@ class PhoneReportTest {
 
         rule.onNodeWithText("Zebra").assertIsDisplayed()
     }
+
+    @Test
+    fun backFromAPhotoOfTheGalleryReturnsToTheGallery() {
+        app(Tab.Gallery)
+        rule.onNodeWithText("Photos").performClick()
+        rule.onNodeWithContentDescription("IMG_2041.jpg").performClick()
+
+        rule.runOnIdle { model.back() }
+
+        rule.runOnIdle { assertEquals(Tab.Gallery, model.state.tab) }
+        // The filter is still the one chosen.
+        rule.onNodeWithText("Size: Medium").assertExists()
+    }
 }
