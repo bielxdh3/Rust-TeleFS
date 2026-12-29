@@ -617,6 +617,20 @@ impl RemoteStorage for MemoryStorage {
         }
     }
 
+    async fn check_parts(&self, refs: &[RemoteRef]) -> Vec<Result<(), StorageError>> {
+        // Telegram takes 100 messages per request
+        self.inner().check_requests += refs.len().div_ceil(100) as u64;
+        refs.iter()
+            .map(|r| {
+                if self.contains(r) {
+                    Ok(())
+                } else {
+                    Err(StorageError::permanent("part not found"))
+                }
+            })
+            .collect()
+    }
+
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
         self.enter(Op::Delete).await?;
         let mut i = self.inner();
