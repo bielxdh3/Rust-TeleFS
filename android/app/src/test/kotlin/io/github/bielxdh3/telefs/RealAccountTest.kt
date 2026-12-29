@@ -47,6 +47,11 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
         return delivery
     }
 
+    override suspend fun resendCode(cancel: Cancellation): CodeDelivery {
+        calls += "resend"
+        return delivery
+    }
+
     override suspend fun submitCode(code: String, cancel: Cancellation): LoginState {
         if (code != "24680") throw BridgeException.Failed("code_invalid", null)
         return LoginState.PasswordRequired("a hint")
@@ -305,6 +310,48 @@ class RealAccountTest {
 
         assertEquals(listOf("FromThePc"), names())
         assertEquals(before + 1, registry.syncs)
+    }
+
+    @Test
+    fun theSignInCodeCanBeAskedForAgain() {
+        model.start()
+        model.sendCode("11987654321", "+55")
+        login.delivery = CodeDelivery.EMAIL
+
+        model.resendCode()
+
+        assertEquals("resend", login.calls.last())
+        assertEquals(CodeDelivery.EMAIL, state.codeDelivery)
+    }
+
+    @Test
+    fun aFileMovesIntoAFolder() {
+        onTheDrive()
+        model.createFolder("Fotos")
+        val folder = drive.nodes.values.single { it.name == "Fotos" }.id
+        drive.createFile(1uL, "a.jpg")
+        model.refreshDrive()
+        val file = state.entries.single { it.name == "a.jpg" }.id
+
+        model.move(file, folder.toInt())
+
+        assertEquals(folder, drive.nodes.getValue(file.toULong()).parent)
+        assertEquals(folder.toInt(), state.entries.single { it.id == file }.parent)
+    }
+
+    @Test
+    fun aFolderIsNotMovedIntoItself() {
+        onTheDrive()
+        model.createFolder("Fotos")
+        val folder = state.entries.single().id
+        model.open(folder)
+        model.createFolder("2026")
+        val inside = state.entries.single { it.name == "2026" }.id
+
+        model.move(folder, inside)
+        model.move(folder, folder)
+
+        assertEquals(1uL, drive.nodes.getValue(folder.toULong()).parent)
     }
 
     @Test

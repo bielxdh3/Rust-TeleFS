@@ -602,6 +602,8 @@ class AppModel(
         }
     }
 
+    fun resendCode() = Unit
+
     fun submitCode(code: String) = when {
         login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, ::reached)
         code == FakeRepository.CODE -> show(Screen.Password)
@@ -1122,6 +1124,11 @@ class AppModel(
     )
 
     private fun valid(name: String) = name.isNotBlank() && '/' !in name
+
+    fun move(id: Int, parent: Int?) = Unit
+
+    /** True when the phone has an app chosen for files of this name. */
+    var hasDefaultApp: (String) -> Boolean = { false }
 
     fun createFolder(name: String) {
         if (!valid(name) || state.readOnly) return

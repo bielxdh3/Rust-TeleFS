@@ -94,6 +94,21 @@ async fn a_requested_code_says_how_it_was_delivered() {
 }
 
 #[tokio::test]
+async fn a_code_can_be_sent_again_and_says_where_it_went() {
+    let (transport, _, login) = login();
+    let cancel = Cancellation::new();
+    login.request_code(PHONE.into(), &cancel).await.unwrap();
+    transport.set_code_info(CodeInfo {
+        via: CodeVia::Email,
+        next: None,
+        wait_secs: 0,
+    });
+    let answer = login.resend_code(&cancel).await.unwrap();
+    assert_eq!(answer, ffi::CodeDelivery::Email);
+    assert_eq!(transport.calls("resend_code"), 1);
+}
+
+#[tokio::test]
 async fn phone_and_code_sign_in_and_keep_the_session() {
     let (_, secrets, login) = login();
     let cancel = Cancellation::new();

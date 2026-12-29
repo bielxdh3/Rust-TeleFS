@@ -76,6 +76,10 @@ impl<T: Transport> Login<T> {
         .await
     }
 
+    pub async fn resend_code(&self, _cancel: &Cancellation) -> Result<CodeDelivery> {
+        Err(crate::error::ErrorCode::WrongState.into())
+    }
+
     pub async fn submit_code(&self, code: String, cancel: &Cancellation) -> Result<AuthState> {
         let code = Zeroizing::new(code);
         let auth = self.auth.clone();

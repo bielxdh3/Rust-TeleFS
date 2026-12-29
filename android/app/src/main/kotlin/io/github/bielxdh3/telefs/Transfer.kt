@@ -58,6 +58,9 @@ fun createDocument(name: String) = Intent(Intent.ACTION_CREATE_DOCUMENT)
     .setType(mimeType(name))
     .putExtra(Intent.EXTRA_TITLE, name)
 
+/** Whether an app is already chosen for files of this name. */
+fun hasDefaultApp(context: Context, name: String): Boolean = false
+
 /** Opens a saved file in the app the person picks for its kind. */
 fun openDocument(context: Context, document: String, name: String) {
     val view = Intent(Intent.ACTION_VIEW)
