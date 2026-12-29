@@ -1504,7 +1504,6 @@ fn progress_of(fx: &Fx, path: &str) -> telefs_core::volume::UploadFileProgress {
 async fn a_package_paused_before_it_was_numbered_can_be_resumed() {
     let mut fx = bundling(&THREE).await;
     assert_eq!(fx.vol.pause_all_uploads().unwrap(), 3);
-    fx.close();
     rusqlite::Connection::open(fx.root().join("catalog.db"))
         .unwrap()
         .execute_batch(
