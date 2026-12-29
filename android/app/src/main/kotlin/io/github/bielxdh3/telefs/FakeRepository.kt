@@ -47,6 +47,10 @@ interface Repository {
 
     fun renameDrive(id: Int, name: String): Unit = throw UnsupportedOperationException()
 
+    fun encryptDrive(id: Int, password: String): Unit = throw UnsupportedOperationException()
+
+    fun changePassword(id: Int, old: String, password: String): Unit = throw UnsupportedOperationException()
+
     fun open(drive: Drive, password: String?) = Unit
 
     fun createFolder(parent: Int?, name: String) = Unit

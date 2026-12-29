@@ -1,5 +1,9 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.runtime.remember
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -211,3 +215,57 @@ fun NameDialog(title: String, initial: String, action: String, onDone: (String) 
         },
     )
 }
+
+/** A password typed twice, after the current one when [askOld]. [warning] is what choosing it costs. */
+@Composable
+fun PasswordDialog(
+    title: String,
+    warning: String,
+    askOld: Boolean,
+    onDone: (old: String, new: String) -> Unit,
+    onClose: () -> Unit,
+) {
+    // Not saveable: a password is never written to the saved state.
+    var old by remember { mutableStateOf("") }
+    var new by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onClose,
+        shape = RoundedCornerShape(16.dp),
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (askOld) SecretField(old, R.string.password_current) { old = it }
+                SecretField(new, R.string.password_new) { new = it }
+                SecretField(again, R.string.password_again) { again = it }
+                Text(warning, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MainButton(
+                    stringResource(R.string.save),
+                    {
+                        onDone(old, new)
+                        onClose()
+                    },
+                    new.length >= 6 && new == again && (!askOld || old.isNotEmpty()),
+                )
+                OutlineButton(stringResource(R.string.cancel), onClose)
+            }
+        },
+    )
+}
+
+@Composable
+private fun SecretField(value: String, label: Int, onChange: (String) -> Unit) =
+    TextField(
+        value,
+        onChange,
+        // A fixed width, as in [NameDialog].
+        Modifier.width(232.dp),
+        label = { Text(stringResource(label)) },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )

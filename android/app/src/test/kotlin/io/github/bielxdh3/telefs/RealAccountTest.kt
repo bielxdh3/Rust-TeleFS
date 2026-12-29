@@ -192,6 +192,17 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     override fun open(id: String, cancel: Cancellation): RemoteDrive = current
 
     val passwords = mutableListOf<String>()
+    val secured = mutableListOf<String>()
+
+    override fun enableEncryption(id: String, password: String, keys: DriveKeyStore, cancel: Cancellation) {
+        secured += "on $password"
+        records.replaceAll { if (it.id == id) it.copy(encrypted = true) else it }
+    }
+
+    override fun changePassword(id: String, old: String, password: String, keys: DriveKeyStore, cancel: Cancellation) {
+        if (old != "segredo") throw BridgeException.Failed("bad_password", null)
+        secured += "changed to $password"
+    }
 
     override fun openEncrypted(id: String, password: String, keys: DriveKeyStore, cancel: Cancellation): RemoteDrive {
         if (password != "segredo") throw BridgeException.Failed("bad_password", null)
@@ -339,6 +350,23 @@ class RealAccountTest {
         model.answerDuplicates(Duplicate.Replace)
         assertEquals(setOf("a.mp4", "a (2).mp4"), names().toSet())
         assertEquals(false, first in drive.nodes)
+    }
+
+    @Test
+    fun aDriveGetsAPasswordAndChangesItFromThePhone() {
+        onTheDrive()
+
+        model.encryptDrive("segredo")
+        assertEquals(listOf("on segredo"), registry.secured)
+        assertEquals(true, state.drive?.encrypted)
+        assertEquals(PasswordNote.Done, state.passwordNote)
+
+        model.changeDrivePassword("errada", "outra-senha")
+        assertEquals(PasswordNote.Wrong, state.passwordNote)
+
+        model.changeDrivePassword("segredo", "outra-senha")
+        assertEquals(PasswordNote.Done, state.passwordNote)
+        assertEquals("changed to outra-senha", registry.secured.last())
     }
 
     @Test

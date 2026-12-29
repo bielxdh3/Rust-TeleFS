@@ -833,6 +833,44 @@ async fn a_new_drive_is_made_in_the_account_listed_and_opens_empty() {
     assert!(root.is_empty());
 }
 
+#[tokio::test]
+async fn encryption_is_turned_on_and_the_password_changed_from_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let phone = registry(&dir.path().join("a"), &fake);
+    let cancel = Cancellation::new();
+    let record = phone.create("Secret", &cancel).unwrap();
+    let keys = MemoryKeyStore::new();
+
+    let short = phone.enable_encryption(&record.id, &keys, "abc", &cancel);
+    assert_eq!(code(short), ErrorCode::BadPassword);
+    phone
+        .enable_encryption(&record.id, &keys, "first-password", &cancel)
+        .unwrap();
+    assert!(phone.drives().unwrap()[0].encrypted);
+
+    // Another phone finds it encrypted and opens it with the password alone.
+    let other = registry(&dir.path().join("b"), &fake);
+    assert!(other.adopt(record.channel_id, &cancel).unwrap().encrypted);
+    other
+        .open(&record.id, Some((&MemoryKeyStore::new(), "first-password")), &cancel)
+        .unwrap();
+
+    let wrong = phone.change_password(&record.id, &keys, "not-it-at-all", "second-password", &cancel);
+    assert_eq!(code(wrong), ErrorCode::BadPassword);
+    phone
+        .change_password(&record.id, &keys, "first-password", "second-password", &cancel)
+        .unwrap();
+
+    let third = registry(&dir.path().join("c"), &fake);
+    third.adopt(record.channel_id, &cancel).unwrap();
+    let old = third.open(&record.id, Some((&MemoryKeyStore::new(), "first-password")), &cancel);
+    assert_eq!(code(old), ErrorCode::BadPassword);
+    third
+        .open(&record.id, Some((&MemoryKeyStore::new(), "second-password")), &cancel)
+        .unwrap();
+}
+
 #[test]
 fn a_drive_without_a_name_is_not_made() {
     let dir = tempfile::tempdir().unwrap();

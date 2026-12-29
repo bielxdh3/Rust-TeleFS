@@ -46,6 +46,9 @@ data class Account(val name: String, val phone: String)
 /** What to do with a picked file whose name the folder already has. */
 enum class Duplicate { Replace, KeepBoth, Skip }
 
+/** How the last change of a drive's password ended. [OnPc]: the computer's drive, changed there. */
+enum class PasswordNote { Done, Wrong, OnPc, Failed }
+
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
@@ -138,6 +141,7 @@ data class AppState(
     val cancelId: Int? = null,
     /** Names picked to send that the folder already has, waiting for an answer. */
     val duplicates: List<String>? = null,
+    val passwordNote: PasswordNote? = null,
     val qrAge: Int = 0,
     /** False when the sign-in code went to an e-mail, or waits for one. */
     val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
@@ -709,7 +713,7 @@ class AppModel(
         }
     }
 
-    fun createDrive(name: String = NEW_DRIVE_NAME) {
+    fun createDrive(name: String = NEW_DRIVE_NAME, password: String = "") {
         val wanted = name.trim()
         if (wanted.isEmpty()) return
         if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, wanted)))
@@ -720,15 +724,60 @@ class AppModel(
         val mine = session0
         set(state.copy(addNote = null))
         scope.launch {
-            val result = attempt { repository.create(wanted) }
+            var made: Drive? = null
+            val result = attempt {
+                val drive = repository.create(wanted).also { made = it }
+                if (password.isEmpty()) return@attempt drive
+                repository.encryptDrive(drive.id, password)
+                drive.copy(encrypted = true)
+            }
             asking = false
             if (session0 !== mine) return@launch
+            // Made but not locked: it stays listed, and the settings can still give it a password.
+            if (result.isFailure) made?.let { set(state.copy(drives = state.drives + it)) }
             result.fold(
                 { drive ->
                     set(state.copy(drives = state.drives + drive))
                     if (state.screen == Screen.Drives) openDrive(drive.id)
                 },
                 { set(state.copy(addNote = DriveNote.AddFailed)) },
+            )
+        }
+    }
+
+    fun encryptDrive(password: String) = secure { repository.encryptDrive(it.id, password) }
+
+    fun changeDrivePassword(old: String, new: String) = secure { repository.changePassword(it.id, old, new) }
+
+    private fun secure(act: (Drive) -> Unit) {
+        val drive = state.drive ?: return
+        if (login == null || state.readOnly || state.offline || asking) return
+        asking = true
+        val mine = session0
+        set(state.copy(passwordNote = null))
+        scope.launch {
+            val result = attempt { act(drive) }
+            asking = false
+            if (session0 !== mine) return@launch
+            result.fold(
+                {
+                    val now = repository.drives.find { it.id == drive.id } ?: drive
+                    set(
+                        state.copy(
+                            passwordNote = PasswordNote.Done,
+                            drive = if (state.drive?.id == drive.id) now else state.drive,
+                            drives = state.drives.map { if (it.id == drive.id) now else it },
+                        ),
+                    )
+                },
+                {
+                    val note = when ((it as? BridgeException.Failed)?.code) {
+                        "bad_password" -> PasswordNote.Wrong
+                        "read_only" -> PasswordNote.OnPc
+                        else -> PasswordNote.Failed
+                    }
+                    set(state.copy(passwordNote = note))
+                },
             )
         }
     }

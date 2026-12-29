@@ -830,6 +830,21 @@ trait DriveRegistryOps: Send + Sync {
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
     fn rename(&self, id: &str, name: &str, cancel: &runtime::Cancellation) -> Result<()>;
     fn forget(&self) -> Result<()>;
+    fn enable_encryption(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()>;
+    fn change_password(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        old: &str,
+        new: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()>;
     fn sync(&self, id: &str, cancel: &runtime::Cancellation) -> Result<drives::SyncState>;
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
     fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation)
@@ -861,6 +876,31 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
 
     fn forget(&self) -> Result<()> {
         Ok(drives::Registry::forget(self)?)
+    }
+
+    fn enable_encryption(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()> {
+        Ok(drives::Registry::enable_encryption(
+            self, id, store, password, cancel,
+        )?)
+    }
+
+    fn change_password(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        old: &str,
+        new: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()> {
+        Ok(drives::Registry::change_password(
+            self, id, store, old, new, cancel,
+        )?)
     }
 
     fn sync(&self, id: &str, cancel: &runtime::Cancellation) -> Result<drives::SyncState> {
@@ -924,6 +964,40 @@ impl DriveRegistry {
     /// Forget which drives this phone has; see `Registry::forget`.
     pub fn forget(&self) -> Result<()> {
         self.0.forget()
+    }
+
+    /// Give a drive a password; see `Registry::enable_encryption`.
+    pub fn enable_encryption(
+        &self,
+        id: String,
+        password: String,
+        key_store: Arc<dyn DriveKeyStore>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        let password = Zeroizing::new(password);
+        let store = DriveKeyStoreAdapter {
+            drive_id: id.clone(),
+            store: key_store,
+        };
+        self.0.enable_encryption(&id, &store, &password, &cancel.0)
+    }
+
+    /// See `Registry::change_password`.
+    pub fn change_password(
+        &self,
+        id: String,
+        old: String,
+        password: String,
+        key_store: Arc<dyn DriveKeyStore>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        let (old, password) = (Zeroizing::new(old), Zeroizing::new(password));
+        let store = DriveKeyStoreAdapter {
+            drive_id: id.clone(),
+            store: key_store,
+        };
+        self.0
+            .change_password(&id, &store, &old, &password, &cancel.0)
     }
 
     /// Bring an open drive and its channel in step; see `Registry::sync`.

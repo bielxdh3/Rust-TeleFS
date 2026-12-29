@@ -86,6 +86,20 @@ class BridgeRepository(
     override fun renameDrive(id: Int, name: String) =
         Cancellation().use { registry.rename(registry.drives()[id - 1].id, name, it) }
 
+    override fun encryptDrive(id: Int, password: String) {
+        val record = registry.drives()[id - 1].id
+        Cancellation().use { registry.enableEncryption(record, password, keys, it) }
+        passwords?.put(record, password)
+        // The volume was closed to take the key.
+        if (openId == record) open(drives[id - 1], password)
+    }
+
+    override fun changePassword(id: Int, old: String, password: String) {
+        val record = registry.drives()[id - 1].id
+        Cancellation().use { registry.changePassword(record, old, password, keys, it) }
+        passwords?.put(record, password)
+    }
+
     override fun open(drive: Drive, password: String?) {
         val id = registry.drives()[drive.id - 1].id
         val secret = password ?: passwords?.get(id)

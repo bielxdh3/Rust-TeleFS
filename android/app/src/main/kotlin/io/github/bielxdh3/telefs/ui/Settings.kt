@@ -53,6 +53,7 @@ import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.BackupFolder
 import io.github.bielxdh3.telefs.MainActivity
+import io.github.bielxdh3.telefs.PasswordNote
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
 import io.github.bielxdh3.telefs.Thumbnails
@@ -106,6 +107,39 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                     stringResource(R.string.rename_drive_failed),
                     Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            HorizontalDivider()
+        }
+        if (!state.demo && state.drive != null && !state.readOnly) {
+            var choosing by remember { mutableStateOf(false) }
+            val encrypted = state.drive.encrypted
+            val label = stringResource(if (encrypted) R.string.password_change else R.string.password_add)
+            if (choosing) {
+                PasswordDialog(
+                    label,
+                    stringResource(if (encrypted) R.string.password_lost else R.string.password_add_warning),
+                    encrypted,
+                    { old, new -> if (encrypted) model.changeDrivePassword(old, new) else model.encryptDrive(new) },
+                ) { choosing = false }
+            }
+            Text(
+                label,
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { choosing = true }
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
+            state.passwordNote?.let {
+                val note = when (it) {
+                    PasswordNote.Done -> R.string.password_done
+                    PasswordNote.Wrong -> R.string.password_wrong
+                    PasswordNote.OnPc -> R.string.password_on_pc
+                    PasswordNote.Failed -> R.string.password_failed
+                }
+                Text(
+                    stringResource(note),
+                    Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    color = if (it == PasswordNote.Done) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

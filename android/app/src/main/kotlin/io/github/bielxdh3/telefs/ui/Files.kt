@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.Image
@@ -148,9 +149,18 @@ fun day(date: LocalDate): String = dayText(
 
 @Composable
 fun DrivesScreen(model: AppModel, state: AppState) {
+    var locking by remember { mutableStateOf(false) }
+    if (locking) {
+        PasswordDialog(
+            stringResource(R.string.drive_create_password),
+            stringResource(R.string.password_lost),
+            false,
+            { _, password -> model.createDrive(password = password) },
+        ) { locking = false }
+    }
     var naming by rememberSaveable { mutableStateOf(false) }
     if (naming) {
-        NameDialog(stringResource(R.string.drive_create), NEW_DRIVE_NAME, stringResource(R.string.create), model::createDrive) {
+        NameDialog(stringResource(R.string.drive_create), NEW_DRIVE_NAME, stringResource(R.string.create), { model.createDrive(it) }) {
             naming = false
         }
     }
@@ -169,6 +179,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
             Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
                 MainButton(stringResource(R.string.drive_create), { naming = true })
+                if (!state.demo) LinkButton(stringResource(R.string.drive_create_password)) { locking = true }
             }
         }
         for (drive in state.drives) {
