@@ -11,7 +11,7 @@ fn galaxy_a02_resources_apply_conservative_shared_defaults() {
 
     assert_eq!(profile.cache_limit, 2 * GIB);
     assert_eq!(profile.staging_limit, 128 * MIB);
-    assert_eq!(profile.part_size, 8 * MIB);
+    assert_eq!(profile.part_size, 32 * MIB);
     assert_eq!(profile.max_remote_concurrency, 4);
 
     let mut first = VolumeConfig {
@@ -28,7 +28,7 @@ fn galaxy_a02_resources_apply_conservative_shared_defaults() {
     assert_eq!(first.cache_limit, 2 * GIB);
     assert_eq!(first.staging_limit, Some(128 * MIB));
     assert!(first.memory_staging);
-    assert_eq!(first.part_size, 8 * MIB);
+    assert_eq!(first.part_size, 32 * MIB);
     assert_eq!(first.max_remote_concurrency, 4);
     assert!(!first.read_cache);
     assert_eq!(first.disk_free_reserve_percent, 17);
@@ -49,7 +49,7 @@ fn low_memory_and_storage_reduce_all_derived_limits() {
 
     assert_eq!(profile.cache_limit, 128 * MIB);
     assert_eq!(profile.staging_limit, 16 * MIB);
-    assert_eq!(profile.part_size, 2 * MIB);
+    assert_eq!(profile.part_size, 32 * MIB);
     assert_eq!(profile.max_remote_concurrency, 2);
 }
 
@@ -59,7 +59,7 @@ fn low_memory_caps_staging_when_storage_is_plentiful() {
 
     assert_eq!(profile.cache_limit, 2 * GIB);
     assert_eq!(profile.staging_limit, 32 * MIB);
-    assert_eq!(profile.part_size, 4 * MIB);
+    assert_eq!(profile.part_size, 32 * MIB);
     assert_eq!(profile.max_remote_concurrency, 2);
 }
 
@@ -69,7 +69,7 @@ fn zero_resources_keep_zero_budgets_and_safe_upload_floor() {
 
     assert_eq!(profile.cache_limit, 0);
     assert_eq!(profile.staging_limit, 0);
-    assert_eq!(profile.part_size, MIB);
+    assert_eq!(profile.part_size, 32 * MIB);
     assert_eq!(profile.max_remote_concurrency, 1);
 }
 
@@ -79,7 +79,7 @@ fn large_resource_values_saturate_at_mobile_caps() {
 
     assert_eq!(profile.cache_limit, 2 * GIB);
     assert_eq!(profile.staging_limit, 128 * MIB);
-    assert_eq!(profile.part_size, 8 * MIB);
+    assert_eq!(profile.part_size, 32 * MIB);
     assert_eq!(profile.max_remote_concurrency, 4);
 }
 
