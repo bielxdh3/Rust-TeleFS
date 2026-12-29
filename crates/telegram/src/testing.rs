@@ -1445,6 +1445,16 @@ impl Transport for FakeTransport {
         Ok(Self::doc_for(&mut g, channel.id, id))
     }
 
+    async fn get_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<Vec<Message>> {
+        self.enter("get_messages").await?;
+        assert!(ids.len() <= 100, "Telegram takes at most 100 ids");
+        let mut g = self.g();
+        Ok(ids
+            .iter()
+            .filter_map(|&id| Self::doc_for(&mut g, channel.id, id))
+            .collect())
+    }
+
     async fn get_dialog_message(&self, dialog: i64, id: i32) -> TgResult<Option<Message>> {
         self.enter("get_dialog_message").await?;
         let mut g = self.g();

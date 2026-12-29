@@ -1632,3 +1632,24 @@ fn a_failed_read_of_the_synced_channels_never_overwrites_them() {
     third.remember_synced_channels(file).unwrap();
     assert!(third.synced_channels().contains(&channel(-1001)));
 }
+
+/// Copying a folder again checks thousands of parts: one request each floods the account.
+#[tokio::test]
+async fn many_parts_are_checked_a_hundred_per_request() {
+    let (t, s) = setup();
+    let mut refs = Vec::new();
+    for i in 0..250u32 {
+        refs.push(put(&s, &i.to_le_bytes()).await);
+    }
+    let (channel, message) = decode_ref(&refs[7]).unwrap();
+    t.delete_messages(channel, &[message]).await.unwrap();
+
+    let checked = s.check_parts(&refs).await;
+
+    assert_eq!(t.calls("get_messages"), 3);
+    assert_eq!(t.calls("get_message"), 0);
+    assert_eq!(checked.len(), 250);
+    for (i, answer) in checked.iter().enumerate() {
+        assert_eq!(answer.is_err(), i == 7, "part {i}: {answer:?}");
+    }
+}

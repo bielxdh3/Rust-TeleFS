@@ -1423,3 +1423,72 @@ async fn documents_on_the_way_leave_the_upload_headroom_free() {
             .all(|r| r.outcome == UploadOutcome::Confirmed)
     );
 }
+
+/// Write `n` distinct small files named `prefix{i}`, numbered from `first`.
+async fn many(fx: &Fx, prefix: &str, first: usize, n: usize) {
+    for i in first..first + n {
+        let h = fx
+            .put_file(&format!("{prefix}{i}"), format!("{i:>100}").as_bytes())
+            .await;
+        fx.vol.close(h).unwrap();
+    }
+}
+
+/// A folder copied again, with some new files among the old ones: the copies cost a request per
+/// hundred, not one each, and the new files still travel in full groups.
+#[tokio::test]
+async fn thousands_of_copies_neither_flood_the_remote_nor_split_the_groups() {
+    let fx = bundling(&[]).await;
+    many(&fx, "/old", 0, 1200).await;
+    fx.vol.run_uploads(8).await.unwrap();
+    let puts = fx.storage.calls(Op::Put);
+    let checks = fx.storage.check_requests();
+    for i in 0..1200 {
+        many(&fx, "/again", i, 1).await;
+        many(&fx, "/new", 1200 + i, 1).await;
+    }
+
+    let reports = fx.vol.run_uploads(8).await.unwrap();
+
+    assert_eq!(reports.len(), 2400);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    let checks = fx.storage.check_requests() - checks;
+    assert!(checks <= 40, "{checks} existence requests for 1200 copies");
+    let puts = fx.storage.calls(Op::Put) - puts;
+    // a slow runner may close a group on its time budget
+    assert!(puts <= 12, "{puts} documents for 1200 new files");
+    fx.vol.clear_read_cache().unwrap();
+    for (path, i) in [("/again0", 0), ("/again1199", 1199), ("/new1200", 1200)] {
+        let h = fx.vol.open_file(path).unwrap();
+        assert_eq!(
+            fx.vol.read(h, 0, 100).await.unwrap(),
+            format!("{i:>100}").as_bytes(),
+            "{path}"
+        );
+        fx.vol.close(h).unwrap();
+    }
+}
+
+/// The original of one copy among many is gone from the remote: that file is sent.
+#[tokio::test]
+async fn a_lost_original_among_many_copies_is_sent_again() {
+    let mut fx = bundling(&[("/a", 1, 300)]).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    fx.storage.delete(&RemoteRef("mem-1".into())).await.unwrap();
+    let copies = [("/b", 1, 300), ("/c", 1, 300), ("/d", 2, 500)];
+    fill(&fx, &copies).await;
+
+    let reports = fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(reports.len(), 3);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    assert_reads(&mut fx, &copies).await;
+}
