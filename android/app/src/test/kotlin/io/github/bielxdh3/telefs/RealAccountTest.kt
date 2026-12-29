@@ -256,6 +256,8 @@ private class FakePhone : PhoneFolders {
     var looked = 0
     var names = listOf("a.jpg")
     var opened: (String) -> Unit = {}
+    var modified = 1L
+    var content = ByteArray(1)
     val deleted = mutableListOf<String>()
 
     override fun delete(source: String) {
@@ -264,12 +266,12 @@ private class FakePhone : PhoneFolders {
 
     override fun files(tree: String): List<PhoneFile> {
         looked++
-        return names.map { PhoneFile(it, 1, 1, "$tree/$it") }
+        return names.map { PhoneFile(it, 1, modified, "$tree/$it") }
     }
 
     override fun open(source: String): ByteArrayInputStream {
         opened(source)
-        return ByteArrayInputStream(ByteArray(1))
+        return ByteArrayInputStream(content)
     }
 }
 
@@ -477,6 +479,38 @@ class RealAccountTest {
         model.backUp()
 
         assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
+    }
+
+    @Test
+    fun anOlderSendNeverAuthorisesDeletingANewerVersion() {
+        val model = AppModel(
+            repository = repository,
+            executor = OpenDriveExecutor(),
+            login = login,
+            backups = backups,
+            phone = phone,
+            room = { 0 },
+            sends = sends,
+        )
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        drive.importedSize = 1uL
+        backups.folders = listOf(BackupFolder(repository.openDrive!!, "content://camera", "Camera", move = true))
+        val older = CompletableDeferred<Unit>()
+        val newer = CompletableDeferred<Unit>()
+        drive.importing = { older.await() }
+        model.backUp()
+        // Edited without changing its size while the first send runs.
+        phone.modified = 2
+        phone.content = byteArrayOf(2)
+        drive.importing = { newer.await() }
+        model.backUp()
+
+        older.complete(Unit)
+        model.backUp()
+
+        assertEquals(emptyList<String>(), phone.deleted)
     }
 
     @Test

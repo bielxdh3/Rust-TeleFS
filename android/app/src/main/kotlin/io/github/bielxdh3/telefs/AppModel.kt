@@ -86,6 +86,8 @@ data class Entry(
     val onPhone: Boolean,
     /** A file "uploaded" in the demonstration: it is nowhere but where it was picked from. */
     val notSent: Boolean = false,
+    /** When the drive's file last changed, to the millisecond. */
+    val changedMs: Long = 0,
 )
 
 // The part size and the drawing limit of the phone profile.
