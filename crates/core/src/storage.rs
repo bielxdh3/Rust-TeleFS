@@ -659,7 +659,9 @@ impl RemoteStorage for MemoryStorage {
         let gate = {
             let mut i = self.inner();
             i.check_requests += refs.len().div_ceil(100) as u64;
-            i.check_gate.as_ref().map(|gate| gate.subscribe())
+            // nothing to ask about is no request, as on Telegram: it is never held
+            let held = i.check_gate.as_ref().filter(|_| !refs.is_empty());
+            held.map(|gate| gate.subscribe())
         };
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
