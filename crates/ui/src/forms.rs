@@ -44,6 +44,11 @@ impl SizeUnit {
         }
     }
 
+    /// The largest number this unit can hold within the drive size limit.
+    pub fn max_value(self) -> u64 {
+        MAX_DRIVE_SIZE_BYTES / self.bytes()
+    }
+
     fn bytes(self) -> u64 {
         1 << match self {
             Self::Gb => 30,

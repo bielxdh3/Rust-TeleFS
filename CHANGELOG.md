@@ -2,6 +2,8 @@
 
 ## 1.2.0
 
+- The drive size number is limited to what the chosen unit allows (8192 TB, 8 PB), so changing the unit can no longer produce a size error.
+- Pressing X a second time, or after choosing to stop the agent, now closes or hides the window at once even if the agent does not answer.
 - With small files grouped, Uploads shows one row per package of up to 1000 files, with what Windows has handed over and what has been sent; opening a package shows its files.
 - Going back to 1.0.1 works with no manual step: each drive's previous catalog is kept as it was (one copy at most). Files added after the upgrade do not show in the older version, and it can no longer save its file list to Telegram over a newer one.
 - Removing a drive is refused while the folder of another version holds files that exist only there, and restoring a drive waits until it has been upgraded.
