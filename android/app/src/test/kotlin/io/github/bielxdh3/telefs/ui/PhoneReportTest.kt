@@ -22,6 +22,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -178,5 +181,38 @@ class PhoneReportTest {
         rule.onNodeWithContentDescription("Delete").performClick()
 
         rule.onNodeWithText(warning).assertIsDisplayed()
+    }
+
+    // The keyboard covered the main button: only the field being typed in was kept in sight.
+    private fun typeWithTheKeyboardOpen() {
+        rule.onNode(hasSetTextAction()).performClick()
+        rule.runOnUiThread {
+            val keyboard = WindowInsetsCompat.Builder()
+                .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, 300))
+                .setVisible(WindowInsetsCompat.Type.ime(), true)
+                .build()
+            ViewCompat.dispatchApplyWindowInsets(rule.activity.window.decorView, keyboard)
+        }
+        rule.waitForIdle()
+    }
+
+    @Test
+    fun theKeyboardLeavesSendCodeInSight() {
+        show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
+
+        typeWithTheKeyboardOpen()
+
+        rule.onNodeWithText("Send code").assertIsDisplayed()
+    }
+
+    @Test
+    fun theKeyboardLeavesUnlockInSight() {
+        model.qrScanned()
+        model.openDrive(model.state.drives.first { it.encrypted }.id)
+        show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
+
+        typeWithTheKeyboardOpen()
+
+        rule.onNodeWithText("Unlock").assertIsDisplayed()
     }
 }

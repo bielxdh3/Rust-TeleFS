@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -13,11 +14,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -30,11 +34,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
@@ -42,6 +48,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -71,6 +78,20 @@ private val COUNTRIES = listOf(
     R.string.country_us to "+1",
     R.string.country_uk to "+44",
 )
+
+/** Scrolls the step's main action into sight when the keyboard opens: alone, only the field is. */
+@Composable
+private fun AboveKeyboard(action: @Composable () -> Unit) {
+    val requester = remember { BringIntoViewRequester() }
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(keyboard) {
+        if (keyboard == 0) return@LaunchedEffect
+        // After the layout that made room for the keyboard.
+        withFrameNanos {}
+        requester.bringIntoView()
+    }
+    Box(Modifier.bringIntoViewRequester(requester)) { action() }
+}
 
 @Composable
 fun SignInScreen(model: AppModel, state: AppState) {
@@ -316,7 +337,7 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
-    MainButton(stringResource(R.string.send_code), send, enabled = !state.offline)
+    AboveKeyboard { MainButton(stringResource(R.string.send_code), send, enabled = !state.offline) }
     if (!state.demo) Fine(stringResource(R.string.session_stays))
 }
 
@@ -349,7 +370,7 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     }
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
-    MainButton(stringResource(R.string.sign_in), send)
+    AboveKeyboard { MainButton(stringResource(R.string.sign_in), send) }
     Fine(stringResource(R.string.code_next))
 }
 
@@ -372,7 +393,7 @@ private fun ColumnScope.Password(model: AppModel, state: AppState) {
         Text(stringResource(R.string.password_hint, it), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Spacer(Modifier.weight(1f))
-    MainButton(stringResource(R.string.sign_in), send)
+    AboveKeyboard { MainButton(stringResource(R.string.sign_in), send) }
 }
 
 @Composable
@@ -392,8 +413,7 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
         }, R.string.drive_password_label, state.error, KeyboardType.Password, unlock,
         transformation = PasswordVisualTransformation(),
     )
-    // Right under the field: at the foot of the screen the keyboard covers it.
-    MainButton(stringResource(R.string.unlock), unlock)
+    AboveKeyboard { MainButton(stringResource(R.string.unlock), unlock) }
 }
 
 @Composable
