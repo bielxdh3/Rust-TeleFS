@@ -109,7 +109,10 @@ private class FakeDrive : RemoteDrive(NoHandle) {
     override fun rename(id: ULong, newParent: ULong, newName: String) =
         nodes.getValue(id).copy(parent = newParent, name = newName).also { nodes[id] = it }
 
+    val deleted = mutableListOf<ULong>()
+
     override fun delete(id: ULong) {
+        deleted += id
         nodes.remove(id)
     }
 
@@ -157,11 +160,12 @@ private class FakeDrive : RemoteDrive(NoHandle) {
     ): Node {
         sent += source to name
         importing(progress)
-        return node(parent, name, NodeKind.FILE)
+        return node(parent, name, NodeKind.FILE).copy(size = importedSize).also { nodes[it.id] = it }
     }
 
     var importing: suspend (TransferProgress) -> Unit = {}
     val discarded = mutableListOf<String>()
+    var importedSize = 0uL
 
     override suspend fun discardImport(parent: ULong, name: String) {
         discarded += name
@@ -252,6 +256,11 @@ private class FakePhone : PhoneFolders {
     var looked = 0
     var names = listOf("a.jpg")
     var opened: (String) -> Unit = {}
+    val deleted = mutableListOf<String>()
+
+    override fun delete(source: String) {
+        deleted += source
+    }
 
     override fun files(tree: String): List<PhoneFile> {
         looked++
@@ -427,6 +436,47 @@ class RealAccountTest {
         offline.start()
 
         assertEquals(Screen.Drives, offline.state.screen)
+    }
+
+    @Test
+    fun aFolderAndAFileInItChosenTogetherGoToTheBinOnce() {
+        onTheDrive()
+        val folder = drive.mkdir(1uL, "trip")
+        val inside = drive.mkdir(folder.id, "deeper")
+        val file = drive.createFile(inside.id, "a.jpg").stat()
+        model.refreshDrive()
+
+        model.toggleSelect(folder.id.toInt())
+        model.toggleSelect(file.id.toInt())
+        model.deleteSelected()
+
+        // The folder takes the file with it; deleted again in the bin, it would be gone for good.
+        assertEquals(emptyList<ULong>(), drive.deleted)
+        assertEquals(emptyList<ULong>(), drive.nodes.keys.toList())
+    }
+
+    @Test
+    fun aMoveFolderDeletesALargeFileOnceItsPartsAreOnTheDrive() {
+        val model = AppModel(
+            repository = repository,
+            executor = OpenDriveExecutor(),
+            login = login,
+            backups = backups,
+            phone = phone,
+            room = { 0 },
+            sends = sends,
+        )
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        drive.importedSize = 1uL
+        backups.folders = listOf(BackupFolder(repository.openDrive!!, "content://camera", "Camera", move = true))
+
+        model.backUp()
+        assertEquals(emptyList<String>(), phone.deleted)
+        model.backUp()
+
+        assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
     }
 
     @Test
