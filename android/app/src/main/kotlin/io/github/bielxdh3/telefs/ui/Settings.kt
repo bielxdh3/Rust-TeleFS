@@ -55,6 +55,7 @@ import io.github.bielxdh3.telefs.BackupFolder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
+import io.github.bielxdh3.telefs.Thumbnails
 
 @Composable
 fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit, lock: AppLock, ask: Ask) {
@@ -148,6 +149,21 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 model.addBackupFolder(tree.toString(), name.ifBlank { "Phone" })
             }
             BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder)
+        }
+        if (!state.demo) {
+            var thumbnails by remember { mutableStateOf(prefs.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON) }
+            Section(stringResource(R.string.thumbnails))
+            Choices(
+                listOf(
+                    Thumbnails.ON to R.string.thumbnails_on,
+                    Thumbnails.WIFI to R.string.thumbnails_wifi,
+                    Thumbnails.OFF to R.string.thumbnails_off,
+                ),
+                thumbnails,
+            ) {
+                thumbnails = it
+                prefs.edit().putString(MainActivity.THUMBNAILS, it).apply()
+            }
         }
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)

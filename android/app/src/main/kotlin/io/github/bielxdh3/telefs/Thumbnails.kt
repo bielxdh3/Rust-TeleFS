@@ -6,6 +6,13 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import java.io.ByteArrayInputStream
 
+/** The person's choice of when tiles show the file's own picture. */
+object Thumbnails {
+    const val ON = "on"
+    const val WIFI = "wifi"
+    const val OFF = "off"
+}
+
 /** The most that is read whole for a tile, and how much of a larger picture is read. */
 internal const val WHOLE_PICTURE = 524_288uL
 internal const val PICTURE_START = 128 * 1024

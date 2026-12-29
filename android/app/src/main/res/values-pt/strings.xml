@@ -284,4 +284,8 @@
     <string name="duplicate_keep">Manter os dois</string>
     <string name="duplicate_replace">Substituir</string>
     <string name="duplicate_skip">Pular</string>
+    <string name="thumbnails">Miniaturas</string>
+    <string name="thumbnails_on">Ligadas</string>
+    <string name="thumbnails_wifi">Só no Wi-Fi</string>
+    <string name="thumbnails_off">Desligadas</string>
 </resources>

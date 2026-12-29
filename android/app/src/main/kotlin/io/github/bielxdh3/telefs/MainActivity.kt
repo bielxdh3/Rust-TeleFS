@@ -77,6 +77,8 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         phone = Backend.phone,
         maySend = Backend.maySend,
         marks = Backend.marks,
+        thumbnailMode = Backend.thumbnailMode,
+        metered = Backend.metered,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -311,6 +313,7 @@ class MainActivity : ComponentActivity() {
         const val HIDE_NAME = "hide_name"
         private const val BATTERY_ASKED = "battery_asked"
         const val MOBILE_DATA = "mobile_data"
+        const val THUMBNAILS = "thumbnails"
 
         /** [base] in the language picked in Settings; empty follows the phone. */
         fun localized(base: Context): Context {

@@ -284,4 +284,8 @@
     <string name="duplicate_keep">Keep both</string>
     <string name="duplicate_replace">Replace</string>
     <string name="duplicate_skip">Skip</string>
+    <string name="thumbnails">Thumbnails</string>
+    <string name="thumbnails_on">On</string>
+    <string name="thumbnails_wifi">Wi-Fi only</string>
+    <string name="thumbnails_off">Off</string>
 </resources>

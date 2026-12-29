@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.ConnectivityManager
 import android.provider.Settings
 import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
@@ -34,6 +35,10 @@ object Backend {
         private set
     var marks: MarkStore = MemoryMarks()
         private set
+    var thumbnailMode: () -> String = { Thumbnails.ON }
+        private set
+    var metered: () -> Boolean = { false }
+        private set
     private var tried = false
 
     /**
@@ -51,6 +56,9 @@ object Backend {
         backups = PrefBackups(app)
         marks = PrefMarks(app)
         phone = TreeFolders(app)
+        val ui = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        thumbnailMode = { ui.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON }
+        metered = { app.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered }
         maySend = { PhoneRules(app, UploadHost.policy).maySend() }
         val memory = ActivityManager.MemoryInfo()
         app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)

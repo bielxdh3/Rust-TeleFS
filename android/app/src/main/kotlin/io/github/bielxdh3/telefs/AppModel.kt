@@ -256,6 +256,9 @@ class AppModel(
     /** Whether the Wi-Fi and battery rules let a send in parts start now. */
     private val maySend: () -> Boolean = { true },
     private val marks: MarkStore = MemoryMarks(),
+    /** One of [Thumbnails]. */
+    private val thumbnailMode: () -> String = { Thumbnails.ON },
+    private val metered: () -> Boolean = { false },
 ) {
     var state = signedOut()
         private set
@@ -760,7 +763,10 @@ class AppModel(
     suspend fun thumbnail(id: Int): Bitmap? {
         val drive = state.drive?.id ?: return null
         val key = Triple<Any, Int, Int>(session0, drive, id)
+        val mode = thumbnailMode()
+        if (mode == Thumbnails.OFF) return null
         thumbnails.get(key)?.let { return it }
+        if (mode == Thumbnails.WIFI && metered()) return null
         // Offline, only what is on the phone can be read.
         if (state.offline && state.entries.find { it.id == id }?.onPhone != true) return null
         return reading.withPermit {
