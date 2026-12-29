@@ -879,7 +879,8 @@ impl<S: RemoteStorage> Volume<S> {
                 }),
             )?;
             self.hook("spill.reuse");
-            match source.drain() {
+            // like the upload reader: only a write inside this part voids its hash
+            match source.watch_range(offset, end).drain() {
                 Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
                 Err(_) if lock(&guard).changed(epoch, offset, end) => {
                     return Ok(Spilled::Superseded);
