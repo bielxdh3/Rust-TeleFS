@@ -6358,6 +6358,37 @@ mod tests {
         harness.get_by_label("Cache folder");
     }
 
+    /// Owner, 27/12: choosing a cache folder on a hard disk says so, at the choice.
+    #[test]
+    fn a_cache_folder_on_a_hard_disk_is_warned_about() {
+        const WARNING: &str = "That folder is on a hard disk (HD): opening files is slower.";
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        state.model.on_hard_disk = |folder| folder.starts_with("H:");
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        open_advanced(&mut harness);
+        for (folder, warned) in [(r"H:\Cache", true), (r"S:\Cache", false), ("", false)] {
+            let Some(Dialog::DriveSettings { cache_dir, .. }) =
+                &mut harness.state_mut().model.dialog
+            else {
+                panic!("no drive settings");
+            };
+            *cache_dir = folder.into();
+            harness.run_steps(4);
+            assert_eq!(
+                harness.query_by_label(WARNING).is_some(),
+                warned,
+                "{folder:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_file_with_no_known_deletion_time_shows_no_age() {
         let mut state = logged_in_ui();

@@ -809,6 +809,8 @@ pub struct Model {
     pub logs: Vec<String>,
     pub update_info: Option<telefs_ipc::protocol::UpdateInfo>,
     pub update_error: Option<String>,
+    /// Whether a folder is on a spinning disk; the window asks Windows, tests answer.
+    pub on_hard_disk: fn(&str) -> bool,
     pub prefs: UiPrefs,
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
@@ -973,6 +975,7 @@ impl Model {
             logs: Vec::new(),
             update_info: None,
             update_error: None,
+            on_hard_disk: |_| false,
             prefs,
             env,
             quitting: false,
