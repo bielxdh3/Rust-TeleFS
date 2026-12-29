@@ -257,16 +257,16 @@ class MainActivity : ComponentActivity() {
 
     /** Reports on the main thread whether there is a network to reach Telegram with. */
     private val network = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = viewModel.model.setOffline(false)
+        override fun onAvailable(network: Network) = viewModel.model.setOffline(false, holdUploads = false)
 
-        override fun onLost(network: Network) = viewModel.model.setOffline(true)
+        override fun onLost(network: Network) = viewModel.model.setOffline(true, holdUploads = false)
     }
 
     override fun onStart() {
         super.onStart()
         val connectivity = getSystemService(ConnectivityManager::class.java)
         // With no network at all, nothing is ever reported.
-        viewModel.model.setOffline(connectivity.activeNetwork == null)
+        viewModel.model.setOffline(connectivity.activeNetwork == null, holdUploads = false)
         connectivity.registerDefaultNetworkCallback(network, Handler(Looper.getMainLooper()))
         viewModel.lock(this).started(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(APP_LOCK, false))
         viewModel.model.foregrounded()

@@ -1214,10 +1214,14 @@ class AppModel(
 
     fun toggleSort() = set(state.copy(byName = !state.byName))
 
-    fun setOffline(offline: Boolean) {
+    /**
+     * [holdUploads]: also stop the queue, as the testers' switch does. Not for the real network: it is
+     * watched only while the screen shows, and the upload service deals with its absence itself.
+     */
+    fun setOffline(offline: Boolean, holdUploads: Boolean = true) {
         if (offline == state.offline) return
         set(state.copy(offline = offline))
-        onOffline(offline)
+        if (holdUploads) onOffline(offline)
         if (!offline) discover()
         if (!offline && state.screen == Screen.Phone) start()
         if (!offline && state.current != null) onUploadAction(false)
