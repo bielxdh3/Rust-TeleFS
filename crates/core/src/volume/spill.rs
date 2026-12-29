@@ -7,7 +7,7 @@
 
 use super::dirty::{Backoff, Refusal, planned_geometry};
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// Largest part uploaded while its blocks live in RAM, unless a person chose another size.
@@ -62,6 +62,37 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.upload_bytes.grow(budget as usize);
     }
 
+    /// [`Volume::part_geometry`] for file `id`: a file already being uploaded keeps its part size.
+    pub(super) fn file_geometry(&self, id: NodeId) -> (u64, u64, u64) {
+        let (overhead, bs, ps) = self.part_geometry();
+        let pinned = lock(&self.inner.pinned_parts).get(&id).copied();
+        (overhead, bs, pinned.unwrap_or(ps))
+    }
+
+    /// Call under the node guard, with the size [`Volume::file_geometry`] gave under it.
+    pub(super) fn pin_part_size(&self, id: NodeId, ps: u64) {
+        let mut pinned = lock(&self.inner.pinned_parts);
+        pinned.entry(id).or_insert(ps);
+        self.apply_staging_limit(&pinned);
+    }
+
+    pub(super) fn unpin_part_size(&self, id: NodeId) {
+        let mut pinned = lock(&self.inner.pinned_parts);
+        if pinned.remove(&id).is_some() {
+            self.apply_staging_limit(&pinned);
+        }
+    }
+
+    /// A RAM buffer smaller than a pinned part could never send it, so a shrink waits for the
+    /// files that started with larger parts.
+    pub(super) fn apply_staging_limit(&self, pinned: &HashMap<NodeId, u64>) {
+        if self.inner.cfg.memory_staging && self.inner.cfg.staging_limit.is_some() {
+            let wanted = self.inner.staging_wanted.load(Ordering::Relaxed);
+            let largest = pinned.values().copied().max().unwrap_or(0);
+            self.inner.cache.set_staging_limit(wanted.max(largest));
+        }
+    }
+
     /// `(encryption overhead per block, plaintext block size, part size)` of new parts. With a
     /// staging limit the part size is capped at half of it and aligned to the residency block,
     /// so a part is a whole number of blocks and one part uploads while the next fills.
@@ -86,7 +117,7 @@ impl<S: RemoteStorage> Volume<S> {
         let wanted = self.inner.part_size.load(Ordering::Relaxed);
         let mut ps = wanted.min(fit).max(1);
         if self.inner.cfg.staging_limit.is_some() {
-            let limit = self.inner.cache.staging_limit();
+            let limit = self.inner.staging_wanted.load(Ordering::Relaxed);
             let r = self.inner.cfg.block_size.max(1);
             ps = ps.min(limit / 2);
             if self.inner.cfg.memory_staging {
@@ -224,9 +255,8 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // 4. send complete parts from other dirty files if this is a RAM buffer.
         if self.inner.cfg.memory_staging {
-            let part_size = self.part_geometry().2;
             for &(other, size, _) in &others {
-                if size < part_size {
+                if size < self.file_geometry(other).2 {
                     continue;
                 }
                 match self
@@ -427,9 +457,9 @@ impl<S: RemoteStorage> Volume<S> {
         if max == 0 || self.inner.queue.is_paused(id)? {
             return Ok(None);
         }
-        let (overhead, bs, ps) = self.part_geometry();
         let guard = self.guard(id);
         let st = lock(&guard);
+        let (overhead, bs, ps) = self.file_geometry(id);
         let Ok(node) = self.file(id) else {
             return Ok(None);
         };
@@ -476,6 +506,7 @@ impl<S: RemoteStorage> Volume<S> {
         if found.is_empty() {
             return Ok(None);
         }
+        self.pin_part_size(id, ps);
         Ok(Some(PartPlan {
             node,
             parts: found,
@@ -527,7 +558,8 @@ impl<S: RemoteStorage> Volume<S> {
     /// them on reaching a full buffer would wait for a whole part from a standing start, and so
     /// would a cancelled copy. Never waits: an upload already holding the file sends them.
     pub async fn start_ready_parts(&self, h: Handle, offset: u64, len: u64) -> Result<()> {
-        let part = self.part_geometry().2.max(1);
+        let id = self.node_of(h)?;
+        let part = self.file_geometry(id).2.max(1);
         // only a write that completed a part has anything new to send
         if !self.inner.cfg.memory_staging
             || offset / part == (offset + len) / part
@@ -535,7 +567,6 @@ impl<S: RemoteStorage> Volume<S> {
         {
             return Ok(());
         }
-        let id = self.node_of(h)?;
         // The end of the file stays local until it is closed: it is what gets read back right
         // after the copy, and it is queued then anyway.
         let size = self.file(id)?.size;
@@ -621,7 +652,7 @@ impl<S: RemoteStorage> Volume<S> {
             let (window, held) = (window.clone(), held.clone());
             let (epoch, publication_id) = (plan.epoch, plan.publication_id);
             // the bytes spill_part cuts for this index (complete parts only)
-            let (_, _, ps) = self.part_geometry();
+            let (_, _, ps) = self.file_geometry(id);
             let (start, end) = (idx * ps, idx * ps + ps);
             let mut tasks = lock(&self.inner.spill_tasks);
             while tasks.try_join_next().is_some() {} // reap the finished ones
@@ -800,7 +831,7 @@ impl<S: RemoteStorage> Volume<S> {
         publication_id: UploadId,
         node_cancel: Arc<CancellationToken>,
     ) -> Result<Spilled> {
-        let (overhead, bs, ps) = self.part_geometry();
+        let (overhead, bs, ps) = self.file_geometry(id);
         // the part's put is in flight under this publication until it ends (F13)
         let _live = LiveHold::new(&self.inner.live, publication_id);
         let guard = self.guard(id);

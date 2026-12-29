@@ -168,6 +168,8 @@ impl<S: RemoteStorage> Volume<S> {
                     "remote_confirmed" => UploadFileState::Confirmed,
                     _ => UploadFileState::Failed,
                 };
+                let pinned = super::lock(&self.inner.pinned_parts).get(&node).copied();
+                let part_size = pinned.unwrap_or(part_size);
                 let total_parts = size.div_ceil(part_size).min(u64::from(u32::MAX)) as u32;
                 files.push(UploadFileProgress {
                     node,
