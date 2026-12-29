@@ -1065,6 +1065,9 @@ async fn pause_all_keeps_each_upload_out_of_the_claim_queue() {
             .iter()
             .all(|file| file.state == telefs_core::volume::UploadFileState::Paused)
     );
+
+    assert_eq!(fx.vol.resume_all_uploads().unwrap(), 2);
+    assert_eq!(fx.vol.run_uploads(2).await.unwrap().len(), 2);
 }
 
 /// Regression (review 4901340564): cancellation while waiting for the upload slot must requeue

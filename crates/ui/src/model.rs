@@ -367,6 +367,9 @@ pub enum Action {
         publication_id: [u8; 16],
         paused: bool,
     },
+    ResumeAllUploads {
+        drive: Option<DriveId>,
+    },
     PauseAllUploads {
         drive: Option<DriveId>,
     },
@@ -538,7 +541,7 @@ enum Pending {
     CancelUpload(DriveId, u64, [u8; 16]),
     SetUploadPaused(DriveId, u64, [u8; 16], bool),
     PauseAllUploads(Option<DriveId>),
-    ResumeUploadPack,
+    ResumeUploads,
     CancelAllUploads,
     AuthStatus,
     Login,
@@ -1504,8 +1507,25 @@ impl Model {
             Action::ResumePack { drive, pack } => {
                 self.request(
                     RequestBody::ResumeUploadPack { drive, pack },
-                    Pending::ResumeUploadPack,
+                    Pending::ResumeUploads,
                 );
+            }
+            Action::ResumeAllUploads { drive } => {
+                let shown = |id: &DriveId| drive.as_ref().is_none_or(|selected| selected == id);
+                let has_paused =
+                    self.uploads
+                        .files
+                        .iter()
+                        .any(|((id, _), file)| shown(id) && file.state == UploadFileState::Paused)
+                        || self.uploads.packs.iter().any(|(id, packs)| {
+                            shown(id) && packs.iter().any(|pack| pack.paused > 0)
+                        });
+                if has_paused {
+                    self.request(
+                        RequestBody::ResumeAllUploads { drive },
+                        Pending::ResumeUploads,
+                    );
+                }
             }
             Action::PauseAllUploads { drive } => {
                 let shown = |id: &DriveId| drive.as_ref().is_none_or(|selected| selected == id);
@@ -2437,7 +2457,11 @@ impl Model {
                     self.effects.push(Effect::ShowWindow);
                     self.act(Action::AskUnlock(id));
                 }
-                TrayCommand::Quit => self.act(Action::AskStopAgent),
+                TrayCommand::Quit => {
+                    self.window_visible = true;
+                    self.effects.push(Effect::ShowWindow);
+                    self.act(Action::AskStopAgent);
+                }
             },
             Action::Quit => self.act(Action::AskStopAgent),
         }
@@ -2968,7 +2992,7 @@ impl Model {
                     self.uploads.pausing.remove(&(drive, node));
                 }
             },
-            (Pending::PauseAllUploads(_) | Pending::ResumeUploadPack, result) => match result {
+            (Pending::PauseAllUploads(_) | Pending::ResumeUploads, result) => match result {
                 Ok(ResponseBody::Ack) => self.load_upload_progress(),
                 Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                 Ok(_) => {}

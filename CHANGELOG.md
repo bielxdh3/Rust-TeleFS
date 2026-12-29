@@ -2,6 +2,9 @@
 
 ## 1.2.0
 
+- Uploads no longer lists or counts unsent files of a drive that was unmounted.
+- Choosing Quit in the tray while the window is hidden now shows the window with its confirmation.
+- With every upload paused, Uploads says it is paused instead of idle, and "Resume all" resumes them.
 - The drive size number is limited to what the chosen unit allows (8192 TB, 8 PB), so changing the unit can no longer produce a size error.
 - Pressing X a second time, or after choosing to stop the agent, now closes or hides the window at once even if the agent does not answer.
 - With small files grouped, Uploads shows one row per package of up to 1000 files, with what Windows has handed over and what has been sent; opening a package shows its files.
