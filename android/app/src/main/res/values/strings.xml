@@ -38,7 +38,7 @@
     <string name="drive_create">Create drive</string>
     <string name="drive_private">No password</string>
     <string name="my_drive">My drive</string>
-    <string name="search">Search this folder</string>
+    <string name="search">Search the drive</string>
     <string name="clear_search">Clear search</string>
     <string name="sort_newest">Newest</string>
     <string name="sort_name">Name</string>

@@ -38,7 +38,7 @@
     <string name="drive_create">Criar drive</string>
     <string name="drive_private">Sem senha</string>
     <string name="my_drive">Meu drive</string>
-    <string name="search">Buscar nesta pasta</string>
+    <string name="search">Buscar no drive</string>
     <string name="clear_search">Limpar busca</string>
     <string name="sort_newest">Mais recentes</string>
     <string name="sort_name">Nome</string>

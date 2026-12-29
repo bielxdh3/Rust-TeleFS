@@ -249,7 +249,7 @@ data class AppState(
     fun photoMonths(): List<Pair<YearMonth, List<Entry>>> =
         visible().sortedByDescending { it.modified }.groupBy { YearMonth.from(it.modified) }.toList()
 
-    /** Folders first; the search only looks in the current folder. */
+    /** Folders first. */
     fun visible(): List<Entry> {
         val order = if (byName) {
             compareBy<Entry> { it.name.lowercase() }
