@@ -937,6 +937,23 @@ pub static PT_B: &[(&str, &str)] = &[
         "Os originais são apagados deste PC.",
     ),
     ("Stop watching", "Parar de vigiar"),
+    (
+        "Files go to /Backup/{} on the drive.",
+        "Os arquivos vão para /Backup/{} no drive.",
+    ),
+    ("Watched folder: {}", "Pasta vigiada: {}"),
+    (
+        "the originals stay until the file list is backed up",
+        "os originais ficam até haver backup da lista de arquivos",
+    ),
+    (
+        "That folder holds a drive's cache.",
+        "Essa pasta contém o cache de um drive.",
+    ),
+    (
+        "Choose a cache folder away from the watched folders.",
+        "Escolha uma pasta de cache fora das pastas vigiadas.",
+    ),
     ("Watch this folder", "Vigiar esta pasta"),
     (
         "Choose a folder that exists, with its full path.",

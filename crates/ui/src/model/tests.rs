@@ -1507,6 +1507,10 @@ fn agent_messages_that_carry_a_value_are_translated() {
             "could not delete the local files of the removed drive: denied",
             "Não foi possível apagar os arquivos locais do drive removido: denied",
         ),
+        (
+            "Watched folder: could not send a.jpg: denied",
+            "Pasta vigiada: could not send a.jpg: denied",
+        ),
     ] {
         assert_eq!(super::localized_message(message), expected, "{message}");
     }

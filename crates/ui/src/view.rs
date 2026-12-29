@@ -2990,6 +2990,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ..
                     } => {
                         widgets::field(ui, "Folder on this PC", path, r"C:\Users\you\Pictures", false, 4096);
+                        let chosen = std::path::Path::new(path.trim().trim_matches('"'));
+                        if let Some(name) = chosen.file_name() {
+                            widgets::small_muted(ui, tf!("Files go to /Backup/{} on the drive.", name.to_string_lossy()));
+                        }
                         ui.add_space(theme::space::S);
                         ui.checkbox(remove, tr("Move: delete from this PC once it is on the drive"));
                         // the risk is said when it is chosen
@@ -6931,6 +6935,22 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// Review 6550924143: the dialog says where the files go.
+    #[test]
+    fn the_watched_folder_dialog_says_where_the_files_go() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::WatchFolder {
+            drive: "a".into(),
+            name: "Archive".into(),
+            path: r"C:\Users\you\Camera".into(),
+            remove: true,
+            watching: true,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("Files go to /Backup/Camera on the drive.");
     }
 
     #[test]

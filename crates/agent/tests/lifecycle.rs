@@ -11077,6 +11077,287 @@ async fn a_watched_folder_is_sent_and_a_move_deletes_the_original() {
     assert!(camera.join("trip").join("a.jpg").exists());
 }
 
+/// Review 6550924143: the setting that counts is the one in force when the original would go.
+#[tokio::test]
+async fn a_move_turned_off_while_a_file_uploads_keeps_the_original() {
+    // watching stopped, and Move turned into copy
+    for remove_originals in [None, Some(false)] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "Watched", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        let out = tempfile::tempdir().unwrap();
+        let camera = out.path().join("Camera");
+        std::fs::create_dir_all(&camera).unwrap();
+        std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+        let watch = |remove: Option<bool>| RequestBody::SetWatchFolder {
+            drive: drive.id.clone(),
+            folder: remove.map(|remove_originals| telefs_ipc::protocol::WatchFolder {
+                path: camera.to_string_lossy().into_owned(),
+                remove_originals,
+            }),
+        };
+
+        hold_uploads(&fx.transport);
+        ok(&fx.agent, watch(Some(true))).await;
+        eventually("the upload", || async {
+            fx.transport.in_flight("save_file_part") + fx.transport.in_flight("send_document") > 0
+        })
+        .await;
+        ok(&fx.agent, watch(remove_originals)).await;
+        release_uploads(&fx.transport);
+        eventually("the copy", || async {
+            volume
+                .stat("/Backup/Camera/a.jpg")
+                .is_ok_and(|n| n.size == 7)
+        })
+        .await;
+        // many ticks: long enough for the backup that used to precede the deletion
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert!(camera.join("a.jpg").exists(), "{remove_originals:?}");
+        fx.agent.shutdown().await;
+    }
+}
+
+/// Review 6550924143: what was sent is remembered across a restart, so a file changed
+/// meanwhile is sent even when its size is the same.
+#[tokio::test]
+async fn a_file_changed_across_a_restart_is_sent_again_at_the_same_size() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let out = tempfile::tempdir().unwrap();
+    let camera = out.path().join("Camera");
+    std::fs::create_dir_all(&camera).unwrap();
+    std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetWatchFolder {
+            drive: drive.id.clone(),
+            folder: Some(telefs_ipc::protocol::WatchFolder {
+                path: camera.to_string_lossy().into_owned(),
+                remove_originals: false,
+            }),
+        },
+    )
+    .await;
+    {
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        eventually("the copy", || async {
+            volume
+                .stat("/Backup/Camera/a.jpg")
+                .is_ok_and(|n| n.size == 7)
+        })
+        .await;
+    }
+    // long enough for a few looks after the upload
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let fx = restarted(fx).await;
+    std::fs::write(camera.join("a.jpg"), b"PICTURE").unwrap();
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    eventually("the changed file", || async {
+        volume
+            .stat("/Backup/Camera/a (2).jpg")
+            .is_ok_and(|n| n.size == 7)
+    })
+    .await;
+    // a new file is not taken to be one of the same name and size that was never sent from here
+    let elsewhere = out.path().join("other.jpg");
+    std::fs::write(&elsewhere, b"theirs!").unwrap();
+    volume
+        .import_file(&elsewhere, "/Backup/Camera/b.jpg", &Default::default())
+        .await
+        .unwrap();
+    std::fs::write(camera.join("b.jpg"), b"mine!!!").unwrap();
+    eventually("the new file", || async {
+        volume
+            .stat("/Backup/Camera/b (2).jpg")
+            .is_ok_and(|n| n.size == 7)
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+/// A watched folder "Camera" holding `a.jpg`, on a mounted drive.
+async fn drive_and_camera() -> (Fx, DriveInfo, tempfile::TempDir, std::path::PathBuf) {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let out = tempfile::tempdir().unwrap();
+    let camera = out.path().join("Camera");
+    std::fs::create_dir_all(&camera).unwrap();
+    std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+    (fx, drive, out, camera)
+}
+
+fn watch_request(drive: &str, path: &std::path::Path, remove_originals: bool) -> RequestBody {
+    RequestBody::SetWatchFolder {
+        drive: drive.into(),
+        folder: Some(telefs_ipc::protocol::WatchFolder {
+            path: path.to_string_lossy().into_owned(),
+            remove_originals,
+        }),
+    }
+}
+
+/// Review 6550924143: a move cut short by a restart is finished after it.
+#[tokio::test]
+async fn an_original_sent_before_a_restart_is_still_moved_after_it() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    // the file list is not backed up until the pin goes through
+    fx.transport.close_gate("pin_message");
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    eventually("the backup", || async {
+        fx.transport.in_flight("pin_message") > 0
+    })
+    .await;
+    assert!(camera.join("a.jpg").exists());
+
+    let fx = restarted(fx).await;
+    fx.transport.open_gate("pin_message");
+    mount(&fx.agent, &drive.id).await;
+
+    eventually("the move", || async { !camera.join("a.jpg").exists() }).await;
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: a move deletes what is in the folder, so it never holds a drive's cache,
+/// however the path is written.
+#[tokio::test]
+async fn a_cache_folder_is_not_watched_and_a_watched_folder_holds_no_cache() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let store = out.path().join("store");
+    let base = store.join("cache-base");
+    std::fs::create_dir_all(&base).unwrap();
+    let mut options = opts("Y:");
+    options.cache_dir = Some(base.to_string_lossy().into_owned());
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "Own cache".into(),
+            channel: None,
+            options,
+        }),
+    )
+    .await;
+    std::fs::create_dir_all(fx._dir.path().join("x")).unwrap();
+    let dotted = fx._dir.path().join("x").join("..").join("agent");
+
+    for path in [&store, &base, &dotted] {
+        let refused = fx.agent.handle(watch_request(&drive.id, path, true)).await;
+        assert!(refused.is_err(), "{}", path.display());
+    }
+    // nor does a cache move into a folder that is already watched
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    let body = serde_json::from_value::<RequestBody>(serde_json::json!({
+        "type": "set_storage_options",
+        "drive": drive.id,
+        "cache_limit": 20_000_000_000_u64,
+        "read_cache": true,
+        "cache_dir": camera.join("cache").to_string_lossy(),
+    }))
+    .unwrap();
+    assert!(fx.agent.handle(body).await.is_err());
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: only two backups of the file list are kept, so a move does not publish
+/// one for every file that arrives.
+#[tokio::test]
+async fn a_move_does_not_back_up_the_file_list_for_every_file() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    eventually("the first move", || async {
+        !camera.join("a.jpg").exists()
+    })
+    .await;
+    let moved = Instant::now();
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    eventually("the second move", || async {
+        !camera.join("b.jpg").exists()
+    })
+    .await;
+    // 60 ticks of 20 ms in the tests
+    assert!(
+        moved.elapsed() >= Duration::from_millis(800),
+        "{:?}",
+        moved.elapsed()
+    );
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: the whole folder is not gone through every tick.
+#[tokio::test]
+async fn a_watched_folder_is_not_looked_at_every_tick() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let asked = Instant::now();
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the copy", || async {
+        volume.stat("/Backup/Camera/a.jpg").is_ok()
+    })
+    .await;
+    // two looks, each 6 ticks of 20 ms after the one before
+    assert!(
+        asked.elapsed() >= Duration::from_millis(240),
+        "{:?}",
+        asked.elapsed()
+    );
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: a file that cannot be sent is said, not only logged.
+#[tokio::test]
+async fn a_watched_file_that_cannot_be_sent_is_said() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    // a file where the folder of the copies would be
+    let blocker = out.path().join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    volume
+        .import_file(&blocker, "/Backup", &Default::default())
+        .await
+        .unwrap();
+    let mut events = fx.agent.subscribe();
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+
+    let said = async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message.starts_with("Watched folder: ")
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), said)
+        .await
+        .expect("no notice");
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: a file that keeps failing is tried less and less often.
+#[tokio::test]
+async fn a_watched_file_that_keeps_failing_is_not_sent_every_pass() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    let before = fx.transport.calls("save_file_part");
+    fx.transport.fail_next(
+        "save_file_part",
+        1000,
+        TgError::rpc(400, "FILE_PARTS_INVALID", None),
+    );
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let tries = fx.transport.calls("save_file_part") - before;
+    assert!((1..=10).contains(&tries), "{tries} tries in 3 s");
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn telefs_data_is_not_a_folder_to_watch() {
     let fx = fixture(fast(), true).await;
