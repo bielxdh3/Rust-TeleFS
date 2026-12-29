@@ -1227,6 +1227,7 @@ fn a_long_file_list_draws_only_the_rows_near_the_viewport_and_still_reaches_the_
         unit: egui::MouseWheelUnit::Point,
         delta: vec2(0.0, -1_000_000.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: Default::default(),
     });
     harness.run_steps(120);
