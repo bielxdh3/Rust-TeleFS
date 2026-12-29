@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.ConnectivityManager
 import android.provider.Settings
 import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
@@ -34,6 +35,12 @@ object Backend {
         private set
     var marks: MarkStore = MemoryMarks()
         private set
+    var thumbnailMode: () -> String = { Thumbnails.ON }
+        private set
+    var metered: () -> Boolean = { false }
+        private set
+    var kept: KeptFiles = NoKeptFiles
+        private set
     private var tried = false
 
     /**
@@ -51,6 +58,9 @@ object Backend {
         backups = PrefBackups(app)
         marks = PrefMarks(app)
         phone = TreeFolders(app)
+        val ui = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        thumbnailMode = { ui.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON }
+        metered = { app.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered }
         maySend = { PhoneRules(app, UploadHost.policy).maySend() }
         val memory = ActivityManager.MemoryInfo()
         app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
@@ -80,7 +90,10 @@ object Backend {
         documents = DriveDocuments(registry, keys, passwords) {
             prefs.getBoolean(MainActivity.APP_LOCK, false) && prefs.getBoolean(MainActivity.HIDE_DRIVE, false)
         }
-        drives = BridgeRepository(registry, keys, passwords) { drive ->
+        val trashFolder = { prefs.getBoolean(MainActivity.TRASH_FOLDER, true) }
+        val store = KeptStore(File(private, "offline")) { id, dest -> drives.export(id, dest) }
+        kept = store
+        drives = BridgeRepository(registry, keys, passwords, trashFolder, store) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
             TeleFsDocumentsProvider.changed(app)
         }

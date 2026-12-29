@@ -1,5 +1,10 @@
 package io.github.bielxdh3.telefs.ui
 
+import io.github.bielxdh3.telefs.Duplicate
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.CompositionLocalProvider
 import android.content.Context
 import android.graphics.Color
@@ -107,9 +112,12 @@ fun App(
             // The screens' saved state is kept: typed text, list places and a picker still waiting.
             if (lock.locked) Box(Modifier.safeDrawingPadding()) { LockScreen(ask, lock::unlocked) }
             else screens.SaveableStateProvider("screens") { when (state.screen) {
-                Screen.Main -> Main(model, state, theme, lock, ask) {
-                    theme = it
-                    prefs.edit().putString(MainActivity.THEME, it).apply()
+                Screen.Main -> {
+                    Main(model, state, theme, lock, ask) {
+                        theme = it
+                        prefs.edit().putString(MainActivity.THEME, it).apply()
+                    }
+                    state.duplicates?.let { DuplicateDialog(it, model::answerDuplicates) }
                 }
                 Screen.Drives -> Box(Modifier.safeDrawingPadding()) { DrivesScreen(model, state) }
                 else -> Box(Modifier.safeDrawingPadding()) {
@@ -121,6 +129,23 @@ fun App(
         }
         }
     }
+}
+
+@Composable
+private fun DuplicateDialog(names: List<String>, onAnswer: (Duplicate) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { onAnswer(Duplicate.Skip) },
+        shape = RoundedCornerShape(16.dp),
+        title = { Text(pluralStringResource(R.plurals.duplicate_title, names.size, names.first(), names.size)) },
+        text = { Text(stringResource(R.string.duplicate_text)) },
+        confirmButton = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MainButton(stringResource(R.string.duplicate_keep), { onAnswer(Duplicate.KeepBoth) })
+                OutlineButton(stringResource(R.string.duplicate_replace), { onAnswer(Duplicate.Replace) })
+                OutlineButton(stringResource(R.string.duplicate_skip), { onAnswer(Duplicate.Skip) })
+            }
+        },
+    )
 }
 
 @Composable

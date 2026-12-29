@@ -30,6 +30,8 @@ private const val CHUNK = 1 shl 20
 /** The name a drive made on the phone gets. */
 const val NEW_DRIVE_NAME = "TeleFS"
 
+private const val TRASH_FOLDER = ".Trash"
+
 /**
  * The drives of the signed-in account, over the bridge. Every call blocks, and most reach Telegram:
  * not for the main thread. [onOpen] gets each drive as it becomes the open one.
@@ -38,6 +40,9 @@ class BridgeRepository(
     private val registry: DriveRegistry,
     private val keys: DriveKeyStore,
     private val passwords: RememberedPasswords? = null,
+    /** Whether the recycle bin's folder shows among the files; the bin itself is there either way. */
+    private val showsTrashFolder: () -> Boolean = { true },
+    private val kept: KeptStore? = null,
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
@@ -86,6 +91,20 @@ class BridgeRepository(
     override fun renameDrive(id: Int, name: String) =
         Cancellation().use { registry.rename(registry.drives()[id - 1].id, name, it) }
 
+    override fun encryptDrive(id: Int, password: String) {
+        val record = registry.drives()[id - 1].id
+        Cancellation().use { registry.enableEncryption(record, password, keys, it) }
+        passwords?.put(record, password)
+        // The volume was closed to take the key.
+        if (openId == record) open(drives[id - 1], password)
+    }
+
+    override fun changePassword(id: Int, old: String, password: String) {
+        val record = registry.drives()[id - 1].id
+        Cancellation().use { registry.changePassword(record, old, password, keys, it) }
+        passwords?.put(record, password)
+    }
+
     override fun open(drive: Drive, password: String?) {
         val id = registry.drives()[drive.id - 1].id
         val secret = password ?: passwords?.get(id)
@@ -122,6 +141,7 @@ class BridgeRepository(
             while (folders.isNotEmpty()) {
                 for (node in children(folders.removeFirst())) {
                     val folder = node.kind == NodeKind.FOLDER
+                    if (folder && node.parent == ROOT && node.name == TRASH_FOLDER && !showsTrashFolder()) continue
                     if (folder) folders += node.id
                     val changed = Instant.ofEpochMilli(node.mtimeMs).atZone(ZoneId.systemDefault()).toLocalDate()
                     val parent = node.parent?.takeIf { it != ROOT }?.toInt()
@@ -210,6 +230,16 @@ class BridgeRepository(
 
     /** Writes the drive file [id] into [dest]. */
     suspend fun export(id: Int, dest: ParcelFileDescriptor) {
+        val drive = openId
+        if (kept != null && drive != null) {
+            val node = drive().stat(id.toULong())
+            val day = Instant.ofEpochMilli(node.mtimeMs).atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay()
+            val copy = kept.copy(drive, id, node.size.toLong(), day)
+            if (copy.isFile) {
+                copy.inputStream().use { it.copyTo(FileOutputStream(dest.fileDescriptor)) }
+                return
+            }
+        }
         val file = drive().open(id.toULong())
         try {
             val out = FileOutputStream(dest.fileDescriptor)
@@ -227,6 +257,11 @@ class BridgeRepository(
         } finally {
             file.close()
         }
+    }
+
+    override fun upToDate(): Boolean {
+        val id = openId ?: return false
+        return Cancellation().use { registry.sync(id, it) } == SyncState.UP_TO_DATE
     }
 
     override fun sync(): Boolean {

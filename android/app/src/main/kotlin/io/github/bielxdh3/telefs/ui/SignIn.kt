@@ -281,9 +281,9 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     val send = { model.sendCode(number, COUNTRIES[country].second) }
     Heading(R.string.phone_title, R.string.phone_text)
     if (state.demo) Fine(stringResource(R.string.demo_phone))
-    LinkButton(stringResource(R.string.country, stringResource(COUNTRIES[country].first), COUNTRIES[country].second)) {
+    LinkButton(stringResource(R.string.country, stringResource(COUNTRIES[country].first), COUNTRIES[country].second), {
         open = true
-    }
+    })
     DropdownMenu(open, { open = false }) {
         COUNTRIES.forEachIndexed { index, (name, code) ->
             DropdownMenuItem(
@@ -338,7 +338,15 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
         model.editing()
     }
     CodeBoxes(code, type, state.error, send)
-    LinkButton(stringResource(R.string.resend_code), model::resendCode)
+    LinkButton(stringResource(R.string.resend_code), model::resendCode, state.resendWait == 0 && !state.offline)
+    if (state.codeResent) {
+        Text(
+            stringResource(R.string.code_resent),
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)

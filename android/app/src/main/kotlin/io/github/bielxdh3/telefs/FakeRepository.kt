@@ -47,6 +47,13 @@ interface Repository {
 
     fun renameDrive(id: Int, name: String): Unit = throw UnsupportedOperationException()
 
+    /** Whether the open drive's channel has everything changed here. */
+    fun upToDate(): Boolean = false
+
+    fun encryptDrive(id: Int, password: String): Unit = throw UnsupportedOperationException()
+
+    fun changePassword(id: Int, old: String, password: String): Unit = throw UnsupportedOperationException()
+
     fun open(drive: Drive, password: String?) = Unit
 
     fun createFolder(parent: Int?, name: String) = Unit

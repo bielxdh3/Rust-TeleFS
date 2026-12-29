@@ -383,6 +383,10 @@ pub trait Transport: Send + Sync + 'static {
     fn check_password(&self, password: &str) -> impl Future<Output = TgResult<()>> + Send;
     fn log_out(&self) -> impl Future<Output = TgResult<()>> + Send;
     fn is_premium(&self) -> impl Future<Output = TgResult<bool>> + Send;
+    /// The signed-in account's name and phone (digits), for the settings screen.
+    fn account(&self) -> impl Future<Output = TgResult<(String, String)>> + Send {
+        async { Err(TgError::Other("the account cannot be read".into())) }
+    }
 
     // ----- channels -----
     fn create_channel(

@@ -1751,6 +1751,25 @@ impl Transport for GrammersTransport {
         r
     }
 
+    async fn account(&self) -> TgResult<(String, String)> {
+        let users = self
+            .client()
+            .invoke(&tl::functions::users::GetUsers {
+                id: vec![tl::enums::InputUser::UserSelf],
+            })
+            .await
+            .map_err(map_err)?;
+        let Some(tl::enums::User::User(user)) = users.into_iter().next() else {
+            return Err(TgError::Other("Telegram named no account".into()));
+        };
+        let name = [user.first_name, user.last_name]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok((name, user.phone.unwrap_or_default()))
+    }
+
     async fn is_premium(&self) -> TgResult<bool> {
         let users = self
             .client()

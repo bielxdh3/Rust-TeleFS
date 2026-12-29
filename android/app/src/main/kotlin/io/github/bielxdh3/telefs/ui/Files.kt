@@ -1,5 +1,13 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.foundation.border
+import androidx.compose.ui.semantics.selected
+import androidx.compose.foundation.combinedClickable
+import android.provider.DocumentsContract
+import android.content.Intent
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.Image
@@ -105,11 +113,28 @@ fun ListRow(
     onClick: (() -> Unit)?,
     leading: @Composable () -> Unit,
     below: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    /** Whether the row is chosen; null outside a selection. */
+    chosen: Boolean? = null,
     trailing: @Composable () -> Unit = {},
 ) {
     Row(
         Modifier.fillMaxWidth()
-            .then(if (onClick == null) Modifier.semantics(mergeDescendants = true) {} else Modifier.clickable(role = Role.Button, onClick = onClick))
+            .then(
+                if (onClick == null) {
+                    Modifier.semantics(mergeDescendants = true) {}
+                } else {
+                    Modifier.combinedClickable(role = Role.Button, onLongClick = onLongClick, onClick = onClick)
+                },
+            )
+            .then(
+                if (chosen == null) {
+                    Modifier
+                } else {
+                    Modifier.semantics { selected = chosen }
+                        .background(if (chosen) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
+                },
+            )
             .heightIn(min = 60.dp)
             .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -148,9 +173,18 @@ fun day(date: LocalDate): String = dayText(
 
 @Composable
 fun DrivesScreen(model: AppModel, state: AppState) {
+    var locking by remember { mutableStateOf(false) }
+    if (locking) {
+        PasswordDialog(
+            stringResource(R.string.drive_create_password),
+            stringResource(R.string.password_lost),
+            false,
+            { _, password -> model.createDrive(password = password) },
+        ) { locking = false }
+    }
     var naming by rememberSaveable { mutableStateOf(false) }
     if (naming) {
-        NameDialog(stringResource(R.string.drive_create), NEW_DRIVE_NAME, stringResource(R.string.create), model::createDrive) {
+        NameDialog(stringResource(R.string.drive_create), NEW_DRIVE_NAME, stringResource(R.string.create), { model.createDrive(it) }) {
             naming = false
         }
     }
@@ -169,6 +203,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
             Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
                 MainButton(stringResource(R.string.drive_create), { naming = true })
+                if (!state.demo) LinkButton(stringResource(R.string.drive_create_password), { locking = true })
             }
         }
         for (drive in state.drives) {
@@ -223,6 +258,14 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             model.select(io.github.bielxdh3.telefs.Tab.Uploads)
         }
     }
+    val context = LocalContext.current
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree == null) return@rememberLauncherForActivityResult
+        // Kept past a restart: a large file is sent in parts, read again later.
+        context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
+        model.sendFolder(tree.toString(), name.ifBlank { "Phone" })
+    }
     if (state.deletingFolder && folder != null) {
         AlertDialog(
             onDismissRequest = model::keepFolder,
@@ -243,6 +286,30 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     var creating by rememberSaveable { mutableStateOf(false) }
     var renaming by rememberSaveable { mutableStateOf(false) }
     var moving by rememberSaveable { mutableStateOf(false) }
+    var movingChosen by rememberSaveable { mutableStateOf(false) }
+    var deletingChosen by rememberSaveable { mutableStateOf(false) }
+    val choosing = state.selected.isNotEmpty()
+    if (movingChosen && choosing) MoveSelectedDialog(state, model::moveSelected) { movingChosen = false }
+    if (deletingChosen && choosing) {
+        AlertDialog(
+            onDismissRequest = { deletingChosen = false },
+            shape = RoundedCornerShape(16.dp),
+            title = { Text(stringResource(R.string.delete_chosen, state.selected.size)) },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MainButton(stringResource(R.string.cancel), { deletingChosen = false })
+                    OutlineButton(
+                        stringResource(R.string.delete_confirm),
+                        {
+                            deletingChosen = false
+                            model.deleteSelected()
+                        },
+                        MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+        )
+    }
     if (moving && folder != null) MoveDialog(state, folder, { model.move(folder.id, it) }) { moving = false }
     if (creating) {
         NameDialog(stringResource(R.string.new_folder), "", stringResource(R.string.create), model::createFolder) {
@@ -258,7 +325,12 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         ) { renaming = false }
     }
     val header: @Composable () -> Unit = {
-        Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (choosing) Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(model::clearSelection) { Icon(Icons.close, stringResource(R.string.cancel)) }
+            Title("${state.selected.size}", Modifier.weight(1f))
+            IconButton({ movingChosen = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+            IconButton({ deletingChosen = true }) { Icon(Icons.trash, stringResource(R.string.delete_confirm)) }
+        } else Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.folder != null) {
                 IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
             } else {
@@ -268,6 +340,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             if (!state.catalogError) {
                 if (!state.demo) {
                     IconButton(model::refreshDrive) { Icon(Icons.refresh, stringResource(R.string.refresh)) }
+                }
+                if (!state.demo && !state.readOnly) {
+                    IconButton({ folderPicker.launch(null) }) { Icon(Icons.upload, stringResource(R.string.send_folder)) }
                 }
                 IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
             }
@@ -415,7 +490,14 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                     if (entry.isFolder) {
                         val count = state.entries.count { it.parent == entry.id }
                         val items = pluralStringResource(R.plurals.items, itemsQuantity(count), count)
-                        ListRow(entry.name, items, { model.open(entry.id) }, { RowIcon(Icons.folder) })
+                        ListRow(
+                            entry.name,
+                            items,
+                            { if (choosing) model.toggleSelect(entry.id) else model.open(entry.id) },
+                            { RowIcon(Icons.folder) },
+                            onLongClick = { model.toggleSelect(entry.id) },
+                            chosen = (entry.id in state.selected).takeIf { choosing },
+                        )
                     } else {
                         var detail = "${formatSize(entry.size, locale)} · ${day(entry.modified)}"
                         // A file the demonstration "uploaded" says so in the folder too, connected or not.
@@ -430,7 +512,14 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                         if (entry.parent != state.folderId) {
                             state.entries.find { it.id == entry.parent }?.let { detail += " · ${it.name}" }
                         }
-                        ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name, state.demo) })
+                        ListRow(
+                            entry.name,
+                            detail,
+                            { if (choosing) model.toggleSelect(entry.id) else model.openFile(entry.id) },
+                            { Thumbnail(entry.id, entry.name, state.demo) },
+                            onLongClick = { model.toggleSelect(entry.id) },
+                            chosen = (entry.id in state.selected).takeIf { choosing },
+                        )
                     }
                     HorizontalDivider(Modifier.padding(start = 72.dp))
                 }
@@ -447,7 +536,16 @@ private fun LazyListScope.photos(model: AppModel, state: AppState, locale: Local
         item(key = month.toString()) { Section(monthLabel(month, locale, LocalDate.now().year)) }
         items(photos.chunked(columns), key = { it.first().id }) { row ->
             Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                for (photo in row) PhotoTile(photo, state, Modifier.weight(1f)) { model.openFile(photo.id) }
+                val choosing = state.selected.isNotEmpty()
+                for (photo in row) {
+                    PhotoTile(
+                        photo,
+                        state,
+                        Modifier.weight(1f),
+                        onLongClick = { model.toggleSelect(photo.id) },
+                        chosen = (photo.id in state.selected).takeIf { choosing },
+                    ) { if (choosing) model.toggleSelect(photo.id) else model.openFile(photo.id) }
+                }
                 repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
@@ -456,15 +554,26 @@ private fun LazyListScope.photos(model: AppModel, state: AppState, locale: Local
 
 /** TalkBack reads the file's name, and offline whether it can be opened. */
 @Composable
-fun PhotoTile(photo: Entry, state: AppState, modifier: Modifier, onClick: () -> Unit) {
+fun PhotoTile(
+    photo: Entry,
+    state: AppState,
+    modifier: Modifier,
+    onLongClick: (() -> Unit)? = null,
+    chosen: Boolean? = null,
+    onClick: () -> Unit,
+) {
     val offline = state.offline
     var label = photo.name
     if (photo.notSent) label += ", " + stringResource(R.string.demo_not_sent)
     else if (offline) label += ", " + stringResource(if (photo.onPhone) R.string.on_phone else R.string.cloud_only)
     Box(
         modifier.aspectRatio(1f)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
+            .combinedClickable(role = Role.Button, onLongClick = onLongClick, onClick = onClick)
+            .semantics {
+                contentDescription = label
+                if (chosen != null) selected = chosen
+            }
+            .then(if (chosen == true) Modifier.border(3.dp, MaterialTheme.colorScheme.primary) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
         val kind = category(photo.name)

@@ -3,13 +3,22 @@ package io.github.bielxdh3.telefs
 import kotlinx.coroutines.CancellationException
 
 /** A folder of the phone chosen for backup, onto one drive. */
-data class BackupFolder(val drive: String, val tree: String, val name: String)
+data class BackupFolder(
+    val drive: String,
+    val tree: String,
+    val name: String,
+    /** Delete from the phone what the drive has confirmed; otherwise the phone keeps everything. */
+    val move: Boolean = false,
+)
 
 /** A file in a chosen folder: [path] is relative to it, with "/" between folders. */
 data class PhoneFile(val path: String, val size: Long, val modified: Long, val source: String)
 
 fun interface PhoneFolders {
     fun files(tree: String): List<PhoneFile>
+
+    /** Deletes the file whose [PhoneFile.source] this is. */
+    fun delete(source: String) = Unit
 
     /** The content of the file whose [PhoneFile.source] this is. */
     fun open(source: String): java.io.InputStream = throw java.io.IOException("The file did not open")
@@ -42,41 +51,73 @@ interface BackupDrive {
 
     fun createFolder(parent: Int?, name: String)
 
+    /** Whether all that was put on the drive is now in its channel. */
+    fun upToDate(): Boolean = false
+
     /** Queues [file] as the new file [name]. */
     suspend fun add(parent: Int?, name: String, file: PhoneFile)
 }
 
 private const val ROOT = "Backup"
 
+/** Under it the drive's id for a file sent from [path] is kept. No path has a line break. */
+private fun nodeKey(path: String) = "$path\nnode"
+
 /** Sends what is new or changed in a chosen folder to "Backup/<folder>" on the drive. */
 class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
+    /** How many files of the last run did not go. */
+    var failed = 0
+        private set
+
     /**
      * How many files were queued. One that fails is left for the next run.
      * [wanted] is asked before each file: false once the folder is no longer chosen.
      */
-    suspend fun run(folder: BackupFolder, drive: BackupDrive, wanted: () -> Boolean = { true }): Int {
+    suspend fun run(
+        folder: BackupFolder,
+        drive: BackupDrive,
+        /** Where the folder goes: under [root] in this folder of the drive. */
+        into: Int? = null,
+        root: String? = ROOT,
+        wanted: () -> Boolean = { true },
+    ): Int {
+        failed = 0
         var queued = 0
+        // Asked at most once, and only if something could be deleted.
+        val safe by lazy { drive.upToDate() }
         for (file in phone.files(folder.tree)) {
             if (!wanted()) break
             val stamp = "${file.size}:${file.modified}"
             val before = store.sent(folder, file.path)
-            if (before == stamp) continue
+            if (before == stamp) {
+                // Only a file this app sent itself is deleted: a match by name and size proves nothing.
+                val node = if (folder.move) store.sent(folder, nodeKey(file.path))?.toIntOrNull() else null
+                if (node != null && drive.entries.any { it.id == node && !it.isFolder && it.size == file.size } && safe) {
+                    runCatching { phone.delete(file.source) }
+                }
+                continue
+            }
             try {
-                val parts = listOf(ROOT, folder.name) + file.path.split('/')
-                val parent = parts.dropLast(1).fold(null as Int?) { at, name -> drive.folder(at, name) }
+                val parts = listOfNotNull(root, folder.name) + file.path.split('/')
+                val parent = parts.dropLast(1).fold(into) { at, name -> drive.folder(at, name) }
                 val there = drive.entries.filter { it.parent == parent }
                 // With no record of it, the same name and size is taken to be this file.
                 if (before == null && there.any { !it.isFolder && it.name == parts.last() && it.size == file.size }) {
                     store.mark(folder, file.path, stamp)
                     continue
                 }
-                drive.add(parent, freeName(parts.last(), there.map { it.name.lowercase() }.toSet()), file)
+                val name = freeName(parts.last(), there.map { it.name.lowercase() }.toSet())
+                drive.add(parent, name, file)
+                // Sent in parts, it is not listed yet, so it stays on the phone.
+                val node = drive.entries.find { it.parent == parent && !it.isFolder && it.name == name }?.id
+                store.mark(folder, nodeKey(file.path), node?.toString().orEmpty())
                 store.mark(folder, file.path, stamp)
                 queued++
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 // Not marked: the next run tries it again.
+                failed++
             }
         }
         return queued

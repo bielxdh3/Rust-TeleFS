@@ -14,7 +14,9 @@ use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use telefs_core::crypto::{KeyStore, MasterKey, MemoryKeyStore, unlock_key};
+use telefs_core::crypto::{
+    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
+};
 use telefs_core::error::CoreError;
 use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, try_holds_a_catalog};
 use telefs_telegram::channel::{ChannelManager, DiscoveredVolume, VolumeMarker};
@@ -239,6 +241,105 @@ impl<T: Transport> Registry<T> {
             drive.name = name.to_owned();
         }
         self.save(drives).map_err(|e| CoreError::Io(e).into())
+    }
+
+    /// Give an unencrypted drive a password: new files are encrypted, older ones stay as they
+    /// are. Only for a drive whose file list this phone publishes, and with nothing left to send:
+    /// another device's log could not be read once the key is in use.
+    pub fn enable_encryption(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        let record = self.record(id)?;
+        if record.encrypted {
+            return Err(ErrorCode::AlreadyExists.into());
+        }
+        // A new key each time: what a failed try left behind protects nothing.
+        let held = MemoryKeyStore::new();
+        {
+            let _one = lock(&self.deriving);
+            create_key(&held, password, KdfParams::default())?;
+        }
+        self.open(id, None, cancel)?;
+        if self.sync(id, cancel)? != SyncState::UpToDate {
+            return Err(ErrorCode::WrongState.into());
+        }
+        self.require_ours(&record, cancel)?;
+        store.save(&held.load()?.ok_or(ErrorCode::KeyUnavailable)?)?;
+        self.update(id, |drive| drive.encrypted = true)?;
+        lock(&self.open).remove(id);
+        self.republish(id)?;
+        self.open(id, Some((store, password)), cancel)?;
+        self.sync(id, cancel)?;
+        Ok(())
+    }
+
+    /// Wrap the drive's key under a new password and publish it. Only for a drive whose file
+    /// list this phone publishes; the computer changes the password of its own.
+    pub fn change_password(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        old: &str,
+        new: &str,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        let record = self.record(id)?;
+        if !record.encrypted {
+            return Err(ErrorCode::WrongState.into());
+        }
+        // Also fetches the wrapped key, and checks the old password.
+        self.open(id, Some((store, old)), cancel)?;
+        self.require_ours(&record, cancel)?;
+        {
+            let _one = lock(&self.deriving);
+            change_password(store, old, new, KdfParams::default())?;
+        }
+        let envelope = store.load()?;
+        if let Some(opened) = lock(&self.open).get_mut(id) {
+            opened.envelope = envelope;
+        }
+        self.republish(id)?;
+        self.sync(id, cancel)?;
+        Ok(())
+    }
+
+    fn record(&self, id: &str) -> Result<DriveRecord> {
+        let drive = self.drives()?.into_iter().find(|drive| drive.id == id);
+        Ok(drive.ok_or(ErrorCode::NotFound)?)
+    }
+
+    fn update(&self, id: &str, change: impl Fn(&mut DriveRecord)) -> Result<()> {
+        let _turn = lock(&self.list);
+        let mut drives = self.drives()?;
+        drives
+            .iter_mut()
+            .filter(|drive| drive.id == id)
+            .for_each(change);
+        self.save(drives).map_err(|e| CoreError::Io(e).into())
+    }
+
+    fn require_ours(&self, record: &DriveRecord, cancel: &Cancellation) -> Result<()> {
+        let channel = ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        };
+        let latest = self.head(channel, &cancel.token())?;
+        if !head_is_ours(&self.dir.join("drives").join(&record.id), latest.as_ref()) {
+            return Err(ErrorCode::ReadOnly.into());
+        }
+        Ok(())
+    }
+
+    /// The next sync posts a head even though no file changed.
+    fn republish(&self, id: &str) -> Result<()> {
+        match std::fs::remove_file(self.dir.join("drives").join(id).join(FINGERPRINT_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CoreError::Io(e).into()),
+            _ => Ok(()),
+        }
     }
 
     /// Forget which drives this phone has, for whoever signs in next. Their folders stay: the
@@ -553,8 +654,9 @@ impl<T: Transport> Registry<T> {
         let held = latest
             .as_ref()
             .and_then(|(_, head)| head.key_envelope.clone());
+        // Ours first: after a password change the channel's head still has the old one.
         let store = store
-            .with_key_envelope(held.or(envelope))
+            .with_key_envelope(envelope.or(held))
             .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
         let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);

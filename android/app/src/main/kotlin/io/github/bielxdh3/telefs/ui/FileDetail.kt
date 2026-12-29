@@ -1,5 +1,8 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.Switch
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
@@ -204,6 +207,29 @@ fun FileScreen(model: AppModel, state: AppState) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     MainButton(stringResource(R.string.open_file), model::openWith, enabled = !state.opening)
                     if (state.opening) LinearProgressIndicator(Modifier.fillMaxWidth().testTag("opening"))
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .toggleable(file.onPhone, enabled = file.onPhone || !state.offline, role = Role.Switch) {
+                                model.keepOffline(file.id, it)
+                            }
+                            .heightIn(min = 56.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stringResource(R.string.keep_offline))
+                            // Said where it is chosen: the copy is not under the drive's password.
+                            if (state.drive?.encrypted == true) {
+                                Text(
+                                    stringResource(R.string.keep_offline_unencrypted),
+                                    color = muted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                        Switch(file.onPhone || state.keeping == file.id, null)
+                    }
+                    if (state.keeping == file.id) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             }
             // Both are samples: the app reads no picture or page from a real file yet.
@@ -217,6 +243,7 @@ fun FileScreen(model: AppModel, state: AppState) {
                             FileNote.SaveOccupied -> R.string.note_save_occupied
                             FileNote.ShareFailed -> R.string.note_share_failed
                             FileNote.OpenFailed -> R.string.note_open_failed
+                            FileNote.KeepFailed -> R.string.note_keep_failed
                         },
                     ),
                     Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },

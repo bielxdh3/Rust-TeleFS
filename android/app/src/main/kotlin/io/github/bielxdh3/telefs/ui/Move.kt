@@ -29,6 +29,35 @@ private fun targets(state: AppState, entry: Entry, top: String): List<Pair<Int?,
     return (listOf<Pair<Int?, String>>(null to top) + inside).filterNot { it.first == entry.parent }
 }
 
+/** Where several chosen items can go: any folder that is none of them nor inside one. */
+@Composable
+fun MoveSelectedDialog(state: AppState, onMove: (Int?) -> Unit, onClose: () -> Unit) {
+    val folders = state.entries.filter { it.isFolder }
+    fun chain(folder: Entry) = generateSequence(folder) { at -> folders.find { it.id == at.parent } }.toList()
+    val inside = folders.map(::chain).filterNot { path -> path.any { it.id in state.selected } }
+        .map { path -> path.first().id to path.asReversed().joinToString(" / ") { it.name } }
+        .sortedBy { it.second.lowercase() }
+    val targets = listOf<Pair<Int?, String>>(null to stringResource(R.string.my_drive)) + inside
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(stringResource(R.string.move)) },
+        text = {
+            LazyColumn {
+                items(targets) { (id, path) ->
+                    Text(
+                        path,
+                        Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                            onClose()
+                            onMove(id)
+                        }.heightIn(min = 48.dp).wrapContentHeight().padding(vertical = 8.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClose) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
 @Composable
 fun MoveDialog(state: AppState, entry: Entry, onMove: (Int?) -> Unit, onClose: () -> Unit) {
     val targets = targets(state, entry, stringResource(R.string.my_drive))

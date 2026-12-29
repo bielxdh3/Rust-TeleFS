@@ -28,6 +28,7 @@ import uniffi.telefs_android_bridge.NoHandle
 import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.OpenFile
+import uniffi.telefs_android_bridge.AccountInfo
 import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.TransferProgress
 import uniffi.telefs_android_bridge.TrashItem
@@ -41,6 +42,8 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
     override suspend fun check(cancel: Cancellation) = stored
 
     var delivery = CodeDelivery.PHONE
+
+    override suspend fun account(cancel: Cancellation) = AccountInfo("Ana Souza", "5511987654321")
 
     override suspend fun requestCode(phone: String, cancel: Cancellation): CodeDelivery {
         calls += "code to $phone"
@@ -66,7 +69,7 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
     }
 }
 
-private class FakeFile(private val node: Node) : OpenFile(NoHandle) {
+private class FakeFile(private val node: Node, private val closed: (ULong) -> Unit = {}) : OpenFile(NoHandle) {
     var written = ByteArray(0)
     var complete = false
 
@@ -79,6 +82,7 @@ private class FakeFile(private val node: Node) : OpenFile(NoHandle) {
 
     override fun closeFile() {
         complete = true
+        closed(written.size.toULong())
     }
 
     override fun close() = Unit
@@ -106,6 +110,11 @@ private class FakeDrive : RemoteDrive(NoHandle) {
         nodes.remove(id)
     }
 
+    override fun deleteTree(id: ULong, cancel: Cancellation) {
+        nodes.values.filter { it.parent == id }.map { it.id }.forEach { deleteTree(it, cancel) }
+        nodes.remove(id)
+    }
+
     val binned = mutableListOf<TrashItem>()
 
     override fun trash() = binned.toList()
@@ -126,8 +135,11 @@ private class FakeDrive : RemoteDrive(NoHandle) {
         nodes.remove(id)
     }
 
-    override fun createFile(parent: ULong, name: String): OpenFile =
-        FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
+    override fun createFile(parent: ULong, name: String): OpenFile {
+        val made = node(parent, name, NodeKind.FILE)
+        // As the real drive does, the file then has the size of what was written.
+        return FakeFile(made) { size -> nodes[made.id]?.let { nodes[made.id] = it.copy(size = size) } }.also { files += it }
+    }
 
     override fun open(id: ULong): OpenFile = FakeFile(nodes.getValue(id))
 
@@ -189,6 +201,17 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     override fun open(id: String, cancel: Cancellation): RemoteDrive = current
 
     val passwords = mutableListOf<String>()
+    val secured = mutableListOf<String>()
+
+    override fun enableEncryption(id: String, password: String, keys: DriveKeyStore, cancel: Cancellation) {
+        secured += "on $password"
+        records.replaceAll { if (it.id == id) it.copy(encrypted = true) else it }
+    }
+
+    override fun changePassword(id: String, old: String, password: String, keys: DriveKeyStore, cancel: Cancellation) {
+        if (old != "segredo") throw BridgeException.Failed("bad_password", null)
+        secured += "changed to $password"
+    }
 
     override fun openEncrypted(id: String, password: String, keys: DriveKeyStore, cancel: Cancellation): RemoteDrive {
         if (password != "segredo") throw BridgeException.Failed("bad_password", null)
@@ -269,7 +292,8 @@ class RealAccountTest {
     private val secrets = FakeSecrets()
     private var ask = true
     private val passwords = RememberedPasswords(secrets, { ask }, { ask = it })
-    private val repository = BridgeRepository(registry, NoKeys, passwords)
+    private var trashFolder = true
+    private val repository = BridgeRepository(registry, NoKeys, passwords, { trashFolder })
 
     private val model by lazy {
         AppModel(repository = repository, executor = OpenDriveExecutor(), login = login)
@@ -313,6 +337,144 @@ class RealAccountTest {
     }
 
     @Test
+    fun aNameAlreadyInTheFolderAsksWhetherToReplaceKeepOrSkip() {
+        onTheDrive()
+        fun send() = model.addFiles {
+            listOf(PickedFile("a.mp4", 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } })
+        }
+        send()
+        val first = drive.files.single().stat().id
+
+        send()
+        assertEquals(listOf("a.mp4"), state.duplicates)
+        assertEquals(1, drive.files.size)
+        model.answerDuplicates(Duplicate.Skip)
+        assertEquals(null, state.duplicates)
+        assertEquals(1, drive.files.size)
+
+        send()
+        model.answerDuplicates(Duplicate.KeepBoth)
+        assertEquals(setOf("a.mp4", "a (2).mp4"), names().toSet())
+
+        send()
+        model.answerDuplicates(Duplicate.Replace)
+        assertEquals(setOf("a.mp4", "a (2).mp4"), names().toSet())
+        assertEquals(false, first in drive.nodes)
+    }
+
+    @Test
+    fun aDriveGetsAPasswordAndChangesItFromThePhone() {
+        onTheDrive()
+
+        model.encryptDrive("segredo")
+        assertEquals(listOf("on segredo"), registry.secured)
+        assertEquals(true, state.drive?.encrypted)
+        assertEquals(PasswordNote.Done, state.passwordNote)
+
+        model.changeDrivePassword("errada", "outra-senha")
+        assertEquals(PasswordNote.Wrong, state.passwordNote)
+
+        model.changeDrivePassword("segredo", "outra-senha")
+        assertEquals(PasswordNote.Done, state.passwordNote)
+        assertEquals("changed to outra-senha", registry.secured.last())
+    }
+
+    @Test
+    fun aFolderOfThePhoneIsSentIntoTheOpenFolderOnce() {
+        val model = backingUp()
+        phone.names = listOf("a.jpg", "sub/b.jpg")
+
+        model.sendFolder("content://trip", "Trip")
+        model.sendFolder("content://trip", "Trip")
+
+        assertEquals(listOf("a.jpg", "b.jpg"), drive.files.map { it.stat().name })
+        val trip = drive.nodes.values.single { it.name == "Trip" }
+        assertEquals(1uL, trip.parent)
+        assertEquals(trip.id, drive.files.first().stat().parent)
+    }
+
+    @Test
+    fun theRecycleBinFolderCanBeKeptOutOfTheFileList() {
+        onTheDrive()
+        val bin = drive.mkdir(1uL, ".Trash")
+        drive.mkdir(bin.id, "old")
+        model.refreshDrive()
+        assertEquals(listOf(".Trash"), names())
+
+        trashFolder = false
+        model.refreshDrive()
+
+        assertEquals(emptyList<String>(), names())
+        assertEquals(false, state.entries.any { it.name == "old" })
+    }
+
+    @Test
+    fun severalItemsAreChosenThenMovedOrDeletedTogether() {
+        onTheDrive()
+        model.createFolder("A")
+        model.createFolder("B")
+        model.createFolder("C")
+        val id = { name: String -> state.entries.single { it.name == name }.id }
+        val c = id("C")
+
+        model.toggleSelect(id("A"))
+        model.toggleSelect(id("B"))
+        model.moveSelected(c)
+        assertEquals(emptySet<Int>(), state.selected)
+        assertEquals(setOf(c), state.entries.filter { it.name != "C" }.map { it.parent }.toSet())
+
+        model.open(c)
+        model.toggleSelect(id("A"))
+        model.toggleSelect(id("B"))
+        model.deleteSelected()
+        assertEquals(listOf("C"), state.entries.map { it.name })
+    }
+
+    @Test
+    fun aFileKeptOfflineSaysSoUntilItIsLetGoOrTheAccountSignsOut() {
+        val held = mutableSetOf<Int>()
+        val store = object : KeptFiles {
+            override fun has(drive: String, file: Entry) = file.id in held
+            override suspend fun keep(drive: String, file: Entry) {
+                held += file.id
+            }
+            override fun drop(drive: String, file: Entry) {
+                held -= file.id
+            }
+            override fun clear() = held.clear()
+        }
+        val model = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, kept = store)
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        model.addFiles { listOf(PickedFile("a.mp4", 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } }) }
+        val id = model.state.entries.single().id
+
+        model.keepOffline(id, true)
+        assertEquals(true, model.state.entries.single().onPhone)
+        model.refreshDrive()
+        assertEquals(true, model.state.entries.single().onPhone)
+
+        model.keepOffline(id, false)
+        assertEquals(false, model.state.entries.single().onPhone)
+
+        model.keepOffline(id, true)
+        model.askSignOut()
+        model.signOut()
+        assertEquals(emptySet<Int>(), held)
+    }
+
+    @Test
+    fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
+        onTheDrive()
+
+        assertEquals(Account("Ana Souza", "+5511••••4321"), state.account)
+        model.askSignOut()
+        model.signOut()
+        assertEquals(null, state.account)
+    }
+
+    @Test
     fun theSignInCodeCanBeAskedForAgain() {
         model.start()
         model.sendCode("11987654321", "+55")
@@ -322,6 +484,21 @@ class RealAccountTest {
 
         assertEquals("resend", login.calls.last())
         assertEquals(CodeDelivery.EMAIL, state.codeDelivery)
+    }
+
+    @Test
+    fun aCodeSentAgainIsConfirmedAndCannotBeAskedForAgainAtOnce() {
+        model.start()
+        model.sendCode("11987654321", "+55")
+
+        model.resendCode()
+        model.resendCode()
+
+        assertEquals(1, login.calls.count { it == "resend" })
+        assertEquals(true, state.codeResent)
+        repeat(RESEND_SECONDS) { model.tick() }
+        model.resendCode()
+        assertEquals(2, login.calls.count { it == "resend" })
     }
 
     @Test

@@ -1052,6 +1052,11 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
+    async fn account(&self) -> TgResult<(String, String)> {
+        self.enter("account").await?;
+        Ok(("Test Account".into(), "10000000000".into()))
+    }
+
     async fn is_premium(&self) -> TgResult<bool> {
         self.enter("is_premium").await?;
         Ok(self.g().premium)

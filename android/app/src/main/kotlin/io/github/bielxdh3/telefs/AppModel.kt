@@ -43,6 +43,12 @@ enum class UploadStatus { Queued, Uploading, Paused, Failed, Done }
 
 data class Account(val name: String, val phone: String)
 
+/** What to do with a picked file whose name the folder already has. */
+enum class Duplicate { Replace, KeepBoth, Skip }
+
+/** How the last change of a drive's password ended. [OnPc]: the computer's drive, changed there. */
+enum class PasswordNote { Done, Wrong, OnPc, Failed }
+
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
@@ -51,7 +57,10 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
-enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed }
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed }
+
+/** How long before the sign-in code can be asked for again, in seconds. */
+const val RESEND_SECONDS = 30
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -133,7 +142,18 @@ data class AppState(
     val offline: Boolean = false,
     val uploads: List<Upload> = emptyList(),
     val cancelId: Int? = null,
+    /** Names picked to send that the folder already has, waiting for an answer. */
+    val duplicates: List<String>? = null,
+    /** The files and folders chosen to be moved or deleted together. */
+    val selected: Set<Int> = emptySet(),
+    /** The file being copied to the phone to be kept there. */
+    val keeping: Int? = null,
+    val passwordNote: PasswordNote? = null,
     val qrAge: Int = 0,
+    /** Seconds until the sign-in code may be asked for again. */
+    val resendWait: Int = 0,
+    /** The code was sent again, so the screen says so. */
+    val codeResent: Boolean = false,
     /** False when the sign-in code went to an e-mail, or waits for one. */
     val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
     val connectionFailed: Boolean = false,
@@ -251,6 +271,10 @@ class AppModel(
     /** Whether the Wi-Fi and battery rules let a send in parts start now. */
     private val maySend: () -> Boolean = { true },
     private val marks: MarkStore = MemoryMarks(),
+    /** One of [Thumbnails]. */
+    private val thumbnailMode: () -> String = { Thumbnails.ON },
+    private val metered: () -> Boolean = { false },
+    private val kept: KeptFiles = NoKeptFiles,
 ) {
     var state = signedOut()
         private set
@@ -406,6 +430,16 @@ class AppModel(
         backUp()
     }
 
+    /** Chooses whether [tree] is moved to the drive or only copied. */
+    fun moveBackupFolder(tree: String, move: Boolean) {
+        val drive = repository.openDrive ?: return
+        backups.folders = backups.folders.map {
+            if (it.drive == drive && it.tree == tree) it.copy(move = move) else it
+        }
+        showBackups()
+        if (move) backUp()
+    }
+
     /** Only stops looking at it: nothing on the drive or the phone is touched. */
     fun removeBackupFolder(tree: String) {
         val drive = repository.openDrive ?: return
@@ -429,7 +463,7 @@ class AppModel(
                     val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
                     seen += folder
                     val done = attempt {
-                        Backup(phone, backups).run(folder, backupDrive(drive)) { folder in backups.folders }
+                        Backup(phone, backups).run(folder, backupDrive(drive), wanted = { folder in backups.folders })
                     }
                     queued += done.getOrDefault(0)
                 }
@@ -444,12 +478,37 @@ class AppModel(
         }
     }
 
+    /** Sends the phone's folder [tree] into the open folder, as "name". Nothing there is replaced. */
+    fun sendFolder(tree: String, name: String) {
+        if (state.screen != Screen.Main || state.readOnly || login == null) return
+        val drive = repository.openDrive ?: return
+        val into = state.folderId
+        val mine = session0
+        select(Tab.Uploads)
+        scope.launch {
+            val sent = attempt {
+                // No record kept: what the drive already has, by name and size, is not sent again.
+                val walk = Backup(phone, NoBackups)
+                walk.run(BackupFolder(drive, tree, name), backupDrive(drive), into, root = null, wanted = {
+                    session0 === mine && repository.openDrive == drive
+                })
+                if (walk.failed > 0) throw java.io.IOException("Some files did not go")
+            }
+            if (session0 !== mine) return@launch
+            change { sent.getOrThrow() }
+            queue()
+            onUploadAction(true)
+        }
+    }
+
     private fun backupDrive(drive: String) = object : BackupDrive {
         private val into = repository.destination()
 
         override val entries get() = repository.entries
 
         override fun createFolder(parent: Int?, name: String) = repository.createFolder(parent, name)
+
+        override fun upToDate() = repository.openDrive == drive && repository.upToDate()
 
         override suspend fun add(parent: Int?, name: String, file: PhoneFile) {
             // As for picked files: whole while that leaves as much room again, otherwise in parts.
@@ -519,7 +578,7 @@ class AppModel(
         if (new.screen == Screen.Main) takeIncoming()
     }
 
-    private fun show(screen: Screen) = set(state.copy(screen = screen, error = null, qrAge = 0))
+    private fun show(screen: Screen) = set(state.copy(screen = screen, error = null, qrAge = 0, resendWait = 0, codeResent = false))
 
     private fun fail(error: SignInError) = set(state.copy(error = error))
 
@@ -605,8 +664,16 @@ class AppModel(
     }
 
     /** Telegram picks the next way it has: another message, a text or a call. */
-    fun resendCode() = telegram({ login, cancel -> login.resendCode(cancel) }) { delivery ->
-        set(state.copy(codeDelivery = delivery, error = null))
+    fun resendCode() {
+        if (state.resendWait > 0 || state.offline) return
+        // The demonstration has nothing to send, and still answers the tap.
+        if (login == null) return set(state.copy(resendWait = RESEND_SECONDS, codeResent = true, error = null))
+        if (asking) return
+        // Waiting from the tap, so a second one cannot go out while this one is.
+        set(state.copy(resendWait = RESEND_SECONDS, codeResent = false))
+        telegram({ login, cancel -> login.resendCode(cancel) }) { delivery ->
+            set(state.copy(codeDelivery = delivery, codeResent = true, error = null))
+        }
     }
 
     fun submitCode(code: String) = when {
@@ -630,6 +697,21 @@ class AppModel(
             },
         )
         discover()
+        showAccount()
+    }
+
+    /** Shown in the settings; without an answer the row is left out. */
+    private fun showAccount() {
+        val login = login ?: return
+        if (state.offline) return
+        val mine = session0
+        scope.launch {
+            val info = attempt { Cancellation().use { login.account(it) } }.getOrNull() ?: return@launch
+            if (session0 !== mine) return@launch
+            val digits = info.phone
+            val shown = if (digits.length > 8) digits.take(4) + "••••" + digits.takeLast(4) else digits
+            set(state.copy(account = Account(info.name, "+$shown")))
+        }
     }
 
     /** The search whose answer is wanted, and the session an addition belongs to. */
@@ -686,7 +768,7 @@ class AppModel(
         }
     }
 
-    fun createDrive(name: String = NEW_DRIVE_NAME) {
+    fun createDrive(name: String = NEW_DRIVE_NAME, password: String = "") {
         val wanted = name.trim()
         if (wanted.isEmpty()) return
         if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, wanted)))
@@ -697,15 +779,60 @@ class AppModel(
         val mine = session0
         set(state.copy(addNote = null))
         scope.launch {
-            val result = attempt { repository.create(wanted) }
+            var made: Drive? = null
+            val result = attempt {
+                val drive = repository.create(wanted).also { made = it }
+                if (password.isEmpty()) return@attempt drive
+                repository.encryptDrive(drive.id, password)
+                drive.copy(encrypted = true)
+            }
             asking = false
             if (session0 !== mine) return@launch
+            // Made but not locked: it stays listed, and the settings can still give it a password.
+            if (result.isFailure) made?.let { set(state.copy(drives = state.drives + it)) }
             result.fold(
                 { drive ->
                     set(state.copy(drives = state.drives + drive))
                     if (state.screen == Screen.Drives) openDrive(drive.id)
                 },
                 { set(state.copy(addNote = DriveNote.AddFailed)) },
+            )
+        }
+    }
+
+    fun encryptDrive(password: String) = secure { repository.encryptDrive(it.id, password) }
+
+    fun changeDrivePassword(old: String, new: String) = secure { repository.changePassword(it.id, old, new) }
+
+    private fun secure(act: (Drive) -> Unit) {
+        val drive = state.drive ?: return
+        if (login == null || state.readOnly || state.offline || asking) return
+        asking = true
+        val mine = session0
+        set(state.copy(passwordNote = null))
+        scope.launch {
+            val result = attempt { act(drive) }
+            asking = false
+            if (session0 !== mine) return@launch
+            result.fold(
+                {
+                    val now = repository.drives.find { it.id == drive.id } ?: drive
+                    set(
+                        state.copy(
+                            passwordNote = PasswordNote.Done,
+                            drive = if (state.drive?.id == drive.id) now else state.drive,
+                            drives = state.drives.map { if (it.id == drive.id) now else it },
+                        ),
+                    )
+                },
+                {
+                    val note = when ((it as? BridgeException.Failed)?.code) {
+                        "bad_password" -> PasswordNote.Wrong
+                        "read_only" -> PasswordNote.OnPc
+                        else -> PasswordNote.Failed
+                    }
+                    set(state.copy(passwordNote = note))
+                },
             )
         }
     }
@@ -740,7 +867,10 @@ class AppModel(
     suspend fun thumbnail(id: Int): Bitmap? {
         val drive = state.drive?.id ?: return null
         val key = Triple<Any, Int, Int>(session0, drive, id)
+        val mode = thumbnailMode()
+        if (mode == Thumbnails.OFF) return null
         thumbnails.get(key)?.let { return it }
+        if (mode == Thumbnails.WIFI && metered()) return null
         // Offline, only what is on the phone can be read.
         if (state.offline && state.entries.find { it.id == id }?.onPhone != true) return null
         return reading.withPermit {
@@ -800,7 +930,7 @@ class AppModel(
             if (session0 !== mine) return@launch
             result.fold(
                 {
-                    show(drive, it)
+                    show(drive, onPhone(it))
                     showSends()
                     showBackups()
                     change()
@@ -828,7 +958,7 @@ class AppModel(
             val read = attempt { repository.entries }
             val bin = if (state.trash == null) null else attempt { repository.trash() }
             if (session0 !== mine || state.drive != drive) return@launch
-            val entries = read.getOrDefault(state.entries)
+            val entries = read.map(::onPhone).getOrDefault(state.entries)
             val failed = done.isFailure || read.isFailure || bin?.isFailure == true
             // Closed meanwhile, it stays closed.
             val trash = state.trash?.let { bin?.getOrNull() ?: it }
@@ -1196,6 +1326,7 @@ class AppModel(
         catalogs.clear()
         listed.clear()
         set(signedOut().copy(offline = state.offline))
+        kept.clear()
         onSignOut()
         if (login == null) return cancelJobs { true }
         // What is queued stays on the phone for the next sign-in: cancelling would delete the files.
@@ -1206,9 +1337,81 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
-    fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
+    fun open(folderId: Int) = set(state.copy(folderId = folderId, query = "", selected = emptySet()))
+
+    /** [entries] of the open drive, saying which have a copy on the phone. */
+    private fun onPhone(entries: List<Entry>): List<Entry> {
+        val drive = repository.openDrive ?: return entries
+        return entries.map { if (!it.isFolder && kept.has(drive, it)) it.copy(onPhone = true) else it }
+    }
+
+    fun keepOffline(id: Int, keep: Boolean) {
+        val drive = repository.openDrive ?: return
+        val file = state.entries.find { it.id == id && !it.isFolder } ?: return
+        fun flagged(on: Boolean) = state.entries.map { if (it.id == id) it.copy(onPhone = on) else it }
+        if (!keep) {
+            kept.drop(drive, file)
+            return set(state.copy(entries = flagged(false)))
+        }
+        if (state.offline || state.keeping != null) return
+        val mine = session0
+        set(state.copy(keeping = id, handOutNote = null))
+        scope.launch {
+            val result = attempt { kept.keep(drive, file) }
+            // Signed out while copying: what was written goes too.
+            if (session0 !== mine) return@launch kept.clear()
+            val here = repository.openDrive == drive
+            set(
+                state.copy(
+                    keeping = null,
+                    entries = if (here && result.isSuccess) flagged(true) else state.entries,
+                    handOutNote = if (result.isFailure) FileNote.KeepFailed else state.handOutNote,
+                ),
+            )
+        }
+    }
+
+    fun toggleSelect(id: Int) {
+        if (state.readOnly || state.entries.none { it.id == id }) return
+        set(state.copy(selected = if (id in state.selected) state.selected - id else state.selected + id))
+    }
+
+    fun clearSelection() = set(state.copy(selected = emptySet()))
+
+    fun moveSelected(parent: Int?) {
+        // A folder cannot go inside itself.
+        val into = generateSequence(parent) { at -> state.entries.find { it.id == at }?.parent }.toSet()
+        val chosen = state.entries.filter { it.id in state.selected && it.parent != parent && it.id !in into }
+        set(state.copy(selected = emptySet()))
+        if (state.readOnly || chosen.isEmpty()) return
+        // Named together, so that two of them of one name do not clash.
+        val taken = state.entries.filter { it.parent == parent }.map { it.name.lowercase() }.toMutableSet()
+        val names = chosen.associate { entry ->
+            entry.id to freeName(entry.name, taken).also { taken += it.lowercase() }
+        }
+        if (login != null) return change { for ((id, name) in names) repository.move(id, parent, name) }
+        set(state.copy(entries = state.entries.map { e -> names[e.id]?.let { e.copy(parent = parent, name = it) } ?: e }))
+    }
+
+    /** To the recycle bin, folders with what is inside. */
+    fun deleteSelected() {
+        val chosen = state.entries.filter { it.id in state.selected }
+        set(state.copy(selected = emptySet()))
+        if (state.readOnly || chosen.isEmpty()) return
+        if (login != null) {
+            return change {
+                for (entry in chosen) if (entry.isFolder) repository.deleteFolder(entry.id) else repository.delete(entry.id)
+            }
+        }
+        val gone = chosen.map { it.id }.toMutableSet()
+        do {
+            val more = state.entries.filter { it.parent in gone && it.id !in gone }.map { it.id }
+            gone += more
+        } while (more.isNotEmpty())
+        set(state.copy(entries = state.entries.filterNot { it.id in gone }))
+    }
 
     fun search(query: String) = set(state.copy(query = query))
 
@@ -1233,7 +1436,7 @@ class AppModel(
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
             Screen.Main ->
-                state.tab != Tab.Home || state.trash != null
+                state.tab != Tab.Home || state.trash != null || state.selected.isNotEmpty()
             else -> true
         }
 
@@ -1242,6 +1445,7 @@ class AppModel(
         opening = null
         when {
             state.connectionFailed -> set(state.copy(connectionFailed = false))
+            state.selected.isNotEmpty() -> clearSelection()
             state.screen == Screen.DrivePassword -> {
                 place = null
                 show(Screen.Drives)
@@ -1272,7 +1476,8 @@ class AppModel(
 
     private fun takeIncoming() {
         val read = incoming ?: return
-        if (state.screen != Screen.Main) return
+        // One question at a time: a share waits for the answer to the last one.
+        if (state.screen != Screen.Main || state.duplicates != null) return
         incoming = null
         addFiles(read)
         if (!state.readOnly) select(Tab.Uploads)
@@ -1293,12 +1498,45 @@ class AppModel(
             if (folder != null && state.entries.none { it.id == folder }) return@launch
             resumePaused()
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
-            val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
+            val there = state.entries.filter { it.parent == folder && !it.isFolder }.map { it.name.lowercase() }.toSet()
+            val clashes = files.map { it.name }.filter { it.lowercase() in there }
+            if (clashes.isEmpty()) return@launch sendPicked(files, folder, mine, Duplicate.KeepBoth)
+            answer = { choice ->
+                // Signed out or on another drive while the question was open.
+                if (session0 === mine && state.drive == drive) sendPicked(files, folder, mine, choice)
+            }
+            set(state.copy(duplicates = clashes))
+        }
+    }
+
+    private var answer: ((Duplicate) -> Unit)? = null
+
+    /** One answer for every name that clashes. */
+    fun answerDuplicates(choice: Duplicate) {
+        val go = answer ?: return
+        answer = null
+        go(choice)
+        set(state.copy(duplicates = null))
+    }
+
+    private fun sendPicked(files: List<PickedFile>, folder: Int?, mine: Any, choice: Duplicate) {
+        scope.launch {
+            val inside = state.entries.filter { it.parent == folder }
+            val taken = inside.map { it.name.lowercase() }.toMutableSet()
+            val old = inside.filterNot { it.isFolder }.associateBy { it.name.lowercase() }.toMutableMap()
             val copied = attempt {
                 // Asked once: the whole batch goes where it was picked for.
                 val into = repository.destination()
                 for (file in files) {
                     val content = file.content ?: continue
+                    // Removed once: a second file of that name in the batch is numbered.
+                    val replaced = old.remove(file.name.lowercase())
+                    if (replaced != null && choice == Duplicate.Skip) continue
+                    if (replaced != null && choice == Duplicate.Replace) {
+                        // To the recycle bin, so it can be had back if the send fails.
+                        repository.delete(replaced.id)
+                        taken -= file.name.lowercase()
+                    }
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
                     // Copied whole while that leaves as much room again, so the original can go at once.
@@ -1531,6 +1769,7 @@ class AppModel(
     /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
+        if (state.resendWait > 0) set(state.copy(resendWait = state.resendWait - 1))
         if (state.screen == Screen.Main) refresh()
     }
 }

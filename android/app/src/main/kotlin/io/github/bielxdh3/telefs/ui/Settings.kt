@@ -53,8 +53,10 @@ import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.BackupFolder
 import io.github.bielxdh3.telefs.MainActivity
+import io.github.bielxdh3.telefs.PasswordNote
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
+import io.github.bielxdh3.telefs.Thumbnails
 
 @Composable
 fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit, lock: AppLock, ask: Ask) {
@@ -111,12 +113,48 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             HorizontalDivider()
         }
         if (!state.demo && state.drive != null && !state.readOnly) {
+            var choosing by remember { mutableStateOf(false) }
+            val encrypted = state.drive.encrypted
+            val label = stringResource(if (encrypted) R.string.password_change else R.string.password_add)
+            if (choosing) {
+                PasswordDialog(
+                    label,
+                    stringResource(if (encrypted) R.string.password_lost else R.string.password_add_warning),
+                    encrypted,
+                    { old, new -> if (encrypted) model.changeDrivePassword(old, new) else model.encryptDrive(new) },
+                ) { choosing = false }
+            }
+            Text(
+                label,
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { choosing = true }
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
+            state.passwordNote?.let {
+                val note = when (it) {
+                    PasswordNote.Done -> R.string.password_done
+                    PasswordNote.Wrong -> R.string.password_wrong
+                    PasswordNote.OnPc -> R.string.password_on_pc
+                    PasswordNote.Failed -> R.string.password_failed
+                }
+                Text(
+                    stringResource(note),
+                    Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    color = if (it == PasswordNote.Done) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            HorizontalDivider()
+        }
+        if (!state.demo && state.drive != null && !state.readOnly) {
             Text(
                 stringResource(R.string.trash_title),
                 Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::openTrash)
                     .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
             )
             HorizontalDivider()
+        }
+        if (!state.demo && state.drive != null) {
+            PrefRow(prefs, MainActivity.TRASH_FOLDER, true, R.string.trash_folder) { model.refreshDrive() }
         }
         Section(stringResource(R.string.theme))
         Choices(
@@ -143,11 +181,29 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
                 if (tree == null) return@rememberLauncherForActivityResult
                 // Kept past a restart, or the folder could not be read then.
-                activity.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                activity.contentResolver.takePersistableUriPermission(
+                    tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
                 val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
                 model.addBackupFolder(tree.toString(), name.ifBlank { "Phone" })
             }
-            BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder)
+            BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder, model::moveBackupFolder)
+        }
+        if (!state.demo) {
+            var thumbnails by remember { mutableStateOf(prefs.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON) }
+            Section(stringResource(R.string.thumbnails))
+            Choices(
+                listOf(
+                    Thumbnails.ON to R.string.thumbnails_on,
+                    Thumbnails.WIFI to R.string.thumbnails_wifi,
+                    Thumbnails.OFF to R.string.thumbnails_off,
+                ),
+                thumbnails,
+            ) {
+                thumbnails = it
+                prefs.edit().putString(MainActivity.THUMBNAILS, it).apply()
+            }
         }
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
@@ -299,8 +355,14 @@ fun AccentChoice() {
 
 /** Off until a folder is chosen. */
 @Composable
-fun BackupSection(folders: List<BackupFolder>, onChoose: () -> Unit, onStop: (String) -> Unit) {
+fun BackupSection(
+    folders: List<BackupFolder>,
+    onChoose: () -> Unit,
+    onStop: (String) -> Unit,
+    onMove: (String, Boolean) -> Unit = { _, _ -> },
+) {
     var leaving by remember { mutableStateOf<BackupFolder?>(null) }
+    var moving by remember { mutableStateOf<BackupFolder?>(null) }
     Section(stringResource(R.string.backup_title))
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (folders.isEmpty()) {
@@ -322,8 +384,34 @@ fun BackupSection(folders: List<BackupFolder>, onChoose: () -> Unit, onStop: (St
                 }
                 TextButton(onClick = { leaving = folder }) { Text(stringResource(R.string.backup_remove)) }
             }
+            Row(
+                Modifier.fillMaxWidth()
+                    .toggleable(folder.move, role = Role.Switch) { if (it) moving = folder else onMove(folder.tree, false) }
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(stringResource(R.string.backup_move), Modifier.weight(1f))
+                Switch(folder.move, null)
+            }
         }
         OutlinedButton(onClick = onChoose) { Text(stringResource(R.string.backup_choose)) }
+    }
+    moving?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { moving = null },
+            title = { Text(stringResource(R.string.backup_move)) },
+            text = { Text(stringResource(R.string.backup_move_warning)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        moving = null
+                        onMove(folder.tree, true)
+                    },
+                ) { Text(stringResource(R.string.backup_move_confirm)) }
+            },
+            dismissButton = { TextButton(onClick = { moving = null }) { Text(stringResource(R.string.cancel)) } },
+        )
     }
     leaving?.let { folder ->
         AlertDialog(
