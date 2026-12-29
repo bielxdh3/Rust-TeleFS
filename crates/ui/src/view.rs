@@ -2121,7 +2121,14 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
         response.labelled_by(label.id);
         minute = typed as u16;
         minute_of_day = hour * 60 + minute;
-        if left && minute_of_day != saved {
+        // egui says a field was left on two frames in a row: send once
+        let sent = pending_id.with("sent");
+        if !left {
+            ui.data_mut(|data| data.remove_temp::<u16>(sent));
+        } else if minute_of_day != saved
+            && ui.data(|data| data.get_temp::<u16>(sent)) != Some(minute_of_day)
+        {
+            ui.data_mut(|data| data.insert_temp(sent, minute_of_day));
             apply(minute_of_day);
         }
     });
