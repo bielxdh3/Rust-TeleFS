@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
@@ -57,6 +58,17 @@ fun createDocument(name: String) = Intent(Intent.ACTION_CREATE_DOCUMENT)
     .addCategory(Intent.CATEGORY_OPENABLE)
     .setType(mimeType(name))
     .putExtra(Intent.EXTRA_TITLE, name)
+
+/** Whether an app is already chosen for files of this name. */
+fun hasDefaultApp(context: Context, name: String): Boolean {
+    val uri = Uri.Builder().scheme("content").authority("${context.packageName}.share").appendPath(name).build()
+    val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mimeType(name))
+    val packages = context.packageManager
+    val chosen = packages.resolveActivity(view, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo ?: return false
+    // With none chosen, what resolves is Android's own chooser, which is not among the apps for it.
+    return packages.queryIntentActivities(view, PackageManager.MATCH_DEFAULT_ONLY)
+        .any { it.activityInfo.packageName == chosen.packageName && it.activityInfo.name == chosen.name }
+}
 
 /** Opens a saved file in the app the person picks for its kind. */
 fun openDocument(context: Context, document: String, name: String) {

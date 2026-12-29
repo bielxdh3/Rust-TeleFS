@@ -1063,7 +1063,9 @@ class AppModel(
                     {
                         handedOut = true
                         // Kept until the next share, start or sign-out removes old copies.
-                        if (viewing && it.extension.lowercase() in VIEWABLE) set(state.copy(viewer = it)) else onShareReady(it)
+                        // The person's own app wins; ours is for when there is none.
+                        val ours = viewing && it.extension.lowercase() in VIEWABLE && !hasDefaultApp(it.name)
+                        if (ours) set(state.copy(viewer = it)) else onShareReady(it)
                     },
                     { set(state.copy(handOutNote = if (open) FileNote.OpenFailed else FileNote.ShareFailed)) },
                 )
@@ -1134,6 +1136,9 @@ class AppModel(
     )
 
     private fun valid(name: String) = name.isNotBlank() && '/' !in name
+
+    /** True when the phone has an app chosen for files of this name. */
+    var hasDefaultApp: (String) -> Boolean = { false }
 
     fun createFolder(name: String) {
         if (!valid(name) || state.readOnly) return
