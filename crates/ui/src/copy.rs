@@ -53,7 +53,7 @@ impl egui::Plugin for CopySelected {
             self.menu = Some((at, self.selected.clone()));
         }
         if let Some((at, text)) = &self.menu {
-            let shown = egui::Area::new(Id::new("copy-menu"))
+            let shown = egui::Area::new(Id::unique("copy-menu"))
                 .order(Order::Tooltip)
                 .fixed_pos(*at)
                 .show(ui.ctx(), |ui| {
