@@ -347,7 +347,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
             }
         }
-        if (state.folder != null && !state.catalogError) {
+        if (!choosing && state.folder != null && !state.catalogError) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                 StarButton(model, state, state.folder!!.id)
                 IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }

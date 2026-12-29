@@ -20,6 +20,8 @@ import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Tab
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -142,5 +144,21 @@ class PhoneReportTest {
         val build = System.getenv("GITHUB_SHA")?.let { "-r ${it.take(7)}" }.orEmpty()
 
         rule.onNodeWithText("2.0.0-dev$build").assertExists()
+    }
+
+    // The folder's own bar stayed under the selection's: its trash deleted the whole folder.
+    @Test
+    fun aSelectionInAFolderHidesTheFoldersActions() {
+        app(Tab.Files)
+        val file = model.state.entries.first { !it.isFolder && it.parent != null }
+
+        rule.runOnIdle {
+            model.open(file.parent!!)
+            model.toggleSelect(file.id)
+        }
+
+        rule.onNodeWithContentDescription("Delete folder").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Rename folder").assertDoesNotExist()
+        rule.onAllNodesWithContentDescription("Move").assertCountEquals(1)
     }
 }
