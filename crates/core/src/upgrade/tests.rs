@@ -257,7 +257,8 @@ fn what_the_old_release_changes_after_the_copy_keeps_its_folder() {
 }
 
 /// What the older release's own upload of the pending file leaves in its catalog.
-const PENDING_SENT: &str = "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state)
+const PENDING_SENT: &str =
+    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state)
     VALUES (2, 0, 0, 0, 5, x'00', 'r1', 'live');
     UPDATE upload_jobs SET state = 'remote_confirmed' WHERE node = 2;
     UPDATE cache_entries SET dirty = 0 WHERE node = 2";
