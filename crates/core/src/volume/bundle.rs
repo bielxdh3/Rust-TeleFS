@@ -73,6 +73,12 @@ impl Drop for Claims<'_> {
     }
 }
 
+/// What keeps other workers from gathering small files.
+type Gathering<'a> = (
+    tokio::sync::MutexGuard<'a, ()>,
+    Option<OwnedSemaphorePermit>,
+);
+
 /// What a worker found to do once it holds the bundle lock.
 enum Gathered<'a> {
     Nothing,
@@ -84,7 +90,7 @@ enum Gathered<'a> {
         data: Vec<u8>,
         /// The RAM budget charge for `data`.
         _charged: Vec<RamBudgetReservation>,
-        _slot: SemaphorePermit<'a>,
+        _slot: Option<SemaphorePermit<'a>>,
     },
 }
 
@@ -207,7 +213,8 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
-    /// `turn` is held while the files are gathered, not while they are sent.
+    /// `turn` is held while the files are gathered, not while the remote is asked about them
+    /// or while they are sent.
     pub(super) async fn upload_bundle(
         &self,
         first: NodeId,
@@ -227,7 +234,7 @@ impl<S: RemoteStorage> Volume<S> {
             () = token.cancelled() => None,
             gathered = tokio::time::timeout(
                 ATTEMPT_BUDGET,
-                self.gather_bundle(first, &mut claims, &mut reports, &mut alone),
+                self.gather_bundle(first, turn, &mut claims, &mut reports, &mut alone),
             ) => Some(gathered),
         };
         let gathered = match gathered {
@@ -248,7 +255,6 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Some(Ok(gathered)) => gathered?,
         };
-        drop(turn);
         match gathered {
             Gathered::Nothing => {}
             Gathered::Alone(id) => alone.push(id),
@@ -290,6 +296,7 @@ impl<S: RemoteStorage> Volume<S> {
     async fn gather_bundle(
         &self,
         first: NodeId,
+        turn: Option<OwnedSemaphorePermit>,
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
         alone: &mut Vec<NodeId>,
@@ -466,8 +473,18 @@ impl<S: RemoteStorage> Volume<S> {
             ms = started.elapsed().as_millis() as u64,
             "small files grouped"
         );
-        self.commit_copies(namespace.as_deref(), copies, claims, reports, alone)
-            .await?;
+        // a document slot is only for bytes to send: copies waiting for the remote take none
+        let slot = (members.len() >= 2).then_some(slot);
+        let gathering = (_bundling, turn);
+        self.commit_copies(
+            namespace.as_deref(),
+            copies,
+            gathering,
+            claims,
+            reports,
+            alone,
+        )
+        .await?;
         Ok(match members.as_slice() {
             [] => Gathered::Nothing,
             // a lone file goes the ordinary way
@@ -488,6 +505,7 @@ impl<S: RemoteStorage> Volume<S> {
         &self,
         namespace: Option<&str>,
         copies: Vec<(Member, reuse::SourcePart)>,
+        gathering: Gathering<'_>,
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
         alone: &mut Vec<NodeId>,
@@ -538,6 +556,8 @@ impl<S: RemoteStorage> Volume<S> {
             }
             *lock(&self.inner.copies_asked) = Some(tokio::time::Instant::now());
         }
+        // the remote can make the question wait for minutes: other files are gathered meanwhile
+        drop(gathering);
         let answers = self.inner.storage.check_parts(&refs).await;
         for (member, remote) in held {
             match &answers[asked[&remote.0]] {
