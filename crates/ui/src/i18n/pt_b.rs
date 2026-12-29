@@ -939,7 +939,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Stop watching", "Parar de vigiar"),
     (
         "Files go to /Backup/{} on the drive.",
-        "Os arquivos vão para /Backup/{} no disco.",
+        "Os arquivos vão para /Backup/{} no drive.",
     ),
     ("Watched folder: {}", "Pasta vigiada: {}"),
     (
@@ -948,7 +948,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     (
         "That folder holds a drive's cache.",
-        "Essa pasta contém o cache de um disco.",
+        "Essa pasta contém o cache de um drive.",
     ),
     (
         "Choose a cache folder away from the watched folders.",

@@ -2025,7 +2025,7 @@ const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memor
 const EDITS_UPLOADED: &str = "Everything is uploaded. Unmount this drive again to finish.";
 
 /// The watched folder is looked at once per this many ticks (half a minute in production).
-const WATCH_EVERY_TICKS: u32 = 1;
+const WATCH_EVERY_TICKS: u32 = 6;
 /// A move backs up the file list at most once per this many ticks (five minutes in production).
 const MOVE_PUBLISH_EVERY_TICKS: u32 = 60;
 
