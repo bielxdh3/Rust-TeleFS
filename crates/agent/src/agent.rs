@@ -2401,7 +2401,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.shutting_down.clone()
     }
 
-    /// Check the stored session and mount every auto-mount drive that needs no password.
+    /// Check the stored session and mount every auto-mount drive that needs no password typed.
     ///
     /// A timed-out check lets existing local volumes mount while the check retries in the
     /// background. Reaching Telegram is still required before mounting from a remote snapshot.
@@ -2737,13 +2737,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let r = lock(&d.rec);
                 (r.options.auto_mount, r.encrypted)
             };
+            // a password this PC remembers has already opened the drive
+            let locked = enc && d.run.lock().await.key.is_none();
             let can_mount_from_pending = allow_pending_local
                 && self
                     .session_pending
                     .load(std::sync::atomic::Ordering::SeqCst)
                 && try_holds_a_catalog(&self.paths.volume_dir(&id)).unwrap_or(false);
             if auto
-                && !enc
+                && !locked
                 && (self.auth.state() == AuthState::LoggedIn || can_mount_from_pending)
                 && let Err(e) = self.do_mount(&d, allow_pending_local).await
                 // cancelled or overtaken by a sign-out: the drive is not in error

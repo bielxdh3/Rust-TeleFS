@@ -3545,6 +3545,69 @@ async fn drives_survive_a_restart_and_auto_mount() {
     agent2.shutdown().await;
 }
 
+/// After a restart, an auto-mount drive whose password this PC remembers needs nothing from the
+/// user: it mounts, so what was waiting to upload goes on.
+#[tokio::test]
+async fn a_remembered_encrypted_drive_auto_mounts_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let start = || async {
+        let mounter = FakeMounter::default();
+        let agent = Agent::new(AgentDeps {
+            transport: transport.clone(),
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: secrets.clone(),
+            mounter: mounter.clone(),
+            paths: paths.clone(),
+            timings: fast(),
+        })
+        .unwrap();
+        agent.start().await;
+        (agent, mounter)
+    };
+
+    let (agent, _) = start().await;
+    let mut o = opts("X:");
+    o.auto_mount = true;
+    o.remember_password = true;
+    let ResponseBody::Drive(d) = ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "secret".into(),
+            channel: None,
+            options: o,
+        }),
+    )
+    .await
+    else {
+        panic!()
+    };
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: d.id,
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    agent.shutdown().await;
+
+    let (agent, mounter) = start().await;
+    assert_eq!(
+        mounter.mounted.lock().unwrap().len(),
+        1,
+        "the remembered drive is mounted at start"
+    );
+    agent.shutdown().await;
+}
+
 /// A saved login that cannot be checked because the PC is offline is retried in the background
 /// (without holding up the start) and the auto-mount drives mount once Telegram answers.
 #[tokio::test]
