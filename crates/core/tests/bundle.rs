@@ -852,6 +852,25 @@ async fn a_small_group_waits_briefly_for_more_files() {
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
 }
 
+/// The wait comes before the bytes that are sent are read: an edit during it goes out once.
+#[tokio::test(start_paused = true)]
+async fn an_edit_of_the_first_file_during_the_wait_is_sent_in_its_group() {
+    let mut fx = bundling(&[]).await;
+    let first = fx.put_file("/a", &[1; 100]).await;
+    fill(&fx, &[("/b", 2, 100)]).await;
+    fx.vol.set_bundle_wait(Duration::from_millis(200));
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fx.vol.write(first, 0, &[9; 100]).await.unwrap();
+    fx.vol.flush(first).unwrap();
+    uploading.await.unwrap().unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_reads(&mut fx, &[("/a", 9, 100), ("/b", 2, 100)]).await;
+}
+
 /// A steady stream of new files does not hold a group back for ever.
 #[tokio::test(start_paused = true)]
 async fn the_wait_for_more_files_is_bounded() {
