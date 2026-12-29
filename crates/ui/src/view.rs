@@ -2968,6 +2968,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
                         dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
                     }
+                    Dialog::WatchFolder { .. } => {}
                     Dialog::KeepOffline { drive, path, .. } => {
                         widgets::field(ui, "File or folder on the drive", path, "/Photos", false, 4096);
                         ui.add_space(theme::space::S);
@@ -3438,6 +3439,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
         Dialog::KeepOffline { .. } => "Keep offline",
+        Dialog::WatchFolder { .. } => "Watched folder",
         Dialog::DriveSettings { .. } => "Drive settings",
         Dialog::Unlock { .. } => "Unlock drive",
         Dialog::EnableEncryption { .. } => "Enable encryption",
@@ -3463,7 +3465,8 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. }
-        | Dialog::KeepOffline { drive, .. } => Busy::Drive(drive.clone()),
+        | Dialog::KeepOffline { drive, .. }
+        | Dialog::WatchFolder { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),

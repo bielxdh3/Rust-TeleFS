@@ -257,6 +257,14 @@ pub enum Dialog {
         name: String,
         path: String,
     },
+    WatchFolder {
+        drive: DriveId,
+        name: String,
+        path: String,
+        remove: bool,
+        /// A folder is being watched now.
+        watching: bool,
+    },
     Trash {
         drive: DriveId,
         name: String,
@@ -410,6 +418,9 @@ pub enum Action {
     },
     AskEmptyTrash,
     ShowKeepOffline(DriveId),
+    ShowWatchFolder(DriveId),
+    SubmitWatchFolder,
+    StopWatchFolder,
     /// The switch: keep the file or folder downloaded, or stop doing so.
     SetKeepOffline {
         path: String,
@@ -575,6 +586,8 @@ enum Pending {
     ListTrash(DriveId),
     /// With the text of the path field when this request adds a mark.
     KeepOffline(DriveId, Option<String>),
+    /// True when the request changes what is watched.
+    WatchFolder(DriveId, bool),
     RestoreTrash(DriveId, u64),
     EmptyTrash(DriveId),
     Snapshot(DriveId),
@@ -2076,6 +2089,9 @@ impl Model {
                     );
                 }
             }
+            Action::ShowWatchFolder(_)
+            | Action::SubmitWatchFolder
+            | Action::StopWatchFolder => {}
             Action::SetKeepOffline { path, keep } => {
                 if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
                     let sent = keep.then(|| path.clone());
@@ -3183,6 +3199,7 @@ impl Model {
                 Ok(_) => {}
                 Err(e) => self.fail(&id, &e),
             },
+            (Pending::WatchFolder(..), _) => {}
             (Pending::KeepOffline(id, sent), r) => match r {
                 Ok(ResponseBody::KeepOffline { paths, short_bytes }) => {
                     if short_bytes > 0 {
@@ -3690,6 +3707,7 @@ impl Model {
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::Trash { drive, .. }
                 | Dialog::KeepOffline { drive, .. }
+                | Dialog::WatchFolder { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }

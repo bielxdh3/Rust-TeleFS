@@ -3369,3 +3369,47 @@ fn back_and_forward_walk_the_visited_screens() {
     r.act(Action::GoBack);
     assert_eq!(r.m().page, Page::Settings);
 }
+
+/// Owner, 27/12: the watched folder is chosen on the PC, copy or move.
+#[test]
+fn a_watched_folder_is_shown_and_saved() {
+    use telefs_ipc::protocol::WatchFolder;
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowWatchFolder("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::GetWatchFolder { .. }),
+        Ok(ResponseBody::WatchFolder {
+            folder: Some(WatchFolder {
+                path: r"C:\Photos".into(),
+                remove_originals: false,
+            }),
+        }),
+    );
+    match &mut r.c.model.dialog {
+        Some(Dialog::WatchFolder {
+            path,
+            remove,
+            watching,
+            ..
+        }) => {
+            assert_eq!(
+                (path.as_str(), *remove, *watching),
+                (r"C:\Photos", false, true)
+            );
+            *remove = true;
+        }
+        other => panic!("{other:?}"),
+    }
+    r.mark();
+    r.act(Action::SubmitWatchFolder);
+    assert!(matches!(
+        r.take_sent().as_slice(),
+        [RequestBody::SetWatchFolder { folder: Some(f), .. }]
+            if f.remove_originals && f.path == r"C:\Photos"
+    ));
+    r.act(Action::StopWatchFolder);
+    assert!(matches!(
+        r.take_sent().as_slice(),
+        [RequestBody::SetWatchFolder { folder: None, .. }]
+    ));
+}
