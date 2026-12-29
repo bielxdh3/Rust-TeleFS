@@ -43,6 +43,9 @@ enum class UploadStatus { Queued, Uploading, Paused, Failed, Done }
 
 data class Account(val name: String, val phone: String)
 
+/** What to do with a picked file whose name the folder already has. */
+enum class Duplicate { Replace, KeepBoth, Skip }
+
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
@@ -133,6 +136,8 @@ data class AppState(
     val offline: Boolean = false,
     val uploads: List<Upload> = emptyList(),
     val cancelId: Int? = null,
+    /** Names picked to send that the folder already has, waiting for an answer. */
+    val duplicates: List<String>? = null,
     val qrAge: Int = 0,
     /** False when the sign-in code went to an e-mail, or waits for one. */
     val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
@@ -1287,7 +1292,8 @@ class AppModel(
 
     private fun takeIncoming() {
         val read = incoming ?: return
-        if (state.screen != Screen.Main) return
+        // One question at a time: a share waits for the answer to the last one.
+        if (state.screen != Screen.Main || state.duplicates != null) return
         incoming = null
         addFiles(read)
         if (!state.readOnly) select(Tab.Uploads)
@@ -1308,12 +1314,45 @@ class AppModel(
             if (folder != null && state.entries.none { it.id == folder }) return@launch
             resumePaused()
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
-            val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
+            val there = state.entries.filter { it.parent == folder && !it.isFolder }.map { it.name.lowercase() }.toSet()
+            val clashes = files.map { it.name }.filter { it.lowercase() in there }
+            if (clashes.isEmpty()) return@launch sendPicked(files, folder, mine, Duplicate.KeepBoth)
+            answer = { choice ->
+                // Signed out or on another drive while the question was open.
+                if (session0 === mine && state.drive == drive) sendPicked(files, folder, mine, choice)
+            }
+            set(state.copy(duplicates = clashes))
+        }
+    }
+
+    private var answer: ((Duplicate) -> Unit)? = null
+
+    /** One answer for every name that clashes. */
+    fun answerDuplicates(choice: Duplicate) {
+        val go = answer ?: return
+        answer = null
+        go(choice)
+        set(state.copy(duplicates = null))
+    }
+
+    private fun sendPicked(files: List<PickedFile>, folder: Int?, mine: Any, choice: Duplicate) {
+        scope.launch {
+            val inside = state.entries.filter { it.parent == folder }
+            val taken = inside.map { it.name.lowercase() }.toMutableSet()
+            val old = inside.filterNot { it.isFolder }.associateBy { it.name.lowercase() }.toMutableMap()
             val copied = attempt {
                 // Asked once: the whole batch goes where it was picked for.
                 val into = repository.destination()
                 for (file in files) {
                     val content = file.content ?: continue
+                    // Removed once: a second file of that name in the batch is numbered.
+                    val replaced = old.remove(file.name.lowercase())
+                    if (replaced != null && choice == Duplicate.Skip) continue
+                    if (replaced != null && choice == Duplicate.Replace) {
+                        // To the recycle bin, so it can be had back if the send fails.
+                        repository.delete(replaced.id)
+                        taken -= file.name.lowercase()
+                    }
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
                     // Copied whole while that leaves as much room again, so the original can go at once.

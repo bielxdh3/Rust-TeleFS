@@ -276,4 +276,12 @@
     <string name="new_version">Nova versão %1$s</string>
     <string name="update">Atualizar</string>
     <string name="update_failed">Não foi possível atualizar. Tente de novo.</string>
+    <plurals name="duplicate_title">
+        <item quantity="one">“%1$s” já está aqui</item>
+        <item quantity="other">%2$d arquivos já estão aqui</item>
+    </plurals>
+    <string name="duplicate_text">Ao substituir, o antigo vai para a lixeira.</string>
+    <string name="duplicate_keep">Manter os dois</string>
+    <string name="duplicate_replace">Substituir</string>
+    <string name="duplicate_skip">Pular</string>
 </resources>

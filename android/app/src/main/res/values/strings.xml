@@ -276,4 +276,12 @@
     <string name="new_version">New version %1$s</string>
     <string name="update">Update</string>
     <string name="update_failed">Couldn’t update. Try again.</string>
+    <plurals name="duplicate_title">
+        <item quantity="one">“%1$s” is already here</item>
+        <item quantity="other">%2$d files are already here</item>
+    </plurals>
+    <string name="duplicate_text">Replacing moves the old file to the recycle bin.</string>
+    <string name="duplicate_keep">Keep both</string>
+    <string name="duplicate_replace">Replace</string>
+    <string name="duplicate_skip">Skip</string>
 </resources>

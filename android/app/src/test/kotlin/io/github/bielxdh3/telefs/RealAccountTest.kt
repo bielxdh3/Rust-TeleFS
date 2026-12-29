@@ -316,6 +316,32 @@ class RealAccountTest {
     }
 
     @Test
+    fun aNameAlreadyInTheFolderAsksWhetherToReplaceKeepOrSkip() {
+        onTheDrive()
+        fun send() = model.addFiles {
+            listOf(PickedFile("a.mp4", 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } })
+        }
+        send()
+        val first = drive.files.single().stat().id
+
+        send()
+        assertEquals(listOf("a.mp4"), state.duplicates)
+        assertEquals(1, drive.files.size)
+        model.answerDuplicates(Duplicate.Skip)
+        assertEquals(null, state.duplicates)
+        assertEquals(1, drive.files.size)
+
+        send()
+        model.answerDuplicates(Duplicate.KeepBoth)
+        assertEquals(setOf("a.mp4", "a (2).mp4"), names().toSet())
+
+        send()
+        model.answerDuplicates(Duplicate.Replace)
+        assertEquals(setOf("a.mp4", "a (2).mp4"), names().toSet())
+        assertEquals(false, first in drive.nodes)
+    }
+
+    @Test
     fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
         onTheDrive()
 
