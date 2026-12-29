@@ -98,12 +98,38 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
         Screen::Offline => render_connection(ui, model, &mut actions, true),
         Screen::Loading => render_loading(ui),
         Screen::Login(step) => render_login(ui, model, cache, step, &mut actions),
-        Screen::Main => render_main(ui, model, &mut actions),
+        Screen::Main => {
+            // not behind a dialog: it belongs to the screen it was opened on
+            if model.dialog.is_none() {
+                mouse_history(&ctx, &mut actions);
+            }
+            render_main(ui, model, &mut actions);
+        }
     }
 
     render_dialog(&ctx, model, &mut actions);
     render_toasts(&ctx, model, &mut actions);
     actions
+}
+
+/// The back and forward buttons on the side of the mouse.
+fn mouse_history(ctx: &egui::Context, actions: &mut Vec<Action>) {
+    ctx.input(|input| {
+        for event in &input.events {
+            if let egui::Event::PointerButton {
+                button,
+                pressed: true,
+                ..
+            } = event
+            {
+                match button {
+                    egui::PointerButton::Extra1 => actions.push(Action::GoBack),
+                    egui::PointerButton::Extra2 => actions.push(Action::GoForward),
+                    _ => {}
+                }
+            }
+        }
+    });
 }
 
 const SETUP_STEPS: [&str; 4] = [

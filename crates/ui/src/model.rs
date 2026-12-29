@@ -349,6 +349,8 @@ pub struct TrayEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Navigate(Page),
+    GoBack,
+    GoForward,
     OpenUploads(DriveId),
     CancelUpload {
         drive: DriveId,
@@ -773,6 +775,9 @@ pub struct Model {
     pub sync: BTreeMap<DriveId, SyncStatus>,
     pub uploads: UploadsState,
     pub page: Page,
+    /// Screens visited before and after this one, for the mouse side buttons.
+    back: Vec<Page>,
+    forward: Vec<Page>,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
     pub busy: BTreeSet<Busy>,
@@ -943,6 +948,8 @@ impl Model {
             sync: BTreeMap::new(),
             uploads: UploadsState::default(),
             page: Page::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
             dialog: None,
             toasts: Vec::new(),
             busy: BTreeSet::new(),
@@ -1349,22 +1356,48 @@ impl Model {
         }
     }
 
+    /// Record leaving the current screen for another one.
+    fn visit(&mut self, page: Page) {
+        if page != self.page {
+            self.back.push(self.page);
+            self.forward.clear();
+        }
+    }
+
+    fn show_page(&mut self, p: Page) {
+        self.page = p;
+        if p == Page::Uploads {
+            self.uploads.drive_filter = None;
+            self.uploads.ensure_selection();
+            self.last_upload_refresh = self.now;
+            self.load_upload_progress();
+        }
+        if p == Page::Backup {
+            self.last_routes_refresh = self.now;
+            self.load_sync_data(false);
+        }
+    }
+
     pub fn act(&mut self, action: Action) {
         match action {
             Action::Navigate(p) => {
-                self.page = p;
-                if p == Page::Uploads {
-                    self.uploads.drive_filter = None;
-                    self.uploads.ensure_selection();
-                    self.last_upload_refresh = self.now;
-                    self.load_upload_progress();
+                self.visit(p);
+                self.show_page(p);
+            }
+            Action::GoBack => {
+                if let Some(p) = self.back.pop() {
+                    self.forward.push(self.page);
+                    self.show_page(p);
                 }
-                if p == Page::Backup {
-                    self.last_routes_refresh = self.now;
-                    self.load_sync_data(false);
+            }
+            Action::GoForward => {
+                if let Some(p) = self.forward.pop() {
+                    self.back.push(self.page);
+                    self.show_page(p);
                 }
             }
             Action::OpenUploads(drive) => {
+                self.visit(Page::Uploads);
                 self.page = Page::Uploads;
                 self.uploads.drive_filter = Some(drive);
                 self.uploads.ensure_selection();
@@ -2874,6 +2907,8 @@ impl Model {
                 if was_logged_in {
                     self.login = LoginForm::default();
                     self.page = Page::Drives;
+                    self.back.clear();
+                    self.forward.clear();
                     self.dialog = None;
                 }
                 self.maybe_start_qr();
