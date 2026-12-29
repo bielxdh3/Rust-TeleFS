@@ -124,4 +124,15 @@ class PhoneReportTest {
 
         assertTrue("${button.top} after ${field.bottom}", (button.top - field.bottom).value < 64)
     }
+
+    @Test
+    fun todayIsNotCapitalisedInTheMiddleOfALine() {
+        app(Tab.Files)
+        rule.runOnIdle {
+            model.openFile(model.state.entries.first { it.name == "IMG_2041.jpg" }.id)
+            model.select(Tab.Home)
+        }
+
+        rule.onNodeWithText("Opened today").assertExists()
+    }
 }

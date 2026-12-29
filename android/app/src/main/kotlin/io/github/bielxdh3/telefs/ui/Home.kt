@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import java.time.LocalDate
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
@@ -78,7 +79,10 @@ fun HomeScreen(model: AppModel, state: AppState) {
             Section(stringResource(R.string.recent))
             for (one in recent) {
                 val text = if (one.opened) R.string.opened_on else R.string.changed_on
-                Item(model, state, one.entry, stringResource(text, day(one.day)))
+                var on = day(one.day)
+                // "Today" and "Yesterday" are in the middle of the line here.
+                if (one.day >= LocalDate.now().minusDays(1)) on = on.lowercase(locale)
+                Item(model, state, one.entry, stringResource(text, on))
             }
         }
     }
