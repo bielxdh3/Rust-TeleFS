@@ -203,6 +203,20 @@ pub trait RemoteStorage: Send + Sync + 'static {
     fn check_part(&self, _r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send {
         async { Ok(()) }
     }
+    /// [`RemoteStorage::check_part`] for many parts, in as few requests as the backend can; one
+    /// answer per part, in order.
+    fn check_parts(
+        &self,
+        refs: &[RemoteRef],
+    ) -> impl Future<Output = Vec<Result<(), StorageError>>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(refs.len());
+            for r in refs {
+                out.push(self.check_part(r).await);
+            }
+            out
+        }
+    }
     /// Deleting an already missing part succeeds.
     fn delete(&self, r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
@@ -238,6 +252,7 @@ struct Inner {
     upload_ids: HashMap<UploadId, RemoteRef>,
     next_id: u64,
     calls: [u64; 3],
+    check_requests: u64,
     rules: Vec<Rule>,
     corrupt_gets: u32,
     latency: Duration,
@@ -412,6 +427,11 @@ impl MemoryStorage {
 
     pub fn calls(&self, op: Op) -> u64 {
         self.inner().calls[op as usize]
+    }
+
+    /// Existence-check requests made so far.
+    pub fn check_requests(&self) -> u64 {
+        self.inner().check_requests
     }
 
     pub fn part_count(&self) -> usize {
@@ -613,11 +633,26 @@ impl RemoteStorage for MemoryStorage {
     }
 
     async fn check_part(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.inner().check_requests += 1;
         if self.contains(r) {
             Ok(())
         } else {
             Err(StorageError::permanent("part not found"))
         }
+    }
+
+    async fn check_parts(&self, refs: &[RemoteRef]) -> Vec<Result<(), StorageError>> {
+        // Telegram takes 100 messages per request
+        self.inner().check_requests += refs.len().div_ceil(100) as u64;
+        refs.iter()
+            .map(|r| {
+                if self.contains(r) {
+                    Ok(())
+                } else {
+                    Err(StorageError::permanent("part not found"))
+                }
+            })
+            .collect()
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {

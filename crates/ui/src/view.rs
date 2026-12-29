@@ -2613,20 +2613,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
                 ui.add_space(theme::space::M);
             }
-            let mut part_size_mb = model.prefs.upload_part_size_mb;
-            ui.add_enabled_ui(!model.is_busy(&Busy::WriteMode), |ui| {
-                egui::ComboBox::from_label(tr("Upload part size"))
-                    .selected_text(format!("{part_size_mb} MiB"))
-                    .show_ui(ui, |ui| {
-                        for size in telefs_ipc::protocol::UPLOAD_PART_SIZE_MB_OPTIONS {
-                            ui.selectable_value(&mut part_size_mb, size, format!("{size} MiB"));
-                        }
-                    });
-            });
-            if part_size_mb != model.prefs.upload_part_size_mb {
-                actions.push(Action::SetUploadPartSizeMb(part_size_mb));
-            }
-            ui.add_space(theme::space::M);
             let mut check = model.verify_uploads;
             let label = "Check uploads (downloads each file again)";
             if widgets::toggle(ui, &mut check, label, None).changed() {
@@ -6529,43 +6515,6 @@ mod tests {
         harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
         harness.run_steps(4);
         harness.get_by_label("Se faltar luz durante uma cópia, você precisa copiá-la de novo.");
-    }
-
-    #[test]
-    fn settings_expose_upload_part_size_in_english_and_portuguese() {
-        let mut state = logged_in_ui();
-        state.model.page = Page::Settings;
-        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
-        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
-        open_advanced(&mut harness);
-        assert_eq!(harness.query_all_by_label("Upload part size").count(), 1);
-        assert_eq!(harness.state().model.prefs.upload_part_size_mb, 32);
-        harness
-            .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Upload part size")
-            .focus();
-        harness.run();
-        harness.key_press(egui::Key::Enter);
-        harness.run();
-        harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "64 MiB")
-            .click();
-        harness.run_steps(4);
-        assert!(
-            harness
-                .state()
-                .actions
-                .contains(&Action::SetUploadPartSizeMb(64))
-        );
-
-        harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
-        harness.run_steps(4);
-        assert_eq!(
-            harness
-                .query_all_by_label("Tamanho das partes de upload")
-                .count(),
-            1
-        );
-        assert_eq!(harness.state().model.prefs.upload_part_size_mb, 32);
     }
 
     #[test]
