@@ -8,6 +8,7 @@
 use super::*;
 use crate::cache::RamBudgetReservation;
 use crate::queue::JobState;
+use std::collections::VecDeque;
 use tokio::io::AsyncReadExt;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -348,13 +349,12 @@ impl<S: RemoteStorage> Volume<S> {
             Err(e) => return Err(e),
         };
         let namespace = upload_namespace(&self.inner.catalog, &first_node)?;
-        self.await_more_files(limit).await?;
         let mut members: Vec<Member> = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
-        let others = self.inner.queue.due_small(limit, CANDIDATES)?;
-        let started = std::time::Instant::now();
+        let mut started = std::time::Instant::now();
         let budget_ms = self.inner.bundle_gather_ms.load(Ordering::SeqCst);
-        for id in std::iter::once(first).chain(others.into_iter().filter(|id| *id != first)) {
+        let mut pending = VecDeque::from([first]);
+        while let Some(id) = pending.pop_front() {
             // reading a thousand files can take minutes on a slow PC: send what is ready
             if members.len() == MAX_MEMBERS
                 || (members.len() >= 2 && started.elapsed().as_millis() >= u128::from(budget_ms))
@@ -411,6 +411,14 @@ impl<S: RemoteStorage> Volume<S> {
                     reports.push(self.finish_attempt(id, Err(e))?);
                     claims.end(id);
                 }
+            }
+            // Only now wait for more: a first file that is not bundled (a copy of one already on
+            // the drive) has returned above without paying the wait.
+            if id == first {
+                self.await_more_files(limit).await?;
+                let others = self.inner.queue.due_small(limit, CANDIDATES)?;
+                pending.extend(others.into_iter().filter(|id| *id != first));
+                started = std::time::Instant::now();
             }
         }
         tracing::info!(
