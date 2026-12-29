@@ -402,6 +402,8 @@ impl PartReader {
         self.blocks.push(*blake3::hash(&stored).as_bytes());
         self.whole.update(&stored);
         self.produced += stored.len() as u64;
+        // as it goes, so progress can tell how far into the part the upload is
+        self.out.lock().unwrap_or_else(PoisonError::into_inner).read = self.produced;
         self.cur = stored;
         self.current_buffer_bytes = self.cur.capacity() as u64;
         if let Some(stats) = &self.buffer_stats {
@@ -416,7 +418,6 @@ impl PartReader {
                 Some(_) => *self.content.finalize().as_bytes(),
                 None => out.whole,
             };
-            out.read = self.produced;
         }
         if let Some(stats) = &self.buffer_stats {
             stats.add_hash_encrypt(transformed.elapsed());

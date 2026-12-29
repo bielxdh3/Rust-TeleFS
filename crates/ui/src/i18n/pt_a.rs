@@ -242,7 +242,6 @@ pub static PT_A: &[(&str, &str)] = &[
     ("{} of {} parts", "{} de {} partes"),
     ("{} of {} part", "{} de {} parte"),
     ("{} of {} part · {}", "{} de {} parte · {}"),
-    ("About {} min left", "Faltam cerca de {} min"),
     ("Split into {} part of {}", "Dividido em {} parte de {}"),
     ("{} · Started {} ago", "{} · começou há {}"),
     ("Queued for {}", "Na fila há {}"),
@@ -314,7 +313,6 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Done", "Concluído"),
     ("Current", "Em andamento"),
     ("Waiting", "Aguardando"),
-    ("About {} left", "Cerca de {} restantes"),
     ("Unknown", "Desconhecido"),
     ("View upload progress", "Ver progresso dos envios"),
     (
