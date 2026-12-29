@@ -109,7 +109,10 @@ private class FakeDrive : RemoteDrive(NoHandle) {
     override fun rename(id: ULong, newParent: ULong, newName: String) =
         nodes.getValue(id).copy(parent = newParent, name = newName).also { nodes[id] = it }
 
+    val deleted = mutableListOf<ULong>()
+
     override fun delete(id: ULong) {
+        deleted += id
         nodes.remove(id)
     }
 
@@ -427,6 +430,23 @@ class RealAccountTest {
         offline.start()
 
         assertEquals(Screen.Drives, offline.state.screen)
+    }
+
+    @Test
+    fun aFolderAndAFileInItChosenTogetherGoToTheBinOnce() {
+        onTheDrive()
+        val folder = drive.mkdir(1uL, "trip")
+        val inside = drive.mkdir(folder.id, "deeper")
+        val file = drive.createFile(inside.id, "a.jpg").stat()
+        model.refreshDrive()
+
+        model.toggleSelect(folder.id.toInt())
+        model.toggleSelect(file.id.toInt())
+        model.deleteSelected()
+
+        // The folder takes the file with it; deleted again in the bin, it would be gone for good.
+        assertEquals(emptyList<ULong>(), drive.deleted)
+        assertEquals(emptyList<ULong>(), drive.nodes.keys.toList())
     }
 
     @Test

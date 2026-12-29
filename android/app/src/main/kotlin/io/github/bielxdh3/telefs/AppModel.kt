@@ -1423,7 +1423,12 @@ class AppModel(
 
     /** To the recycle bin, folders with what is inside. */
     fun deleteSelected() {
-        val chosen = state.entries.filter { it.id in state.selected }
+        val picked = state.selected
+        val above = { at: Int? -> state.entries.find { it.id == at }?.parent }
+        // What is in a chosen folder goes with it: deleted again in the bin, it would be gone for good.
+        val chosen = state.entries.filter { entry ->
+            entry.id in picked && generateSequence(entry.parent, above).none { it in picked }
+        }
         set(state.copy(selected = emptySet()))
         if (state.readOnly || chosen.isEmpty()) return
         if (login != null) {
