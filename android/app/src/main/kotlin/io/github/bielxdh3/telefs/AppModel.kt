@@ -1576,6 +1576,7 @@ class AppModel(
                     // Removed once: a second file of that name in the batch is numbered.
                     val replaced = old.remove(file.name.lowercase())
                     if (replaced != null && choice == Duplicate.Skip) continue
+                    val replacing = replaced?.id?.takeIf { choice == Duplicate.Replace }
                     // The old file stays until the new one is whole on the drive, so the new one is numbered.
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
@@ -1583,12 +1584,12 @@ class AppModel(
                     val descriptor = file.descriptor
                     val drive = repository.openDrive
                     if (descriptor != null && drive != null && file.size > room() / 2) {
-                        val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replaced?.id)
+                        val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replacing)
                         sendInParts(saved, into, descriptor)
                     } else {
                         content().use { into.add(folder, name, it) }
-                        if (replaced != null) {
-                            swap(replaced.id, folder, name)
+                        if (replacing != null) {
+                            swap(replacing, folder, name)
                             taken -= name.lowercase()
                         }
                     }
