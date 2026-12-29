@@ -6242,12 +6242,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     ));
                 }
                 let old_mode = lock(&self.write_settings).mode;
-                store_write_mode(
-                    &self.write_settings,
-                    &self.drives,
-                    mode,
-                    buffer_limit_mb,
-                );
+                store_write_mode(&self.write_settings, &self.drives, mode, buffer_limit_mb);
                 self.resize_buffers().await;
                 if old_mode != mode {
                     let drives: Vec<_> = lock(&self.drives).values().cloned().collect();

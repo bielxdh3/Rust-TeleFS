@@ -9,8 +9,8 @@ use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
 use telefs_core::volume::try_holds_a_catalog;
 use telefs_ipc::protocol::{
-    DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, MIN_SNAPSHOT_INTERVAL_SECS,
-    UPLOAD_PART_SIZE_MB, WriteMode,
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, MIN_SNAPSHOT_INTERVAL_SECS, UPLOAD_PART_SIZE_MB,
+    WriteMode,
 };
 use telefs_ipc::write_buffer::{MIGRATION_MARKER, default_mb, effective_mb, machine_cap_mb};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};

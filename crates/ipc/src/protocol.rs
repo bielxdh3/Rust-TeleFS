@@ -689,8 +689,7 @@ impl RequestBody {
                 Ok(())
             }
             SetWriteMode {
-                buffer_limit_mb,
-                ..
+                buffer_limit_mb, ..
             } => {
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(buffer_limit_mb) {
                     Err(format!(

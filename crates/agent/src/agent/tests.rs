@@ -241,8 +241,7 @@ fn write_mode_requests_that_race_leave_the_saved_preference_and_the_budget_agree
         });
         paused_rx.recv().unwrap();
         // a second request runs meanwhile: it finishes now, or waits until the first is done
-        let second =
-            scope.spawn(|| store_write_mode(&settings, &budget, WriteMode::SaveSsd, 2048));
+        let second = scope.spawn(|| store_write_mode(&settings, &budget, WriteMode::SaveSsd, 2048));
         let deadline = Instant::now() + Duration::from_secs(2);
         while !second.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));

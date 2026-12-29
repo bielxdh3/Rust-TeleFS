@@ -112,7 +112,11 @@ fn a_saved_part_size_is_ignored_and_parts_are_32_mib() {
     let settings_path = temp.path().join("ui-settings.json");
     let drive = rec("upload-part-size");
     for saved in [32, 64, 128] {
-        std::fs::write(&settings_path, format!(r#"{{"upload_part_size_mb":{saved}}}"#)).unwrap();
+        std::fs::write(
+            &settings_path,
+            format!(r#"{{"upload_part_size_mb":{saved}}}"#),
+        )
+        .unwrap();
         let settings = load_write_settings_for(&settings_path, 2048).unwrap();
         let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
         apply_write_settings(&mut cfg, settings);
