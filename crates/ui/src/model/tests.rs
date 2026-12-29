@@ -3132,3 +3132,58 @@ fn a_flood_wait_says_how_long_instead_of_blaming_the_connection() {
         "O Telegram pediu para esperar 2 min 5 s antes de tentar de novo."
     );
 }
+
+/// A signed-in window whose X quits, with a stop the agent has been asked for.
+fn stop_asked_from_the_window() -> Rig {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.prefs.close_to_tray = false;
+    r.act(Action::CloseRequested);
+    r.act(Action::ConfirmStopAgent);
+    let _ = r.effects();
+    r
+}
+
+#[track_caller]
+fn assert_window_closed(r: &mut Rig) {
+    assert!(r.m().quitting);
+    assert_eq!(r.effects(), vec![Effect::Quit]);
+    assert!(r.m().dialog.is_none());
+}
+
+#[test]
+fn a_second_x_closes_at_once_while_the_agent_has_not_answered_the_stop() {
+    let mut r = stop_asked_from_the_window();
+    r.act(Action::CloseRequested);
+    assert_window_closed(&mut r);
+}
+
+#[test]
+fn x_closes_after_the_agent_failed_to_stop() {
+    let mut r = stop_asked_from_the_window();
+    r.reply(
+        |body| *body == RequestBody::Shutdown,
+        Err(ReplyError::Transport("request timed out".into())),
+    );
+    let _ = r.effects();
+    r.act(Action::CloseRequested);
+    assert_window_closed(&mut r);
+}
+
+#[test]
+fn a_second_x_closes_instead_of_asking_about_the_agent_again() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.prefs.close_to_tray = false;
+    r.act(Action::CloseRequested);
+    r.act(Action::CloseRequested);
+    assert_window_closed(&mut r);
+    assert!(!r.sent().contains(&RequestBody::Shutdown), "not confirmed");
+}
+
+#[test]
+fn a_second_x_hides_the_window_instead_of_repeating_the_tray_hint() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::CloseRequested);
+    r.act(Action::CloseRequested);
+    assert!(r.effects().contains(&Effect::HideWindow));
+    assert!(r.m().dialog.is_none());
+}
