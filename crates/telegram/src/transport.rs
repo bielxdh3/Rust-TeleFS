@@ -471,6 +471,21 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         id: i32,
     ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    /// The messages of `ids` (at most 100) that still exist, in one request where the transport
+    /// can.
+    fn get_messages(
+        &self,
+        channel: ChannelRef,
+        ids: &[i32],
+    ) -> impl Future<Output = TgResult<Vec<Message>>> + Send {
+        async move {
+            let mut found = Vec::new();
+            for &id in ids {
+                found.extend(self.get_message(channel, id).await?);
+            }
+            Ok(found)
+        }
+    }
     /// Every document whose caption contains the exact stable publication marker. A marker
     /// word is not proof of identity: the caller checks the whole caption before using one.
     fn find_document_by_marker(

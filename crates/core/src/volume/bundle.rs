@@ -37,6 +37,8 @@ struct Member {
     block_hashes: Vec<u8>,
     /// Hash of the plaintext, by which a later copy finds this part.
     content_hash: [u8; 32],
+    /// Node and version the bytes were sealed under, when they are another file's.
+    seal: (i64, i64),
     /// Change counter of the file when its bytes were read.
     epoch: u64,
     /// No other upload of the file runs beside this one.
@@ -99,6 +101,8 @@ impl Drop for Live<'_> {
 enum Prepared {
     /// Read into the bundle.
     Member(Member),
+    /// Identical to a published part: it is referenced, not sent.
+    Copy(Member, reuse::SourcePart),
     /// Nothing to bundle: the job was ended.
     Done(UploadOutcome),
     /// The ordinary path handles this one.
@@ -208,13 +212,15 @@ impl<S: RemoteStorage> Volume<S> {
             open: vec![first],
         };
         let mut reports = Vec::new();
+        // files that go up on their own, after the gathering
+        let mut alone = Vec::new();
         // waiting for the lock, the remote's answer and the reads: all can be given up
         let gathered = tokio::select! {
             biased;
             () = token.cancelled() => None,
             gathered = tokio::time::timeout(
                 ATTEMPT_BUDGET,
-                self.gather_bundle(first, &mut claims, &mut reports),
+                self.gather_bundle(first, &mut claims, &mut reports, &mut alone),
             ) => Some(gathered),
         };
         let gathered = match gathered {
@@ -238,25 +244,7 @@ impl<S: RemoteStorage> Volume<S> {
         drop(turn);
         match gathered {
             Gathered::Nothing => {}
-            Gathered::Alone(id) => {
-                // cut like a bundle send, so a cancel does not wait for the wire; the job stays
-                // on the list, which gives it back
-                let sent = tokio::select! {
-                    biased;
-                    () = token.cancelled() => None,
-                    sent = self.upload_claimed(id, token) => Some(sent),
-                };
-                match sent {
-                    Some(report) => {
-                        reports.push(report?);
-                        claims.end(id);
-                    }
-                    None => reports.push(UploadReport {
-                        node: id,
-                        outcome: UploadOutcome::Cancelled,
-                    }),
-                }
-            }
+            Gathered::Alone(id) => alone.push(id),
             Gathered::Send {
                 namespace,
                 members,
@@ -266,6 +254,25 @@ impl<S: RemoteStorage> Volume<S> {
             } => {
                 self.send_bundle(namespace, members, data, token, &mut claims, &mut reports)
                     .await?;
+            }
+        }
+        for id in alone {
+            // cut like a bundle send, so a cancel does not wait for the wire; the job stays
+            // on the list, which gives it back
+            let sent = tokio::select! {
+                biased;
+                () = token.cancelled() => None,
+                sent = self.upload_claimed(id, token) => Some(sent),
+            };
+            match sent {
+                Some(report) => {
+                    reports.push(report?);
+                    claims.end(id);
+                }
+                None => reports.push(UploadReport {
+                    node: id,
+                    outcome: UploadOutcome::Cancelled,
+                }),
             }
         }
         let _ = self.inner.cache.flush_counters();
@@ -278,6 +285,7 @@ impl<S: RemoteStorage> Volume<S> {
         first: NodeId,
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
+        alone: &mut Vec<NodeId>,
     ) -> Result<Gathered<'_>> {
         // the slot comes first: a failed send takes the lock while it still holds its own
         let slot = self
@@ -296,15 +304,17 @@ impl<S: RemoteStorage> Volume<S> {
         // too small to split still holds one of the largest files
         let slots = self.inner.max_upload_parts.max(1) as u64;
         let most = |share: u64| (share / slots).max(share.min(stored(limit)));
-        let _alone = loop {
-            let alone = self.inner.bundling.lock().await;
-            let Some(budget) = budget else { break alone };
+        let _bundling = loop {
+            let bundling = self.inner.bundling.lock().await;
+            let Some(budget) = budget else {
+                break bundling;
+            };
             let mut released = budget.releases();
             if budget.bundle_room() >= most(budget.bundle_share()) {
-                break alone;
+                break bundling;
             }
             // not while holding the lock: a failed send takes it before it gives its room back
-            drop(alone);
+            drop(bundling);
             released.changed().await.map_err(|_| CoreError::Cancelled)?;
         };
         let settling = std::time::Instant::now();
@@ -354,6 +364,7 @@ impl<S: RemoteStorage> Volume<S> {
         };
         let namespace = upload_namespace(&self.inner.catalog, &first_node)?;
         let mut members: Vec<Member> = Vec::new();
+        let mut copies = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
         let mut started = std::time::Instant::now();
         let budget_ms = self.inner.bundle_gather_ms.load(Ordering::SeqCst);
@@ -361,8 +372,9 @@ impl<S: RemoteStorage> Volume<S> {
         let mut waited = false;
         while let Some(id) = pending.pop_front() {
             // reading a thousand files can take minutes on a slow PC: send what is ready
-            if members.len() == MAX_MEMBERS
-                || (members.len() >= 2 && started.elapsed().as_millis() >= u128::from(budget_ms))
+            if members.len() + copies.len() >= MAX_MEMBERS
+                || ((members.len() >= 2 || !copies.is_empty())
+                    && started.elapsed().as_millis() >= u128::from(budget_ms))
             {
                 break;
             }
@@ -410,6 +422,10 @@ impl<S: RemoteStorage> Volume<S> {
                     plain += member.len;
                     members.push(member);
                 }
+                Ok(Prepared::Copy(member, source)) => {
+                    charged.pop(); // nothing of it stays in the buffer
+                    copies.push((member, source));
+                }
                 Ok(Prepared::Done(outcome)) => {
                     claims.end(id);
                     reports.push(UploadReport { node: id, outcome });
@@ -424,11 +440,13 @@ impl<S: RemoteStorage> Volume<S> {
                     claims.end(id);
                 }
             }
-            // Only now wait for more: a first file that is not bundled (a copy of one already on
-            // the drive) has returned above without paying the wait.
+            // Only now wait for more: a first file that is not sent (a copy of one already on
+            // the drive) does not pay the wait.
             if id == first && !waited {
                 waited = true;
-                self.await_more_files(limit).await?;
+                if copies.is_empty() {
+                    self.await_more_files(limit).await?;
+                }
                 let others = self.inner.queue.due_small(limit, CANDIDATES)?;
                 pending.extend(others.into_iter().filter(|id| *id != first));
                 started = std::time::Instant::now();
@@ -436,10 +454,13 @@ impl<S: RemoteStorage> Volume<S> {
         }
         tracing::info!(
             files = members.len(),
+            copies = copies.len(),
             bytes = data.len(),
             ms = started.elapsed().as_millis() as u64,
             "small files grouped"
         );
+        self.commit_copies(namespace.as_deref(), copies, claims, reports, alone)
+            .await?;
         Ok(match members.as_slice() {
             [] => Gathered::Nothing,
             // a lone file goes the ordinary way
@@ -452,6 +473,82 @@ impl<S: RemoteStorage> Volume<S> {
                 _slot: slot,
             },
         })
+    }
+
+    /// Reference the published parts that `copies` are identical to, asking the remote about
+    /// all of them together. Those it cannot confirm are left in `alone`, to be sent.
+    async fn commit_copies(
+        &self,
+        namespace: Option<&str>,
+        copies: Vec<(Member, reuse::SourcePart)>,
+        claims: &mut Claims<'_>,
+        reports: &mut Vec<UploadReport>,
+        alone: &mut Vec<NodeId>,
+    ) -> Result<()> {
+        // (file, where its part is, whether that is still the original's message)
+        let mut ready = Vec::new();
+        let mut held = Vec::new();
+        for (member, source) in copies {
+            let id = member.publication_id.for_part(
+                0,
+                0,
+                member.len,
+                member.block_size,
+                member.overhead,
+                member.target,
+            );
+            let namespace = namespace.map(str::to_owned);
+            let len = member.len + member.len.div_ceil(member.block_size) * member.overhead;
+            match self
+                .inner
+                .storage
+                .forward_part(namespace, &source.remote, len, id)
+                .await
+            {
+                Ok(None) => held.push((member, source.remote)),
+                Ok(Some(remote)) => ready.push((member, remote, false)),
+                Err(error) => {
+                    tracing::warn!("could not forward a part, uploading it: {error}");
+                    alone.push(member.node);
+                }
+            }
+        }
+        // files of one bundled original share its document: ask about it once
+        let mut asked = HashMap::new();
+        let mut refs = Vec::new();
+        for (_, remote) in &held {
+            asked.entry(remote.0.clone()).or_insert_with(|| {
+                refs.push(remote.clone());
+                refs.len() - 1
+            });
+        }
+        let answers = self.inner.storage.check_parts(&refs).await;
+        for (member, remote) in held {
+            match &answers[asked[&remote.0]] {
+                Ok(()) => ready.push((member, remote, true)),
+                Err(error) => {
+                    tracing::warn!("could not confirm a published part, uploading it: {error}");
+                    alone.push(member.node);
+                }
+            }
+        }
+        let mut committed = Vec::new();
+        for (m, remote, shared) in ready {
+            let id = m.publication_id;
+            let outcome = match self.commit_member(id, &m, &remote, Some(m.epoch), shared)? {
+                Some(outcome) => outcome,
+                None => self.superseded(m.node)?,
+            };
+            claims.end(m.node);
+            if outcome == UploadOutcome::Confirmed {
+                committed.push((m.node, m.epoch));
+            }
+            reports.push(UploadReport {
+                node: m.node,
+                outcome,
+            });
+        }
+        self.release_published(&committed)
     }
 
     /// Append the stored bytes of a claimed small file to `data`.
@@ -513,15 +610,7 @@ impl<S: RemoteStorage> Volume<S> {
                 return Err(e);
             }
         };
-        // identical to a published part: the ordinary path references that instead of sending
-        if self
-            .identical_part(0, 0, node.size, block_size, overhead, hashes.content)?
-            .is_some()
-        {
-            data.truncate(at);
-            return Ok(Prepared::Alone);
-        }
-        Ok(Prepared::Member(Member {
+        let mut member = Member {
             node: id,
             target: node.version + 1,
             publication_id,
@@ -532,9 +621,22 @@ impl<S: RemoteStorage> Volume<S> {
             hash: hashes.whole,
             block_hashes: hashes.block_bytes(),
             content_hash: hashes.content,
+            seal: (reuse::OWN_PLACE.0, reuse::OWN_PLACE.1),
             epoch,
             _uploading: uploading,
-        }))
+        };
+        let Some(source) =
+            self.identical_part(0, 0, node.size, block_size, overhead, hashes.content)?
+        else {
+            return Ok(Prepared::Member(member));
+        };
+        data.truncate(at);
+        // it reads the original's bytes, as they were sealed
+        member.hash = source.hashes.whole;
+        member.block_hashes = source.hashes.block_bytes();
+        member.seal = (source.place.0, source.place.1);
+        member.ref_offset = source.place.2 as u64;
+        Ok(Prepared::Copy(member, source))
     }
 
     /// The stored (sealed, if encrypted) bytes of a whole file, appended to `data`.
@@ -679,7 +781,8 @@ impl<S: RemoteStorage> Volume<S> {
                 let mut committed = Vec::new();
                 self.record_document(&remote, data.len() as u64)?;
                 for m in &members {
-                    let outcome = self.commit_member(upload_id, m, &remote, Some(m.epoch))?;
+                    let outcome =
+                        self.commit_member(upload_id, m, &remote, Some(m.epoch), false)?;
                     let outcome = match outcome {
                         Some(outcome) => outcome,
                         // changed or deleted while the bundle was on its way
@@ -742,6 +845,8 @@ impl<S: RemoteStorage> Volume<S> {
         m: &Member,
         remote: &RemoteRef,
         unchanged_since: Option<u64>,
+        // the message is another file's: it must still be in use
+        shared: bool,
     ) -> Result<Option<UploadOutcome>> {
         let guard = self.guard(m.node);
         let mut st = lock(&guard);
@@ -758,7 +863,8 @@ impl<S: RemoteStorage> Volume<S> {
             && !self.inner.queue.is_paused(m.node)?
             && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
             && self.is_version_read(m.node, m.target, m.len)?;
-        self.inner.db.tx(|c| {
+        let current = self.inner.db.tx(|c| {
+            let current = current && (!shared || reuse::still_live(c, remote)?);
             let (state, at) = if current {
                 ("staged", 0)
             } else {
@@ -766,8 +872,9 @@ impl<S: RemoteStorage> Volume<S> {
             };
             c.execute(
                 "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
-                                   block_size, block_hashes, overhead, obsolete_at, ref_offset, content_hash)
-                 VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                   block_size, block_hashes, overhead, obsolete_at, ref_offset, content_hash,
+                                   seal_node, seal_version)
+                 VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 (
                     m.node as i64,
                     m.target as i64,
@@ -781,6 +888,8 @@ impl<S: RemoteStorage> Volume<S> {
                     at,
                     m.ref_offset as i64,
                     m.content_hash.as_slice(),
+                    m.seal.0,
+                    m.seal.1,
                 ),
             )?;
             c.execute(
@@ -790,7 +899,7 @@ impl<S: RemoteStorage> Volume<S> {
             if current {
                 publish(c, m.node, m.target - 1, m.len, 1)?;
             }
-            Ok(())
+            Ok(current)
         })?;
         if !current {
             return Ok(None);
@@ -924,12 +1033,13 @@ impl<S: RemoteStorage> Volume<S> {
                 hash: hash.try_into().map_err(|_| bad())?,
                 block_hashes,
                 content_hash: content.try_into().map_err(|_| bad())?,
+                seal: (reuse::OWN_PLACE.0, reuse::OWN_PLACE.1),
                 epoch: lock(&self.guard(node)).epoch,
                 _uploading: uploading,
             };
             let unchanged = self.still_the_same(&member).await?.then_some(member.epoch);
             if self
-                .commit_member(upload_id, &member, remote, unchanged)?
+                .commit_member(upload_id, &member, remote, unchanged, false)?
                 .is_some()
             {
                 published.push((node, member.epoch));

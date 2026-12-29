@@ -1712,14 +1712,12 @@ fn store_write_mode(
     budgets: &impl SizeBuffers,
     mode: WriteMode,
     buffer_limit_mb: u16,
-    upload_part_size_mb: u16,
 ) {
     // held until the budgets are sized, so a concurrent request cannot leave the two disagreeing
     let mut saved = lock(settings);
     *saved = WriteSettings {
         mode,
         buffer_limit_mb,
-        upload_part_size_mb,
     };
     #[cfg(test)]
     write_mode_gap();
@@ -3472,7 +3470,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         for drive in &drives {
             let volume = drive.run.lock().await.volume.clone();
             let Some(volume) = volume else { continue };
-            volume.set_part_size(u64::from(settings.upload_part_size_mb) << 20);
             if settings.mode == WriteMode::SaveSsd {
                 let mb = drive_buffer(drive, settings, drives.len());
                 volume.set_staging_limit(u64::from(mb) << 20);
@@ -3752,8 +3749,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         {
             bundle_limit = bundle_limit.max(BUNDLE_MAX_FILE);
         }
-        // the person's choice, which RAM staging would otherwise cap
-        volume.set_part_size(u64::from(settings.upload_part_size_mb) << 20);
+        // RAM staging would otherwise cap it lower
+        volume.set_part_size(u64::from(UPLOAD_PART_SIZE_MB) << 20);
         volume.set_bundle_limit(bundle_limit);
         if bundle_limit > 0 {
             volume.set_bundle_wait(BUNDLE_WAIT);
@@ -6245,7 +6242,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             SetWriteMode {
                 mode,
                 buffer_limit_mb,
-                upload_part_size_mb,
+                ..
             } => {
                 let cap = telefs_ipc::write_buffer::machine_cap_mb();
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(&buffer_limit_mb) {
@@ -6262,20 +6259,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                         format!("RAM write buffer cannot be above {cap} MB: this PC's memory."),
                     ));
                 }
-                if !UPLOAD_PART_SIZE_MB_OPTIONS.contains(&upload_part_size_mb) {
-                    return Err(err(
-                        ErrorCode::BadRequest,
-                        "Upload part size must be 32, 64, or 128 MiB.",
-                    ));
-                }
                 let old_mode = lock(&self.write_settings).mode;
-                store_write_mode(
-                    &self.write_settings,
-                    &self.drives,
-                    mode,
-                    buffer_limit_mb,
-                    upload_part_size_mb,
-                );
+                store_write_mode(&self.write_settings, &self.drives, mode, buffer_limit_mb);
                 self.resize_buffers().await;
                 if old_mode != mode {
                     let drives: Vec<_> = lock(&self.drives).values().cloned().collect();

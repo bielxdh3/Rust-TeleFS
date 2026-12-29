@@ -1213,10 +1213,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("yyyy-mm-dd", "dd/mm/aaaa"),
     ("Drive settings saved.", "Configurações do drive salvas."),
     (
-        "Cancelling an upload is slower with larger parts in RAM.",
-        "Cancelar um envio fica mais lento com partes maiores na RAM.",
-    ),
-    (
         "Delete these files and turn encryption off",
         "Apagar esses arquivos e desativar a criptografia",
     ),
