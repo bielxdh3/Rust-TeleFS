@@ -4416,8 +4416,49 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
+        let (watched, watch_volume, watch_cancel, watch_events, watch_id) = (
+            snap.clone(),
+            volume.clone(),
+            cancel.clone(),
+            self.events.clone(),
+            id.to_owned(),
+        );
+        let drive_dir = self.paths.drive_dir(id);
+        let watched_folder = tokio::spawn(async move {
+            let mut state = folder_watch::Watching::default();
+            loop {
+                tokio::select! {
+                    () = watch_cancel.cancelled() => return,
+                    () = tokio::time::sleep(tick) => {}
+                }
+                let Some(folder) = folder_watch::load(&drive_dir) else {
+                    state = folder_watch::Watching::default();
+                    continue;
+                };
+                state.look(&watch_volume, &folder, &watch_cancel).await;
+                if !state.has_originals_to_remove() {
+                    continue;
+                }
+                let published = tokio::select! {
+                    () = watch_cancel.cancelled() => return,
+                    published = watched.publish() => published,
+                };
+                match published {
+                    Ok(SnapshotPublish::Published(_)) => {
+                        let _ = watch_events.send(Event::BackupPublished {
+                            drive: watch_id.clone(),
+                        });
+                        state.remove_originals(&watch_volume);
+                    }
+                    // the originals wait for a later try
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("backup before a move on {watch_id}: {e}"),
+                }
+            }
+        });
         vec![
             work,
+            watched_folder,
             sync_work,
             snapshot_task,
             remote_watch,
