@@ -1188,6 +1188,14 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Failed: {}", "Com falha: {}"),
     (
+        "Telegram asked to wait {} before trying again.",
+        "O Telegram pediu para esperar {} antes de tentar de novo.",
+    ),
+    (
+        "transient storage error: flood wait of ",
+        "erro temporário do Telegram: espera pedida de ",
+    ),
+    (
         "Telegram refused the operation: {}",
         "O Telegram recusou a operação: {}",
     ),
