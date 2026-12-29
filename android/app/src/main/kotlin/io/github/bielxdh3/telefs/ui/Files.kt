@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
+import android.provider.DocumentsContract
+import android.content.Intent
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.ContentScale
@@ -234,6 +236,14 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             model.select(io.github.bielxdh3.telefs.Tab.Uploads)
         }
     }
+    val context = LocalContext.current
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree == null) return@rememberLauncherForActivityResult
+        // Kept past a restart: a large file is sent in parts, read again later.
+        context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
+        model.sendFolder(tree.toString(), name.ifBlank { "Phone" })
+    }
     if (state.deletingFolder && folder != null) {
         AlertDialog(
             onDismissRequest = model::keepFolder,
@@ -279,6 +289,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             if (!state.catalogError) {
                 if (!state.demo) {
                     IconButton(model::refreshDrive) { Icon(Icons.refresh, stringResource(R.string.refresh)) }
+                }
+                if (!state.demo && !state.readOnly) {
+                    IconButton({ folderPicker.launch(null) }) { Icon(Icons.upload, stringResource(R.string.send_folder)) }
                 }
                 IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
             }

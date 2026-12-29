@@ -50,11 +50,23 @@ private const val ROOT = "Backup"
 
 /** Sends what is new or changed in a chosen folder to "Backup/<folder>" on the drive. */
 class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
+    /** How many files of the last run did not go. */
+    var failed = 0
+        private set
+
     /**
      * How many files were queued. One that fails is left for the next run.
      * [wanted] is asked before each file: false once the folder is no longer chosen.
      */
-    suspend fun run(folder: BackupFolder, drive: BackupDrive, wanted: () -> Boolean = { true }): Int {
+    suspend fun run(
+        folder: BackupFolder,
+        drive: BackupDrive,
+        /** Where the folder goes: under [root] in this folder of the drive. */
+        into: Int? = null,
+        root: String? = ROOT,
+        wanted: () -> Boolean = { true },
+    ): Int {
+        failed = 0
         var queued = 0
         for (file in phone.files(folder.tree)) {
             if (!wanted()) break
@@ -62,8 +74,8 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
             val before = store.sent(folder, file.path)
             if (before == stamp) continue
             try {
-                val parts = listOf(ROOT, folder.name) + file.path.split('/')
-                val parent = parts.dropLast(1).fold(null as Int?) { at, name -> drive.folder(at, name) }
+                val parts = listOfNotNull(root, folder.name) + file.path.split('/')
+                val parent = parts.dropLast(1).fold(into) { at, name -> drive.folder(at, name) }
                 val there = drive.entries.filter { it.parent == parent }
                 // With no record of it, the same name and size is taken to be this file.
                 if (before == null && there.any { !it.isFolder && it.name == parts.last() && it.size == file.size }) {
@@ -77,6 +89,7 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                 throw cancelled
             } catch (_: Exception) {
                 // Not marked: the next run tries it again.
+                failed++
             }
         }
         return queued

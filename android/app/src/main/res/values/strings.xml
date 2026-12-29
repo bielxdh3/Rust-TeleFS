@@ -300,4 +300,5 @@
     <string name="password_wrong">Wrong current password.</string>
     <string name="password_on_pc">Change this one on the computer.</string>
     <string name="password_failed">Not saved. Try again.</string>
+    <string name="send_folder">Send folder</string>
 </resources>

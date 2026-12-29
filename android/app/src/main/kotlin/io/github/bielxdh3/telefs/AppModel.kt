@@ -441,7 +441,7 @@ class AppModel(
                     val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
                     seen += folder
                     val done = attempt {
-                        Backup(phone, backups).run(folder, backupDrive(drive)) { folder in backups.folders }
+                        Backup(phone, backups).run(folder, backupDrive(drive), wanted = { folder in backups.folders })
                     }
                     queued += done.getOrDefault(0)
                 }
@@ -453,6 +453,29 @@ class AppModel(
             } finally {
                 backingUp = false
             }
+        }
+    }
+
+    /** Sends the phone's folder [tree] into the open folder, as "name". Nothing there is replaced. */
+    fun sendFolder(tree: String, name: String) {
+        if (state.screen != Screen.Main || state.readOnly || login == null) return
+        val drive = repository.openDrive ?: return
+        val into = state.folderId
+        val mine = session0
+        select(Tab.Uploads)
+        scope.launch {
+            val sent = attempt {
+                // No record kept: what the drive already has, by name and size, is not sent again.
+                val walk = Backup(phone, NoBackups)
+                walk.run(BackupFolder(drive, tree, name), backupDrive(drive), into, root = null, wanted = {
+                    session0 === mine && repository.openDrive == drive
+                })
+                if (walk.failed > 0) throw java.io.IOException("Some files did not go")
+            }
+            if (session0 !== mine) return@launch
+            change { sent.getOrThrow() }
+            queue()
+            onUploadAction(true)
         }
     }
 
