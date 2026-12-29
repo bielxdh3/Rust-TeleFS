@@ -1221,7 +1221,11 @@ fn a_long_file_list_draws_only_the_rows_near_the_viewport_and_still_reaches_the_
         "{near_top} of 3000 rows were drawn"
     );
 
-    let over_list = harness.get_by_label("queued-8.txt").rect().center();
+    // the row itself: its name label is inside it under the same text
+    let over_list = harness
+        .get_by_role_and_label(Role::Button, "queued-8.txt")
+        .rect()
+        .center();
     harness.event(egui::Event::PointerMoved(over_list));
     harness.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
