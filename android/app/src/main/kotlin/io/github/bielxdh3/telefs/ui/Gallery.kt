@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -57,7 +58,8 @@ fun GalleryScreen(model: AppModel, state: AppState) {
     val size = rememberTileSize()
     val grid = category == Category.All || category == Category.Photos || category == Category.Videos
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        // As tall without the size button as with it.
+        Row(Modifier.heightIn(min = 64.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Title(stringResource(R.string.tab_gallery), Modifier.weight(1f))
             if (grid) {
                 val names = listOf(R.string.size_small, R.string.size_medium, R.string.size_large)

@@ -90,4 +90,15 @@ class PhoneReportTest {
         // The filter is still the one chosen.
         rule.onNodeWithText("Size: Medium").assertExists()
     }
+
+    @Test
+    fun theGalleryTitleStaysPutWhateverTheFilter() {
+        app(Tab.Gallery)
+        val title = { rule.onNode(hasText("Gallery") and androidx.compose.ui.test.isHeading()).getUnclippedBoundsInRoot().top }
+        val before = title()
+
+        rule.onNodeWithText("Albums").performClick()
+
+        assertEquals(before, title())
+    }
 }
