@@ -349,6 +349,8 @@ pub struct TrayEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Navigate(Page),
+    GoBack,
+    GoForward,
     OpenUploads(DriveId),
     CancelUpload {
         drive: DriveId,
@@ -773,6 +775,9 @@ pub struct Model {
     pub sync: BTreeMap<DriveId, SyncStatus>,
     pub uploads: UploadsState,
     pub page: Page,
+    /// Screens visited before and after this one, for the mouse side buttons.
+    back: Vec<Page>,
+    forward: Vec<Page>,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
     pub busy: BTreeSet<Busy>,
@@ -868,7 +873,7 @@ pub(crate) fn localized_message(message: &str) -> String {
         }
     }
     if let Some(detail) = message.strip_prefix("snapshot failed: ") {
-        return tf!("Backup failed: {}", detail);
+        return tf!("Backup failed: {}", localized_message(detail));
     }
     if let Some(detail) = message.strip_prefix("QR login: ") {
         return tf!("QR sign-in failed: {}", detail);
@@ -891,7 +896,39 @@ pub(crate) fn localized_message(message: &str) -> String {
             count
         );
     }
-    tr(message).into_owned()
+    engine_message(message).unwrap_or_else(|| tr(message).into_owned())
+}
+
+/// The agent passes the drive engine's errors on as they are written for developers.
+fn engine_message(message: &str) -> Option<String> {
+    if message == "cache is full of unconfirmed data" {
+        return Some(tr("The cache is full of files that are not uploaded yet. Let uploads finish, then try again.").into_owned());
+    }
+    if let Some(detail) = message.strip_prefix("i/o error: ") {
+        // ERROR_DISK_FULL
+        return Some(if detail.ends_with("(os error 112)") {
+            tr("This PC's disk is full. Free some space and try again.").into_owned()
+        } else {
+            tf!(
+                "TeleFS could not read or write a file on this PC: {}",
+                detail
+            )
+        });
+    }
+    if let Some(detail) = message.strip_prefix("database error: ") {
+        return Some(tf!(
+            "TeleFS could not read or save the drive's file list: {}",
+            detail
+        ));
+    }
+    if message.starts_with("transient storage error: ") {
+        return Some(
+            tr("Could not reach Telegram. Check the connection and try again.").into_owned(),
+        );
+    }
+    message
+        .strip_prefix("permanent storage error: ")
+        .map(|detail| tf!("Telegram refused the operation: {}", detail))
 }
 
 impl Model {
@@ -911,6 +948,8 @@ impl Model {
             sync: BTreeMap::new(),
             uploads: UploadsState::default(),
             page: Page::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
             dialog: None,
             toasts: Vec::new(),
             busy: BTreeSet::new(),
@@ -1317,22 +1356,48 @@ impl Model {
         }
     }
 
+    /// Record leaving the current screen for another one.
+    fn visit(&mut self, page: Page) {
+        if page != self.page {
+            self.back.push(self.page);
+            self.forward.clear();
+        }
+    }
+
+    fn show_page(&mut self, p: Page) {
+        self.page = p;
+        if p == Page::Uploads {
+            self.uploads.drive_filter = None;
+            self.uploads.ensure_selection();
+            self.last_upload_refresh = self.now;
+            self.load_upload_progress();
+        }
+        if p == Page::Backup {
+            self.last_routes_refresh = self.now;
+            self.load_sync_data(false);
+        }
+    }
+
     pub fn act(&mut self, action: Action) {
         match action {
             Action::Navigate(p) => {
-                self.page = p;
-                if p == Page::Uploads {
-                    self.uploads.drive_filter = None;
-                    self.uploads.ensure_selection();
-                    self.last_upload_refresh = self.now;
-                    self.load_upload_progress();
+                self.visit(p);
+                self.show_page(p);
+            }
+            Action::GoBack => {
+                if let Some(p) = self.back.pop() {
+                    self.forward.push(self.page);
+                    self.show_page(p);
                 }
-                if p == Page::Backup {
-                    self.last_routes_refresh = self.now;
-                    self.load_sync_data(false);
+            }
+            Action::GoForward => {
+                if let Some(p) = self.forward.pop() {
+                    self.back.push(self.page);
+                    self.show_page(p);
                 }
             }
             Action::OpenUploads(drive) => {
+                self.visit(Page::Uploads);
                 self.page = Page::Uploads;
                 self.uploads.drive_filter = Some(drive);
                 self.uploads.ensure_selection();
@@ -2842,6 +2907,8 @@ impl Model {
                 if was_logged_in {
                     self.login = LoginForm::default();
                     self.page = Page::Drives;
+                    self.back.clear();
+                    self.forward.clear();
                     self.dialog = None;
                 }
                 self.maybe_start_qr();

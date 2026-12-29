@@ -98,12 +98,38 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
         Screen::Offline => render_connection(ui, model, &mut actions, true),
         Screen::Loading => render_loading(ui),
         Screen::Login(step) => render_login(ui, model, cache, step, &mut actions),
-        Screen::Main => render_main(ui, model, &mut actions),
+        Screen::Main => {
+            // not behind a dialog: it belongs to the screen it was opened on
+            if model.dialog.is_none() {
+                mouse_history(&ctx, &mut actions);
+            }
+            render_main(ui, model, &mut actions);
+        }
     }
 
     render_dialog(&ctx, model, &mut actions);
     render_toasts(&ctx, model, &mut actions);
     actions
+}
+
+/// The back and forward buttons on the side of the mouse.
+fn mouse_history(ctx: &egui::Context, actions: &mut Vec<Action>) {
+    ctx.input(|input| {
+        for event in &input.events {
+            if let egui::Event::PointerButton {
+                button,
+                pressed: true,
+                ..
+            } = event
+            {
+                match button {
+                    egui::PointerButton::Extra1 => actions.push(Action::GoBack),
+                    egui::PointerButton::Extra2 => actions.push(Action::GoForward),
+                    _ => {}
+                }
+            }
+        }
+    });
 }
 
 const SETUP_STEPS: [&str; 4] = [
@@ -2470,18 +2496,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             actions.push(Action::SetNotifyUploadFailures(notify));
         }
         ui.add_space(theme::space::S);
-        let mut auto_start_agent = model.prefs.start_agent;
-        if widgets::toggle(
-            ui,
-            &mut auto_start_agent,
-            "Start the agent when it is unavailable",
-            None,
-        )
-        .changed()
-        {
-            actions.push(Action::SetStartAgent(auto_start_agent));
-        }
-        ui.add_space(theme::space::S);
         let mut autostart = model.env.autostart;
         if widgets::toggle(
             ui,
@@ -2625,6 +2639,18 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 .changed()
             {
                 actions.push(Action::SetGroupSmallFiles(group));
+            }
+            ui.add_space(theme::space::S);
+            let mut auto_start_agent = model.prefs.start_agent;
+            if widgets::toggle(
+                ui,
+                &mut auto_start_agent,
+                "Start the agent when it is unavailable",
+                None,
+            )
+            .changed()
+            {
+                actions.push(Action::SetStartAgent(auto_start_agent));
             }
         });
     });
@@ -5533,6 +5559,28 @@ mod tests {
         harness
     }
 
+    #[test]
+    fn mouse_side_buttons_go_back_and_forward() {
+        let mut state = logged_in_ui();
+        state.model.act(Action::Navigate(Page::Settings));
+        let mut harness = harness_for(state, vec2(1_080.0, 800.0));
+        for (button, page) in [
+            (egui::PointerButton::Extra1, Page::Drives),
+            (egui::PointerButton::Extra2, Page::Settings),
+        ] {
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos: egui::pos2(500.0, 400.0),
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            harness.run_steps(4);
+            assert_eq!(harness.state().model.page, page, "{button:?}");
+        }
+    }
+
     fn sample_drive(id: &str, state: DriveState) -> DriveInfo {
         DriveInfo {
             id: id.into(),
@@ -6287,6 +6335,11 @@ mod tests {
         }
         assert!(harness.query_by_label("RAM buffer limit").is_none());
         assert!(harness.query_by_label("Upload part size").is_none());
+        assert!(
+            harness
+                .query_by_label("Start the agent when it is unavailable")
+                .is_none()
+        );
 
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")

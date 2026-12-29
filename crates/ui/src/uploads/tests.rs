@@ -356,38 +356,6 @@ fn speed_is_a_moving_average_that_stays_bounded_for_spiky_input() {
 }
 
 #[test]
-fn eta_comes_from_the_average_rate_and_waits_for_fifteen_seconds_of_history() {
-    assert_eq!(eta_secs(3_500_000_000, 40_000_000), Some(88));
-    assert_eq!(eta_secs(0, 0), Some(0));
-    assert_eq!(eta_secs(1_000, 0), None, "no speed, no estimate");
-
-    let mut history = SpeedHistory::default();
-    for second in 0..10_i64 {
-        history.push(sample(second * 1_000, 40_000_000), second * 1_000);
-    }
-    assert_eq!(
-        eta_from_history(&history, 9_000, 3_500_000_000),
-        None,
-        "less than 15 s of history"
-    );
-    for second in 10..20_i64 {
-        history.push(sample(second * 1_000, 40_000_000), second * 1_000);
-    }
-    assert_eq!(eta_from_history(&history, 19_000, 3_500_000_000), Some(88));
-}
-
-#[test]
-fn the_eta_sentence_is_left_out_instead_of_saying_unknown() {
-    assert_eq!(eta_text(None), None);
-    assert_eq!(eta_text(Some(0)), None, "nothing left, nothing to estimate");
-    set_lang(Lang::EnUs);
-    assert_eq!(eta_text(Some(88)).as_deref(), Some("About 2 min left"));
-    set_lang(Lang::PtBr);
-    assert_eq!(eta_text(Some(88)).as_deref(), Some("Faltam cerca de 2 min"));
-    set_lang(Lang::EnUs);
-}
-
-#[test]
 fn chart_buckets_hold_the_average_of_each_five_second_window() {
     let mut history = SpeedHistory::default();
     history.push(sample(1_000, 10), 1_000);
@@ -881,55 +849,9 @@ fn upload_activity_shows_one_thousand_queued_parts_two_in_flight_and_the_speed()
 }
 
 #[test]
-fn speed_and_eta_use_compact_values() {
+fn speed_and_duration_use_compact_values() {
     assert_eq!(format_speed(1_572_864), "1.6 MB/s");
     assert_eq!(format_duration(220), "3 min 40 s");
-    assert_eq!(eta_text(None), None);
-}
-
-#[test]
-fn eta_stays_bounded_when_a_burst_is_followed_by_a_long_idle_gap() {
-    let mut state = UploadsState::default();
-    let mut moving = file(UploadFileState::Sending);
-    moving.size = 3_500_000_000;
-    moving.bytes_sent = 0;
-    state.files.insert(("d1".into(), moving.node), moving);
-    state.selected = Some(("d1".into(), 7));
-    for second in 0..=15_i64 {
-        state
-            .history
-            .push(sample(second * 1_000, 40_000_000), 15_000);
-    }
-    let mut harness = timed_uploads_harness(state, 15_000);
-
-    assert!(
-        harness.query_all_by_label("About 2 min left").count() > 0,
-        "the warmed 40 MB/s series starts near two minutes"
-    );
-
-    let history = &mut harness.state_mut().uploads.history;
-    *history = SpeedHistory::default();
-    for second in 16..=31_i64 {
-        history.push(sample(second * 1_000, 5_000_000), 31_000);
-    }
-    harness.state_mut().now_ms = 31_000;
-    harness.run();
-    assert!(
-        harness.query_all_by_label("About 2 min left").count() > 0,
-        "one abrupt rate shift is damped instead of jumping to its raw estimate"
-    );
-
-    let history = &mut harness.state_mut().uploads.history;
-    *history = SpeedHistory::default();
-    for second in 32..=47_i64 {
-        history.push(sample(second * 1_000, 0), 47_000);
-    }
-    harness.state_mut().now_ms = 47_000;
-    harness.run();
-    assert!(
-        harness.query_all_by_label("About 2 min left").count() > 0,
-        "an idle gap does not erase the last stable estimate"
-    );
 }
 
 #[test]
@@ -2777,31 +2699,20 @@ fn the_uploads_tones_follow_the_chosen_accent() {
 }
 
 #[test]
-fn no_estimate_is_shown_while_the_speed_is_still_ramping_up() {
+fn no_time_left_is_shown_however_steady_the_speed_is() {
     let mut state = UploadsState::default();
     let mut moving = file(UploadFileState::Sending);
     moving.size = 3_500_000_000;
     moving.bytes_sent = 0;
     state.files.insert(("d1".into(), moving.node), moving);
     state.selected = Some(("d1".into(), 7));
-    for second in 0..=40_u64 {
-        let at = second as i64 * 1_000;
-        state.history.push(sample(at, second * 250_000), 40_000);
+    for second in 0..=60_i64 {
+        state
+            .history
+            .push(sample(second * 1_000, 10_000_000), 60_000);
     }
-    let mut harness = timed_uploads_harness(state, 40_000);
-    assert_eq!(
-        harness.query_all_by_label_contains("min left").count(),
-        0,
-        "a speed still climbing says nothing about the time left"
-    );
-
-    for second in 41..=80_i64 {
-        let history = &mut harness.state_mut().uploads.history;
-        history.push(sample(second * 1_000, 10_000_000), second * 1_000);
-    }
-    harness.state_mut().now_ms = 80_000;
-    harness.run();
-    assert!(harness.query_all_by_label("About 6 min left").count() > 0);
+    let harness = timed_uploads_harness(state, 60_000);
+    assert_eq!(harness.query_all_by_label_contains("min left").count(), 0);
 }
 
 /// Cancelled or deleted in Explorer: the agent stops listing it, so the window must too.

@@ -19,10 +19,8 @@ use telefs_ipc::protocol::{
 };
 
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
-/// Speed and time left are averaged over this window, so one burst never shows as the speed.
+/// The speed is averaged over this window, so one burst never shows as the speed.
 const SMOOTHING_MS: i64 = 15_000;
-/// Time left is only estimated once this much history exists.
-const MIN_ETA_HISTORY_MS: i64 = 15_000;
 const BUCKET_MS: i64 = 5_000;
 const BUCKETS: usize = (HISTORY_MS / BUCKET_MS) as usize;
 #[cfg(test)]
@@ -128,33 +126,6 @@ impl SpeedHistory {
         (count > 0).then(|| (sum / count) as u64)
     }
 
-    /// Whether the two halves of the last thirty seconds agree within a quarter: a speed still
-    /// ramping up (or collapsing) gives no estimate worth showing.
-    fn is_steady(&self, now_ms: i64) -> bool {
-        let cutoff = now_ms.saturating_sub(2 * SMOOTHING_MS);
-        let recent: Vec<_> = self
-            .samples
-            .iter()
-            .filter(|sample| sample.sampled_at_ms > cutoff && sample.sampled_at_ms <= now_ms)
-            .collect();
-        let (older, newer) = recent.split_at(recent.len() / 2);
-        let mean = |half: &[&UploadThroughputSample]| {
-            half.iter()
-                .map(|sample| u128::from(sample.bytes_per_sec))
-                .sum::<u128>()
-                / half.len().max(1) as u128
-        };
-        let (older, newer) = (mean(older), mean(newer));
-        older.abs_diff(newer) * 4 <= older
-    }
-
-    /// How much history exists, from the oldest sample to `now_ms`.
-    pub fn span_ms(&self, now_ms: i64) -> i64 {
-        self.samples.front().map_or(0, |oldest| {
-            now_ms.saturating_sub(oldest.sampled_at_ms).max(0)
-        })
-    }
-
     /// The average rate of each absolute five-second slot of the last five minutes, oldest first.
     pub fn bucket_averages(&self, now_ms: i64) -> Vec<Option<u64>> {
         let newest = now_ms.div_euclid(BUCKET_MS);
@@ -178,45 +149,6 @@ impl SpeedHistory {
     }
 }
 
-#[derive(Debug, Default)]
-struct DampedEta {
-    last_sample_at_ms: Option<i64>,
-    seconds: Option<u64>,
-}
-
-impl DampedEta {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Move at most one quarter toward a new estimate. Missing and zero-rate samples leave the
-    /// last estimate in place, so idle gaps do not turn into an enormous or unknown ETA.
-    fn observe(&mut self, sample_at_ms: Option<i64>, estimate: Option<u64>) -> Option<u64> {
-        let Some(sample_at_ms) = sample_at_ms else {
-            return self.seconds;
-        };
-        if self
-            .last_sample_at_ms
-            .is_some_and(|previous| sample_at_ms <= previous)
-        {
-            return self.seconds;
-        }
-        self.last_sample_at_ms = Some(sample_at_ms);
-
-        if let Some(estimate) = estimate {
-            self.seconds = Some(self.seconds.map_or(estimate, |previous| {
-                let max_step = previous.div_ceil(4).max(1);
-                if estimate >= previous {
-                    previous.saturating_add((estimate - previous).min(max_step))
-                } else {
-                    previous.saturating_sub((previous - estimate).min(max_step))
-                }
-            }));
-        }
-        self.seconds
-    }
-}
-
 /// What each file row measured when last drawn, so that rows out of sight only take their room.
 #[derive(Debug, Default)]
 struct RowHeights {
@@ -236,10 +168,6 @@ pub struct UploadsState {
     pub drive_filter: Option<DriveId>,
     pub history: SpeedHistory,
     pub history_by_drive: BTreeMap<DriveId, SpeedHistory>,
-    batch_eta: DampedEta,
-    batch_eta_filter: Option<DriveId>,
-    selected_eta: DampedEta,
-    selected_eta_key: Option<(DriveId, u64)>,
     pub current_speed_bytes_per_sec: u64,
     pub speed_by_drive: BTreeMap<DriveId, u64>,
     /// Longest wait Telegram asked any drive for, in the last reply.
@@ -555,33 +483,6 @@ pub fn format_duration(seconds: u64) -> String {
     format::duration_secs(seconds)
 }
 
-/// Seconds left from the remaining bytes and a rate; `None` when there is no rate to estimate with.
-pub fn eta_secs(remaining: u64, rate: u64) -> Option<u64> {
-    if remaining == 0 {
-        Some(0)
-    } else if rate == 0 {
-        None
-    } else {
-        Some(remaining.div_ceil(rate))
-    }
-}
-
-/// The estimate from the average rate, or `None` before fifteen seconds of history.
-pub fn eta_from_history(history: &SpeedHistory, now_ms: i64, remaining: u64) -> Option<u64> {
-    if history.span_ms(now_ms) < MIN_ETA_HISTORY_MS {
-        return None;
-    }
-    eta_secs(remaining, history.smoothed_bytes_per_sec(now_ms)?)
-}
-
-/// The time-left sentence, or `None` so that the sentence is left out entirely.
-pub fn eta_text(seconds: Option<u64>) -> Option<String> {
-    seconds.filter(|seconds| *seconds > 0).map(|seconds| {
-        let minutes = seconds.div_ceil(60).max(1);
-        trf("About {} min left", &[minutes.to_string()])
-    })
-}
-
 /// Dividido em 141 partes de 33,6 MB, with the singular for one part.
 pub fn split_title(total_parts: u32, part_size: u64) -> String {
     let size = size_text(part_size);
@@ -859,10 +760,6 @@ fn page(
     write_mode: WriteMode,
 ) -> Vec<Action> {
     state.ensure_selection();
-    if state.batch_eta_filter != state.drive_filter {
-        state.batch_eta_filter = state.drive_filter.clone();
-        state.batch_eta.reset();
-    }
     let tones = Tones::current(ui.ctx());
     let mut actions = Vec::new();
     let pause_all_drive = state.drive_filter.clone();
@@ -951,26 +848,6 @@ fn page(
         None => &state.history,
     };
     let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
-    // only the first estimate waits for a steady speed; later ones are damped
-    let ready = state.batch_eta.seconds.is_some()
-        || (history.span_ms(now_ms) >= MIN_ETA_HISTORY_MS && history.is_steady(now_ms));
-    let eta_sample_at = ready
-        .then(|| history.samples().back().map(|sample| sample.sampled_at_ms))
-        .flatten();
-    let eta = match ring {
-        RingState::Active => state.batch_eta.observe(
-            eta_sample_at,
-            eta_from_history(
-                history,
-                now_ms,
-                batch.total_bytes.saturating_sub(batch.sent_bytes),
-            ),
-        ),
-        RingState::Finished | RingState::Empty => {
-            state.batch_eta.reset();
-            None
-        }
-    };
     let figure = speed_value(ring, speed);
     let confirmed_today = confirmed_today_for(state);
 
@@ -1005,7 +882,6 @@ fn page(
                 ui,
                 &tones,
                 &batch,
-                eta,
                 natural,
                 ring_text_before,
                 &mut ring_text_measured,
@@ -1020,7 +896,6 @@ fn page(
                     &mut columns[0],
                     &tones,
                     &batch,
-                    eta,
                     height(0),
                     ring_text_before,
                     &mut ring_text_measured,
@@ -1046,30 +921,6 @@ fn page(
             })
         })
         .cloned();
-    if state.selected_eta_key != state.selected {
-        state.selected_eta_key = state.selected.clone();
-        state.selected_eta.reset();
-    }
-    let file_eta = selected
-        .as_ref()
-        .and_then(|file| {
-            if !matches!(
-                effective_state(file),
-                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
-            ) {
-                state.selected_eta.reset();
-                return None;
-            }
-            Some(state.selected_eta.observe(
-                eta_sample_at,
-                eta_from_history(
-                    history,
-                    now_ms,
-                    file.size.saturating_sub(file.bytes_sent.min(file.size)),
-                ),
-            ))
-        })
-        .flatten();
     // Last use of the history: the measured heights can be stored after it.
     remember_heights(ui, &mut state.header_content, measured);
     remember(ui, &mut state.ring_text_height, ring_text_measured);
@@ -1084,7 +935,6 @@ fn page(
         canceling,
         pausing,
         speed,
-        eta: file_eta,
         now_ms,
     };
     // One heading above both columns, so the file card and the details card start on one line.
@@ -1340,7 +1190,6 @@ fn progress_card(
     ui: &mut Ui,
     tones: &Tones,
     batch: &Batch,
-    eta: Option<u64>,
     height: CardHeight,
     text_before: f32,
     text_measured: &mut f32,
@@ -1353,7 +1202,7 @@ fn progress_card(
             ui.vertical_centered(|ui| {
                 progress_ring(ui, tones, batch, size);
                 ui.add_space(theme::space::S);
-                progress_text(ui, tones, batch, eta);
+                progress_text(ui, tones, batch);
             });
         } else {
             // Wide: the ring and its text share a row as tall as the ring. The text starts at the
@@ -1366,7 +1215,7 @@ fn progress_card(
             // The ring and its text as a whole sit in the middle of the card.
             // The item spacing after the ring is part of the gap to the text.
             let gap = ui.spacing().item_spacing.x;
-            let row = RING_SIZE + gap + theme::space::L + ring_text_width(ui, batch, eta);
+            let row = RING_SIZE + gap + theme::space::L + ring_text_width(ui, batch);
             let side = ((ui.available_width() - row) / 2.0).max(0.0);
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), RING_SIZE),
@@ -1377,7 +1226,7 @@ fn progress_card(
                     ui.add_space(theme::space::L);
                     let text = ui.vertical(|ui| {
                         ui.add_space(offset);
-                        progress_text(ui, tones, batch, eta);
+                        progress_text(ui, tones, batch);
                     });
                     *text_measured = (text.response.rect.height() - offset).max(0.0);
                 },
@@ -1387,7 +1236,7 @@ fn progress_card(
 }
 
 /// The width of the widest line beside the ring, as `progress_text` draws it (the active state).
-fn ring_text_width(ui: &Ui, batch: &Batch, eta: Option<u64>) -> f32 {
+fn ring_text_width(ui: &Ui, batch: &Batch) -> f32 {
     let measure = |text: &str, font: egui::FontId| {
         ui.painter()
             .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
@@ -1395,19 +1244,15 @@ fn ring_text_width(ui: &Ui, batch: &Batch, eta: Option<u64>) -> f32 {
             .x
     };
     let sent = sent_of_total(batch.sent_bytes, batch.total_bytes);
-    let mut widest = measure(
+    measure(
         &tr("All in progress"),
         egui::FontId::proportional(TEXT_CAPTION),
     )
-    .max(measure(&sent, widgets::semibold(18.0)));
-    if let Some(text) = eta_text(eta) {
-        widest = widest.max(measure(&text, egui::FontId::proportional(TEXT_BODY)));
-    }
-    widest
+    .max(measure(&sent, widgets::semibold(18.0)))
 }
 
-/// The lines beside the ring: the sent amount and the time left, or the finished or empty state.
-fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, eta: Option<u64>) {
+/// The lines beside the ring: the sent amount, or the finished or empty state.
+fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch) {
     match ring_state(batch) {
         RingState::Active => {
             caption(ui, "All in progress", TEXT_CAPTION, tones.muted);
@@ -1416,9 +1261,6 @@ fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, eta: Option<u64>) {
                 &sent_of_total(batch.sent_bytes, batch.total_bytes),
                 18.0,
             );
-            if let Some(text) = eta_text(eta) {
-                caption(ui, &text, TEXT_BODY, tones.muted);
-            }
         }
         RingState::Finished => {
             widgets::title(ui, "All uploaded", 18.0);
@@ -2032,7 +1874,6 @@ struct Detail<'a> {
     canceling: bool,
     pausing: bool,
     speed: u64,
-    eta: Option<u64>,
     now_ms: i64,
 }
 
@@ -2070,12 +1911,7 @@ fn detail_panel(
                 });
                 step_row(ui, tones, step, connector, |ui| {
                     if index == 2 && file.total_parts > 0 {
-                        let eta = if file.state == UploadFileState::Confirmed {
-                            None
-                        } else {
-                            eta_text(detail.eta)
-                        };
-                        parts_body(ui, tones, file, eta, grid_columns);
+                        parts_body(ui, tones, file, grid_columns);
                     }
                 });
             }
@@ -2453,18 +2289,12 @@ fn draw_marker(painter: &Painter, rect: Rect, state: StepState, tones: &Tones) {
     }
 }
 
-fn parts_body(
-    ui: &mut Ui,
-    tones: &Tones,
-    file: &UploadFileProgress,
-    eta: Option<String>,
-    grid_columns: &mut usize,
-) {
+fn parts_body(ui: &mut Ui, tones: &Tones, file: &UploadFileProgress, grid_columns: &mut usize) {
     let states = part_states(file.total_parts, file.confirmed_parts, file.in_flight_parts);
     ui.add_space(theme::space::S);
     *grid_columns = part_grid(ui, tones, &states);
     ui.add_space(theme::space::S);
-    legend(ui, tones, eta);
+    legend(ui, tones);
 }
 
 fn part_grid(ui: &mut Ui, tones: &Tones, states: &[PartState]) -> usize {
@@ -2511,56 +2341,18 @@ fn legend_item(ui: &mut Ui, tones: &Tones, color: Color32, label: &str) {
     ui.add_space(theme::space::M);
 }
 
-/// The legend and the time left under the grid. When both fit on one line the time left stays on
-/// the right; otherwise the time left gets a line of its own.
-fn legend(ui: &mut Ui, tones: &Tones, eta: Option<String>) {
+/// The legend under the grid.
+fn legend(ui: &mut Ui, tones: &Tones) {
     let items = [
         (tones.success, "Confirmed part"),
         (tones.accent, "Sending now"),
         (tones.queued, "Queued"),
     ];
-    let legend_width: f32 = items
-        .iter()
-        .map(|(_, label)| {
-            PART_HEIGHT
-                + theme::space::S
-                + text_width(ui, &tr(label), TEXT_CAPTION)
-                + theme::space::M
-        })
-        .sum();
-    let eta_width = eta
-        .as_deref()
-        .map_or(0.0, |text| text_width(ui, text, TEXT_BODY));
-    let one_line = legend_width + eta_width + theme::space::L <= ui.available_width();
-    let inline = if one_line { eta.as_deref() } else { None };
-    let below = if one_line { None } else { eta.as_deref() };
     ui.horizontal(|ui| {
         for (color, label) in items {
             legend_item(ui, tones, color, label);
         }
-        if let Some(text) = inline {
-            ui.add_space((ui.available_width() - eta_width).max(0.0));
-            eta_label(ui, text, tones);
-        }
     });
-    if let Some(text) = below {
-        ui.horizontal(|ui| {
-            ui.add_space((ui.available_width() - eta_width).max(0.0));
-            eta_label(ui, text, tones);
-        });
-    }
-}
-
-/// The time left under the grid: one line, never broken.
-fn eta_label(ui: &mut Ui, text: &str, tones: &Tones) {
-    ui.add(
-        Label::new(
-            RichText::new(tr(text).into_owned())
-                .size(TEXT_BODY)
-                .color(tones.muted),
-        )
-        .wrap_mode(egui::TextWrapMode::Extend),
-    );
 }
 
 #[cfg(test)]

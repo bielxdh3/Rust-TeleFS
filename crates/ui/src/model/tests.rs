@@ -3332,3 +3332,78 @@ fn keep_offline_keeps_the_typed_path_until_it_is_accepted() {
     );
     assert_eq!(typed(&r), "");
 }
+
+#[test]
+fn errors_from_the_drive_engine_are_explained_in_both_languages() {
+    use crate::i18n::{Lang, set_lang};
+    let cases = [
+        (
+            "cache is full of unconfirmed data",
+            "The cache is full of files that are not uploaded yet. Let uploads finish, then try again.",
+            "O cache está cheio de arquivos que ainda não foram enviados. Espere os envios terminarem e tente de novo.",
+        ),
+        (
+            "i/o error: There is not enough space on the disk. (os error 112)",
+            "This PC's disk is full. Free some space and try again.",
+            "O disco deste PC está cheio. Libere espaço e tente de novo.",
+        ),
+        (
+            "i/o error: Access is denied. (os error 5)",
+            "TeleFS could not read or write a file on this PC: Access is denied. (os error 5)",
+            "O TeleFS não conseguiu ler ou gravar um arquivo neste PC: Access is denied. (os error 5)",
+        ),
+        (
+            "database error: database is locked",
+            "TeleFS could not read or save the drive's file list: database is locked",
+            "O TeleFS não conseguiu ler ou salvar a lista de arquivos do drive: database is locked",
+        ),
+        (
+            "transient storage error: connection reset",
+            "Could not reach Telegram. Check the connection and try again.",
+            "Não foi possível falar com o Telegram. Verifique a conexão e tente de novo.",
+        ),
+        (
+            "permanent storage error: FILE_PART_INVALID",
+            "Telegram refused the operation: FILE_PART_INVALID",
+            "O Telegram recusou a operação: FILE_PART_INVALID",
+        ),
+        (
+            "snapshot failed: cache is full of unconfirmed data",
+            "Backup failed: The cache is full of files that are not uploaded yet. Let uploads finish, then try again.",
+            "Falha no backup: O cache está cheio de arquivos que ainda não foram enviados. Espere os envios terminarem e tente de novo.",
+        ),
+    ];
+    for (raw, en, pt) in cases {
+        set_lang(Lang::EnUs);
+        assert_eq!(super::localized_message(raw), en);
+        set_lang(Lang::PtBr);
+        assert_eq!(super::localized_message(raw), pt);
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn back_and_forward_walk_the_visited_screens() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Drives);
+    r.act(Action::Navigate(Page::Settings));
+    r.act(Action::Navigate(Page::Settings));
+    r.act(Action::OpenUploads("d1".into()));
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Settings);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Drives);
+    r.act(Action::GoForward);
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::Uploads);
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::Uploads);
+    // a new visit drops what was ahead
+    r.act(Action::GoBack);
+    r.act(Action::Navigate(Page::About));
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::About);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Settings);
+}
