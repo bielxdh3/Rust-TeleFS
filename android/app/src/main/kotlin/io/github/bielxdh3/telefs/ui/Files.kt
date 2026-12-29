@@ -286,6 +286,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
             placeholder = { Text(stringResource(R.string.search)) },
             leadingIcon = { Icon(Icons.search, null) },
+            trailingIcon = if (state.query.isEmpty()) null else ({
+                IconButton({ model.search("") }) { Icon(Icons.close, stringResource(R.string.clear_search)) }
+            }),
             singleLine = true,
             shape = RoundedCornerShape(8.dp),
             colors = TextFieldDefaults.colors(

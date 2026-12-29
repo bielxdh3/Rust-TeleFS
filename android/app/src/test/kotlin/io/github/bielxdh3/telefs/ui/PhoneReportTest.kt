@@ -101,4 +101,14 @@ class PhoneReportTest {
 
         assertEquals(before, title())
     }
+
+    @Test
+    fun theSearchCanBeCleared() {
+        app(Tab.Files)
+        rule.runOnIdle { model.search("img") }
+
+        rule.onNodeWithContentDescription("Clear search").performClick()
+
+        rule.runOnIdle { assertEquals("", model.state.query) }
+    }
 }
