@@ -495,4 +495,28 @@ mod tests {
             );
         }
     }
+
+    /// pt-BR calls a TeleFS drive "drive", never "disco" or "unidade" (drive letters aside).
+    #[test]
+    fn portuguese_calls_a_drive_only_drive() {
+        let mut wrong = Vec::new();
+        for (en, pt) in pt_entries() {
+            let en_low = en.to_lowercase();
+            if !en_low.contains("drive") || en_low.contains("drive letter") {
+                continue;
+            }
+            let pt_low = pt.to_lowercase();
+            // "disco" stays right where the English text also speaks of the hard disk
+            let disk = en_low.contains("disk") || en_low.contains("ssd");
+            let has = |word| {
+                pt_low
+                    .split(|c: char| !c.is_alphabetic())
+                    .any(|w| w == word)
+            };
+            if has("unidade") || (!disk && has("disco")) {
+                wrong.push(format!("{en} => {pt}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }

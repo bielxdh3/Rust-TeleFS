@@ -6730,4 +6730,76 @@ mod tests {
             assert!(button.accesskit_node().is_disabled(), "{lang:?}");
         }
     }
+
+    #[test]
+    fn the_daily_backup_time_is_applied_when_its_field_is_left() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.drives[0].snapshot_daily_at = Some(9 * 60);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Hour")
+            .click();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Hour")
+            .type_text("15");
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+        let sent: Vec<_> = harness
+            .state()
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetSnapshotInterval { daily_at, .. } => *daily_at,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [15 * 60]);
+    }
+
+    #[test]
+    fn settings_show_the_winfsp_folder_only_under_advanced() {
+        const DIR: &str = r"C:\Program Files (x86)\WinFsp";
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state.model.env.winfsp = WinFsp::Installed { dir: DIR.into() };
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.get_by_label("WinFsp ready");
+        assert!(harness.query_by_label(DIR).is_none(), "path not collapsed");
+        open_advanced(&mut harness);
+        harness.get_by_label(DIR);
+    }
+
+    #[test]
+    fn the_raw_start_error_of_a_known_reason_is_under_advanced() {
+        let mut state = logged_in_ui();
+        state.model.connection = Connection::Offline {
+            reason: "The TeleFS agent is not running.".into(),
+        };
+        state.model.prefs.lang = Some(Lang::EnUs);
+        state
+            .model
+            .handle(crate::model::Incoming::AgentStartError(Some(
+                telefs_ipc::start_error::StartError::new("logging_failed", "os error 5"),
+            )));
+        let mut harness = harness_for(state, vec2(1_080.0, 800.0));
+        assert!(harness.query_by_label("Details: os error 5").is_none());
+        open_advanced(&mut harness);
+        harness.get_by_label("Details: os error 5");
+    }
+
+    #[test]
+    fn the_empty_log_does_not_explain_the_refresh_button() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.get_by_label("No log lines loaded.");
+    }
 }
