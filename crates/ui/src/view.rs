@@ -5533,6 +5533,28 @@ mod tests {
         harness
     }
 
+    #[test]
+    fn mouse_side_buttons_go_back_and_forward() {
+        let mut state = logged_in_ui();
+        state.model.act(Action::Navigate(Page::Settings));
+        let mut harness = harness_for(state, vec2(1_080.0, 800.0));
+        for (button, page) in [
+            (egui::PointerButton::Extra1, Page::Drives),
+            (egui::PointerButton::Extra2, Page::Settings),
+        ] {
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos: egui::pos2(500.0, 400.0),
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            harness.run_steps(4);
+            assert_eq!(harness.state().model.page, page, "{button:?}");
+        }
+    }
+
     fn sample_drive(id: &str, state: DriveState) -> DriveInfo {
         DriveInfo {
             id: id.into(),

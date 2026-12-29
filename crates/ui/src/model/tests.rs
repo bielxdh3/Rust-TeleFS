@@ -3381,3 +3381,29 @@ fn errors_from_the_drive_engine_are_explained_in_both_languages() {
     }
     set_lang(Lang::EnUs);
 }
+
+#[test]
+fn back_and_forward_walk_the_visited_screens() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Drives);
+    r.act(Action::Navigate(Page::Settings));
+    r.act(Action::Navigate(Page::Settings));
+    r.act(Action::OpenUploads("d1".into()));
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Settings);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Drives);
+    r.act(Action::GoForward);
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::Uploads);
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::Uploads);
+    // a new visit drops what was ahead
+    r.act(Action::GoBack);
+    r.act(Action::Navigate(Page::About));
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::About);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Settings);
+}
