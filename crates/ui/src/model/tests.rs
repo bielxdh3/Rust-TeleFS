@@ -3020,6 +3020,27 @@ fn cancel_all_asks_first_and_then_sends_one_request() {
 }
 
 #[test]
+fn opening_a_package_asks_for_its_page_and_closing_forgets_it() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 100,
+    });
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::UploadPackFiles {
+            drive: "d1".into(),
+            pack: 2,
+            offset: 100,
+        }]
+    );
+    r.act(Action::ClosePack);
+    assert!(r.m().uploads.open_pack.is_none());
+}
+
+#[test]
 fn errors_from_the_drive_engine_are_explained_in_both_languages() {
     use crate::i18n::{Lang, set_lang};
     let cases = [

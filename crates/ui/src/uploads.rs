@@ -14,8 +14,9 @@ use egui::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
-    DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UploadFileProgress,
-    UploadFileState, UploadThroughputSample, UploadTotals, WriteMode,
+    DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UPLOAD_PACK_PAGE,
+    UploadFileProgress, UploadFileState, UploadPack, UploadThroughputSample, UploadTotals,
+    WriteMode,
 };
 
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
@@ -159,6 +160,16 @@ struct RowHeights {
     width: f32,
 }
 
+/// One page of the package on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenPack {
+    pub drive: DriveId,
+    pub pack: u64,
+    pub offset: u64,
+    pub total: u64,
+    pub files: Vec<UploadFileProgress>,
+}
+
 #[derive(Debug, Default)]
 pub struct UploadsState {
     pub files: BTreeMap<(DriveId, u64), UploadFileProgress>,
@@ -190,6 +201,10 @@ pub struct UploadsState {
     /// Height of the details panel in the last frame; the file card fills the same height.
     pub detail_height: f32,
     row_heights: RowHeights,
+    /// Packages of small files of each drive, from the last reply.
+    pub packs: BTreeMap<DriveId, Vec<UploadPack>>,
+    /// The package whose files are on screen.
+    pub open_pack: Option<OpenPack>,
     /// Height of the text beside the ring in the last frame; the next frame centres it on the ring.
     pub ring_text_height: f32,
 }
@@ -200,6 +215,7 @@ impl UploadsState {
         self.confirmed_today_by_drive.clear();
         self.omitted.clear();
         self.unlisted.clear();
+        self.packs.clear();
         self.current_speed_bytes_per_sec = 0;
         self.confirmed_today = 0;
         let mut total_speed = 0_u64;
@@ -229,9 +245,16 @@ impl UploadsState {
 
             // a drive's reply lists all its live uploads: one no longer there was deleted
             let listed: BTreeSet<u64> = drive.files.iter().map(|file| file.node).collect();
+            // beside packages, a failed file no longer listed was retried into its package
+            let packed = !drive.packs.is_empty();
             self.files.retain(|(of, node), file| {
-                *of != id || listed.contains(node) || !is_active(file.state)
+                *of != id
+                    || listed.contains(node)
+                    || !(is_active(file.state) || packed && file.state == UploadFileState::Failed)
             });
+            if packed {
+                self.packs.insert(id.clone(), drive.packs);
+            }
             if drive.omitted.files > 0 {
                 let kept = self.files.keys();
                 self.unlisted.extend(
@@ -298,6 +321,12 @@ impl UploadsState {
         self.canceling
             .retain(|key| files.get(key).is_some_and(|file| is_active(file.state)));
         self.pausing.retain(|key| files.contains_key(key));
+        let packs = &self.packs;
+        self.open_pack = self.open_pack.take().filter(|open| {
+            packs
+                .get(&open.drive)
+                .is_some_and(|packs| packs.iter().any(|pack| pack.pack == open.pack))
+        });
         self.ensure_selection();
     }
 
@@ -778,16 +807,28 @@ fn page(
     let tones = Tones::for_theme(ui.ctx().theme());
     let mut actions = Vec::new();
     let pause_all_drive = state.drive_filter.clone();
-    let can_pause_all = state.files.iter().any(|((drive, _), file)| {
-        state
-            .drive_filter
-            .as_ref()
-            .is_none_or(|selected| selected == drive)
-            && matches!(
-                effective_state(file),
-                UploadFileState::Queued | UploadFileState::Sending
-            )
-    });
+    let shown_packs: Vec<(DriveId, UploadPack)> = state
+        .packs
+        .iter()
+        .filter(|(drive, _)| {
+            state
+                .drive_filter
+                .as_ref()
+                .is_none_or(|selected| selected == *drive)
+        })
+        .flat_map(|(drive, packs)| packs.iter().map(|pack| (drive.clone(), pack.clone())))
+        .collect();
+    let can_pause_all = shown_packs.iter().any(|(_, pack)| pack.sending > 0)
+        || state.files.iter().any(|((drive, _), file)| {
+            state
+                .drive_filter
+                .as_ref()
+                .is_none_or(|selected| selected == drive)
+                && matches!(
+                    effective_state(file),
+                    UploadFileState::Queued | UploadFileState::Sending
+                )
+        });
     let unsent = state.unsent_count();
     ui.horizontal_wrapped(|ui| {
         widgets::title(ui, "Uploads", 22.0);
@@ -975,14 +1016,31 @@ fn page(
         |ui| {
             widgets::title(ui, "Files", 16.0);
             // every row not drawn here is still counted in the figures above
-            let listed = visible_files.len() as u64;
+            let listed = visible_files.len() as u64
+                + shown_packs.iter().map(|(_, pack)| pack.files).sum::<u64>();
             let hidden = totals.files.saturating_sub(listed);
             if hidden > 0 {
                 widgets::muted(ui, trf("{} more not listed", &[hidden.to_string()]));
             }
         },
     );
+    if !shown_packs.is_empty() {
+        let received = totals.active + totals.finished_files;
+        received_and_sent(
+            ui,
+            &tones,
+            (received, totals.total_bytes),
+            (totals.finished_files, totals.sent_bytes),
+        );
+    }
     ui.add_space(ui.spacing().item_spacing.y);
+    let open = state.open_pack.clone();
+    let opened = open.as_ref().and_then(|open| {
+        shown_packs
+            .iter()
+            .find(|(drive, pack)| *drive == open.drive && pack.pack == open.pack)
+    });
+    let shown_open = opened.and(open.as_ref());
     // The file card fills the height of the details panel measured in the last frame.
     let column_height = state.detail_height;
     if ui.available_width() >= SIDE_BY_SIDE_MIN {
@@ -992,10 +1050,15 @@ fn page(
                 file_list(
                     ui,
                     &tones,
+                    &mut PackList {
+                        packs: &shown_packs,
+                        open: shown_open,
+                        now_ms,
+                        actions: &mut actions,
+                    },
                     &visible_files,
                     &mut state.selected,
                     &mut state.row_heights,
-                    now_ms,
                     column_height,
                 );
             });
@@ -1003,14 +1066,16 @@ fn page(
             ui.add_space(COLUMN_GAP - ui.spacing().item_spacing.x);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                let height =
-                    detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+                let height = match opened {
+                    Some((_, pack)) => pack_panel(ui, &tones, pack),
+                    None => detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions),
+                };
                 remember(ui, &mut state.detail_height, height);
             });
         });
     } else {
         // Stacked, nothing sets the height: keep a few rows in sight.
-        let height = if visible_files.len() > 1 {
+        let height = if visible_files.len() + shown_packs.len() > 1 {
             LIST_STACKED_HEIGHT
         } else {
             0.0
@@ -1018,16 +1083,24 @@ fn page(
         file_list(
             ui,
             &tones,
+            &mut PackList {
+                packs: &shown_packs,
+                open: shown_open,
+                now_ms,
+                actions: &mut actions,
+            },
             &visible_files,
             &mut state.selected,
             &mut state.row_heights,
-            now_ms,
             height,
         );
         ui.add_space(theme::space::L);
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
-            let height = detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+            let height = match opened {
+                Some((_, pack)) => pack_panel(ui, &tones, pack),
+                None => detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions),
+            };
             remember(ui, &mut state.detail_height, height);
         });
     }
@@ -1766,18 +1839,23 @@ fn empty_message(ui: &mut Ui, text: &str, height: f32) {
 fn file_list(
     ui: &mut Ui,
     tones: &Tones,
+    list: &mut PackList<'_>,
     files: &[(&(DriveId, u64), &UploadFileProgress)],
     selected: &mut Option<(DriveId, u64)>,
     heights: &mut RowHeights,
-    now_ms: i64,
     column_height: f32,
 ) {
+    let now_ms = list.now_ms;
     // The frame adds the padding and the stroke on both sides, so the column comes out as tall
     // as the details panel.
     let inner =
         (column_height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE)).max(LIST_MIN_HEIGHT);
     card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
-        if files.is_empty() {
+        if let Some(open) = list.open {
+            pack_files(ui, tones, open, now_ms, inner, list.actions);
+            return;
+        }
+        if files.is_empty() && list.packs.is_empty() {
             empty_message(ui, "No uploads yet", inner);
             return;
         }
@@ -1799,6 +1877,17 @@ fn file_list(
                                 width,
                                 ..RowHeights::default()
                             };
+                        }
+                        // a thousand files a row: there are never many
+                        for (drive, pack) in list.packs {
+                            if pack_row(ui, tones, drive, pack).clicked() {
+                                list.actions.push(Action::OpenPack {
+                                    drive: drive.clone(),
+                                    pack: pack.pack,
+                                    offset: 0,
+                                });
+                            }
+                            ui.add_space(6.0);
                         }
                         let near = ui.clip_rect().expand2(vec2(0.0, ROW_OVERSCAN));
                         for &(key, file) in files {
@@ -1828,6 +1917,162 @@ fn file_list(
                     });
             });
     });
+}
+
+/// The package rows of the list, the package whose files replace them, and what they ask for.
+struct PackList<'a> {
+    packs: &'a [(DriveId, UploadPack)],
+    open: Option<&'a OpenPack>,
+    now_ms: i64,
+    actions: &'a mut Vec<Action>,
+}
+
+fn pack_title(pack: &UploadPack) -> String {
+    trf(
+        "Package {} of {}",
+        &[pack.number.to_string(), pack.of.to_string()],
+    )
+}
+
+fn pack_progress(pack: &UploadPack) -> String {
+    trf(
+        "{} of {} files sent",
+        &[pack.sent_files.to_string(), pack.files.to_string()],
+    )
+}
+
+fn pack_row(ui: &mut Ui, tones: &Tones, drive: &str, pack: &UploadPack) -> egui::Response {
+    let background = ui.painter().add(Shape::Noop);
+    let title = pack_title(pack);
+    let sent = pack_progress(pack);
+    let content = ui.scope(|ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.add_space(theme::space::M);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - theme::space::M);
+                ui.add_space(10.0);
+                ui.add(Label::new(
+                    RichText::new(&title)
+                        .font(widgets::semibold(14.0))
+                        .color(tones.text),
+                ));
+                caption(ui, &sent, TEXT_CAPTION, tones.muted);
+                let fraction = pack.sent_bytes as f32 / pack.bytes.max(1) as f32;
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_height(4.0)
+                        .fill(tones.accent),
+                );
+                ui.add_space(10.0);
+            });
+        });
+    });
+    let rect = content.response.rect;
+    let id = ui.scope_id().with(("upload-pack", drive, pack.pack));
+    let response = ui.interact(rect, id, Sense::click());
+    let name = format!("{title}, {sent}");
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name.as_str()));
+    let (fill, stroke) = row_style(false, response.hovered(), response.has_focus(), tones);
+    ui.painter().set(
+        background,
+        RectShape::new(
+            rect,
+            CornerRadius::same(TILE_RADIUS),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        ),
+    );
+    response
+}
+
+/// The files of the package on screen, a page at a time.
+fn pack_files(
+    ui: &mut Ui,
+    tones: &Tones,
+    open: &OpenPack,
+    now_ms: i64,
+    height: f32,
+    actions: &mut Vec<Action>,
+) {
+    let page = UPLOAD_PACK_PAGE as u64;
+    ui.horizontal_wrapped(|ui| {
+        if widgets::button(ui, Kind::Ghost, None, "All packages", true).clicked() {
+            actions.push(Action::ClosePack);
+        }
+        let mut go = |offset| {
+            actions.push(Action::OpenPack {
+                drive: open.drive.clone(),
+                pack: open.pack,
+                offset,
+            });
+        };
+        if open.offset > 0 && widgets::button(ui, Kind::Ghost, None, "Previous", true).clicked() {
+            go(open.offset.saturating_sub(page));
+        }
+        if open.offset + page < open.total
+            && widgets::button(ui, Kind::Ghost, None, "Next", true).clicked()
+        {
+            go(open.offset + page);
+        }
+    });
+    egui::ScrollArea::vertical()
+        .id_salt(("upload-pack-files", open.pack, open.offset))
+        .max_height((height - ui.spacing().interact_size.y - 12.0).max(0.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for file in &open.files {
+                let key = (open.drive.clone(), file.node);
+                file_row(ui, tones, &key, file, false, now_ms);
+                ui.add_space(6.0);
+            }
+        });
+}
+
+/// The package on screen: its own ring, with what Windows handed over beside it.
+fn pack_panel(ui: &mut Ui, tones: &Tones, pack: &UploadPack) -> f32 {
+    let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
+    let batch = Batch {
+        sent_bytes: pack.sent_bytes,
+        total_bytes: pack.bytes,
+        active: (pack.files - pack.sent_files.min(pack.files)) as usize,
+        finished_files: pack.sent_files as usize,
+        finished_bytes: pack.sent_bytes,
+    };
+    let (_, rect) = card(
+        ui,
+        tones,
+        Margin::symmetric(PANEL_PADDING_X, PANEL_PADDING_Y),
+        min_inner,
+        |ui| {
+            widgets::title(ui, &pack_title(pack), 16.0);
+            ui.add_space(theme::space::M);
+            ui.horizontal_wrapped(|ui| {
+                progress_ring(ui, tones, &batch, RING_SIZE.min(ui.available_width()));
+                ui.add_space(theme::space::L);
+                ui.vertical(|ui| {
+                    received_and_sent(
+                        ui,
+                        tones,
+                        (pack.files, pack.bytes),
+                        (pack.sent_files, pack.sent_bytes),
+                    );
+                });
+            });
+        },
+    );
+    rect.height()
+}
+
+fn received_and_sent(ui: &mut Ui, tones: &Tones, received: (u64, u64), sent: (u64, u64)) {
+    for (line, (files, bytes)) in [
+        ("Received from Windows: {} files · {}", received),
+        ("Sent: {} files · {}", sent),
+    ] {
+        let text = trf(line, &[files.to_string(), size_text(bytes)]);
+        caption(ui, &text, TEXT_BODY, tones.muted);
+    }
 }
 
 fn row_id(ui: &Ui, key: &(DriveId, u64)) -> egui::Id {
