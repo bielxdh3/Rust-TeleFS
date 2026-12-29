@@ -1331,6 +1331,27 @@ async fn the_read_cache_is_held_to_the_chosen_size_and_can_be_cleared() {
     assert!(freed <= 2 * MIB, "{freed}");
 }
 
+#[tokio::test]
+async fn the_open_drives_share_the_one_chosen_read_cache_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.set_read_cache_limit(2 * MIB).unwrap();
+    let mut drives = Vec::new();
+    for id in ["aa", "bb"] {
+        registry.add(record(&fake, id, false)).unwrap();
+        drives.push(registry.open(id, None, &Cancellation::new()).unwrap());
+    }
+    for drive in &drives {
+        for name in ["a", "b", "c"] {
+            send(drive, name, MIB).await;
+        }
+    }
+
+    let kept = registry.clear_read_cache().unwrap();
+    assert!(kept > 0 && kept <= 2 * MIB, "{kept}");
+}
+
 #[test]
 fn a_read_cache_larger_than_the_default_has_room() {
     let dir = tempfile::tempdir().unwrap();

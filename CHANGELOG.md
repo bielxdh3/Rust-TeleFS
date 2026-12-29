@@ -4,7 +4,7 @@
 
 - Going back to 1.0.1 works with no manual step: each drive's previous catalog is kept as it was (one copy at most). Files added after the upgrade do not show in the older version, and it can no longer save its file list to Telegram over a newer one.
 - Removing a drive is refused while the folder of another version holds files that exist only there, and restoring a drive waits until it has been upgraded.
-- Screens and dialogs show much less fixed text, and the technical settings (cache cleanup and folder, thumbnails, memory buffer, upload part size) sit in a closed Advanced section.
+- Screens and dialogs show much less fixed text, and the technical settings (cache cleanup and folder, thumbnails, memory buffer) sit in a closed Advanced section.
 - Each drive now has its own RAM write buffer (1 GB by default, scaled down so the defaults together stay within 20% of the PC's memory). You can set it per drive, above 4 GB if you want, up to the physical memory; above 20% TeleFS warns but does not block. The installer does not ask for this size.
 - The folder of imported chats is named /Canais in Portuguese and /Channels in English. A drive keeps the name it already has when the language changes.
 - An encrypted drive can remember its password on this PC, so it opens after a restart without asking. It is off by default and anyone using that Windows account can then open the drive; turning it off, removing the drive or signing out deletes it.

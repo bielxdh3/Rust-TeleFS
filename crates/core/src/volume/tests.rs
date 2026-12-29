@@ -2998,6 +2998,43 @@ async fn a_buffer_shrunk_below_the_part_size_mid_file_does_not_fail_it() {
     settings_change_mid_file(4, 1, |v| v.set_staging_limit(2 * 256)).await;
 }
 
+/// Each pass of the grouper used to read every copy in the queue again, only to give it back:
+/// the cost of one file grew with the queue.
+#[tokio::test]
+async fn the_grouper_reads_each_queued_file_about_once() {
+    let mut fx = Fx::new(1 << 30);
+    // the usual part size: the fixture's 1000 bytes would hold ten files a group
+    fx.cfg.part_size = 32 * MIB;
+    let v = fx.open("b1");
+    v.set_bundle_limit(512);
+    // a slow runner must not split the passes
+    v.inner.bundle_gather_ms.store(600_000, Ordering::SeqCst);
+    for i in 0..300 {
+        let h = put(&v, &format!("/old{i}"), format!("{i:>100}").as_bytes()).await;
+        v.close(h).unwrap();
+    }
+    upload_all(&v).await;
+    for i in 0..300 {
+        let new = i + 300;
+        for (path, n) in [(format!("/new{i}"), new), (format!("/again{i}"), i)] {
+            let h = put(&v, &path, format!("{n:>100}").as_bytes()).await;
+            v.close(h).unwrap();
+        }
+    }
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = reads.clone();
+    v.set_hook(move |p| {
+        if p == "bundle.member" {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    upload_all(&v).await;
+
+    let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(reads <= 700, "{reads} reads for 600 files");
+}
+
 /// The copy goes on while its first part is on the wire: the part still shows as being sent.
 #[tokio::test]
 async fn upload_progress_keeps_a_part_on_the_wire_while_the_copy_goes_on() {

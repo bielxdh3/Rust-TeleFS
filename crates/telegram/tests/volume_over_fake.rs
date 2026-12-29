@@ -1135,7 +1135,7 @@ async fn a_copy_of_a_bundled_file_is_not_forwarded_with_its_neighbours() {
 /// a full write buffer must still leave room to send what it holds.
 #[tokio::test]
 async fn a_full_mobile_write_buffer_still_uploads_on_the_shared_ram_budget() {
-    // Little free disk makes a small profile: a 16 MiB buffer and 2 MiB parts.
+    // Little free disk makes a small profile: a 16 MiB buffer.
     let profile = DeviceResourceProfile::from_snapshot(2 << 30, 512 << 20);
     let dir = tempfile::tempdir().unwrap();
     let mut config = VolumeConfig {

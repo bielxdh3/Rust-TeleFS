@@ -14,6 +14,7 @@ import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import io.github.bielxdh3.telefs.AppLock
@@ -78,19 +79,44 @@ class StorageSettingsTest {
     }
 
     @Test
-    fun theCacheSizeStartsAtTwoGigabytesAndAppliesAsTyped() {
+    fun theCacheSizeStartsAtTwoGigabytesAndAppliesWhenEditingEnds() {
         settings()
         val size = rule.onNode(hasSetTextAction() and hasText("Cache for opening files (on disk)"))
         size.performScrollTo().assertTextContains("2")
         size.assertTextContains("GB")
 
+        size.performTextReplacement("1")
+        size.performTextReplacement("10")
+        // Nothing is applied while the person is still typing.
+        assertEquals(emptyList<String>(), applied)
         size.performTextReplacement("5")
+        size.performImeAction()
+        rule.waitForIdle()
 
         assertEquals(listOf("cache 5"), applied)
         assertEquals(5, prefs.getInt(MainActivity.CACHE_GB, 2))
         // Nothing is applied while the field is empty.
         size.performTextReplacement("")
+        size.performImeAction()
+        rule.waitForIdle()
         assertEquals(listOf("cache 5"), applied)
+    }
+
+    @Test
+    fun aTypedCacheSizeAppliesWhenTheScreenIsLeft() {
+        val model = AppModel(real)
+        var state by mutableStateOf(model.state)
+        model.onChange = { state = it }
+        val lock = AppLock(false, { false }, { 0 }) {}
+        var shown by mutableStateOf(true)
+        rule.setContent { TeleFsTheme(false) { if (shown) SettingsScreen(model, state, "", {}, lock) { _, _ -> {} } } }
+        rule.onNode(hasSetTextAction() and hasText("Cache for opening files (on disk)"))
+            .performScrollTo().performTextReplacement("7")
+
+        shown = false
+        rule.waitForIdle()
+
+        assertEquals(listOf("cache 7"), applied)
     }
 
     @Test

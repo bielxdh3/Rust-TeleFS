@@ -8,7 +8,7 @@
 use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use telefs_ipc::protocol::{DEFAULT_UPLOAD_PART_SIZE_MB, UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode};
+use telefs_ipc::protocol::WriteMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -77,7 +77,6 @@ pub struct UiPrefs {
     /// RAM buffer for `SaveSsd` of each drive without its own value; at most the PC's memory.
     pub write_buffer_mb: u16,
     /// Part size for uploads started after the next drive mount.
-    pub upload_part_size_mb: u16,
     /// "Clear logs" was pressed at this time (as the log writes it): older lines are not shown.
     pub logs_cleared_at: Option<String>,
     /// Show a Windows notification when an upload fails.
@@ -102,7 +101,6 @@ impl Default for UiPrefs {
                 telefs_ipc::write_buffer::machine_cap_mb(),
                 1,
             ),
-            upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
             logs_cleared_at: None,
             notify_upload_failures: true,
         }
@@ -160,9 +158,6 @@ impl UiPrefs {
             .write_buffer_mb
             .clamp(*WRITE_BUFFER_MB_RANGE.start(), *WRITE_BUFFER_MB_RANGE.end())
             .min(cap_mb.max(*WRITE_BUFFER_MB_RANGE.start()));
-        if !UPLOAD_PART_SIZE_MB_OPTIONS.contains(&self.upload_part_size_mb) {
-            self.upload_part_size_mb = DEFAULT_UPLOAD_PART_SIZE_MB;
-        }
         self
     }
 }
@@ -356,30 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn new_upload_part_size_defaults_to_32_mib() {
-        let saved = serde_json::to_value(UiPrefs::default()).unwrap();
-        assert_eq!(saved["upload_part_size_mb"], 32);
-    }
-
-    #[test]
-    fn selected_upload_part_size_round_trips_and_invalid_values_use_the_default() {
-        let (_dir, prefs_file) = file();
-        let selected = UiPrefs {
-            upload_part_size_mb: 64,
-            ..UiPrefs::default()
-        };
-        prefs_file.save(&selected).unwrap();
-        assert_eq!(prefs_file.load().upload_part_size_mb, 64);
-
-        let invalid = UiPrefs {
-            upload_part_size_mb: 48,
-            ..UiPrefs::default()
-        }
-        .sanitized();
-        assert_eq!(invalid.upload_part_size_mb, 32);
-    }
-
-    #[test]
     fn missing_file_gives_defaults_and_a_save_round_trips() {
         let (_d, f) = file();
         assert_eq!(f.load(), UiPrefs::first_run());
@@ -397,7 +368,6 @@ mod tests {
             first_drive_created: true,
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
-            upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
             logs_cleared_at: None,
             notify_upload_failures: false,
         };

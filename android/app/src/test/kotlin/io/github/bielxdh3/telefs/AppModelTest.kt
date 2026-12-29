@@ -188,8 +188,8 @@ class AppModelTest {
     @Test
     fun partsAreCountedReallyButDrawnAsAtMostFortyMarks() {
         val big = Upload(1, "a", null, 3280 * MB, 1680 * MB)
-        assertEquals(410, big.parts)
-        assertEquals(210, big.partsSent)
+        assertEquals(103, big.parts)
+        assertEquals(52, big.partsSent)
         assertEquals(40, big.marks)
         assertEquals(1, Upload(2, "b", null, MB, 0).marks)
         assertEquals(51, big.percent)
