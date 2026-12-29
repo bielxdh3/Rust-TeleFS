@@ -95,7 +95,7 @@ const val DEFAULT_CACHE_GB = 2
 fun cacheBytes(gigabytes: Int) = gigabytes.toLong() shl 30
 
 // The part size and the drawing limit of the phone profile.
-private const val PART = 8L * 1024 * 1024
+private const val PART = 32L * 1024 * 1024
 private const val MAX_MARKS = 40
 private const val SAMPLE_SECONDS = 5
 private const val MOST_OPENED = 100

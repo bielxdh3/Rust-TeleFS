@@ -40,8 +40,10 @@ pub const MAX_MEMORY_STAGING_BYTES: u64 = 65_535 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
 const DEVICE_CACHE_LIMIT_BYTES: u64 = 2 << 30;
 const DEVICE_MEMORY_STAGING_LIMIT_BYTES: u64 = 128 << 20;
-const DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 8 << 20;
-const MIN_DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 1 << 20;
+const DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 32 << 20;
+/// Bounds of the share of the staging limit the remote concurrency is counted in.
+const MAX_DEVICE_CONCURRENCY_UNIT_BYTES: u64 = 8 << 20;
+const MIN_DEVICE_CONCURRENCY_UNIT_BYTES: u64 = 1 << 20;
 const DEVICE_REMOTE_CONCURRENCY: u64 = 4;
 /// RAM kept above the write buffer for the two copies of one 512 KiB upload chunk, as on the PC:
 /// without it a backend sharing the budget cannot send anything once the buffer is full.
@@ -156,17 +158,17 @@ impl DeviceResourceProfile {
         let staging_limit = (total_memory_bytes / 16)
             .min(free_storage_bytes / 32)
             .min(DEVICE_MEMORY_STAGING_LIMIT_BYTES);
-        let part_size = (staging_limit / 8).clamp(
-            MIN_DEVICE_UPLOAD_PART_SIZE_BYTES,
-            DEVICE_UPLOAD_PART_SIZE_BYTES,
+        let unit = (staging_limit / 8).clamp(
+            MIN_DEVICE_CONCURRENCY_UNIT_BYTES,
+            MAX_DEVICE_CONCURRENCY_UNIT_BYTES,
         );
-        let max_remote_concurrency = (staging_limit / part_size / DEVICE_REMOTE_CONCURRENCY)
+        let max_remote_concurrency = (staging_limit / unit / DEVICE_REMOTE_CONCURRENCY)
             .clamp(1, DEVICE_REMOTE_CONCURRENCY) as usize;
 
         Self {
             cache_limit,
             staging_limit,
-            part_size,
+            part_size: DEVICE_UPLOAD_PART_SIZE_BYTES,
             max_remote_concurrency,
             ram_budget: crate::cache::RamBudget::with_upload_headroom(
                 staging_limit,
