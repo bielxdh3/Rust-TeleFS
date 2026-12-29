@@ -226,6 +226,11 @@ impl UploadsState {
             .map(|drive| drive.telegram_wait_secs)
             .max()
             .unwrap_or(0);
+        // only mounted drives reply: of the others, just what already finished is still true
+        self.files.retain(|(of, _), file| {
+            !(is_active(file.state) || file.state == UploadFileState::Failed)
+                || drives.iter().any(|drive| &drive.drive == of)
+        });
 
         for drive in drives {
             let id = drive.drive;
@@ -829,6 +834,22 @@ fn page(
                     UploadFileState::Queued | UploadFileState::Sending
                 )
         });
+    let shown_states: Vec<UploadFileState> = state
+        .files
+        .iter()
+        .filter(|((drive, _), _)| {
+            state
+                .drive_filter
+                .as_ref()
+                .is_none_or(|selected| selected == drive)
+        })
+        .map(|(_, file)| effective_state(file))
+        .collect();
+    let can_resume_all = shown_packs.iter().any(|(_, pack)| pack.paused > 0)
+        || shown_states.contains(&UploadFileState::Paused);
+    // a file still pausing is finishing its part: not paused yet
+    let all_paused =
+        can_resume_all && !can_pause_all && !shown_states.contains(&UploadFileState::Pausing);
     let unsent = state.unsent_count();
     ui.horizontal_wrapped(|ui| {
         widgets::title(ui, "Uploads", 22.0);
@@ -837,6 +858,14 @@ fn page(
                 .clicked()
         {
             actions.push(Action::PauseAllUploads {
+                drive: pause_all_drive.clone(),
+            });
+        }
+        if can_resume_all
+            && upload_action_button(ui, Kind::Secondary, widgets::icon::PLAY, "Resume all", true)
+                .clicked()
+        {
+            actions.push(Action::ResumeAllUploads {
                 drive: pause_all_drive,
             });
         }
@@ -920,7 +949,11 @@ fn page(
         None => &state.history,
     };
     let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
-    let figure = speed_value(ring, speed);
+    let figure = if all_paused {
+        tr("Paused").into_owned()
+    } else {
+        speed_value(ring, speed)
+    };
     let confirmed_today = confirmed_today_for(state);
 
     // The three header cards share one height: the tallest content of the last frame.
@@ -954,6 +987,7 @@ fn page(
                 ui,
                 &tones,
                 &batch,
+                all_paused,
                 natural,
                 ring_text_before,
                 &mut ring_text_measured,
@@ -968,6 +1002,7 @@ fn page(
                     &mut columns[0],
                     &tones,
                     &batch,
+                    all_paused,
                     height(0),
                     ring_text_before,
                     &mut ring_text_measured,
@@ -1297,6 +1332,7 @@ fn progress_card(
     ui: &mut Ui,
     tones: &Tones,
     batch: &Batch,
+    paused: bool,
     height: CardHeight,
     text_before: f32,
     text_measured: &mut f32,
@@ -1309,7 +1345,7 @@ fn progress_card(
             ui.vertical_centered(|ui| {
                 progress_ring(ui, tones, batch, size);
                 ui.add_space(theme::space::S);
-                progress_text(ui, tones, batch);
+                progress_text(ui, tones, batch, paused);
             });
         } else {
             // Wide: the ring and its text share a row as tall as the ring. The text starts at the
@@ -1333,7 +1369,7 @@ fn progress_card(
                     ui.add_space(theme::space::L);
                     let text = ui.vertical(|ui| {
                         ui.add_space(offset);
-                        progress_text(ui, tones, batch);
+                        progress_text(ui, tones, batch, paused);
                     });
                     *text_measured = (text.response.rect.height() - offset).max(0.0);
                 },
@@ -1359,10 +1395,11 @@ fn ring_text_width(ui: &Ui, batch: &Batch) -> f32 {
 }
 
 /// The lines beside the ring: the sent amount, or the finished or empty state.
-fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch) {
+fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, paused: bool) {
     match ring_state(batch) {
         RingState::Active => {
-            caption(ui, "All in progress", TEXT_CAPTION, tones.muted);
+            let heading = if paused { "Paused" } else { "All in progress" };
+            caption(ui, heading, TEXT_CAPTION, tones.muted);
             widgets::title(
                 ui,
                 &sent_of_total(batch.sent_bytes, batch.total_bytes),

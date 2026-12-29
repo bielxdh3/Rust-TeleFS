@@ -3187,3 +3187,15 @@ fn a_second_x_hides_the_window_instead_of_repeating_the_tray_hint() {
     assert!(r.effects().contains(&Effect::HideWindow));
     assert!(r.m().dialog.is_none());
 }
+
+#[test]
+fn tray_quit_shows_the_window_with_its_confirmation() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.set_window_visible(false);
+
+    r.act(Action::Tray(TrayCommand::Quit));
+
+    assert!(matches!(r.m().dialog, Some(Dialog::StopAgent { .. })));
+    assert!(r.m().window_visible);
+    assert!(r.effects().contains(&Effect::ShowWindow));
+}

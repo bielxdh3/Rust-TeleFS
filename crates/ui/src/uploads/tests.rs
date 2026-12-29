@@ -3097,3 +3097,71 @@ fn a_failed_packaged_file_is_not_counted_twice_in_what_is_listed() {
 
     harness.get_by_label("5 more not listed");
 }
+
+#[test]
+fn an_unmounted_drive_leaves_no_unsent_rows_behind() {
+    let mut done = file(UploadFileState::Confirmed);
+    done.node = 8;
+    done.finished_at_ms = Some(1_000);
+    let mut waiting = file(UploadFileState::Paused);
+    waiting.node = 9;
+    let mut state = UploadsState::default();
+    state.update(
+        vec![drive(
+            "d1",
+            vec![file(UploadFileState::Queued), done, waiting],
+        )],
+        2_000,
+    );
+    assert_eq!(state.unsent_count(), 2);
+
+    // the agent lists mounted drives only
+    state.update(vec![], 3_000);
+
+    assert_eq!(state.unsent_count(), 0);
+    assert_eq!(state.totals(3_000).active, 0);
+    assert_eq!(
+        state.files.keys().collect::<Vec<_>>(),
+        [&("d1".to_string(), 8)]
+    );
+}
+
+/// Every package paused, as after "Pause all".
+fn all_paused_state() -> UploadsState {
+    let mut state = packed_state();
+    for pack in state.packs.get_mut("d1").unwrap() {
+        pack.paused = pack.sending;
+        pack.sending = 0;
+    }
+    state
+}
+
+#[test]
+fn everything_paused_reads_paused_and_offers_to_resume() {
+    set_lang(Lang::EnUs);
+    let mut one_file = sample_state();
+    one_file.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+    for state in [one_file, all_paused_state()] {
+        let harness = uploads_harness_with(state);
+        assert!(harness.query_by_label("Idle").is_none(), "reads stopped");
+        assert!(harness.query_by_label("All in progress").is_none());
+        assert!(harness.query_all_by_label("Paused").count() >= 2);
+        harness.get_by_role_and_label(Role::Button, "Resume all");
+    }
+}
+
+#[test]
+fn resume_all_asks_the_agent_to_resume_every_drive() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(all_paused_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Resume all")
+        .click();
+    harness.run();
+
+    let sent = requests_for(all_paused_state(), &actions.borrow());
+    assert_eq!(
+        serde_json::to_value(&sent).unwrap(),
+        serde_json::json!([{"type": "resume_all_uploads", "drive": null}])
+    );
+}
