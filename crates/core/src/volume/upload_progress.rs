@@ -1,6 +1,7 @@
 //! Read-only projection of the existing upload journal for the desktop progress view.
 
 use super::{Volume, lock};
+use crate::cache::Cache;
 use crate::error::Result;
 use crate::queue::JobState;
 use crate::storage::{RemoteStorage, UploadId};
@@ -356,7 +357,7 @@ impl<S: RemoteStorage> Volume<S> {
                 let Some(version) = version else {
                     continue;
                 };
-                self.inner.cache.drop_entry(c, id)?;
+                Cache::forget_tx(c, id)?;
                 if version == 0 {
                     crate::catalog::delete(c, id)?;
                 } else {
@@ -378,12 +379,16 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok(cancelled)
         })?;
+        // only now is the data gone for good: a rollback brings the rows back and needs it
+        let mut discarded = Ok(());
         for &at in &cancelled {
             states[at].bump_all();
             states[at].staged = false;
             states[at].unsynced = false;
             self.cancel_node(ids[at]);
+            discarded = discarded.and(self.inner.cache.discard_file(ids[at]));
         }
+        discarded?;
         Ok(cancelled.len() as u64)
     }
 

@@ -2761,3 +2761,44 @@ async fn cancelling_every_upload_keeps_what_was_sent_and_commits_once() {
     assert!(v.upload_progress(i64::MAX).unwrap().0.is_empty());
     assert!(v.process_next().await.unwrap().is_none());
 }
+
+/// "Cancel all" that rolls back halfway must give the files back with their data.
+async fn a_failed_cancel_all_keeps_the_data_of(fx: Fx) {
+    let v = fx.open("A");
+    let data = pattern(100);
+    let mut ids = Vec::new();
+    for path in ["/first", "/second"] {
+        let h = v.create(path).unwrap();
+        v.write(h, 0, &data).await.unwrap();
+        v.close(h).unwrap();
+        ids.push(v.stat(path).unwrap().id);
+    }
+    v.inner
+        .db
+        .with(|c| {
+            c.execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE DELETE ON cache_entries WHEN OLD.node = {}
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                ids[1]
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(v.cancel_all_uploads().is_err());
+
+    for path in ["/first", "/second"] {
+        let h = v.open_file(path).unwrap();
+        assert_eq!(v.read(h, 0, 100).await.unwrap(), data, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_cancel_all_keeps_the_data_on_disk() {
+    a_failed_cancel_all_keeps_the_data_of(Fx::new(1 << 20)).await;
+}
+
+#[tokio::test]
+async fn a_failed_cancel_all_keeps_the_data_in_ram() {
+    a_failed_cancel_all_keeps_the_data_of(ram_fx(&crate::cache::RamBudget::new(8 * MIB))).await;
+}

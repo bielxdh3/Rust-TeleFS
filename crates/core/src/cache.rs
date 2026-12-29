@@ -2025,10 +2025,17 @@ impl Cache {
         Ok(())
     }
 
-    /// Delete the file of an entry already forgotten by a committed transaction. If it cannot
-    /// be deleted it is moved to quarantine; a file left behind by a crash is quarantined as a
-    /// stray at the next open. Either way it is never read as the node's data again.
+    /// Drop the RAM blocks and delete the file of an entry already forgotten by a committed
+    /// transaction. If the file cannot be deleted it is moved to quarantine; a file left behind
+    /// by a crash is quarantined as a stray at the next open. Either way it is never read as the
+    /// node's data again.
     pub(crate) fn discard_file(&self, node: NodeId) -> Result<()> {
+        if let Some(staging) = &self.memory_staging {
+            staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_node(node);
+        }
         let name = self.file_name(node);
         match std::fs::remove_file(self.dir.join(&name)) {
             Err(e) if e.kind() != ErrorKind::NotFound && !self.quarantine(&name) => Err(e.into()),
