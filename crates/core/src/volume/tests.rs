@@ -2666,7 +2666,9 @@ async fn a_buffer_shrunk_below_the_part_size_mid_file_does_not_fail_it() {
 /// the cost of one file grew with the queue.
 #[tokio::test]
 async fn the_grouper_reads_each_queued_file_about_once() {
-    let fx = Fx::new(1 << 30);
+    let mut fx = Fx::new(1 << 30);
+    // the usual part size: the fixture's 1000 bytes would hold ten files a group
+    fx.cfg.part_size = 32 * MIB;
     let v = fx.open("b1");
     v.set_bundle_limit(512);
     // a slow runner must not split the passes
