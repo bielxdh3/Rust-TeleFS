@@ -780,6 +780,8 @@ pub struct Model {
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
     pub quitting: bool,
+    /// The user confirmed a stop of the agent; the window X no longer waits for the agent.
+    stop_asked: bool,
     window_visible: bool,
     pending: HashMap<Tag, Pending>,
     outbox: Vec<(Tag, RequestBody)>,
@@ -969,6 +971,7 @@ impl Model {
             prefs,
             env,
             quitting: false,
+            stop_asked: false,
             window_visible: true,
             pending: HashMap::new(),
             outbox: Vec::new(),
@@ -2305,6 +2308,7 @@ impl Model {
             }
             Action::ConfirmStopAgent => {
                 self.dialog = None;
+                self.stop_asked = true;
                 // A deliberate stop must not be undone by the automatic start.
                 self.agent_start_tried = true;
                 if self.busy.insert(Busy::Shutdown) {
@@ -2367,8 +2371,11 @@ impl Model {
                 if self.zoom_save_at.is_some() {
                     self.save_prefs();
                 }
-                if matches!(self.connection, Connection::Offline { .. })
-                    && !self.prefs.close_to_tray
+                // A second X, or one after "Stop agent", closes now: the agent may never answer.
+                let insisted =
+                    self.stop_asked || matches!(self.dialog, Some(Dialog::StopAgent { .. }));
+                if !self.prefs.close_to_tray
+                    && (insisted || matches!(self.connection, Connection::Offline { .. }))
                 {
                     self.quitting = true;
                     self.window_visible = false;
@@ -2376,6 +2383,8 @@ impl Model {
                     self.effects.push(Effect::Quit);
                 } else if !self.prefs.close_to_tray {
                     self.act(Action::Quit);
+                } else if self.dialog == Some(Dialog::CloseHint) {
+                    self.act(Action::ConfirmCloseHint);
                 } else if !self.prefs.tray_hint_shown {
                     self.dialog = Some(Dialog::CloseHint);
                 } else {
