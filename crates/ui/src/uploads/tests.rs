@@ -2809,9 +2809,19 @@ fn a_telegram_wait_is_shown_with_the_time_left_and_goes_when_it_ends() {
     let line = "Telegram asked to wait: 2 min 5 s left";
 
     let mut harness = harness_with(860.0, state);
-    assert!(harness.query_by_role_and_label(Role::Status, line).is_some());
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Status, line)
+            .is_some()
+    );
 
-    harness.state_mut().update(vec![drive("d1", vec![])], 120_000);
+    harness
+        .state_mut()
+        .update(vec![drive("d1", vec![])], 120_000);
     harness.run_steps(2);
-    assert!(harness.query_by_role_and_label(Role::Status, line).is_none());
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Status, line)
+            .is_none()
+    );
 }
