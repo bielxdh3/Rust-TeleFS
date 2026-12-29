@@ -28,6 +28,7 @@ import uniffi.telefs_android_bridge.NoHandle
 import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.OpenFile
+import uniffi.telefs_android_bridge.AccountInfo
 import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.TransferProgress
 import uniffi.telefs_android_bridge.TrashItem
@@ -41,6 +42,8 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
     override suspend fun check(cancel: Cancellation) = stored
 
     var delivery = CodeDelivery.PHONE
+
+    override suspend fun account(cancel: Cancellation) = AccountInfo("Ana Souza", "5511987654321")
 
     override suspend fun requestCode(phone: String, cancel: Cancellation): CodeDelivery {
         calls += "code to $phone"
@@ -310,6 +313,16 @@ class RealAccountTest {
 
         assertEquals(listOf("FromThePc"), names())
         assertEquals(before + 1, registry.syncs)
+    }
+
+    @Test
+    fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
+        onTheDrive()
+
+        assertEquals(Account("Ana Souza", "+5511••••4321"), state.account)
+        model.askSignOut()
+        model.signOut()
+        assertEquals(null, state.account)
     }
 
     @Test
