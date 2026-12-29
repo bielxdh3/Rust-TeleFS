@@ -314,6 +314,7 @@ class MainActivity : ComponentActivity() {
         private const val BATTERY_ASKED = "battery_asked"
         const val MOBILE_DATA = "mobile_data"
         const val THUMBNAILS = "thumbnails"
+        const val TRASH_FOLDER = "trash_folder"
 
         /** [base] in the language picked in Settings; empty follows the phone. */
         fun localized(base: Context): Context {

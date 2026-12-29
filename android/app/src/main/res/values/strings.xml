@@ -304,4 +304,5 @@
     <string name="backup_move">Delete from phone after sending</string>
     <string name="backup_move_warning">Files are deleted from this phone once the drive has them.</string>
     <string name="backup_move_confirm">Turn on</string>
+    <string name="trash_folder">Show the recycle bin as a folder</string>
 </resources>

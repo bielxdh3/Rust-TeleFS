@@ -283,7 +283,8 @@ class RealAccountTest {
     private val secrets = FakeSecrets()
     private var ask = true
     private val passwords = RememberedPasswords(secrets, { ask }, { ask = it })
-    private val repository = BridgeRepository(registry, NoKeys, passwords)
+    private var trashFolder = true
+    private val repository = BridgeRepository(registry, NoKeys, passwords, { trashFolder })
 
     private val model by lazy {
         AppModel(repository = repository, executor = OpenDriveExecutor(), login = login)
@@ -381,6 +382,21 @@ class RealAccountTest {
         val trip = drive.nodes.values.single { it.name == "Trip" }
         assertEquals(1uL, trip.parent)
         assertEquals(trip.id, drive.files.first().stat().parent)
+    }
+
+    @Test
+    fun theRecycleBinFolderCanBeKeptOutOfTheFileList() {
+        onTheDrive()
+        val bin = drive.mkdir(1uL, ".Trash")
+        drive.mkdir(bin.id, "old")
+        model.refreshDrive()
+        assertEquals(listOf(".Trash"), names())
+
+        trashFolder = false
+        model.refreshDrive()
+
+        assertEquals(emptyList<String>(), names())
+        assertEquals(false, state.entries.any { it.name == "old" })
     }
 
     @Test

@@ -30,6 +30,8 @@ private const val CHUNK = 1 shl 20
 /** The name a drive made on the phone gets. */
 const val NEW_DRIVE_NAME = "TeleFS"
 
+private const val TRASH_FOLDER = ".Trash"
+
 /**
  * The drives of the signed-in account, over the bridge. Every call blocks, and most reach Telegram:
  * not for the main thread. [onOpen] gets each drive as it becomes the open one.
@@ -38,6 +40,8 @@ class BridgeRepository(
     private val registry: DriveRegistry,
     private val keys: DriveKeyStore,
     private val passwords: RememberedPasswords? = null,
+    /** Whether the recycle bin's folder shows among the files; the bin itself is there either way. */
+    private val showsTrashFolder: () -> Boolean = { true },
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
@@ -136,6 +140,7 @@ class BridgeRepository(
             while (folders.isNotEmpty()) {
                 for (node in children(folders.removeFirst())) {
                     val folder = node.kind == NodeKind.FOLDER
+                    if (folder && node.parent == ROOT && node.name == TRASH_FOLDER && !showsTrashFolder()) continue
                     if (folder) folders += node.id
                     val changed = Instant.ofEpochMilli(node.mtimeMs).atZone(ZoneId.systemDefault()).toLocalDate()
                     val parent = node.parent?.takeIf { it != ROOT }?.toInt()

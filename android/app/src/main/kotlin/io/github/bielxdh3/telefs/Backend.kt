@@ -88,7 +88,8 @@ object Backend {
         documents = DriveDocuments(registry, keys, passwords) {
             prefs.getBoolean(MainActivity.APP_LOCK, false) && prefs.getBoolean(MainActivity.HIDE_DRIVE, false)
         }
-        drives = BridgeRepository(registry, keys, passwords) { drive ->
+        val trashFolder = { prefs.getBoolean(MainActivity.TRASH_FOLDER, true) }
+        drives = BridgeRepository(registry, keys, passwords, trashFolder) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
             TeleFsDocumentsProvider.changed(app)
         }

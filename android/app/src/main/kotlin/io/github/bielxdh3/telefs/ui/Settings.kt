@@ -153,6 +153,9 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             )
             HorizontalDivider()
         }
+        if (!state.demo && state.drive != null) {
+            PrefRow(prefs, MainActivity.TRASH_FOLDER, true, R.string.trash_folder) { model.refreshDrive() }
+        }
         Section(stringResource(R.string.theme))
         Choices(
             listOf("" to R.string.follow_phone, "light" to R.string.theme_light, "dark" to R.string.theme_dark),
