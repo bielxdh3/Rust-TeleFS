@@ -2602,6 +2602,7 @@ async fn writing_on_does_not_fail_the_duplicate_check_of_an_earlier_part() {
         v.write(b, i as u64 * MIB, block).await.unwrap();
     }
     assert!(checks.load(Ordering::SeqCst) > 0, "no part was checked");
+    v.set_hook(|_| {}); // the program is done writing
     v.close(b).unwrap();
     upload_all(&v).await;
     let b = v.open_file("/b.bin").unwrap();
