@@ -5021,6 +5021,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     bytes_per_sec,
                 },
                 confirmed_today,
+                telegram_wait_secs: 0,
                 omitted: Default::default(),
             });
         }
