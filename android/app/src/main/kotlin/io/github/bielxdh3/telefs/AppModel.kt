@@ -177,6 +177,8 @@ data class AppState(
     val downloads: List<Download> = emptyList(),
     /** The open drive's starred files and folders, and the files opened on it. */
     val stars: List<Int> = emptyList(),
+    /** The open file was tapped in the gallery: back leads there. */
+    val fromGallery: Boolean = false,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
@@ -602,6 +604,11 @@ class AppModel(
         }
     }
 
+    /** Telegram picks the next way it has: another message, a text or a call. */
+    fun resendCode() = telegram({ login, cancel -> login.resendCode(cancel) }) { delivery ->
+        set(state.copy(codeDelivery = delivery, error = null))
+    }
+
     fun submitCode(code: String) = when {
         login != null -> telegram({ login, cancel -> login.submitCode(code, cancel) }, ::reached)
         code == FakeRepository.CODE -> show(Screen.Password)
@@ -894,7 +901,7 @@ class AppModel(
         val prefix = markPrefix()
         val rest = marks.opened.filterNot { it.startsWith("$prefix$id/") }
         marks.opened = listOf("$prefix$id/${LocalDate.now().toEpochDay()}") + rest.take(MOST_OPENED)
-        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null)))
+        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null, fromGallery = false)))
     }
 
     /** A file is shown in its folder, so that back leads there. */
@@ -903,6 +910,11 @@ class AppModel(
         val folder = if (entry.isFolder) entry.id else entry.parent
         set(state.copy(tab = Tab.Files, folderId = folder, fileId = null, query = ""))
         if (!entry.isFolder) openFile(id)
+    }
+
+    fun openFromGallery(id: Int) {
+        openFromHome(id)
+        if (state.fileId != null) set(state.copy(fromGallery = true))
     }
 
     fun toggleStar(id: Int) {
@@ -1051,7 +1063,9 @@ class AppModel(
                     {
                         handedOut = true
                         // Kept until the next share, start or sign-out removes old copies.
-                        if (viewing && it.extension.lowercase() in VIEWABLE) set(state.copy(viewer = it)) else onShareReady(it)
+                        // The person's own app wins; ours is for when there is none.
+                        val ours = viewing && it.extension.lowercase() in VIEWABLE && !hasDefaultApp(it.name)
+                        if (ours) set(state.copy(viewer = it)) else onShareReady(it)
                     },
                     { set(state.copy(handOutNote = if (open) FileNote.OpenFailed else FileNote.ShareFailed)) },
                 )
@@ -1123,6 +1137,22 @@ class AppModel(
 
     private fun valid(name: String) = name.isNotBlank() && '/' !in name
 
+    /** True when the phone has an app chosen for files of this name. */
+    var hasDefaultApp: (String) -> Boolean = { false }
+
+    /** Puts a file or folder in [parent], null being the top of the drive. */
+    fun move(id: Int, parent: Int?) {
+        val entry = state.entries.find { it.id == id } ?: return
+        if (state.readOnly || parent == entry.parent) return
+        // A folder cannot go inside itself.
+        if (id in generateSequence(parent) { at -> state.entries.find { it.id == at }?.parent }) return
+        val free = nameIn(parent, entry.name, id)
+        // The open file stays open, now in the folder it went to.
+        if (state.fileId == id) set(state.copy(folderId = parent))
+        if (login != null) return change { repository.move(id, parent, free) }
+        set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(parent = parent, name = free) else it }))
+    }
+
     fun createFolder(name: String) {
         if (!valid(name) || state.readOnly) return
         if (login != null) {
@@ -1176,7 +1206,7 @@ class AppModel(
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
 
@@ -1218,6 +1248,8 @@ class AppModel(
             state.screen != Screen.Main -> show(Screen.Phone)
             state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
+            state.tab == Tab.Files && state.fileId != null && state.fromGallery ->
+                set(state.copy(tab = Tab.Gallery, fileId = null, fromGallery = false, saveNote = null, handOutNote = null))
             state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, handOutNote = null))
             state.tab == Tab.Files && state.folderId != null -> set(state.copy(folderId = state.folder?.parent, query = ""))
             else -> select(Tab.Home)

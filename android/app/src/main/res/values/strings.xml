@@ -26,6 +26,7 @@
     <string name="code_label">Code</string>
     <string name="sign_in">Sign in</string>
     <string name="change_number">Change number</string>
+    <string name="resend_code">Send the code again</string>
     <string name="demo_code">Demo: the code is %1$s.</string>
     <string name="password_title">Enter your password</string>
     <string name="password_text">This account uses two-step verification.</string>
@@ -41,6 +42,7 @@
     <string name="drive_private">No password</string>
     <string name="my_drive">My drive</string>
     <string name="search">Search this folder</string>
+    <string name="clear_search">Clear search</string>
     <string name="sort_newest">Newest</string>
     <string name="sort_name">Name</string>
     <string name="sorted_by">Sorted by: %1$s</string>
@@ -176,6 +178,8 @@
     <string name="new_folder">New folder</string>
     <string name="rename_folder">Rename folder</string>
     <string name="rename">Rename</string>
+    <string name="move">Move</string>
+    <string name="move_to">Move %1$s to</string>
     <string name="create">Create</string>
     <string name="save">Save</string>
     <string name="name_label">Name</string>

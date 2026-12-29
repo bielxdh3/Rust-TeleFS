@@ -26,6 +26,7 @@
     <string name="code_label">Código</string>
     <string name="sign_in">Entrar</string>
     <string name="change_number">Trocar número</string>
+    <string name="resend_code">Reenviar o código</string>
     <string name="demo_code">Demonstração: o código é %1$s.</string>
     <string name="password_title">Digite a sua senha</string>
     <string name="password_text">Esta conta usa verificação em duas etapas.</string>
@@ -41,6 +42,7 @@
     <string name="drive_private">Sem senha</string>
     <string name="my_drive">Meu drive</string>
     <string name="search">Buscar nesta pasta</string>
+    <string name="clear_search">Limpar busca</string>
     <string name="sort_newest">Mais recentes</string>
     <string name="sort_name">Nome</string>
     <string name="sorted_by">Ordem: %1$s</string>
@@ -176,6 +178,8 @@
     <string name="new_folder">Nova pasta</string>
     <string name="rename_folder">Renomear pasta</string>
     <string name="rename">Renomear</string>
+    <string name="move">Mover</string>
+    <string name="move_to">Mover %1$s para</string>
     <string name="create">Criar</string>
     <string name="save">Salvar</string>
     <string name="name_label">Nome</string>

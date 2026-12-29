@@ -182,6 +182,7 @@ class MainActivity : ComponentActivity() {
             val name = viewModel.model.offeredName(file.name)
             viewModel.model.sharing(file) { shareCopy(app, file.id, name) }
         }
+        viewModel.model.hasDefaultApp = { hasDefaultApp(app, it) }
         viewModel.model.onSignOut = {
             viewModel.ready = null
             deleteShares(app, 0)

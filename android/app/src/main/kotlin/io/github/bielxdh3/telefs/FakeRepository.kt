@@ -53,6 +53,8 @@ interface Repository {
 
     fun rename(id: Int, name: String) = Unit
 
+    fun move(id: Int, parent: Int?, name: String) = Unit
+
     fun delete(id: Int) = Unit
 
     fun deleteFolder(id: Int) = Unit

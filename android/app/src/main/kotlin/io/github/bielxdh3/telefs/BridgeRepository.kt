@@ -142,6 +142,10 @@ class BridgeRepository(
         drive().rename(node.id, node.parent ?: ROOT, name)
     }
 
+    override fun move(id: Int, parent: Int?, name: String) {
+        drive().rename(id.toULong(), node(parent), name)
+    }
+
     override fun delete(id: Int) = drive().delete(id.toULong())
 
     override fun deleteFolder(id: Int) = Cancellation().use { drive().deleteTree(id.toULong(), it) }

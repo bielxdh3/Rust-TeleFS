@@ -643,6 +643,7 @@ trait LoginOps: Send + Sync {
         phone: String,
         cancel: &'a runtime::Cancellation,
     ) -> Pending<'a, CodeDelivery>;
+    fn resend_code<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, CodeDelivery>;
     fn submit_code<'a>(
         &'a self,
         code: String,
@@ -672,6 +673,10 @@ impl<T: Transport> LoginOps for login::Login<T> {
         cancel: &'a runtime::Cancellation,
     ) -> Pending<'a, CodeDelivery> {
         Box::pin(async move { Ok(self.request_code(phone, cancel).await?) })
+    }
+
+    fn resend_code<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, CodeDelivery> {
+        Box::pin(async move { Ok(self.resend_code(cancel).await?) })
     }
 
     fn submit_code<'a>(
@@ -735,6 +740,11 @@ impl Login {
         cancel: Arc<Cancellation>,
     ) -> Result<CodeDelivery> {
         self.0.request_code(phone, &cancel.0).await
+    }
+
+    /// Send the pending code again, the next way Telegram offers. Returns where it went.
+    pub async fn resend_code(&self, cancel: Arc<Cancellation>) -> Result<CodeDelivery> {
+        self.0.resend_code(&cancel.0).await
     }
 
     pub async fn submit_code(&self, code: String, cancel: Arc<Cancellation>) -> Result<LoginState> {

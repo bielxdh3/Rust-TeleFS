@@ -57,6 +57,16 @@ class ViewerTest {
         assertEquals(emptyList<File>(), handedOut)
     }
 
+    // The person's own app wins; ours is for when there is none.
+    @Test
+    fun aFileWithADefaultAppIsHandedToIt() {
+        model.hasDefaultApp = { true }
+        val text = temp("note.txt").apply { writeText("x") }
+        open(text)
+        rule.waitForIdle()
+        assertEquals(listOf(text), handedOut)
+    }
+
     @Test
     fun aVideoAndASongPlayInTheApp() {
         open(temp("clip.mp4").apply { writeText("x") })

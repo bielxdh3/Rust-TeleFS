@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -240,6 +242,8 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     val typing = keyboardOpen()
     var creating by rememberSaveable { mutableStateOf(false) }
     var renaming by rememberSaveable { mutableStateOf(false) }
+    var moving by rememberSaveable { mutableStateOf(false) }
+    if (moving && folder != null) MoveDialog(state, folder, { model.move(folder.id, it) }) { moving = false }
     if (creating) {
         NameDialog(stringResource(R.string.new_folder), "", stringResource(R.string.create), model::createFolder) {
             creating = false
@@ -267,9 +271,12 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 }
                 IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
             }
-            if (state.folder != null && !state.catalogError) {
+        }
+        if (state.folder != null && !state.catalogError) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                 StarButton(model, state, state.folder!!.id)
                 IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
+                IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
                 IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
             }
         }
@@ -284,6 +291,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
             placeholder = { Text(stringResource(R.string.search)) },
             leadingIcon = { Icon(Icons.search, null) },
+            trailingIcon = if (state.query.isEmpty()) null else ({
+                IconButton({ model.search("") }) { Icon(Icons.close, stringResource(R.string.clear_search)) }
+            }),
             singleLine = true,
             shape = RoundedCornerShape(8.dp),
             colors = TextFieldDefaults.colors(
@@ -345,7 +355,18 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         }
         // One saved scroll position for each folder.
         lists.SaveableStateProvider("${state.drive?.id}/${state.folderId}") {
-            LazyColumn(Modifier.weight(1f).then(if (state.photoGrid) Modifier.pinchTiles(tiles) else Modifier)) {
+            // A keyed list follows the item on top: after another order, search or new folder, it has
+            // to start from the top again, or what moved above that item is out of sight.
+            val list = rememberLazyListState()
+            val order = "${state.byName}|${state.query}|${entries.filter { it.isFolder }.map { it.id }}"
+            var shown by rememberSaveable { mutableStateOf(order) }
+            LaunchedEffect(order) {
+                if (order != shown) {
+                    shown = order
+                    list.scrollToItem(0)
+                }
+            }
+            LazyColumn(Modifier.weight(1f).then(if (state.photoGrid) Modifier.pinchTiles(tiles) else Modifier), list) {
                 if (short) {
                     item(key = "header") { header() }
                     item(key = "search") { search() }

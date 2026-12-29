@@ -61,4 +61,28 @@ class EssentialTest {
 
         rule.onNodeWithContentDescription("Refresh").assertExists()
     }
+
+    @Test
+    fun theCodeScreenOffersToSendItAgain() {
+        model.usePhone()
+        model.sendCode("11987654321")
+        show { SignInScreen(model, it) }
+
+        rule.onNodeWithText("Send the code again").assertExists()
+    }
+
+    @Test
+    fun aFileCanBeMovedFromItsScreen() {
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        model.select(Tab.Files)
+        val file = model.state.entries.first { !it.isFolder && it.parent == null }
+        model.openFile(file.id)
+        show { FileScreen(model, it) }
+
+        rule.onNodeWithContentDescription("Move").performClick()
+        rule.onNodeWithText("Documentos").performClick()
+
+        assertEquals(2, model.state.entries.single { it.id == file.id }.parent)
+    }
 }

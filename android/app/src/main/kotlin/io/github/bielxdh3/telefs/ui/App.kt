@@ -213,7 +213,7 @@ private fun Main(
             else when (state.tab) {
                 Tab.Home -> HomeScreen(model, state)
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
-                Tab.Gallery -> GalleryScreen(model, state)
+                Tab.Gallery -> lists.SaveableStateProvider("gallery") { GalleryScreen(model, state) }
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }

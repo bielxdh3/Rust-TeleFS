@@ -147,6 +147,8 @@ fun FileScreen(model: AppModel, state: AppState) {
     val below = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
     var renaming by rememberSaveable { mutableStateOf(false) }
     var deleting by rememberSaveable { mutableStateOf(false) }
+    var moving by rememberSaveable { mutableStateOf(false) }
+    if (moving) MoveDialog(state, file, { model.move(file.id, it) }) { moving = false }
     if (renaming) {
         NameDialog(
             stringResource(R.string.rename),
@@ -187,6 +189,7 @@ fun FileScreen(model: AppModel, state: AppState) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
             StarButton(model, state, file.id)
             IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
+            IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
             IconButton({ deleting = true }) { Icon(Icons.trash, stringResource(R.string.delete_file)) }
         }
         OfflineBanner(state.offline)

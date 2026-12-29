@@ -218,7 +218,15 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         )
         Text(
             stringResource(R.string.version_line),
-            Modifier.padding(16.dp),
+            Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        val version = remember { activity.packageManager.getPackageInfo(activity.packageName, 0).versionName.orEmpty() }
+        val build = stringResource(R.string.build_code)
+        Text(
+            if (build.isEmpty()) version else "$version-r $build",
+            Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall,
         )

@@ -25,6 +25,8 @@ android {
         versionCode = providers.gradleProperty("releaseCode").getOrElse("1").toInt()
         versionName = providers.gradleProperty("releaseName").getOrElse("2.0.0-dev")
         testInstrumentationRunner = "io.github.bielxdh3.telefs.Smoke"
+        // Tells one build from another on screen. Not part of versionName, which the updater reads.
+        resValue("string", "build_code", System.getenv("GITHUB_SHA").orEmpty().take(7))
     }
 
     // Pass -PtestBuildType=minified to run the instrumented smoke test against R8's output.
@@ -56,6 +58,7 @@ android {
 
     buildFeatures {
         compose = true
+        resValues = true
     }
 
     // The screen tests run on the JVM (Robolectric) and need the app's strings.
