@@ -853,21 +853,45 @@ async fn encryption_is_turned_on_and_the_password_changed_from_the_phone() {
     let other = registry(&dir.path().join("b"), &fake);
     assert!(other.adopt(record.channel_id, &cancel).unwrap().encrypted);
     other
-        .open(&record.id, Some((&MemoryKeyStore::new(), "first-password")), &cancel)
+        .open(
+            &record.id,
+            Some((&MemoryKeyStore::new(), "first-password")),
+            &cancel,
+        )
         .unwrap();
 
-    let wrong = phone.change_password(&record.id, &keys, "not-it-at-all", "second-password", &cancel);
+    let wrong = phone.change_password(
+        &record.id,
+        &keys,
+        "not-it-at-all",
+        "second-password",
+        &cancel,
+    );
     assert_eq!(code(wrong), ErrorCode::BadPassword);
     phone
-        .change_password(&record.id, &keys, "first-password", "second-password", &cancel)
+        .change_password(
+            &record.id,
+            &keys,
+            "first-password",
+            "second-password",
+            &cancel,
+        )
         .unwrap();
 
     let third = registry(&dir.path().join("c"), &fake);
     third.adopt(record.channel_id, &cancel).unwrap();
-    let old = third.open(&record.id, Some((&MemoryKeyStore::new(), "first-password")), &cancel);
+    let old = third.open(
+        &record.id,
+        Some((&MemoryKeyStore::new(), "first-password")),
+        &cancel,
+    );
     assert_eq!(code(old), ErrorCode::BadPassword);
     third
-        .open(&record.id, Some((&MemoryKeyStore::new(), "second-password")), &cancel)
+        .open(
+            &record.id,
+            Some((&MemoryKeyStore::new(), "second-password")),
+            &cancel,
+        )
         .unwrap();
 }
 

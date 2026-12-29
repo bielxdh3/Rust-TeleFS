@@ -315,7 +315,10 @@ impl<T: Transport> Registry<T> {
     fn update(&self, id: &str, change: impl Fn(&mut DriveRecord)) -> Result<()> {
         let _turn = lock(&self.list);
         let mut drives = self.drives()?;
-        drives.iter_mut().filter(|drive| drive.id == id).for_each(change);
+        drives
+            .iter_mut()
+            .filter(|drive| drive.id == id)
+            .for_each(change);
         self.save(drives).map_err(|e| CoreError::Io(e).into())
     }
 
