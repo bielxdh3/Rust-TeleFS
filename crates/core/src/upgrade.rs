@@ -32,6 +32,9 @@ const PENDING_ITEMS: &str = "SELECT node || ':' || hex(upload_id) FROM upload_jo
                               WHERE state <> 'remote_confirmed'
                              UNION SELECT e.node || ':' || hex(j.upload_id) FROM cache_entries e
                               LEFT JOIN upload_jobs j ON j.node = e.node WHERE e.dirty = 1";
+/// The same `node:upload id` of each node that got a part after the given one.
+const ITEMS_WITH_NEW_PARTS: &str = "SELECT DISTINCT p.node || ':' || hex(j.upload_id) FROM parts p
+                                     LEFT JOIN upload_jobs j ON j.node = p.node WHERE p.id > ?1";
 
 /// The volume folder this release works in.
 pub fn volume_dir(drive_dir: &Path) -> PathBuf {
@@ -383,8 +386,16 @@ fn changed_since_copy(drive_dir: &Path, copy: &Path) -> Option<PathBuf> {
     let source = drive_dir.join(lines.next()?);
     let node: i64 = lines.next()?.parse().ok()?;
     let part: i64 = lines.next()?.parse().ok()?;
+    let copied_pending: HashSet<&str> = lines.collect();
     let c = read_only(&source.join("catalog.db")).ok()?;
-    let changed = number(&c, NEWEST_NODE).ok()? > node || number(&c, NEWEST_PART).ok()? > part;
+    // the older release sending what was pending adds parts, but no content this release lacks
+    let new_content = c
+        .prepare(ITEMS_WITH_NEW_PARTS)
+        .ok()?
+        .query_map([part], |r| r.get::<_, String>(0))
+        .ok()?
+        .any(|item| !item.is_ok_and(|item| copied_pending.contains(item.as_str())));
+    let changed = number(&c, NEWEST_NODE).ok()? > node || new_content;
     changed.then_some(source)
 }
 

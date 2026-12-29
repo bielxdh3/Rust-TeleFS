@@ -290,3 +290,37 @@ fn what_the_old_release_changes_after_the_copy_keeps_its_folder() {
         assert_eq!(kept, Some(drive.path().join("vol")), "{change}");
     }
 }
+
+/// What the older release's own upload of the pending file leaves in its catalog.
+const PENDING_SENT: &str =
+    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state)
+    VALUES (2, 0, 0, 0, 5, x'00', 'r1', 'live');
+    UPDATE upload_jobs SET state = 'remote_confirmed' WHERE node = 2;
+    UPDATE cache_entries SET dirty = 0 WHERE node = 2";
+
+#[test]
+fn the_old_release_finishing_a_pending_upload_adds_nothing() {
+    let drive = tempfile::tempdir().unwrap();
+    let writer = upgraded_with_a_pending_upload(drive.path());
+
+    writer.execute_batch(PENDING_SENT).unwrap();
+
+    assert_eq!(changed_by_older_release(drive.path()), None);
+    assert_eq!(only_copy_elsewhere(drive.path()).unwrap(), None);
+}
+
+/// Written again and sent by the older release: this release has only the earlier content.
+#[test]
+fn a_pending_file_the_old_release_rewrote_and_sent_is_reported() {
+    let drive = tempfile::tempdir().unwrap();
+    let writer = upgraded_with_a_pending_upload(drive.path());
+
+    writer
+        .execute_batch("UPDATE upload_jobs SET upload_id = randomblob(16) WHERE node = 2")
+        .unwrap();
+    writer.execute_batch(PENDING_SENT).unwrap();
+
+    let old = Some(drive.path().join("vol"));
+    assert_eq!(changed_by_older_release(drive.path()), old);
+    assert_eq!(only_copy_elsewhere(drive.path()).unwrap(), old);
+}
