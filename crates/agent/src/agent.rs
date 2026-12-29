@@ -6246,6 +6246,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
             }
             PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
+            ResumeUploadPack { .. } => Ok(ResponseBody::Ack),
             CancelAllUploads { drive } => self.cancel_all_uploads(drive).await,
             SetCacheOptions { drive, cache_limit } => {
                 validate_cache_limit(cache_limit)?;

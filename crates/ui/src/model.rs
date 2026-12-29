@@ -370,6 +370,10 @@ pub enum Action {
     PauseAllUploads {
         drive: Option<DriveId>,
     },
+    ResumePack {
+        drive: DriveId,
+        pack: u64,
+    },
     /// Show one page of a package's files.
     OpenPack {
         drive: DriveId,
@@ -1487,6 +1491,7 @@ impl Model {
                     );
                 }
             }
+            Action::ResumePack { .. } => {}
             Action::PauseAllUploads { drive } => {
                 let has_active = self.uploads.files.iter().any(|((id, _), file)| {
                     drive.as_ref().is_none_or(|selected| selected == id)

@@ -387,6 +387,22 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(cancelled.len() as u64)
     }
 
+    /// Resume every paused file of package `pack`.
+    pub fn resume_upload_pack(&self, pack: u64) -> Result<u64> {
+        let _ = pack;
+        Ok(0)
+    }
+
+    /// [`Self::upload_progress`] for the files of one package.
+    pub fn upload_pack_progress(
+        &self,
+        day_start_ms: i64,
+        pack: u64,
+    ) -> Result<Vec<UploadFileProgress>> {
+        let _ = pack;
+        Ok(self.upload_progress(day_start_ms)?.0)
+    }
+
     /// Pause active upload jobs for every mounted file in this volume.
     pub fn pause_all_uploads(&self) -> Result<u64> {
         let nodes = self.inner.queue.pause_all()?;

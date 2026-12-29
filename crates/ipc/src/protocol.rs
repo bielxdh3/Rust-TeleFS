@@ -389,6 +389,11 @@ pub enum RequestBody {
     PauseAllUploads {
         drive: Option<DriveId>,
     },
+    /// Resume every paused file of one package of small files.
+    ResumeUploadPack {
+        drive: DriveId,
+        pack: u64,
+    },
     /// Cancel everything not sent yet on one drive, or across all mounted drives.
     CancelAllUploads {
         drive: Option<DriveId>,
@@ -713,7 +718,7 @@ impl RequestBody {
             | UploadProgress { drive }
             | PauseAllUploads { drive }
             | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
-            UploadPackFiles { drive, .. } => d(drive),
+            UploadPackFiles { drive, .. } | ResumeUploadPack { drive, .. } => d(drive),
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;
@@ -1107,6 +1112,9 @@ pub struct UploadPack {
     /// Files queued or being sent: what "Pause all" acts on.
     pub sending: u64,
     pub paused: u64,
+    /// Files of the package that have a row of their own too (failed or waiting for the user).
+    #[serde(default)]
+    pub rows: u64,
 }
 
 /// How long a confirmed upload stays in the window's overall figures.
