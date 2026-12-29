@@ -930,6 +930,15 @@ impl<S: RemoteStorage> Volume<S> {
             if self.inner.queue.is_paused(id)? {
                 return Ok(Spilled::Superseded);
             }
+            let _sending = self.track_sending(
+                upload_id,
+                SendingPart {
+                    node: id,
+                    len,
+                    remote_len,
+                    hashes: hashes.clone(),
+                },
+            );
             self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)

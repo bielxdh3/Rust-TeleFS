@@ -2661,3 +2661,31 @@ async fn a_smaller_part_size_chosen_mid_file_applies_to_the_next_file() {
 async fn a_buffer_shrunk_below_the_part_size_mid_file_does_not_fail_it() {
     settings_change_mid_file(4, 1, |v| v.set_staging_limit(2 * 256)).await;
 }
+
+/// The copy goes on while its first part is on the wire: the part still shows as being sent.
+#[tokio::test]
+async fn upload_progress_keeps_a_part_on_the_wire_while_the_copy_goes_on() {
+    let budget = Arc::new(crate::cache::RamBudget::new(8 * MIB));
+    let mut fx = ram_fx(&budget);
+    fx.cfg.block_size = 64 * 1024;
+    let v = fx.open("A");
+    fx.storage.stall_puts_after(256 * 1024);
+    let h = v.create("/big.iso").unwrap();
+    let data = vec![7; (2 * MIB) as usize];
+    v.write(h, 0, &data).await.unwrap();
+    v.start_ready_parts(h, 0, data.len() as u64).await.unwrap();
+    let sent = || v.upload_progress(0).unwrap().0.remove(0).bytes_sent;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sent() != 256 * 1024 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a part sent a quarter of the way never showed as such");
+
+    v.write(h, 2 * MIB, &[7; 1024]).await.unwrap();
+
+    let file = v.upload_progress(0).unwrap().0.remove(0);
+    assert_eq!((file.in_flight_parts, file.bytes_sent), (1, 256 * 1024));
+    fx.storage.resume_puts();
+}
