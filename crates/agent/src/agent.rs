@@ -4397,6 +4397,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
+        let (watched, watch_volume, watch_cancel, watch_events, watch_id) = (
+            snap.clone(),
+            volume.clone(),
+            cancel.clone(),
+            self.events.clone(),
+            id.to_owned(),
+        );
         // Thumbnails and icons, in a task of their own so they never delay uploads.
         let previews = {
             let (vol, id_s, cancel) = (volume, id.to_owned(), cancel);
@@ -4416,13 +4423,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
-        let (watched, watch_volume, watch_cancel, watch_events, watch_id) = (
-            snap.clone(),
-            volume.clone(),
-            cancel.clone(),
-            self.events.clone(),
-            id.to_owned(),
-        );
         let drive_dir = self.paths.drive_dir(id);
         let watched_folder = tokio::spawn(async move {
             let mut state = folder_watch::Watching::default();
