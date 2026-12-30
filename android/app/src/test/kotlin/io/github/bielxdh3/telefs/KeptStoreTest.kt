@@ -18,7 +18,7 @@ import org.robolectric.annotation.Config
 class KeptStoreTest {
     private val dir = Files.createTempDirectory("kept").toFile()
     private val writer = FileExporter { _, out -> FileOutputStream(out.fileDescriptor).write(1) }
-    private val store = KeptStore(dir) { Held("d", writer) }
+    private val store = KeptStore(dir) { HeldDrive("d", writer) }
 
     @Test
     fun aChangeOnTheSameDayWithTheSameSizeIsNotTheCopyKept() = runBlocking {
@@ -31,7 +31,7 @@ class KeptStoreTest {
 
     @Test
     fun nothingIsKeptFromADriveOtherThanTheFiles() {
-        val store = KeptStore(dir) { Held("other", writer) }
+        val store = KeptStore(dir) { HeldDrive("other", writer) }
         val file = Entry(1, "a.txt", null, false, 1, LocalDate.of(2026, 12, 29), false, changedMs = 1_000)
 
         assertThrows(IOException::class.java) { runBlocking { store.keep("d", file) } }

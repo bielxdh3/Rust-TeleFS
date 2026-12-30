@@ -29,11 +29,11 @@ fun interface FileExporter {
 }
 
 /** A drive and what writes its files: both stay, whichever drive is opened afterwards. */
-class Held(val drive: String?, val exporter: FileExporter)
+class HeldDrive(val drive: String?, val exporter: FileExporter)
 
 object ExportHost {
     /** Takes the drive open now. */
-    var hold: () -> Held = { Held(openDrive(), exporter) }
+    var hold: () -> HeldDrive = { HeldDrive(openDrive(), exporter) }
 
     /** Names the drive whose files [exporter] writes now; null in the demonstration. */
     var openDrive: () -> String? = { null }
@@ -155,7 +155,7 @@ private fun fitting(name: String): String {
 }
 
 /** A copy to share, in a folder of its own so that it keeps its name. */
-suspend fun shareCopy(context: Context, id: Int, name: String, held: Held = ExportHost.hold(), from: String? = null): File {
+suspend fun shareCopy(context: Context, id: Int, name: String, held: HeldDrive = ExportHost.hold(), from: String? = null): File {
     deleteShares(context, SHARE_KEPT_MS)
     val id36 = UUID.randomUUID().toString()
     val folder = File(shares(context), id36 + PART)

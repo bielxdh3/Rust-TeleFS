@@ -27,7 +27,7 @@ object NoKeptFiles : KeptFiles {
 }
 
 /** Copies in [dir], private to the app and left out of backups. [hold] takes the drive open now. */
-class KeptStore(private val dir: File, private val hold: () -> Held) : KeptFiles {
+class KeptStore(private val dir: File, private val hold: () -> HeldDrive) : KeptFiles {
     /** Named after the size and time of the change, so an edited file is not taken for the old copy. */
     fun copy(drive: String, id: Int, size: Long, changedMs: Long) = File(File(dir, drive), "$id-$size-$changedMs")
 
