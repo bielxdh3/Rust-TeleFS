@@ -58,13 +58,17 @@ class GalleryHuntTest {
 
     @Test
     fun theFilesOfAHugeFolderAreFoundWithoutSearchingTheWholeDriveForEachOne() {
+        // A big drive: the folder asked for holds little, and the thousands of files of another one
+        // come before that other one in the list, as they may on a real drive.
         val entries = Counted(
-            listOf(file(1, "Camera").copy(isFolder = true)) + (2..2001).map { file(it, "$it.jpg", 1) },
+            (10..2009).map { file(it, "$it.jpg", 2) } +
+                listOf(file(1, "Docs"), file(2, "Camera")).map { it.copy(isFolder = true) } +
+                file(3, "a.pdf", 1),
         )
 
-        assertEquals(2000, AppState(entries = entries).filesIn(1).size)
+        assertEquals(listOf(3), AppState(entries = entries).filesIn(1).map { it.id })
 
-        assertTrue("read ${entries.reads} entries for 2001", entries.reads < 10L * entries.size)
+        assertTrue("read ${entries.reads} entries of ${entries.size}", entries.reads < 10L * entries.size)
     }
 
     private val png = ByteArrayOutputStream().also {
