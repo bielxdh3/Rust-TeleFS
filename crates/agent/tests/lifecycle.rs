@@ -11434,6 +11434,90 @@ async fn a_deleted_file_leaves_the_record_of_what_was_sent() {
     fx.agent.shutdown().await;
 }
 
+/// Whether the record says the folder's first looks are over.
+fn past_adopting(record: &std::path::Path) -> bool {
+    std::fs::read(record).is_ok_and(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["adopt"] == false
+    })
+}
+
+/// Review 6553661686: a folder that lists empty for a while (an unmounted volume) does not
+/// have its files sent a second time when they are back.
+#[tokio::test]
+async fn files_back_after_the_folder_listed_empty_are_not_sent_twice() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let record = fx.paths.drive_dir(&drive.id).join("watch-sent.json");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the first looks", || async { past_adopting(&record) }).await;
+
+    let away = out.path().join("away.jpg");
+    std::fs::rename(camera.join("a.jpg"), &away).unwrap();
+    eventually("the empty folder", || async {
+        sent_names(&record).is_empty()
+    })
+    .await;
+    std::fs::rename(&away, camera.join("a.jpg")).unwrap();
+    eventually("the file again", || async { sent_names(&record) == ["a.jpg"] }).await;
+
+    assert!(volume.stat("/Backup/Camera/a (2).jpg").is_err());
+    fx.agent.shutdown().await;
+}
+
+/// The files that say what was sent, as they are on disk.
+fn sent_files(drive_dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    std::fs::read_dir(drive_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("watch-sent")
+        })
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect()
+}
+
+/// Review 6553661686: a crash in the middle of a pass does not send again what had arrived.
+#[tokio::test]
+async fn a_crash_in_the_middle_of_a_pass_does_not_send_a_file_twice() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let drive_dir = fx.paths.drive_dir(&drive.id);
+    let record = drive_dir.join("watch-sent.json");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the first looks", || async { past_adopting(&record) }).await;
+
+    // both arrive at once, so one pass takes them
+    let both = out.path().join("both");
+    std::fs::create_dir_all(&both).unwrap();
+    std::fs::write(both.join("b.jpg"), b"second").unwrap();
+    std::fs::write(both.join("c.jpg"), b"third file").unwrap();
+    let (reached, release) = fx.transport.hold_upload_of(b"third file");
+    std::fs::rename(&both, camera.join("new")).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the second file was not sent");
+    // what a crash here would leave
+    let left = sent_files(&drive_dir);
+    release.send(true).unwrap();
+
+    let fx = restarted(fx).await;
+    for (path, _) in sent_files(&drive_dir) {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, bytes) in left {
+        std::fs::write(path, bytes).unwrap();
+    }
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    eventually("the pass after the crash", || async {
+        sent_names(&record).len() == 3
+    })
+    .await;
+
+    assert!(volume.stat("/Backup/Camera/new/b (2).jpg").is_err());
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn telefs_data_is_not_a_folder_to_watch() {
     let fx = fixture(fast(), true).await;
