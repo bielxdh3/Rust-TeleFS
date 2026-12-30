@@ -46,8 +46,17 @@ pub(crate) fn save(drive_dir: &Path, folder: Option<&WatchFolder>) -> Result<(),
 /// Size and modification time.
 type Stamp = (u64, Option<SystemTime>);
 
+/// The file on the drive an original was sent to: path, and the node, content version and
+/// modification time it had then. Any other content there is not a copy of the original.
+type Copied = (String, u64, u64, i64);
+
+fn copied<S: RemoteStorage>(volume: &Volume<S>, dest: String) -> Option<Copied> {
+    let node = volume.stat(&dest).ok()?;
+    Some((dest, node.id, node.version, node.mtime_ms))
+}
+
 /// A line of the log: folder, file, stamp and, when the original is to be deleted, its copy.
-type Logged = (String, PathBuf, Stamp, Option<String>);
+type Logged = (String, PathBuf, Stamp, Option<Copied>);
 
 /// Adds to the log. It starts the line, so one cut short by a crash does not spoil the next.
 fn log_sent(drive_dir: &Path, line: &Logged) {
@@ -75,7 +84,7 @@ pub(crate) struct Watching {
     /// they come back unchanged.
     away: HashMap<PathBuf, Stamp>,
     /// Originals to delete after the next backup of the file list: (original, stamp, on the drive).
-    removable: Vec<(PathBuf, Stamp, String)>,
+    removable: Vec<(PathBuf, Stamp, Copied)>,
     /// No record of this folder yet: a file of the same name and size is taken to be the one here.
     adopt: bool,
     looks: u32,
@@ -87,7 +96,7 @@ pub(crate) struct Watching {
 struct Record {
     folder: String,
     sent: Vec<(PathBuf, Stamp)>,
-    removable: Vec<(PathBuf, Stamp, String)>,
+    removable: Vec<(PathBuf, Stamp, Copied)>,
     adopt: bool,
     #[serde(default)]
     away: Vec<(PathBuf, Stamp)>,
@@ -235,14 +244,14 @@ impl Watching {
         }
         if let Ok(log) = std::fs::read(drive_dir.join(SENT_LOG)) {
             for line in log.split(|byte| *byte == b'\n') {
-                let Ok((of, path, sent, dest)) = serde_json::from_slice::<Logged>(line) else {
+                let Ok((of, path, sent, copy)) = serde_json::from_slice::<Logged>(line) else {
                     continue;
                 };
                 if of != folder {
                     continue;
                 }
-                if let Some(dest) = dest {
-                    state.removable.push((path.clone(), sent, dest));
+                if let Some(copy) = copy {
+                    state.removable.push((path.clone(), sent, copy));
                 }
                 state.sent.insert(path, sent);
             }
@@ -355,11 +364,15 @@ impl Watching {
                         self.away.remove(&path);
                         self.sent.insert(path.clone(), now);
                         if uploaded {
-                            let copy = watch.remove_originals.then(|| dest.clone());
-                            log_sent(drive_dir, &(watch.path.clone(), path.clone(), now, copy));
-                        }
-                        if uploaded && watch.remove_originals {
-                            self.removable.push((path, now, dest));
+                            let copy = watch
+                                .remove_originals
+                                .then(|| copied(volume, dest))
+                                .flatten();
+                            let line = (watch.path.clone(), path.clone(), now, copy.clone());
+                            log_sent(drive_dir, &line);
+                            if let Some(copy) = copy {
+                                self.removable.push((path, now, copy));
+                            }
                         }
                         unsaved = true;
                         sent_since += u32::from(uploaded);
@@ -406,8 +419,8 @@ impl Watching {
     }
 
     /// Call only once the file list with these files is backed up, with the setting in force
-    /// now. An original that changed since it was sent, or whose copy is gone from the drive,
-    /// stays, and so do all of them once Move is off for this folder.
+    /// now. An original that changed since it was sent, or whose copy is gone from the drive or
+    /// no longer what was sent, stays, and so do all of them once Move is off for this folder.
     pub(crate) async fn remove_originals<S: RemoteStorage>(
         &mut self,
         volume: &Volume<S>,
@@ -415,10 +428,10 @@ impl Watching {
         drive_dir: &Path,
     ) {
         let moving = watch.is_some_and(|w| w.remove_originals && w.path == self.folder);
-        for (path, sent, dest) in self.removable.drain(..) {
+        for (path, sent, copy) in self.removable.drain(..) {
             let kept = moving
                 && stamp(&path) == Some(sent)
-                && volume.stat(&dest).is_ok_and(|node| node.size == sent.0);
+                && copied(volume, copy.0.clone()) == Some(copy);
             if kept && let Err(e) = std::fs::remove_file(&path) {
                 tracing::warn!("watched folder: could not delete {}: {e}", path.display());
             }

@@ -11225,6 +11225,37 @@ async fn an_original_sent_before_a_restart_is_still_moved_after_it() {
     fx.agent.shutdown().await;
 }
 
+/// The original goes only while the drive still holds what was sent: its size proves nothing.
+#[tokio::test]
+async fn a_move_keeps_an_original_whose_drive_copy_was_replaced_at_the_same_size() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    // the file list is not backed up until the pin goes through
+    fx.transport.close_gate("pin_message");
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    eventually("the backup", || async {
+        fx.transport.in_flight("pin_message") > 0
+    })
+    .await;
+    let other = out.path().join("other.jpg");
+    std::fs::write(&other, b"changed").unwrap();
+    let replace = telefs_core::volume::ImportOptions {
+        replace: true,
+        ..Default::default()
+    };
+    volume
+        .import_file(&other, "/Backup/Camera/a.jpg", &replace)
+        .await
+        .unwrap();
+    fx.transport.open_gate("pin_message");
+
+    // b.jpg going shows that the originals were gone through
+    eventually("the move", || async { !camera.join("b.jpg").exists() }).await;
+    assert!(camera.join("a.jpg").exists());
+    fx.agent.shutdown().await;
+}
+
 /// Review 6550924143: a move deletes what is in the folder, so it never holds a drive's cache,
 /// however the path is written.
 #[tokio::test]
