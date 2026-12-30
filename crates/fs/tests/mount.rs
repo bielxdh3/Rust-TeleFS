@@ -16,10 +16,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use telefs_fs::host::parse_bye;
 use telefs_fs::winfsp_available;
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryRestartInfo,
-    GetFileInformationByHandleEx, SetFileTime,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryRestartInfo, FindClose,
+    FindFirstFileW, GetFileInformationByHandleEx, SetFileTime, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::UI::Shell::{FO_COPY, SHFILEOPSTRUCTW, SHFileOperationW};
 
@@ -590,6 +590,47 @@ fn directory_listing_of_many_entries() {
     assert_eq!(names.len(), 60);
     assert_eq!(names[0], "file_0000.txt");
     assert_eq!(names[59], "file_0059.txt");
+}
+
+/// Explorer asks for files one at a time by name. Building the whole listing for each of those
+/// makes deleting from a large folder slower the larger the folder is.
+#[test]
+fn a_lookup_by_name_does_not_list_the_whole_folder() {
+    let mut fx = fx!(mount(1 << 20));
+    fs::create_dir(fx.p("many")).unwrap();
+    for i in 0..60 {
+        fs::File::create(fx.p("many").join(format!("File_{i:04}.txt"))).unwrap();
+    }
+    fn built(fx: &mut Fx) -> u64 {
+        fx.send("listings");
+        let line = fx.wait_line("LISTINGS ", 10);
+        line["LISTINGS ".len()..].parse().unwrap()
+    }
+    let before = built(&mut fx);
+    for i in 0..20 {
+        let asked = fx.p("many").join(format!("file_{i:04}.TXT"));
+        assert_eq!(found_name(&asked), Some(format!("File_{i:04}.txt")));
+    }
+    assert_eq!(found_name(&fx.p("many").join("missing.txt")), None);
+    assert_eq!(built(&mut fx), before);
+    assert_eq!(fs::read_dir(fx.p("many")).unwrap().count(), 60);
+    assert!(built(&mut fx) > before);
+}
+
+/// The name `FindFirstFileW` reports for exactly this path.
+fn found_name(path: &std::path::Path) -> Option<String> {
+    let path: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated path, zeroed out-struct, the handle is closed right away.
+    unsafe {
+        let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+        let handle = FindFirstFileW(path.as_ptr(), &mut data);
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        FindClose(handle);
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap();
+        Some(String::from_utf16_lossy(&data.cFileName[..len]))
+    }
 }
 
 #[test]

@@ -401,6 +401,7 @@ impl<S: RemoteStorage> Mount<S> {
             capacity: AtomicU64::new(opts.capacity),
             label,
             open_count: AtomicUsize::new(0),
+            listings: AtomicU64::new(0),
             contexts: adapter::ContextRegistry::default(),
             append_locks: Default::default(),
             reads_stop: tokio::sync::watch::channel(false).0,
@@ -424,6 +425,7 @@ impl<S: RemoteStorage> Mount<S> {
         vp.Flags0 = w::VP_CASE_PRESERVED_NAMES
             | w::VP_UNICODE_ON_DISK
             | w::VP_PERSISTENT_ACLS
+            | w::VP_PASS_QUERY_DIRECTORY_FILE_NAME
             | w::VP_FLUSH_AND_PURGE_ON_CLEANUP
             | w::VP_UM_FILE_CONTEXT_IS_USER_CONTEXT2;
         for (i, c) in "TeleFS".encode_utf16().enumerate() {
@@ -514,6 +516,11 @@ impl<S: RemoteStorage> Mount<S> {
     }
 
     /// Number of opens not yet closed.
+    /// Whole directory listings built since the mount started.
+    pub fn listings_built(&self) -> u64 {
+        self.shared.listings.load(Ordering::Relaxed)
+    }
+
     pub fn open_handles(&self) -> usize {
         self.shared.open_count.load(Ordering::Acquire)
     }
