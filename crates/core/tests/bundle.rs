@@ -1553,3 +1553,19 @@ async fn a_cancel_all_that_fails_loses_no_data() {
     fx.vol.run_uploads(1).await.unwrap();
     assert_reads(&mut fx, &THREE).await;
 }
+
+#[tokio::test]
+async fn files_in_a_bundle_count_as_sent_only_once_it_is_confirmed() {
+    let fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+
+    for file in fx.vol.upload_progress(0).unwrap().0 {
+        assert_eq!(file.bytes_sent, 0, "{}", file.path);
+    }
+
+    fx.storage.open_gate(Op::Put);
+    uploading.await.unwrap().unwrap();
+}
