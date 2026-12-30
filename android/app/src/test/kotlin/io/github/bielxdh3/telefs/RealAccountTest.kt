@@ -172,6 +172,20 @@ internal class FakeDrive : RemoteDrive(NoHandle) {
     }
 
     var queued = emptyList<Queued>()
+
+    /** How often the queue was asked to resume one file, and all of them at once. */
+    var resumedOne = 0
+    var resumedAll = 0
+
+    override fun resumeUpload(id: ULong, publicationId: ByteArray): Boolean {
+        resumedOne++
+        return true
+    }
+
+    override fun resumeAllUploads(): ULong {
+        resumedAll++
+        return queued.size.toULong()
+    }
     val resolved = mutableListOf<Pair<ULong, Boolean>>()
 
     override fun uploads(dayStartMs: Long) = queued
@@ -1243,6 +1257,121 @@ class RealAccountTest {
 
         assertEquals(emptyList<String>(), sends.opened)
         assertEquals(UploadStatus.Failed, again.state.uploads.single().status)
+    }
+
+    private var allowed = true
+
+    private fun withRules() = AppModel(
+        repository = repository, executor = OpenDriveExecutor(), login = login,
+        room = { 0 }, sends = sends, maySend = { allowed },
+    )
+
+    @Test
+    fun aPickedFileSentInPartsWaitsWhileThePhoneMayNotSend() {
+        allowed = false
+        val model = withRules()
+        model.sendsTheLargeFile()
+
+        assertEquals(emptyList<String>(), sends.opened.toList())
+        assertEquals(emptyList<Pair<LocalFile, String>>(), drive.sent.toList())
+        assertEquals(UploadStatus.Queued, model.state.uploads.single().status)
+
+        allowed = true
+        model.tick()
+
+        assertEquals(listOf("big"), drive.sent.map { it.second })
+        assertEquals(emptyList<SavedSend>(), sends.kept)
+    }
+
+    @Test
+    fun aSendInPartsStopsWhenThePhoneMayNoLongerSendAndGoesOnLater() {
+        val held = CompletableDeferred<Unit>()
+        drive.importing = { held.await() }
+        val model = withRules()
+        model.sendsTheLargeFile()
+
+        allowed = false
+        model.tick()
+        held.completeExceptionally(BridgeException.Failed("cancelled", null))
+
+        assertEquals(UploadStatus.Queued, model.state.uploads.single().status)
+        assertEquals(false, sends.kept.single().stopped)
+
+        drive.importing = {}
+        allowed = true
+        model.tick()
+
+        assertEquals(2, drive.sent.size)
+        assertEquals(emptyList<SavedSend>(), sends.kept)
+    }
+
+    private fun secondDrive() = DriveRecord("other", "Other", 3L, 4L, false).also { registry.records += it }
+
+    @Test
+    fun aSendResumedAsTheDriveChangesDoesNotGoToTheOtherDrive() {
+        val held = CompletableDeferred<Unit>()
+        drive.importing = { held.await() }
+        val model = withSends()
+        model.sendsTheLargeFile()
+        val id = model.state.uploads.single().id
+        // Paused and resumed while the part on the wire is still going.
+        model.togglePause(id)
+        model.togglePause(id)
+
+        secondDrive()
+        repository.open(repository.drives.last(), null)
+        drive.importing = {}
+        held.completeExceptionally(BridgeException.Failed("cancelled", null))
+
+        assertEquals(1, drive.sent.size)
+        assertEquals("new" to false, sends.kept.single().let { it.drive to it.stopped })
+    }
+
+    @Test
+    fun aBatchKeepsItsDriveWhenAnotherIsOpenedMeanwhile() {
+        drive.importing = { CompletableDeferred<Unit>().await() }
+        val model =
+            AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, room = { 10 }, sends = sends)
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        secondDrive()
+
+        model.addFiles {
+            listOf(
+                PickedFile("small", 1).also {
+                    it.content = {
+                        repository.open(repository.drives.last(), null)
+                        ByteArrayInputStream(ByteArray(1))
+                    }
+                },
+                PickedFile("big", 100).also {
+                    it.content = { ByteArrayInputStream(ByteArray(1)) }
+                    it.descriptor = { 7 }
+                    it.source = "content://big"
+                },
+            )
+        }
+
+        assertEquals("new", sends.kept.single().drive)
+    }
+
+    @Test
+    fun addingFilesResumesThousandsOfPausedUploadsInOneCall() {
+        onTheDrive()
+        sends.resumeOnAdd = true
+        drive.queued = List(3) {
+            Queued(it.toULong() + 100uL, ByteArray(16), "p$it", 10uL, 0uL, UploadState.PAUSED)
+        }
+        val executor = OpenDriveExecutor().also { it.drive = BridgeUploadExecutor(drive) }
+        val model =
+            AppModel(repository = repository, executor = executor, login = login, room = { 100 }, sends = sends)
+        model.start()
+        model.openDrive(model.state.drives.single().id)
+
+        model.addFiles { listOf(PickedFile("a", 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } }) }
+
+        assertEquals(1 to 0, drive.resumedAll to drive.resumedOne)
     }
 
     @Test

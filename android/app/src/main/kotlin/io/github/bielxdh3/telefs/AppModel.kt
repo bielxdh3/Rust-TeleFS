@@ -312,6 +312,9 @@ class AppModel(
 
         /** Null while it is stopped. */
         var cancel: Cancellation? = null
+
+        /** The Wi-Fi or battery rule holds it back: it goes on by itself once the rule allows. */
+        var held = false
     }
 
     /** The sends in parts, by their place in the queue: negative, apart from the executor's. */
@@ -326,6 +329,7 @@ class AppModel(
         val status = when {
             saved.paused -> UploadStatus.Paused
             send.cancel != null -> UploadStatus.Uploading
+            send.held -> UploadStatus.Queued
             else -> UploadStatus.Failed
         }
         Upload(id, saved.name, saved.parent, saved.size, send.sent, status, inParts = true)
@@ -342,12 +346,14 @@ class AppModel(
     private fun send(id: Int, into: Destination, open: () -> Int) {
         val send = sending[id] ?: return
         if (send.cancel != null) return
-        val cancel = Cancellation()
-        send.cancel = cancel
         if (send.saved.stopped) {
             send.saved = send.saved.copy(stopped = false)
             keepSends()
         }
+        send.held = !maySend()
+        if (send.held) return showSends()
+        val cancel = Cancellation()
+        send.cancel = cancel
         showSends()
         scope.launch {
             val done = attempt {
@@ -360,8 +366,10 @@ class AppModel(
             }
             send.cancel = null
             cancel.close()
+            // Asked to stop, by the person or by a rule: that is not an error.
+            val asked = paused.remove(id) === cancel
             // Cancelled ones are gone from the list already.
-            if (done.isFailure && id in sending) {
+            if (done.isFailure && !asked && !send.held && id in sending) {
                 send.saved = send.saved.copy(stopped = true)
                 keepSends()
             }
@@ -375,8 +383,9 @@ class AppModel(
                 }
                 change()
             }
-            // Resumed while it was still stopping.
-            if (done.isFailure && cancel === paused.remove(id) && sending[id]?.saved?.paused == false) {
+            // Resumed while it was still stopping; with another drive open it waits for its own.
+            val again = sending[id]?.saved
+            if (done.isFailure && asked && again?.paused == false && again.drive == repository.openDrive) {
                 resumeSend(id)
             }
             showSends()
@@ -417,6 +426,18 @@ class AppModel(
         if (send.cancel == null) send(id, repository.destination()) { sends.open(source) } else showSends()
     }
 
+    /** The rules can stop allowing in the middle of a send: it stops where it is, keeping what went. */
+    private fun holdSends() {
+        if (maySend()) return
+        for ((id, send) in sending) {
+            val cancel = send.cancel ?: continue
+            if (send.held || send.saved.paused) continue
+            send.held = true
+            paused[id] = cancel
+            cancel.pause()
+        }
+    }
+
     /** What the end of the process cut off goes on by itself, under the same rules as a new send. */
     private fun resumeInterrupted() {
         if (state.offline || !maySend()) return
@@ -430,12 +451,13 @@ class AppModel(
         if (!sends.resumeOnAdd) return
         sending.filterValues { it.saved.paused && it.saved.drive == repository.openDrive }.keys.toList()
             .forEach(::resumeSend)
+        // In one call: one at a time, each reads the whole queue again.
         queue(
             {
-                val paused = executor.uploads()
-                    .filter { it.state == UploadState.PAUSED || it.state == UploadState.PAUSING }
-                paused.forEach(executor::resume)
-                paused.isNotEmpty()
+                val any = executor.uploads()
+                    .any { it.state == UploadState.PAUSED || it.state == UploadState.PAUSING }
+                if (any) executor.resumeAll()
+                any
             },
         ) { onUploadAction(false) }
     }
@@ -1746,6 +1768,7 @@ class AppModel(
             val copied = attempt {
                 // Asked once: the whole batch goes where it was picked for.
                 val into = repository.destination()
+                val drive = repository.openDrive
                 // One that fails does not keep the rest from going.
                 var broken: Exception? = null
                 for (file in files) {
@@ -1760,7 +1783,6 @@ class AppModel(
                         taken += name.lowercase()
                         // Copied whole while that leaves as much room again, so the original can go at once.
                         val descriptor = file.descriptor
-                        val drive = repository.openDrive
                         if (descriptor != null && drive != null && file.size > room() / 2) {
                             val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replacing)
                             sendInParts(saved, into, descriptor)
@@ -2010,7 +2032,14 @@ class AppModel(
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
         if (state.resendWait > 0) set(state.copy(resendWait = state.resendWait - 1))
-        if (state.screen == Screen.Main) refresh()
+        if (state.screen != Screen.Main) return
+        refresh()
+        // shortcut: the rules are watched while the app's screens exist; a watcher of its own
+        // would be needed if sends in parts ever ran under the service.
+        if (sending.isNotEmpty()) {
+            holdSends()
+            resumeInterrupted()
+        }
     }
 }
 
