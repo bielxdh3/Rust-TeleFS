@@ -5372,7 +5372,7 @@ mod tests {
             model
                 .take_requests()
                 .iter()
-                .any(|(_, body)| matches!(body, RequestBody::Diagnostics { .. }))
+                .any(|(_, body)| matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. }))
         };
         assert!(polls(&mut harness, 10), "at the newest line it updates");
 
