@@ -11358,6 +11358,82 @@ async fn a_watched_file_that_keeps_failing_is_not_sent_every_pass() {
     fx.agent.shutdown().await;
 }
 
+/// Review 6552545999: a cache that holds the watched folder, accepted when watching, does not
+/// lock the drive settings.
+#[tokio::test]
+async fn drive_settings_are_saved_with_the_watched_folder_inside_the_cache_location() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let settings = |cache_limit: u64| {
+        serde_json::from_value::<RequestBody>(serde_json::json!({
+            "type": "set_storage_options",
+            "drive": drive.id,
+            "cache_limit": cache_limit,
+            "read_cache": true,
+            "cache_dir": out.path().to_string_lossy(),
+        }))
+        .unwrap()
+    };
+    ok(&fx.agent, settings(20_000_000_000)).await;
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    ok(&fx.agent, settings(30_000_000_000)).await;
+    fx.agent.shutdown().await;
+}
+
+/// The names in the record of what a watched folder has sent.
+fn sent_names(record: &std::path::Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(record) else {
+        return Vec::new();
+    };
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    record["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let path = std::path::Path::new(entry[0].as_str().unwrap());
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// Review 6552545999: the record is saved in batches, not rewritten for every file sent.
+#[tokio::test]
+async fn the_record_of_what_was_sent_is_not_rewritten_for_every_file() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    let record = fx.paths.drive_dir(&drive.id).join("watch-sent.json");
+    let (reached, release) = fx.transport.hold_upload_of(b"second");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the second file was not sent");
+    // a.jpg has been sent, and the same pass is still busy with b.jpg
+    assert_eq!(sent_names(&record), Vec::<String>::new());
+
+    release.send(true).unwrap();
+    eventually("the end of the pass", || async {
+        sent_names(&record).len() == 2
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+/// Review 6552545999: a file that is gone from the folder leaves the record.
+#[tokio::test]
+async fn a_deleted_file_leaves_the_record_of_what_was_sent() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    let record = fx.paths.drive_dir(&drive.id).join("watch-sent.json");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the record", || async { sent_names(&record) == ["a.jpg"] }).await;
+
+    std::fs::remove_file(camera.join("a.jpg")).unwrap();
+    eventually("the record without it", || async {
+        sent_names(&record).is_empty()
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn telefs_data_is_not_a_folder_to_watch() {
     let fx = fixture(fast(), true).await;

@@ -2,9 +2,9 @@
 //! "/Backup/<folder>". On a move the original is deleted once the drive's file list is backed up.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{ImportOptions, Volume};
@@ -16,6 +16,10 @@ const FILE: &str = "watch.json";
 const SENT: &str = "watch-sent.json";
 /// A file that keeps failing is left for 2, 4, ... up to 2^this looks.
 const MAX_BACKOFF: u32 = 7;
+/// During a pass the record is saved after this many files sent, or this long: a crash sends
+/// at most those again.
+const SAVE_FILES: u32 = 100;
+const SAVE_AFTER: Duration = Duration::from_secs(10);
 
 pub(crate) fn load(drive_dir: &Path) -> Option<WatchFolder> {
     serde_json::from_slice(&std::fs::read(drive_dir.join(FILE)).ok()?).ok()
@@ -78,36 +82,51 @@ fn unfinished(name: &str) -> bool {
             .any(|end| name.ends_with(end))
 }
 
-/// The files under `folder`, with their folder names below it. Links are not followed.
-fn files(folder: &Path, below: &mut Vec<String>, out: &mut Vec<(PathBuf, Vec<String>, String)>) {
+/// The files under `folder`, with their folder names below it. Links are not followed. False
+/// when something could not be read, so a file not listed may still be there.
+fn files(
+    folder: &Path,
+    below: &mut Vec<String>,
+    out: &mut Vec<(PathBuf, Vec<String>, String)>,
+) -> bool {
     let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
+        return false;
     };
-    for entry in entries.flatten() {
-        let (Ok(kind), Ok(name)) = (entry.file_type(), entry.file_name().into_string()) else {
+    let mut whole = true;
+    for entry in entries {
+        let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
+            whole = false;
+            continue;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         if kind.is_dir() {
             below.push(name);
-            files(&entry.path(), below, out);
+            whole &= files(&entry.path(), below, out);
             below.pop();
         } else if kind.is_file() && !unfinished(&name) {
             out.push((entry.path(), below.clone(), name));
         }
     }
+    whole
 }
 
-/// Every file under `root` with its stamp.
-fn scan(root: &Path) -> Vec<(PathBuf, Vec<String>, String, Stamp)> {
-    let mut found = Vec::new();
-    files(root, &mut Vec::new(), &mut found);
-    found
+type Found = Vec<(PathBuf, Vec<String>, String, Stamp)>;
+
+/// Every file under `root` with its stamp, and whether that is all of them.
+fn scan(root: &Path) -> (Found, bool) {
+    let mut listed = Vec::new();
+    let mut whole = files(root, &mut Vec::new(), &mut listed);
+    let found = listed
         .into_iter()
         .filter_map(|(path, below, name)| {
-            let now = stamp(&path)?;
-            Some((path, below, name, now))
+            let now = stamp(&path);
+            whole &= now.is_some();
+            Some((path, below, name, now?))
         })
-        .collect()
+        .collect();
+    (found, whole)
 }
 
 /// `name`, then "stem (2).ext" and so on.
@@ -189,23 +208,39 @@ impl Watching {
         state
     }
 
-    fn remember(&self, drive_dir: &Path) {
-        // a folder no longer watched leaves no record behind
-        if load(drive_dir).is_none_or(|watch| watch.path != self.folder) {
-            return;
-        }
+    /// Writes the record, off the executor: it holds every file of the folder.
+    async fn remember(&self, drive_dir: &Path) {
         let record = Record {
             folder: self.folder.clone(),
             sent: self.sent.iter().map(|(p, s)| (p.clone(), *s)).collect(),
             removable: self.removable.clone(),
             adopt: self.adopt,
         };
-        let saved = serde_json::to_vec(&record)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| crate::drive::write_file_atomically(&drive_dir.join(SENT), &bytes));
+        let drive_dir = drive_dir.to_path_buf();
+        let saved = tokio::task::spawn_blocking(move || {
+            // a folder no longer watched leaves no record behind
+            if load(&drive_dir).is_none_or(|watch| watch.path != record.folder) {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+            crate::drive::write_file_atomically(&drive_dir.join(SENT), &bytes)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|saved| saved);
         if let Err(e) = saved {
             tracing::warn!("watched folder: could not save what was sent: {e}");
         }
+    }
+
+    /// Forgets the files that are no longer in the folder; whether the record changed.
+    fn forget_gone(&mut self, found: &Found) -> bool {
+        let here: HashSet<&PathBuf> = found.iter().map(|(path, ..)| path).collect();
+        let before = self.sent.len();
+        self.sent.retain(|path, _| here.contains(path));
+        self.seen.retain(|path, _| here.contains(path));
+        self.failed.retain(|path, _| here.contains(path));
+        self.sent.len() != before
     }
 
     /// One look at the folder: sends what is new or changed and has stopped changing. Returns
@@ -230,68 +265,81 @@ impl Watching {
             return problems;
         };
         let top = top.to_owned();
-        let Ok(found) = tokio::task::spawn_blocking(move || scan(&root)).await else {
+        let Ok((found, whole)) = tokio::task::spawn_blocking(move || scan(&root)).await else {
             return problems;
         };
-        for (path, below, name, now) in found {
-            if cancel.is_cancelled() {
-                return problems;
-            }
-            if self.seen.insert(path.clone(), now) != Some(now)
-                || self.sent.get(&path) == Some(&now)
-            {
-                continue;
-            }
-            if let Some((failed, _, skip)) = self.failed.get_mut(&path)
-                && *failed == now
-                && *skip > 0
-            {
-                *skip -= 1;
-                continue;
-            }
-            // stopped, moved elsewhere or Move switched while the file before was sent
-            if load(drive_dir).as_ref() != Some(watch) {
-                return problems;
-            }
-            let changed = self.sent.contains_key(&path);
-            let parts: Vec<String> = std::iter::once(top.clone()).chain(below).collect();
-            let adopt = self.adopt && !changed;
-            match send(volume, &path, &parts, &name, now.0, adopt, cancel).await {
-                Ok((dest, uploaded)) => {
-                    self.failed.remove(&path);
-                    self.sent.insert(path.clone(), now);
-                    if uploaded && watch.remove_originals {
-                        self.removable.push((path, now, dest));
-                    }
-                    if uploaded {
-                        self.remember(drive_dir);
-                    } else {
-                        unsaved = true;
-                    }
-                }
-                Err(_) if cancel.is_cancelled() => return problems,
-                Err(problem) => {
-                    tracing::warn!("watched folder: {problem}");
-                    let failures = match self.failed.get(&path) {
-                        Some((failed, n, _)) if *failed == now => n + 1,
-                        _ => 1,
-                    };
-                    if failures == 1 {
-                        problems.push(problem);
-                    }
-                    let skip = 1 << failures.min(MAX_BACKOFF);
-                    self.failed.insert(path, (now, failures, skip));
-                }
-            }
+        if whole {
+            unsaved |= self.forget_gone(&found);
         }
+        let (mut sent_since, mut saved_at) = (0, Instant::now());
+        // false when the pass was cut short
+        let through = 'files: {
+            for (path, below, name, now) in found {
+                if cancel.is_cancelled() {
+                    break 'files false;
+                }
+                if self.seen.insert(path.clone(), now) != Some(now)
+                    || self.sent.get(&path) == Some(&now)
+                {
+                    continue;
+                }
+                if let Some((failed, _, skip)) = self.failed.get_mut(&path)
+                    && *failed == now
+                    && *skip > 0
+                {
+                    *skip -= 1;
+                    continue;
+                }
+                // stopped, moved elsewhere or Move switched while the file before was sent
+                if load(drive_dir).as_ref() != Some(watch) {
+                    break 'files false;
+                }
+                let changed = self.sent.contains_key(&path);
+                let parts: Vec<String> = std::iter::once(top.clone()).chain(below).collect();
+                let adopt = self.adopt && !changed;
+                match send(volume, &path, &parts, &name, now.0, adopt, cancel).await {
+                    Ok((dest, uploaded)) => {
+                        self.failed.remove(&path);
+                        self.sent.insert(path.clone(), now);
+                        if uploaded && watch.remove_originals {
+                            self.removable.push((path, now, dest));
+                        }
+                        unsaved = true;
+                        sent_since += u32::from(uploaded);
+                        if sent_since >= SAVE_FILES
+                            || (sent_since > 0 && saved_at.elapsed() >= SAVE_AFTER)
+                        {
+                            self.remember(drive_dir).await;
+                            (unsaved, sent_since, saved_at) = (false, 0, Instant::now());
+                        }
+                    }
+                    Err(_) if cancel.is_cancelled() => break 'files false,
+                    Err(problem) => {
+                        tracing::warn!("watched folder: {problem}");
+                        let failures = match self.failed.get(&path) {
+                            Some((failed, n, _)) if *failed == now => n + 1,
+                            _ => 1,
+                        };
+                        if failures == 1 {
+                            problems.push(problem);
+                        }
+                        let skip = 1 << failures.min(MAX_BACKOFF);
+                        self.failed.insert(path, (now, failures, skip));
+                    }
+                }
+            }
+            true
+        };
         // the second look is the first that can send what was there from the start
-        self.looks += 1;
-        if self.looks >= 2 && self.adopt {
-            self.adopt = false;
-            unsaved = true;
+        if through {
+            self.looks += 1;
+            if self.looks >= 2 && self.adopt {
+                self.adopt = false;
+                unsaved = true;
+            }
         }
         if unsaved {
-            self.remember(drive_dir);
+            self.remember(drive_dir).await;
         }
         problems
     }
@@ -303,7 +351,7 @@ impl Watching {
     /// Call only once the file list with these files is backed up, with the setting in force
     /// now. An original that changed since it was sent, or whose copy is gone from the drive,
     /// stays, and so do all of them once Move is off for this folder.
-    pub(crate) fn remove_originals<S: RemoteStorage>(
+    pub(crate) async fn remove_originals<S: RemoteStorage>(
         &mut self,
         volume: &Volume<S>,
         watch: Option<&WatchFolder>,
@@ -318,6 +366,6 @@ impl Watching {
                 tracing::warn!("watched folder: could not delete {}: {e}", path.display());
             }
         }
-        self.remember(drive_dir);
+        self.remember(drive_dir).await;
     }
 }

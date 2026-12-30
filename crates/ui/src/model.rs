@@ -392,6 +392,9 @@ pub enum Action {
         publication_id: [u8; 16],
         paused: bool,
     },
+    ResumeAllUploads {
+        drive: Option<DriveId>,
+    },
     PauseAllUploads {
         drive: Option<DriveId>,
     },
@@ -587,7 +590,7 @@ enum Pending {
     CancelUpload(DriveId, u64, [u8; 16]),
     SetUploadPaused(DriveId, u64, [u8; 16], bool),
     PauseAllUploads(Option<DriveId>),
-    ResumeUploadPack,
+    ResumeUploads,
     CancelAllUploads,
     AuthStatus,
     Login,
@@ -854,6 +857,8 @@ pub struct Model {
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
     pub quitting: bool,
+    /// The user confirmed a stop of the agent; the window X no longer waits for the agent.
+    stop_asked: bool,
     window_visible: bool,
     pending: HashMap<Tag, Pending>,
     outbox: Vec<(Tag, RequestBody)>,
@@ -1050,6 +1055,7 @@ impl Model {
             prefs,
             env,
             quitting: false,
+            stop_asked: false,
             window_visible: true,
             pending: HashMap::new(),
             outbox: Vec::new(),
@@ -1604,8 +1610,25 @@ impl Model {
             Action::ResumePack { drive, pack } => {
                 self.request(
                     RequestBody::ResumeUploadPack { drive, pack },
-                    Pending::ResumeUploadPack,
+                    Pending::ResumeUploads,
                 );
+            }
+            Action::ResumeAllUploads { drive } => {
+                let shown = |id: &DriveId| drive.as_ref().is_none_or(|selected| selected == id);
+                let has_paused =
+                    self.uploads
+                        .files
+                        .iter()
+                        .any(|((id, _), file)| shown(id) && file.state == UploadFileState::Paused)
+                        || self.uploads.packs.iter().any(|(id, packs)| {
+                            shown(id) && packs.iter().any(|pack| pack.paused > 0)
+                        });
+                if has_paused {
+                    self.request(
+                        RequestBody::ResumeAllUploads { drive },
+                        Pending::ResumeUploads,
+                    );
+                }
             }
             Action::PauseAllUploads { drive } => {
                 let shown = |id: &DriveId| drive.as_ref().is_none_or(|selected| selected == id);
@@ -2636,6 +2659,7 @@ impl Model {
             }
             Action::ConfirmStopAgent => {
                 self.dialog = None;
+                self.stop_asked = true;
                 // A deliberate stop must not be undone by the automatic start.
                 self.agent_start_tried = true;
                 if self.busy.insert(Busy::Shutdown) {
@@ -2698,8 +2722,11 @@ impl Model {
                 if self.zoom_save_at.is_some() {
                     self.save_prefs();
                 }
-                if matches!(self.connection, Connection::Offline { .. })
-                    && !self.prefs.close_to_tray
+                // A second X, or one after "Stop agent", closes now: the agent may never answer.
+                let insisted =
+                    self.stop_asked || matches!(self.dialog, Some(Dialog::StopAgent { .. }));
+                if !self.prefs.close_to_tray
+                    && (insisted || matches!(self.connection, Connection::Offline { .. }))
                 {
                     self.quitting = true;
                     self.window_visible = false;
@@ -2707,6 +2734,8 @@ impl Model {
                     self.effects.push(Effect::Quit);
                 } else if !self.prefs.close_to_tray {
                     self.act(Action::Quit);
+                } else if self.dialog == Some(Dialog::CloseHint) {
+                    self.act(Action::ConfirmCloseHint);
                 } else if !self.prefs.tray_hint_shown {
                     self.dialog = Some(Dialog::CloseHint);
                 } else {
@@ -2737,7 +2766,13 @@ impl Model {
                     self.effects.push(Effect::ShowWindow);
                     self.act(Action::AskUnlock(id));
                 }
-                TrayCommand::Quit => self.act(Action::AskStopAgent),
+                TrayCommand::Quit => {
+                    if !self.window_visible {
+                        self.window_visible = true;
+                        self.effects.push(Effect::ShowWindow);
+                    }
+                    self.act(Action::AskStopAgent);
+                }
             },
             Action::Quit => self.act(Action::AskStopAgent),
         }
@@ -3302,7 +3337,7 @@ impl Model {
                     self.uploads.pausing.remove(&(drive, node));
                 }
             },
-            (Pending::PauseAllUploads(_) | Pending::ResumeUploadPack, result) => match result {
+            (Pending::PauseAllUploads(_) | Pending::ResumeUploads, result) => match result {
                 Ok(ResponseBody::Ack) => self.load_upload_progress(),
                 Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                 Ok(_) => {}

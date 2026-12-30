@@ -426,7 +426,7 @@ impl FakeAgent {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::Ack)
             }
-            PauseAllUploads { drive } => {
+            PauseAllUploads { drive } | ResumeAllUploads { drive } => {
                 if let Some(drive) = drive {
                     Self::find(&mut s, &drive)?;
                 }

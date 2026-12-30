@@ -427,6 +427,10 @@ pub enum RequestBody {
     PauseAllUploads {
         drive: Option<DriveId>,
     },
+    /// Resume all paused uploads on one drive, or across all mounted drives.
+    ResumeAllUploads {
+        drive: Option<DriveId>,
+    },
     /// Resume every paused file of one package of small files.
     ResumeUploadPack {
         drive: DriveId,
@@ -809,6 +813,7 @@ impl RequestBody {
             Transfers { drive }
             | UploadProgress { drive }
             | PauseAllUploads { drive }
+            | ResumeAllUploads { drive }
             | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
             UploadPackFiles { drive, .. } | ResumeUploadPack { drive, .. } => d(drive),
             CancelUpload { drive, path } => {

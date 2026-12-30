@@ -209,6 +209,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Resume upload", "Retomar envio"),
     ("Resume package", "Retomar pacote"),
     ("Pause all", "Pausar tudo"),
+    ("Resume all", "Retomar tudo"),
     ("Pausing...", "Pausando..."),
     ("Resuming...", "Retomando..."),
     ("RAM buffer", "Buffer de RAM"),

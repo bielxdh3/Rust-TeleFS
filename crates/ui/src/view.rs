@@ -3332,7 +3332,8 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
 fn drive_size_field(ui: &mut egui::Ui, size: &mut forms::DriveSize) {
     ui.horizontal(|ui| {
         let label = ui.label(tr("Drive size shown by Windows"));
-        let (response, typed) = number_box(ui, size.value as f64, 1.0..=f64::from(8 << 20), 0, "");
+        let range = 1.0..=size.unit.max_value() as f64;
+        let (response, typed) = number_box(ui, size.value as f64, range, 0, "");
         response.labelled_by(label.id);
         size.value = typed as _;
         let unit = egui::ComboBox::from_id_salt("drive_size_unit")
@@ -3344,6 +3345,8 @@ fn drive_size_field(ui: &mut egui::Ui, size: &mut forms::DriveSize) {
                 }
             });
         unit.response.labelled_by(label.id);
+        // the unit may have just changed under the number
+        size.value = size.value.min(size.unit.max_value());
     });
 }
 
@@ -3783,6 +3786,28 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_unit_change_keeps_the_drive_size_within_what_the_unit_allows() {
+        use crate::forms::{DriveSize, SizeUnit};
+        let mut harness = Harness::new_ui_state(
+            |ui, size: &mut DriveSize| super::drive_size_field(ui, size),
+            DriveSize {
+                value: 100,
+                unit: SizeUnit::Gb,
+            },
+        );
+        for (value, unit, kept) in [
+            (100, SizeUnit::Pb, 8),
+            (9000, SizeUnit::Tb, 8192),
+            (100, SizeUnit::Tb, 100),
+        ] {
+            *harness.state_mut() = DriveSize { value, unit };
+            harness.run();
+            assert_eq!(harness.state().value, kept, "{value} {}", unit.label());
+            assert!(harness.state().bytes().is_ok());
+        }
+    }
+
     use super::*;
     use crate::i18n::Lang;
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
