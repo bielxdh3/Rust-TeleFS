@@ -117,7 +117,7 @@ class GapsTest {
     @Test
     fun aLongQueueDrawsOnlyWhatIsNearTheScreen() {
         signIn()
-        val uploads = List(500) { Upload(it + 1, "file$it.bin", null, 1L shl 20) }
+        val uploads = List(500) { Upload(it + 1, "file$it.bin", null, 1L shl 20, 0, UploadStatus.Queued) }
         show(model.state.copy(uploads = uploads)) { UploadsScreen(model, it) }
 
         rule.onNodeWithText("file1.bin").assertExists()
