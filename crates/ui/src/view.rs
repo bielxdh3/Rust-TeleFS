@@ -5342,6 +5342,22 @@ mod tests {
         harness
     }
 
+    #[test]
+    fn the_drive_card_says_its_total_counts_everything_ever_sent() {
+        for (lang, label) in [
+            (crate::i18n::Lang::EnUs, "Sent since the start"),
+            (crate::i18n::Lang::PtBr, "Enviado desde o in\u{ed}cio"),
+        ] {
+            crate::i18n::set_lang(lang);
+            let mut state = logged_in_ui();
+            state.model.page = Page::Uploads;
+            state.model.drives = vec![sample_drive("d1", DriveState::Mounted)];
+            let harness = harness_for(state, vec2(1_280.0, 2_000.0));
+            harness.get_by_label(label);
+        }
+        crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    }
+
     fn sample_drive(id: &str, state: DriveState) -> DriveInfo {
         DriveInfo {
             id: id.into(),
