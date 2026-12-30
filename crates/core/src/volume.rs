@@ -985,6 +985,11 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(self.new_handle(node.id))
     }
 
+    /// The child `name` of the directory behind `h`, without listing the others.
+    pub fn lookup_handle(&self, h: Handle, name: &str) -> Result<Node> {
+        self.inner.catalog.lookup(self.node_of(h)?, name)
+    }
+
     /// Children of the directory behind `h`.
     pub fn list_handle(&self, h: Handle) -> Result<Vec<Node>> {
         self.inner.catalog.list(self.node_of(h)?)
