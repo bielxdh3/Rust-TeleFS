@@ -41,10 +41,16 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
 
     var reachable = true
 
-    override suspend fun check(cancel: Cancellation) =
-        if (reachable) stored else throw BridgeException.Failed("network_transient", null)
+    override suspend fun check(cancel: Cancellation): LoginState {
+        slow?.await()
+        return if (reachable) stored else throw BridgeException.Failed("network_transient", null)
+    }
 
     var delivery = CodeDelivery.PHONE
+
+    /** Holds the check, or the answer to a code, until completed. */
+    var slow: CompletableDeferred<Unit>? = null
+    var codeFailure = "code_invalid"
 
     override suspend fun account(cancel: Cancellation) = AccountInfo("Ana Souza", "5511987654321")
 
@@ -59,7 +65,8 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
     }
 
     override suspend fun submitCode(code: String, cancel: Cancellation): LoginState {
-        if (code != "24680") throw BridgeException.Failed("code_invalid", null)
+        slow?.await()
+        if (code != "24680") throw BridgeException.Failed(codeFailure, null)
         return LoginState.PasswordRequired("a hint")
     }
 
@@ -341,6 +348,52 @@ class RealAccountTest {
         onTheDrive()
         drive.binned += TrashItem(50uL, "/old.txt", 7uL, 0L)
         model.openTrash()
+    }
+
+    @Test
+    fun aTapThatSendsNoCodeRemovesNothingFromThePhone() {
+        var removed = 0
+        model.onSignOut = { removed++ }
+        // A slow network: the stored session is still being checked behind the phone screen.
+        val check = CompletableDeferred<Unit>()
+        login.slow = check
+        model.start()
+
+        model.sendCode("11987654321", "+55")
+        assertEquals(0, removed)
+
+        login.stored = LoginState.LoggedIn
+        check.complete(Unit)
+        // The keyboard's "Done" works with the button disabled.
+        model.setOffline(true)
+        model.sendCode("11987654321", "+55")
+        assertEquals(0, removed)
+        assertEquals(emptyList<String>(), login.calls)
+    }
+
+    @Test
+    fun anExpiredCodeGoesBackToAskForANewOne() {
+        login.codeFailure = "code_expired"
+        model.sendCode("11987654321", "+55")
+
+        model.submitCode("11111")
+
+        assertEquals(Screen.Phone, state.screen)
+        assertEquals(SignInError.CodeExpired, state.error)
+    }
+
+    @Test
+    fun aLateRefusalOfACodeDoesNotShowUnderTheNumber() {
+        model.sendCode("11987654321", "+55")
+        val answer = CompletableDeferred<Unit>()
+        login.slow = answer
+        model.submitCode("11111")
+
+        model.usePhone()
+        answer.complete(Unit)
+
+        assertEquals(Screen.Phone, state.screen)
+        assertEquals(null, state.error)
     }
 
     @Test
