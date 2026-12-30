@@ -351,15 +351,19 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 if (!state.demo && !state.readOnly) {
                     IconButton({ folderPicker.launch(null) }) { Icon(Icons.upload, stringResource(R.string.send_folder)) }
                 }
-                IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
+                if (!state.readOnly) {
+                    IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
+                }
             }
         }
         if (!choosing && state.folder != null && !state.catalogError) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                 StarButton(model, state, state.folder!!.id)
-                IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
-                IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
-                IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
+                if (!state.readOnly) {
+                    IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
+                    IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+                    IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
+                }
             }
             if (!state.demo) KeepFolder(model, state, state.folder!!.id)
         }

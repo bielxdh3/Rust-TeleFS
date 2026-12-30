@@ -1079,6 +1079,12 @@ class AppModel(
         }
     }
 
+    /** Makes a change on the drive open now: switching while it runs does not move it to another. */
+    private fun edit(act: suspend Repository.() -> Unit) {
+        val drive = repository.held()
+        change { drive.act() }
+    }
+
     /** Changes a real drive, then reads it again: what it holds is what is shown. */
     private fun change(act: suspend () -> Unit = {}) {
         val mine = session0
@@ -1135,7 +1141,7 @@ class AppModel(
         change()
     }
 
-    fun restoreTrashed(id: Int) = change { repository.restore(id) }
+    fun restoreTrashed(id: Int) = edit { restore(id) }
 
     fun askEmptyTrash() = set(state.copy(emptyingTrash = true))
 
@@ -1143,7 +1149,7 @@ class AppModel(
 
     fun emptyTrash() {
         keepTrash()
-        change { repository.emptyTrash() }
+        edit { emptyTrash() }
     }
 
     /** Back to the list of drives, still signed in: the queue is left alone. */
@@ -1387,7 +1393,7 @@ class AppModel(
         if (state.readOnly) return set(state.copy(deletingFolder = false))
         if (login != null) {
             set(state.copy(folderId = folder.parent, query = "", deletingFolder = false))
-            return change { repository.deleteFolder(folder.id) }
+            return edit { deleteFolder(folder.id) }
         }
         val gone = mutableSetOf(folder.id)
         do {
@@ -1429,7 +1435,7 @@ class AppModel(
         val free = nameIn(parent, entry.name, id)
         // The open file stays open, now in the folder it went to.
         if (state.fileId == id) set(state.copy(folderId = parent))
-        if (login != null) return change { repository.move(id, parent, free) }
+        if (login != null) return edit { move(id, parent, free) }
         set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(parent = parent, name = free) else it }))
     }
 
@@ -1439,7 +1445,7 @@ class AppModel(
             val parent = state.folderId
             val free = nameIn(parent, name)
             set(state.copy(query = ""))
-            return change { repository.createFolder(parent, free) }
+            return edit { createFolder(parent, free) }
         }
         val folder = Entry(nextId++, nameIn(state.folderId, name), state.folderId, true, 0, LocalDate.now(), true)
         set(state.copy(entries = state.entries + folder, query = ""))
@@ -1449,7 +1455,7 @@ class AppModel(
         val entry = state.entries.find { it.id == id } ?: return
         if (!valid(name) || state.readOnly) return
         val free = nameIn(entry.parent, name, id)
-        if (login != null) return change { repository.rename(id, free) }
+        if (login != null) return edit { rename(id, free) }
         set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(name = free) else it }))
     }
 
@@ -1457,7 +1463,7 @@ class AppModel(
         if (state.readOnly || state.entries.none { it.id == id && !it.isFolder }) return
         if (login != null) {
             set(state.copy(fileId = null))
-            return change { repository.delete(id) }
+            return edit { delete(id) }
         }
         set(state.copy(entries = state.entries.filterNot { it.id == id }, fileId = null))
     }
@@ -1627,7 +1633,7 @@ class AppModel(
         val names = chosen.associate { entry ->
             entry.id to freeName(entry.name, taken).also { taken += it.lowercase() }
         }
-        if (login != null) return change { for ((id, name) in names) repository.move(id, parent, name) }
+        if (login != null) return edit { for ((id, name) in names) move(id, parent, name) }
         set(state.copy(entries = state.entries.map { e -> names[e.id]?.let { e.copy(parent = parent, name = it) } ?: e }))
     }
 
@@ -1642,8 +1648,8 @@ class AppModel(
         set(state.copy(selected = emptySet()))
         if (state.readOnly || chosen.isEmpty()) return
         if (login != null) {
-            return change {
-                for (entry in chosen) if (entry.isFolder) repository.deleteFolder(entry.id) else repository.delete(entry.id)
+            return edit {
+                for (entry in chosen) if (entry.isFolder) deleteFolder(entry.id) else delete(entry.id)
             }
         }
         val gone = chosen.map { it.id }.toMutableSet()

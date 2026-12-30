@@ -73,6 +73,9 @@ interface Repository {
 
     fun emptyTrash() = Unit
 
+    /** The open drive's changes, which stay on it even if another one is opened meanwhile. */
+    fun held(): Repository = this
+
     /** The open drive as a place to copy into, which stays it however long the copying takes. */
     fun destination(): Destination = Destination { _, _, _ -> }
 

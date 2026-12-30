@@ -125,6 +125,15 @@ class BridgeRepository(
 
     private fun drive() = open ?: throw IOException("No drive is open")
 
+    override fun held(): Repository {
+        val drive = open
+        val id = openId
+        return BridgeRepository(registry, keys, passwords, showsTrashFolder, kept).also {
+            it.open = drive
+            it.openId = id
+        }
+    }
+
     private fun children(id: ULong): List<Node> {
         val all = mutableListOf<Node>()
         do {
