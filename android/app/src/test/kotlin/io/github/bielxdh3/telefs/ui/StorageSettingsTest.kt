@@ -65,6 +65,10 @@ class StorageSettingsTest {
         rule.setContent { TeleFsTheme(false) { SettingsScreen(model, state, "", {}, lock) { _, _ -> {} } } }
     }
 
+    private fun openAdvanced() {
+        rule.onNodeWithText("Advanced").performScrollTo().performClick()
+    }
+
     @Test
     fun checkingAfterSendingStartsOnAndAppliesAtOnce() {
         settings()
@@ -81,6 +85,7 @@ class StorageSettingsTest {
     @Test
     fun theCacheSizeStartsAtTwoGigabytesAndAppliesWhenEditingEnds() {
         settings()
+        openAdvanced()
         val size = rule.onNode(hasSetTextAction() and hasText("Cache for opening files (on disk)"))
         size.performScrollTo().assertTextContains("2")
         size.assertTextContains("GB")
@@ -110,6 +115,7 @@ class StorageSettingsTest {
         val lock = AppLock(false, { false }, { 0 }) {}
         var shown by mutableStateOf(true)
         rule.setContent { TeleFsTheme(false) { if (shown) SettingsScreen(model, state, "", {}, lock) { _, _ -> {} } } }
+        openAdvanced()
         rule.onNode(hasSetTextAction() and hasText("Cache for opening files (on disk)"))
             .performScrollTo().performTextReplacement("7")
 
@@ -122,6 +128,7 @@ class StorageSettingsTest {
     @Test
     fun theCacheCanBeCleared() {
         settings()
+        openAdvanced()
 
         rule.onNodeWithText("Clear cache").performScrollTo().performClick()
 

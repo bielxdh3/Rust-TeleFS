@@ -7,7 +7,6 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -46,9 +45,7 @@ class SettingsRulesTest {
     }
 
     private fun openAdvanced() {
-        if (rule.onAllNodesWithText("Advanced").fetchSemanticsNodes().isNotEmpty()) {
-            rule.onNodeWithText("Advanced").performScrollTo().performClick()
-        }
+        rule.onNodeWithText("Advanced").performScrollTo().performClick()
     }
 
     @Test
