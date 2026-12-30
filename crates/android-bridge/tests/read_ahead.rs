@@ -7,7 +7,7 @@ use telefs_android_bridge::facade::{Drive, MAX_READ, OpenFile};
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::ROOT_ID;
 use telefs_core::storage::{MemoryStorage, Op, RemoteStorage};
-use telefs_core::volume::{RemoteViewFile, Volume, VolumeConfig};
+use telefs_core::volume::{DeviceResourceProfile, RemoteViewFile, Volume, VolumeConfig};
 
 const CHUNK: u64 = MAX_READ as u64;
 const HALF: u32 = MAX_READ / 2;
@@ -21,13 +21,17 @@ struct Fx {
 
 /// An uploaded file of three chunks, opened with nothing of it cached.
 async fn fx() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = Arc::new(MemoryStorage::new());
     let config = VolumeConfig {
         disk_free_reserve_percent: 0,
         ..VolumeConfig::default()
     };
-    let data: Vec<u8> = (0..3 * CHUNK).map(|i| (i % 251) as u8).collect();
+    fx_with(3, config).await
+}
+
+async fn fx_with(chunks: u64, config: VolumeConfig) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let data: Vec<u8> = (0..chunks * CHUNK).map(|i| (i % 251) as u8).collect();
 
     let volume = Volume::open(dir.path(), storage.clone(), config.clone()).unwrap();
     let handle = volume.create("/f").unwrap();
@@ -93,6 +97,46 @@ async fn a_sequential_read_fetches_the_next_chunk_ahead() {
         3,
         "no chunk was downloaded twice"
     );
+}
+
+/// A file read in order keeps several chunks on their way: with one, a download waits out a round
+/// trip for every MiB.
+#[tokio::test]
+async fn a_long_sequential_read_keeps_three_chunks_ahead() {
+    let mut config = VolumeConfig::default();
+    DeviceResourceProfile::from_snapshot(8 << 30, 64 << 30).apply_to(&mut config);
+    config.memory_staging = false;
+    config.disk_free_reserve_percent = 0;
+    let fx = fx_with(8, config).await;
+
+    for chunk in 0..4 {
+        read_chunk(&fx, chunk).await;
+    }
+    // The four read, and three more on their way.
+    wait_for_gets(&fx, 7).await;
+    settle().await;
+    assert_eq!(fx.storage.calls(Op::Get), 7, "no further than that");
+
+    for chunk in 4..8 {
+        read_chunk(&fx, chunk).await;
+    }
+    settle().await;
+    assert_eq!(
+        fx.storage.calls(Op::Get),
+        8,
+        "no chunk was downloaded twice"
+    );
+    fx.file.close().unwrap();
+}
+
+async fn read_chunk(fx: &Fx, chunk: u64) {
+    let got = fx
+        .file
+        .read_at(chunk * CHUNK, MAX_READ, &Cancellation::new())
+        .await
+        .unwrap();
+    let from = (chunk * CHUNK) as usize;
+    assert!(got == fx.data[from..from + CHUNK as usize], "chunk {chunk}");
 }
 
 #[tokio::test]
