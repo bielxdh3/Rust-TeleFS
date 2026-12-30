@@ -62,6 +62,9 @@ pub fn prepare_directory_mount_point(mount_point: &str) -> Result<(), String> {
 
 /// Whether `path` links to a volume (`Volume{guid}`) that is not there any more. Anything that
 /// cannot be told apart from a live target counts as alive.
+///
+/// WinFsp links a folder drive to `\Device\Volume{guid}\`, a name the mount manager never learns,
+/// so a device path is asked for as it is.
 fn is_dead_volume_link(path: &std::path::Path) -> bool {
     let Ok(target) = std::fs::read_link(path) else {
         return false;
@@ -73,7 +76,12 @@ fn is_dead_volume_link(path: &std::path::Path) -> bool {
     else {
         return false;
     };
-    matches!(std::fs::metadata(format!(r"\\?\{volume}\")),
+    let probe = if target.starts_with(r"\Device\") {
+        format!(r"\\?\GLOBALROOT{target}")
+    } else {
+        format!(r"\\?\{volume}\")
+    };
+    matches!(std::fs::metadata(probe),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
