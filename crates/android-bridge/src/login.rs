@@ -160,6 +160,8 @@ impl<T: Transport> Login<T> {
 
 fn delivery(info: Option<CodeInfo>) -> CodeDelivery {
     match info.map(|info| info.via) {
+        Some(CodeVia::Sms) => CodeDelivery::Sms,
+        Some(CodeVia::Call) => CodeDelivery::Call,
         Some(CodeVia::Email) => CodeDelivery::Email,
         Some(CodeVia::EmailSetupSent) => CodeDelivery::EmailSetupSent,
         Some(CodeVia::EmailSetup) => CodeDelivery::EmailSetup,

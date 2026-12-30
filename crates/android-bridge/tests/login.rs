@@ -78,6 +78,8 @@ async fn a_requested_code_says_how_it_was_delivered() {
     let cancel = Cancellation::new();
     for (via, delivery) in [
         (CodeVia::App, ffi::CodeDelivery::Phone),
+        (CodeVia::Sms, ffi::CodeDelivery::Sms),
+        (CodeVia::Call, ffi::CodeDelivery::Call),
         (CodeVia::Other, ffi::CodeDelivery::Phone),
         (CodeVia::Email, ffi::CodeDelivery::Email),
         (CodeVia::EmailSetupSent, ffi::CodeDelivery::EmailSetupSent),

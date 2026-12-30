@@ -208,12 +208,9 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             // Announced when it changes; the numbers around it are not.
             Text(status(upload, state.offline, state.demo), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            val left = upload.secondsLeft()
-            if (left != null && upload.status == UploadStatus.Uploading && !state.offline) {
-                Text(
-                    stringResource(R.string.speed_left, formatSize(upload.sent / upload.seconds, locale), ((left + 59) / 60).toInt()),
-                    color = muted,
-                )
+            val speed = upload.speed()
+            if (speed != null && upload.status == UploadStatus.Uploading && !state.offline) {
+                Text(stringResource(R.string.speed, formatSize(speed, locale)), color = muted)
             }
         }
         // They share the width, and wrap so no word breaks at large text sizes.

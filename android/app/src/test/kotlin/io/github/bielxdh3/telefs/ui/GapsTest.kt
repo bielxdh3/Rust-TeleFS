@@ -107,11 +107,12 @@ class GapsTest {
     }
 
     @Test
-    fun theTimeLeftIsGivenInMinutes() {
+    fun noTimeLeftIsShownOnlyTheSpeed() {
         signIn()
         val upload = Upload(1, "VID_1.mp4", null, 1000L shl 20, 100L shl 20, UploadStatus.Uploading, 10)
         show(model.state.copy(uploads = listOf(upload))) { UploadsScreen(model, it) }
-        rule.onNodeWithText("2 min left", substring = true).assertExists()
+        rule.onNodeWithText("/s", substring = true).assertExists()
+        rule.onNodeWithText("min left", substring = true).assertDoesNotExist()
     }
 
     @Test

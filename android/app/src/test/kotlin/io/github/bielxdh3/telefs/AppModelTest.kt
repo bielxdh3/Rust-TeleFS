@@ -176,13 +176,13 @@ class AppModelTest {
     }
 
     @Test
-    fun theTimeLeftWaitsForFiveSecondsOfSample() {
+    fun theSpeedWaitsForFiveSecondsOfSample() {
         signIn()
         model.addUpload()
         repeat(4) { second() }
-        assertNull(upload().secondsLeft())
+        assertNull(upload().speed())
         second()
-        assertTrue(upload().secondsLeft()!! > 0)
+        assertTrue(upload().speed()!! > 0)
     }
 
     @Test

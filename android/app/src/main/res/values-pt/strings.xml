@@ -62,7 +62,7 @@
     <string name="percent">%1$d%%</string>
     <string name="progress">Progresso do envio</string>
     <string name="bytes_of">%1$s de %2$s</string>
-    <string name="speed_left">%1$s/s · faltam %2$d min</string>
+    <string name="speed">%1$s/s</string>
     <string name="pause">Pausar</string>
     <string name="resume">Retomar</string>
     <string name="cancel">Cancelar</string>
@@ -271,6 +271,8 @@
     <string name="phone_folder">Celular</string>
     <string name="rename_drive">Renomear drive</string>
     <string name="rename_drive_failed">Não foi possível renomear o drive. Confira a conexão e tente de novo.</string>
+    <string name="code_sms">O Telegram enviou o código por SMS.</string>
+    <string name="code_call">O Telegram vai ligar para o seu telefone e dizer o código.</string>
     <string name="code_email">O Telegram enviou um código para o seu e-mail de login.</string>
     <string name="code_email_setup">Cadastre um e-mail de login nesta conta em outro aparelho ou no computador e peça um novo código.</string>
     <string name="note_open_failed">Não foi possível abrir o arquivo. Tente de novo.</string>
