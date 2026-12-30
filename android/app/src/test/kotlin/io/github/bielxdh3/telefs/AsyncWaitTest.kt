@@ -193,6 +193,31 @@ class AsyncWaitTest {
     }
 
     @Test
+    fun aCopyStillBeingMadeDoesNotHoldUpAnotherFile() {
+        val asked = mutableListOf<Int>()
+        val shared = mutableListOf<String>()
+        val folder = Files.createTempDirectory("share").toFile()
+        model.onShare = { file ->
+            asked += file.id
+            model.sharing(file) { File(folder, file.name).apply { writeText("x") } }
+        }
+        model.onShareReady = { shared += it.name }
+        signIn()
+        model.openFile(4)
+        model.openWith()
+        model.back()
+
+        model.openFile(5)
+        assertFalse(state.opening)
+        model.openWith()
+        answer()
+
+        assertEquals(listOf(4, 5), asked)
+        assertEquals(listOf(state.file!!.name), shared)
+        assertFalse(state.opening)
+    }
+
+    @Test
     fun anAddedDriveDoesNotOpenOnceItsScreenWasLeft() {
         model.qrScanned()
         answer()

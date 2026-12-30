@@ -35,6 +35,7 @@ import android.widget.VideoView
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -171,7 +172,8 @@ private fun Player(file: File) {
     var view by remember { mutableStateOf<VideoView?>(null) }
     var playing by remember(file) { mutableStateOf(false) }
     var failed by remember(file) { mutableStateOf(false) }
-    var position by remember(file) { mutableStateOf(0) }
+    // Saved: turning the phone recreates the screen.
+    var position by rememberSaveable(file.path) { mutableStateOf(0) }
     var length by remember(file) { mutableStateOf(0) }
     LaunchedEffect(playing) {
         while (playing) {

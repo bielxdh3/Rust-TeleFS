@@ -627,7 +627,9 @@ class AppModel(
         openDrive(session[1].toInt())
     }
 
-    private fun set(new: AppState) {
+    private fun set(next: AppState) {
+        // The spinner is the open file's own: another file's copy does not show on it.
+        val new = next.copy(opening = preparing?.let { it.view && it.file == next.fileId } == true)
         // Progress is not written, so this changes only when the list or a status does.
         // shortcut: the last 50; Android caps the lasting permissions an app holds.
         val listedDownloads = new.downloads.takeLast(50).map(::savedLine)
@@ -1178,7 +1180,10 @@ class AppModel(
     var onSignOut: () -> Unit = {}
 
     /** The share being prepared, null when there is none. Signing out forgets it. */
-    private var preparing: Any? = null
+    private var preparing: Preparing? = null
+
+    /** The copy being made: of which file, and whether to look at it here. */
+    private class Preparing(val file: Int, val view: Boolean)
 
     /** The drive [AppState.entries] belongs to, also while another one is being chosen. */
     private val listedDrive get() = (state.switchingFrom ?: state.drive)?.id
@@ -1268,7 +1273,8 @@ class AppModel(
 
     private fun handOut(view: Boolean) {
         val file = reachable() ?: return
-        if (preparing != null) return
+        // Another file does not wait for this copy: asking for it drops this one.
+        if (preparing?.file == file.id) return
         viewing = view
         set(state.copy(handOutNote = null))
         onShare(file)
@@ -1276,10 +1282,10 @@ class AppModel(
 
     /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
     fun sharing(file: Entry, copy: suspend () -> File) {
-        val mine = Any()
-        preparing = mine
         val open = viewing
-        if (open) set(state.copy(opening = true))
+        val mine = Preparing(file.id, open)
+        preparing = mine
+        set(state)
         scope.launch {
             var made: File? = null
             var handedOut = false
@@ -1301,7 +1307,7 @@ class AppModel(
                 if (!handedOut) made?.parentFile?.deleteRecursively()
                 if (preparing === mine) {
                     preparing = null
-                    if (state.opening) set(state.copy(opening = false))
+                    set(state)
                 }
             }
         }
