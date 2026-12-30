@@ -3181,9 +3181,9 @@ fn assert_no_overall_percent(state: UploadsState) {
     let rows = painted(&harness);
     assert!(!rows.iter().any(|row| row.ends_with('%')), "{rows:?}");
     assert!(harness.query_by_label("All in progress").is_none());
-    harness.get_by_label("Still receiving from Windows");
-    harness.get_by_label("Received: 1.0 KB");
-    harness.get_by_label("Sent: 375 B");
+    harness.get_by_label("Windows is still copying");
+    harness.get_by_label("Received from Windows: 1 files · 1.0 KB");
+    harness.get_by_label("Sent: 0 files · 375 B");
 }
 
 #[test]
@@ -3225,6 +3225,22 @@ fn the_percent_returns_once_windows_hands_nothing_more() {
     let harness = uploads_harness_with(state);
     harness.get_by_label("All in progress");
     assert!(painted(&harness).iter().any(|row| row.ends_with('%')));
+}
+
+#[test]
+fn an_open_package_has_no_percentage_of_its_own() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    state.open_pack = Some(OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 0,
+        total: 1,
+        files: vec![file(UploadFileState::Sending)],
+    });
+    let rows = painted(&uploads_harness_with(state));
+    let shares = rows.iter().filter(|row| row.ends_with('%')).count();
+    assert_eq!(shares, 1, "only the whole transfer's: {rows:?}");
 }
 
 #[test]
