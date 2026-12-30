@@ -2250,6 +2250,55 @@ async fn deleted_files_are_counted_once_and_folders_are_not() {
     assert_eq!(v.take_deleted_files(), 0);
 }
 
+/// A dirty file on disk that no one has flushed: its writer only closed it.
+async fn unflushed_file(v: &Vol) {
+    let h = v.create("/a").unwrap();
+    v.write(h, 0, b"data").await.unwrap();
+    v.close(h).unwrap();
+}
+
+// Explorer opens every file it deletes; each cleanup of a handle that changed nothing fsynced
+#[tokio::test]
+async fn settling_a_handle_that_wrote_nothing_flushes_nothing() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    unflushed_file(&v).await;
+    let reader = v.open_file("/a").unwrap();
+    let before = v.sync_counters();
+
+    v.settle_writes(reader).unwrap();
+
+    assert_eq!(v.sync_counters(), before);
+    assert_eq!(v.take_delete_costs().1, 0);
+}
+
+#[tokio::test]
+async fn settling_a_handle_that_wrote_makes_the_file_durable() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = v.create("/a").unwrap();
+    v.write(h, 0, b"data").await.unwrap();
+    let before = v.sync_counters();
+
+    v.settle_writes(h).unwrap();
+
+    let after = v.sync_counters();
+    assert_eq!(after.file_fsyncs, before.file_fsyncs + 1);
+    assert!(after.durable_commits > before.durable_commits);
+    assert_eq!(v.take_delete_costs().1, 1);
+}
+
+#[tokio::test]
+async fn the_time_spent_deleting_is_reported_once() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    unflushed_file(&v).await;
+    v.delete("/a").unwrap();
+
+    assert!(v.take_delete_costs().0 > Duration::ZERO);
+    assert_eq!(v.take_delete_costs().0, Duration::ZERO);
+}
+
 /// Two queued small files, and the next job that is given back fails to be.
 async fn two_jobs_and_a_failing_requeue(fx: &Fx) -> (Vol, NodeId) {
     let v = fx.open("boot");

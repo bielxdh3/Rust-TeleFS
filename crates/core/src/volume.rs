@@ -453,6 +453,9 @@ struct Inner<S> {
     active_upload_parts: AtomicU64,
     /// Files deleted since the agent last asked, for one summary log line.
     deleted_files: AtomicU64,
+    /// Microseconds spent deleting those files, and cleanups that had something to flush.
+    delete_micros: AtomicU64,
+    cleanup_flushes: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -819,6 +822,8 @@ impl<S: RemoteStorage> Volume<S> {
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
                 deleted_files: AtomicU64::new(0),
+                delete_micros: AtomicU64::new(0),
+                cleanup_flushes: AtomicU64::new(0),
                 previews,
                 recent_runs: Mutex::default(),
                 cfg,
@@ -1092,6 +1097,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Delete a file or an empty directory (logical tombstone).
     pub fn delete(&self, path: &str) -> Result<()> {
+        let started = Instant::now();
         self.require_writable()?;
         let node = self.resolve(path)?;
         if self.inner.catalog.in_remote_view(&node)? {
@@ -1114,6 +1120,12 @@ impl<S: RemoteStorage> Volume<S> {
         }
         st.bump_all();
         self.cancel_node(node.id);
+        if node.kind == NodeKind::File {
+            let micros = started.elapsed().as_micros().max(1) as u64;
+            self.inner
+                .delete_micros
+                .fetch_add(micros, Ordering::Relaxed);
+        }
         removed
     }
 
@@ -1400,6 +1412,30 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         Ok(())
+    }
+
+    /// The last user handle of a file is closing: make what it changed durable and complete.
+    pub fn settle_writes(&self, h: Handle) -> Result<()> {
+        let owes = lock(&self.inner.handles)
+            .get(&h.0)
+            .map(|open| open.wrote || open.creating)
+            .ok_or(CoreError::BadHandle)?;
+        // a handle that only read has nothing to make durable: its close still queues the file
+        if !owes {
+            return Ok(());
+        }
+        self.inner.cleanup_flushes.fetch_add(1, Ordering::Relaxed);
+        let flushed = self.flush(h);
+        // RAM-only data cannot be flushed, but the application is done with it all the same
+        self.finish_writes(h).and(flushed)
+    }
+
+    /// Time spent deleting files and cleanups that flushed, since the previous call.
+    pub fn take_delete_costs(&self) -> (Duration, u64) {
+        (
+            Duration::from_micros(self.inner.delete_micros.swap(0, Ordering::Relaxed)),
+            self.inner.cleanup_flushes.swap(0, Ordering::Relaxed),
+        )
     }
 
     /// How many disk flushes the volume has issued (for latency guards and diagnostics).
