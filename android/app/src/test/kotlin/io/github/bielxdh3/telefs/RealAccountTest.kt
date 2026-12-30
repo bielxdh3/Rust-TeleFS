@@ -654,6 +654,37 @@ class RealAccountTest {
     }
 
     @Test
+    fun aSignInAfterTelegramEndedTheSessionLeavesNothingOfTheAccountBefore() {
+        var copies = 1
+        val store = object : KeptFiles {
+            override fun has(drive: String, file: Entry) = false
+            override suspend fun keep(drive: String, file: Entry) = Unit
+            override fun drop(drive: String, file: Entry) = Unit
+            override fun clear() {
+                copies = 0
+            }
+        }
+        val marks = MemoryMarks().apply {
+            downloads = listOf(savedLine(Download(1, "private.pdf", 5, "content://saved/1", 5, DownloadStatus.Done)))
+            kept = listOf("d/1")
+            left = listOf("d/2")
+        }
+        val model = AppModel(
+            repository = repository, executor = OpenDriveExecutor(), login = login, marks = marks, kept = store,
+        )
+        var shares = 1
+        model.onSignOut = { shares = 0 }
+        // Telegram no longer knows this phone: the sign-in screen, with no one having signed out.
+        model.start()
+
+        model.sendCode("11987654321", "55")
+
+        assertEquals(emptyList<Download>(), model.state.downloads)
+        assertEquals(emptyList<String>(), marks.downloads + marks.kept + marks.left)
+        assertEquals(0 to 0, copies to shares)
+    }
+
+    @Test
     fun theSettingsShowTheAccountThatSignedInUntilItSignsOut() {
         onTheDrive()
 
