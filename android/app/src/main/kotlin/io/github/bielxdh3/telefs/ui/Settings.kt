@@ -411,6 +411,7 @@ fun BackupSection(
     onChoose: () -> Unit,
     onStop: (String) -> Unit,
     onMove: (String, Boolean) -> Unit = { _, _ -> },
+    unreadable: Set<String> = emptySet(),
 ) {
     var leaving by remember { mutableStateOf<BackupFolder?>(null) }
     var moving by remember { mutableStateOf<BackupFolder?>(null) }

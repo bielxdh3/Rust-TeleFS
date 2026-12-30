@@ -279,6 +279,7 @@ private class FakePhone : PhoneFolders {
     var opened: (String) -> Unit = {}
     var modified = 1L
     var content = ByteArray(1)
+    var gone = false
     val deleted = mutableListOf<String>()
 
     override fun delete(source: String) {
@@ -287,6 +288,7 @@ private class FakePhone : PhoneFolders {
 
     override fun files(tree: String): List<PhoneFile> {
         looked++
+        if (gone) throw java.io.IOException("The card is out")
         return names.map { PhoneFile(it, 1, modified, "$tree/$it") }
     }
 
@@ -1170,6 +1172,22 @@ class RealAccountTest {
 
         assertEquals(2, phone.looked)
         assertEquals(listOf("a.jpg", "a.jpg"), drive.files.map { it.stat().name })
+    }
+
+    @Test
+    fun aFolderThatCannotBeReadIsSaidSoAndChoosingItAgainBacksItUp() {
+        val model = backingUp()
+        phone.gone = true
+
+        model.addBackupFolder("content://camera", "Camera")
+
+        assertEquals(setOf("content://camera"), model.state.backupUnreadable)
+
+        phone.gone = false
+        model.addBackupFolder("content://camera", "Camera")
+
+        assertEquals(emptySet<String>(), model.state.backupUnreadable)
+        assertEquals(listOf("a.jpg"), drive.files.map { it.stat().name })
     }
 
     @Test

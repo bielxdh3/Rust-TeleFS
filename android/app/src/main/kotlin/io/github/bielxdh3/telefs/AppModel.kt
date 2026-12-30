@@ -184,6 +184,8 @@ data class AppState(
     val resumeOnAdd: Boolean = false,
     /** The folders of the phone backed up to the open drive. */
     val backupFolders: List<BackupFolder> = emptyList(),
+    /** The trees of those that did not list on the last run. */
+    val backupUnreadable: Set<String> = emptySet(),
     /** The PC publishes this drive without sync: nothing can be changed from here. */
     val readOnly: Boolean = false,
     /** The channel of the drive being added. */
