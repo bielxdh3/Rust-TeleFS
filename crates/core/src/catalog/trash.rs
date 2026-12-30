@@ -30,8 +30,48 @@ fn names(c: &Connection, id: NodeId) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn in_trash(names: &[String]) -> bool {
-    names.len() > 1 && name_key(&names[0]) == name_key(TRASH_DIR)
+/// What every PC calls the trash folder of the root, in [`folders`].
+fn root_uid() -> String {
+    format!("trash:/{}", name_key(TRASH_DIR))
+}
+
+/// The folders of the root that are the trash: the one a delete moves into, numbered when a file
+/// holds the name, and one made as such before that file went away.
+fn trash_roots(c: &Connection) -> Result<Vec<NodeId>> {
+    let mut roots = Vec::new();
+    let mut n = 0;
+    while let Some(node) = find(c, ROOT_ID, &numbered(TRASH_DIR, n, true))? {
+        if node.kind == NodeKind::Dir {
+            roots.push(node.id);
+            break;
+        }
+        n += 1;
+    }
+    let marked = c
+        .query_row(
+            "SELECT id FROM nodes WHERE uid = ?1 AND parent = ?2 AND deleted = 0",
+            (root_uid(), ROOT_ID as i64),
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(id) = marked.map(|id| id as u64)
+        && !roots.contains(&id)
+    {
+        roots.push(id);
+    }
+    Ok(roots)
+}
+
+/// Whether `id` is somewhere inside the trash.
+fn in_trash(c: &Connection, mut id: NodeId) -> Result<bool> {
+    let roots = trash_roots(c)?;
+    while let Some(parent) = get(c, id)?.parent {
+        if roots.contains(&parent) {
+            return Ok(true);
+        }
+        id = parent;
+    }
+    Ok(false)
 }
 
 /// `name` itself for 0, else `stem (n).ext`, cut to fit the longest name.
@@ -78,7 +118,7 @@ fn folders(c: &Connection, path: &[String]) -> Result<NodeId> {
                 Some(_) => n += 1,
                 None => {
                     let made = mkdir(c, at, &candidate)?.id;
-                    if in_trash(&names(c, made)?) || candidate == TRASH_DIR {
+                    if in_trash(c, made)? || format!("trash:{key}") == root_uid() {
                         c.execute(
                             "UPDATE nodes SET uid = ?2 WHERE id = ?1
                              AND NOT EXISTS (SELECT 1 FROM nodes WHERE uid = ?2)",
@@ -103,16 +143,18 @@ fn move_to(c: &Connection, id: NodeId, folder: NodeId, stamp: i64) -> Result<Nod
     Ok(node)
 }
 
-/// Every live node inside the trash folder, parents before children.
+/// Every live node inside the trash, parents before children.
 fn contents(c: &Connection) -> Result<Vec<Node>> {
-    let Some(root) = find(c, ROOT_ID, TRASH_DIR)? else {
-        return Ok(Vec::new());
-    };
-    remote_view_descendants(c, root.id)? // the walk is of any live subtree
-        .into_iter()
-        .filter(|(id, _)| *id != root.id)
-        .map(|(id, _)| get(c, id))
-        .collect()
+    let mut out = Vec::new();
+    for root in trash_roots(c)? {
+        // the walk is of any live subtree
+        for (id, _) in remote_view_descendants(c, root)? {
+            if id != root {
+                out.push(get(c, id)?);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Drop the folders of the trash that hold nothing any more.
@@ -180,10 +222,10 @@ impl Catalog {
                     at = get(c, folder)?.parent;
                 }
             }
-            let mut path = names(c, id)?;
-            if in_trash(&path) {
+            if in_trash(c, id)? {
                 return Ok(false);
             }
+            let mut path = names(c, id)?;
             path.pop();
             path.insert(0, TRASH_DIR.to_owned());
             let folder = folders(c, &path)?;
@@ -214,10 +256,10 @@ impl Catalog {
 
     pub(crate) fn restore(&self, id: NodeId) -> Result<Node> {
         self.db.tx(|c| {
-            let path = names(c, id)?;
-            if !in_trash(&path) || get(c, id)?.kind != NodeKind::File {
+            if !in_trash(c, id)? || get(c, id)?.kind != NodeKind::File {
                 return Err(CoreError::NotFound);
             }
+            let path = names(c, id)?;
             let folder = folders(c, &path[1..path.len() - 1])?;
             let node = move_to(c, id, folder, 0)?;
             prune(c)?;

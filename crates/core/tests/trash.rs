@@ -188,3 +188,34 @@ async fn a_copy_cancelled_part_way_is_not_kept() {
     assert!(fx.vol.stat("/.Trash/half").is_err());
     assert_eq!(fx.storage.calls(Op::Put), puts);
 }
+
+/// The person's own file holds the name, so the recycle bin is made next to it.
+async fn fx_with_a_file_named_trash() -> Fx {
+    let fx = fx().await;
+    let h = fx.put_file("/.Trash", &pattern(50)).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    fx.vol.delete("/docs/a.txt").unwrap();
+    fx
+}
+
+#[tokio::test]
+async fn a_file_named_like_the_trash_leaves_the_recycle_bin_working() {
+    let fx = fx_with_a_file_named_trash().await;
+    let trash = fx.vol.trash().unwrap();
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].path, "/docs/a.txt");
+    assert_eq!(content(&fx, "/.Trash").await, pattern(50));
+    assert_eq!(fx.vol.expire_trash(now_ms() + 31 * DAY_MS).unwrap(), 1);
+    assert!(fx.vol.stat("/.Trash (1)/docs/a.txt").is_err());
+}
+
+#[tokio::test]
+async fn the_trash_made_next_to_a_file_stays_the_trash_once_the_file_is_gone() {
+    let fx = fx_with_a_file_named_trash().await;
+    fx.vol.delete("/.Trash").unwrap();
+    assert_eq!(fx.vol.trash().unwrap().len(), 2);
+    fx.vol.delete("/.Trash (1)/docs/a.txt").unwrap();
+    assert_eq!(fx.vol.trash().unwrap().len(), 1);
+    assert_eq!(fx.vol.expire_trash(now_ms() + 31 * DAY_MS).unwrap(), 1);
+}
