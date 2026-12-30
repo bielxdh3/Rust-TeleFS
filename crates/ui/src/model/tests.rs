@@ -1476,6 +1476,10 @@ fn agent_messages_that_carry_a_value_are_translated() {
             "Falha ao montar: o ponto de montagem D:\\a é um arquivo, não uma pasta",
         ),
         (
+            "mount failed: the mount point D:\\a is a link to another place; choose an empty folder",
+            "Falha ao montar: o ponto de montagem D:\\a é um atalho para outro lugar; escolha uma pasta vazia",
+        ),
+        (
             "mount failed: cannot inspect the mount folder D:\\a: denied",
             "Falha ao montar: não foi possível examinar a pasta de montagem D:\\a: denied",
         ),
