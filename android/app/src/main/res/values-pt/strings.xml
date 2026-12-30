@@ -62,7 +62,7 @@
     <string name="percent">%1$d%%</string>
     <string name="progress">Progresso do envio</string>
     <string name="bytes_of">%1$s de %2$s</string>
-    <string name="speed_left">%1$s/s · faltam %2$d min</string>
+    <string name="speed">%1$s/s</string>
     <string name="pause">Pausar</string>
     <string name="resume">Retomar</string>
     <string name="cancel">Cancelar</string>

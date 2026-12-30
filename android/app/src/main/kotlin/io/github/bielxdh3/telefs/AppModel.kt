@@ -128,9 +128,8 @@ data class Upload(
     val marks get() = parts.coerceIn(1, MAX_MARKS)
     val percent get() = if (size == 0L) 100 else (sent * 100 / size).toInt()
 
-    /** Null until there is enough of a sample to estimate from. */
-    fun secondsLeft(): Long? =
-        if (seconds < SAMPLE_SECONDS) null else (size - sent) / (sent / seconds).coerceAtLeast(1) + 1
+    /** Bytes a second; null until there is enough of a sample. */
+    fun speed(): Long? = if (seconds < SAMPLE_SECONDS) null else sent / seconds
 }
 
 data class AppState(

@@ -346,7 +346,9 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     val send = { model.submitCode(code) }
     Title(stringResource(R.string.code_title))
     val sent = when (state.codeDelivery) {
-        CodeDelivery.PHONE, CodeDelivery.SMS, CodeDelivery.CALL -> R.string.code_text
+        CodeDelivery.PHONE -> R.string.code_text
+        CodeDelivery.SMS -> R.string.code_sms
+        CodeDelivery.CALL -> R.string.code_call
         CodeDelivery.EMAIL, CodeDelivery.EMAIL_SETUP_SENT -> R.string.code_email
         CodeDelivery.EMAIL_SETUP -> R.string.code_email_setup
     }
