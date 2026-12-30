@@ -5135,9 +5135,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let from_ms = lock(&self.transfers)
                 .get(&id)
                 .map_or(day_start_ms, |&since| since.min(day_start_ms));
-            let (stats, (core_files, confirmed_today)) =
-                off_runtime(move || Ok((reader.stats()?, reader.upload_progress(from_ms)?)))
-                    .await?;
+            let (stats, (core_files, _), confirmed_today) = off_runtime(move || {
+                Ok((
+                    reader.stats()?,
+                    reader.upload_progress(from_ms)?,
+                    reader.confirmed_since(day_start_ms)?,
+                ))
+            })
+            .await?;
             // the journal counts a part whole when it is sent: only a fallback for the rate
             let current_bytes = volume.uploaded_bytes().unwrap_or_else(|| {
                 core_files
