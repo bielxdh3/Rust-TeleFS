@@ -196,12 +196,14 @@ class AsyncWaitTest {
     fun aCopyStillBeingMadeDoesNotHoldUpAnotherFile() {
         val asked = mutableListOf<Int>()
         val shared = mutableListOf<String>()
-        val folder = Files.createTempDirectory("share").toFile()
         model.onShare = { file ->
             asked += file.id
-            model.sharing(file) { File(folder, file.name).apply { writeText("x") } }
+            // Each copy in its own folder, as the real ones are.
+            model.sharing(file) { File(Files.createTempDirectory("share").toFile(), file.name).apply { writeText("x") } }
         }
         model.onShareReady = { shared += it.name }
+        // Handed to the phone's app, not shown here.
+        model.hasDefaultApp = { true }
         signIn()
         model.openFile(4)
         model.openWith()
