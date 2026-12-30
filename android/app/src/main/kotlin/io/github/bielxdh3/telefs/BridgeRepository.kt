@@ -138,12 +138,11 @@ class BridgeRepository(
 
     private fun drive() = open ?: throw IOException("No drive is open")
 
-    override fun held(): Repository {
-        val drive = open
-        val id = openId
-        return BridgeRepository(registry, keys, passwords, showsTrashFolder, kept).also {
-            it.open = drive
-            it.openId = id
+    // Read together: an opening landing in between would leave one drive's volume under the other's name.
+    override fun held(): Repository = synchronized(asked) {
+        BridgeRepository(registry, keys, passwords, showsTrashFolder, kept).also {
+            it.open = open
+            it.openId = openId
         }
     }
 

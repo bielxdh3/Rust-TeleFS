@@ -181,7 +181,8 @@ class MainActivity : ComponentActivity() {
         val lock = viewModel.lock(this)
         viewModel.model.onSave = { file ->
             viewModel.saving = file.id
-            viewModel.savingFrom = ExportHost.openDrive()
+            // The screen's drive, not the open one: a background run may open another at any moment.
+            viewModel.savingFrom = viewModel.model.screenKey ?: ExportHost.openDrive()
             try {
                 picker.launch(createDocument(viewModel.model.offeredName(file.name)))
             } catch (_: ActivityNotFoundException) {
@@ -206,7 +207,9 @@ class MainActivity : ComponentActivity() {
         val app = applicationContext
         viewModel.model.onShare = { file ->
             val name = viewModel.model.offeredName(file.name)
-            viewModel.model.sharing(file) { shareCopy(app, file.id, name) }
+            val held = ExportHost.hold()
+            val from = viewModel.model.screenKey
+            viewModel.model.sharing(file) { shareCopy(app, file.id, name, held, from) }
         }
         viewModel.model.hasDefaultApp = { hasDefaultApp(app, it) }
         viewModel.model.onSignOut = {

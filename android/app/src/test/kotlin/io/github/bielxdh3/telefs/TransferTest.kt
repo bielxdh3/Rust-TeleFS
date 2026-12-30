@@ -86,6 +86,7 @@ class TransferTest {
     private lateinit var shares: ContentProvider
     private lateinit var controller: ActivityController<MainActivity>
     private lateinit var exporter: FileExporter
+    private lateinit var hold: () -> HeldDrive
 
     private val activity get() = controller.get()
     private val model get() = ViewModelProvider(activity)[AppViewModel::class.java].model
@@ -101,6 +102,7 @@ class TransferTest {
     @Before
     fun open() {
         exporter = ExportHost.exporter
+        hold = ExportHost.hold
         ExportHost.exporter = writing()
         UploadHost.io = Dispatchers.Main
         shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("pdf", "application/pdf")
@@ -129,6 +131,7 @@ class TransferTest {
     @After
     fun restore() {
         ExportHost.exporter = exporter
+        ExportHost.hold = hold
         ExportHost.openDrive = { null }
         UploadHost.io = Dispatchers.IO
     }
@@ -224,6 +227,44 @@ class TransferTest {
 
         assertTrue(documents.deleted)
         assertFalse(documents.file.exists())
+    }
+
+    @Test
+    fun aDownloadIsCheckedAgainstTheDriveThatIsRead() {
+        ExportHost.openDrive = { "the one picked from" }
+        val request = askToSave()
+        // Opened between the look at which drive is open and the read of the file.
+        ExportHost.hold = { HeldDrive("another", writing()) }
+
+        answer(request, Activity.RESULT_OK)
+
+        assertTrue(documents.deleted)
+        assertFalse(documents.file.exists())
+    }
+
+    @Test
+    fun aCopyToShareIsNotReadFromADriveOtherThanTheFiles() {
+        val other = HeldDrive("another", writing())
+
+        assertThrows(IOException::class.java) { runBlocking { shareCopy(app, 1, "a.txt", other, from = "asked on") } }
+
+        assertTrue(copies.isEmpty())
+    }
+
+    @Test
+    fun aShareIsReadFromTheDriveItWasAskedOn() {
+        var open = "asked on"
+        fun of(drive: () -> String) = FileExporter { _, dest ->
+            FileOutputStream(dest.fileDescriptor).write(drive().toByteArray())
+        }
+        ExportHost.exporter = of { open }
+        ExportHost.hold = { open.let { taken -> HeldDrive(taken, of { taken }) } }
+
+        model.share()
+        open = "opened since"
+        idle()
+
+        assertEquals("asked on", copies.single().readText())
     }
 
     @Test

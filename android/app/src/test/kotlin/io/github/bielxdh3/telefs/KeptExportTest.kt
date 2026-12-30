@@ -24,7 +24,7 @@ class KeptExportTest {
     @Test
     fun savingACopyKeptOnThePhoneReportsItsProgressAndPauses() {
         val drive = FakeDrive()
-        val store = KeptStore(folder.newFolder()) { _, _ -> throw AssertionError("the drive was read") }
+        val store = KeptStore(folder.newFolder()) { throw AssertionError("the drive was read") }
         val repository = BridgeRepository(FakeRegistry(drive), NoKeys, kept = store)
         repository.open(repository.create("d"), null)
         drive.createFile(1uL, "a.bin")
