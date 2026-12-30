@@ -34,6 +34,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
+    /// Whole directory listings built so far: the cost that grows with the folder.
+    pub listings: AtomicU64,
     /// Owns callback contexts until Close or dispatcher shutdown.
     pub contexts: ContextRegistry,
     /// Makes write-to-end-of-file atomic per file.
@@ -45,6 +47,9 @@ pub(crate) struct Shared<S: RemoteStorage> {
 pub(crate) struct FileCtx {
     handle: Handle,
     is_dir: bool,
+    /// This handle created the file as read-only. As on NTFS, the attribute is checked when a
+    /// file is opened, so its creator still writes the content (a copy of a read-only file).
+    made_read_only: bool,
     dirbuf: AtomicPtr<c_void>,
 }
 
@@ -208,10 +213,20 @@ fn info_of<S: RemoteStorage>(vol: &Volume<S>, n: &Node) -> FileInfo {
 }
 
 fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *mut c_void {
+    insert_ctx(sh, handle, is_dir, false)
+}
+
+fn insert_ctx<S: RemoteStorage>(
+    sh: &Shared<S>,
+    handle: Handle,
+    is_dir: bool,
+    made_read_only: bool,
+) -> *mut c_void {
     sh.open_count.fetch_add(1, Ordering::AcqRel);
     sh.contexts.insert(FileCtx {
         handle,
         is_dir,
+        made_read_only,
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
     })
 }
@@ -258,7 +273,7 @@ fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInf
 }
 
 fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(), NTSTATUS> {
-    if c.is_dir {
+    if c.is_dir || c.made_read_only {
         return Ok(());
     }
     match sh.vol.fstat(c.handle) {
@@ -391,7 +406,8 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                         }
                     };
                     *fi = info_of(&sh.vol, &n);
-                    *out_ctx = new_ctx(sh, h, false);
+                    let read_only = attrs & translate::FILE_ATTRIBUTE_READONLY != 0;
+                    *out_ctx = insert_ctx(sh, h, false, read_only);
                     w::STATUS_SUCCESS
                 }
                 Err(e) => st_for_create(&e),
@@ -500,14 +516,18 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
         let c = ctx(c);
         if flags & w::CLEANUP_DELETE != 0 && !name.is_null() {
             let path = pwstr(name);
-            if sh.vol.stat(&path).is_ok_and(|node| !node.readonly) {
-                let _ = sh.vol.delete(&path);
+            let deleted = match sh.vol.stat(&path) {
+                Ok(node) if !node.readonly => sh.vol.delete(&path),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = deleted {
+                // the kind only: an error's text may carry file names
+                tracing::warn!(kind = ?e.kind(), "could not delete");
             }
         } else if !c.is_dir() {
             // Make staged data durable and queue it for upload as soon as the last user handle closes.
-            let _ = sh.vol.flush(c.handle);
-            // RAM-only data cannot be flushed, but the application is done with it all the same
-            let _ = sh.vol.finish_writes(c.handle);
+            let _ = sh.vol.settle_writes(c.handle);
         }
         w::STATUS_SUCCESS
     });
@@ -809,6 +829,7 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
         if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status)
             != 0
         {
+            sh.listings.fetch_add(1, Ordering::Relaxed);
             match sh
                 .vol
                 .node_id(c.handle)
@@ -851,6 +872,35 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
     })
 }
 
+/// Answers a directory query that names one file. Without it WinFsp asks `read_directory` for the
+/// whole folder each time, so every such lookup gets slower as the folder gets larger.
+unsafe extern "C" fn get_dir_info_by_name<S: RemoteStorage>(
+    fs: *mut FspFileSystem,
+    c: *mut c_void,
+    name: PWSTR,
+    out: *mut DirInfoHeader,
+) -> NTSTATUS {
+    run(|| unsafe {
+        let sh = shared::<S>(fs);
+        let c = ctx(c);
+        let node = match sh.vol.lookup_handle(c.handle, &pwstr(name)) {
+            Ok(n) => n,
+            Err(e) => return st(&e),
+        };
+        // the stored name, which may differ in case from the one asked for
+        let name16: Vec<u16> = node.name.encode_utf16().collect();
+        // WinFsp's buffer holds names up to `MaxComponentLength`
+        if name16.len() > 255 {
+            return w::STATUS_INTERNAL_ERROR;
+        }
+        out.write_bytes(0, 1);
+        (*out).Size = (size_of::<DirInfoHeader>() + name16.len() * 2) as u16;
+        (*out).FileInfo = info_of(&sh.vol, &node);
+        std::ptr::copy_nonoverlapping(name16.as_ptr(), out.add(1).cast::<u16>(), name16.len());
+        w::STATUS_SUCCESS
+    })
+}
+
 pub(crate) fn interface<S: RemoteStorage>() -> FsInterface {
     let mut i = FsInterface::zeroed();
     i.GetVolumeInfo = Some(get_volume_info::<S>);
@@ -870,6 +920,7 @@ pub(crate) fn interface<S: RemoteStorage>() -> FsInterface {
     i.Rename = Some(rename::<S>);
     i.GetSecurity = Some(get_security::<S>);
     i.ReadDirectory = Some(read_directory::<S>);
+    i.GetDirInfoByName = Some(get_dir_info_by_name::<S>);
     i
 }
 
@@ -898,6 +949,7 @@ mod tests {
         contexts.insert(FileCtx {
             handle,
             is_dir: true,
+            made_read_only: false,
             dirbuf: AtomicPtr::new(directory_buffer),
         });
         let deleted_buffers = AtomicUsize::new(0);
@@ -936,6 +988,7 @@ mod tests {
         let context = Box::new(FileCtx {
             handle,
             is_dir: false,
+            made_read_only: false,
             dirbuf: AtomicPtr::new(std::ptr::null_mut()),
         });
 

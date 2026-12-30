@@ -130,6 +130,8 @@ pub const VP_UNICODE_ON_DISK: u32 = 1 << 2;
 pub const VP_PERSISTENT_ACLS: u32 = 1 << 3;
 pub const VP_READ_ONLY_VOLUME: u32 = 1 << 9;
 pub const VP_POST_CLEANUP_WHEN_MODIFIED_ONLY: u32 = 1 << 10;
+/// Tell the file system when a directory query names one file: `GetDirInfoByName` answers it.
+pub const VP_PASS_QUERY_DIRECTORY_FILE_NAME: u32 = 1 << 13;
 pub const VP_FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
 /// `FileContext` is a per-open descriptor (UserContext2), not a shared file node. REQUIRED when each
 /// `Open`/`Create` returns a distinct pointer; otherwise WinFsp assumes the same pointer for every
@@ -210,7 +212,8 @@ pub struct FsInterface {
     pub SetReparsePoint: Slot,
     pub DeleteReparsePoint: Slot,
     pub GetStreamInfo: Slot,
-    pub GetDirInfoByName: Slot,
+    pub GetDirInfoByName:
+        Option<unsafe extern "C" fn(Fs, *mut c_void, PWSTR, *mut DirInfoHeader) -> NTSTATUS>,
     pub Control: Slot,
     pub SetDelete: Option<unsafe extern "C" fn(Fs, *mut c_void, PWSTR, u8) -> NTSTATUS>,
     pub CreateEx: Slot,

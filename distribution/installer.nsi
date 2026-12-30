@@ -85,6 +85,14 @@ LangString SEC_DESKTOP ${LANG_ENGLISH} "Desktop shortcut"
 LangString SEC_DESKTOP ${LANG_PORTUGUESEBR} "Atalho na área de trabalho"
 LangString SEC_AUTOSTART ${LANG_ENGLISH} "Start TeleFS with Windows"
 LangString SEC_AUTOSTART ${LANG_PORTUGUESEBR} "Iniciar com o Windows"
+LangString SEC_ADMIN_APPS ${LANG_ENGLISH} "Show TeleFS drives to programs run as administrator"
+LangString SEC_ADMIN_APPS ${LANG_PORTUGUESEBR} "Mostrar os drives do TeleFS a programas em modo administrador"
+LangString MSG_ADMIN_APPS_WARNING ${LANG_ENGLISH} "This changes a WinFsp setting for the whole PC: it affects every WinFsp drive, and other Windows users will see the drive letter (not the files). It asks for administrator permission and applies the next time you mount (a restart may be needed). Turn it on?"
+LangString MSG_ADMIN_APPS_WARNING ${LANG_PORTUGUESEBR} "Isto muda uma configuração do WinFsp no PC inteiro: vale para todos os drives WinFsp, e outros usuários do Windows verão a letra do drive (não os arquivos). Pede permissão de administrador e vale na próxima montagem (pode ser preciso reiniciar). Ligar?"
+LangString MSG_ADMIN_APPS_FAILED ${LANG_ENGLISH} "The setting was not turned on. TeleFS was installed and works as before; run Setup again to retry."
+LangString MSG_ADMIN_APPS_FAILED ${LANG_PORTUGUESEBR} "A configuração não foi ligada. O TeleFS foi instalado e funciona como antes; execute o instalador de novo para tentar outra vez."
+LangString MSG_ADMIN_APPS_STILL_ON ${LANG_ENGLISH} "The drive setting for administrator programs is still on (permission was not given). To retry, run TeleFS Setup and untick it."
+LangString MSG_ADMIN_APPS_STILL_ON ${LANG_PORTUGUESEBR} "A configuração dos drives para programas em modo administrador continua ligada (a permissão não foi dada). Para tentar de novo, execute o instalador do TeleFS e desmarque-a."
 LangString FINISH_RUN ${LANG_ENGLISH} "Open TeleFS"
 LangString FINISH_RUN ${LANG_PORTUGUESEBR} "Abrir o TeleFS"
 LangString MSG_WINFSP ${LANG_ENGLISH} "WinFsp 2.1 or newer is required for TeleFS to mount a filesystem. Installation was not completed. If you declined the administrator prompt, install the official MSI from https://winfsp.dev/rel/."
@@ -225,6 +233,73 @@ Section "$(SEC_DESKTOP)" SecDesktop
   CreateShortCut "$DESKTOP\TeleFS.lnk" "$INSTDIR\telefs.exe"
 SectionEnd
 
+; Off by default: it is a WinFsp setting of the whole PC.
+Section /o "$(SEC_ADMIN_APPS)" SecAdminApps
+  Call ReadMountManagerValue
+  StrCmp $0 1 admin_apps_done
+  ; Remember what was there, so turning it off puts it back.
+  StrCpy $2 ""
+  SetRegView 32
+  ClearErrors
+  ReadRegDWORD $1 HKLM "SOFTWARE\WinFsp" "MountUseMountmgrFromFSD"
+  ${IfNot} ${Errors}
+    StrCpy $2 $1
+  ${EndIf}
+  SetRegView 64
+  MessageBox MB_ICONEXCLAMATION|MB_YESNO "$(MSG_ADMIN_APPS_WARNING)" /SD IDNO IDNO admin_apps_done
+  ExecShellWait "runas" "$SYSDIR\reg.exe" "add HKLM\SOFTWARE\WinFsp /v MountUseMountmgrFromFSD /t REG_DWORD /d 1 /f /reg:32" SW_HIDE
+  Call ReadMountManagerValue
+  StrCmp $0 1 0 admin_apps_failed
+  WriteRegDWORD HKCU "Software\TeleFS\Installer" "MountManagerSetByTeleFS" 1
+  DeleteRegValue HKCU "Software\TeleFS\Installer" "MountManagerPrevious"
+  ${If} $2 != ""
+    WriteRegDWORD HKCU "Software\TeleFS\Installer" "MountManagerPrevious" $2
+  ${EndIf}
+  Goto admin_apps_done
+admin_apps_failed:
+  MessageBox MB_ICONEXCLAMATION|MB_OK "$(MSG_ADMIN_APPS_FAILED)" /SD IDOK
+admin_apps_done:
+SectionEnd
+
+Function ReadMountManagerValue
+  SetRegView 32
+  ReadRegDWORD $0 HKLM "SOFTWARE\WinFsp" "MountUseMountmgrFromFSD"
+  SetRegView 64
+FunctionEnd
+
+; Undoes the option only if TeleFS turned it on; the mark stays until the value is really off.
+!macro RestoreMountManagerValue un
+Function ${un}RestoreMountManagerValue
+  ReadRegDWORD $1 HKCU "Software\TeleFS\Installer" "MountManagerSetByTeleFS"
+  StrCmp $1 1 0 restore_done
+  SetRegView 32
+  ReadRegDWORD $0 HKLM "SOFTWARE\WinFsp" "MountUseMountmgrFromFSD"
+  SetRegView 64
+  StrCmp $0 1 0 restore_forget
+  ClearErrors
+  ReadRegDWORD $2 HKCU "Software\TeleFS\Installer" "MountManagerPrevious"
+  IfErrors restore_delete
+  ExecShellWait "runas" "$SYSDIR\reg.exe" "add HKLM\SOFTWARE\WinFsp /v MountUseMountmgrFromFSD /t REG_DWORD /d $2 /f /reg:32" SW_HIDE
+  Goto restore_check
+restore_delete:
+  ExecShellWait "runas" "$SYSDIR\reg.exe" "delete HKLM\SOFTWARE\WinFsp /v MountUseMountmgrFromFSD /f /reg:32" SW_HIDE
+restore_check:
+  SetRegView 32
+  ReadRegDWORD $0 HKLM "SOFTWARE\WinFsp" "MountUseMountmgrFromFSD"
+  SetRegView 64
+  StrCmp $0 1 restore_failed
+restore_forget:
+  DeleteRegValue HKCU "Software\TeleFS\Installer" "MountManagerSetByTeleFS"
+  DeleteRegValue HKCU "Software\TeleFS\Installer" "MountManagerPrevious"
+  Goto restore_done
+restore_failed:
+  MessageBox MB_ICONEXCLAMATION|MB_OK "$(MSG_ADMIN_APPS_STILL_ON)" /SD IDOK
+restore_done:
+FunctionEnd
+!macroend
+!insertmacro RestoreMountManagerValue ""
+!insertmacro RestoreMountManagerValue "un."
+
 Section -ApplyPreferences
   SetShellVarContext current
   Call SaveInstallerPreferences
@@ -345,6 +420,15 @@ Function WriteModeSelectSafer
   Call WriteModeRecheckNext
 FunctionEnd
 
+Section -ClearAdminAppsIfUnchecked
+  SectionGetFlags ${SecAdminApps} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 != 0
+    Return
+  ${EndIf}
+  Call RestoreMountManagerValue
+SectionEnd
+
 Section -ClearAutostartIfUnchecked
   SetShellVarContext current
   SetRegView 64
@@ -357,6 +441,15 @@ SectionEnd
 
 Function .onInit
   SetShellVarContext current
+  ; Shown ticked while it is on, whoever turned it on.
+  SetRegView 32
+  ReadRegDWORD $0 HKLM "SOFTWARE\WinFsp" "MountUseMountmgrFromFSD"
+  SetRegView 64
+  ${If} $0 == 1
+    SectionGetFlags ${SecAdminApps} $1
+    IntOp $1 $1 | ${SF_SELECTED}
+    SectionSetFlags ${SecAdminApps} $1
+  ${EndIf}
   ReadEnvStr $UiSettingsFile "TELEFS_DATA_DIR"
   StrCmp $UiSettingsFile "" read_ui_settings_appdata
   StrCpy $UiSettingsFile "$UiSettingsFile\ui-settings.json"
@@ -777,7 +870,10 @@ un_check_install_owner:
   StrCmp $3 "$INSTDIR" un_remove_uninstall_entry un_registry_entries_preserved
 un_remove_uninstall_entry:
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS"
-  DeleteRegKey HKCU "Software\TeleFS\Installer"
+  ; A mark that could not be undone stays, so a later Setup can still turn the option off.
+  Call un.RestoreMountManagerValue
+  DeleteRegValue HKCU "Software\TeleFS\Installer" "Language"
+  DeleteRegKey /ifempty HKCU "Software\TeleFS\Installer"
 un_registry_entries_preserved:
   RMDir "$INSTDIR"
 SectionEnd

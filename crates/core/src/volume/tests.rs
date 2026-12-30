@@ -2509,6 +2509,56 @@ async fn a_file_moved_to_the_trash_is_counted_as_deleted() {
 
     assert_eq!(v.trash().unwrap().len(), 1);
     assert_eq!(v.take_deleted_files(), 1);
+    assert!(v.take_delete_costs().0 > Duration::ZERO);
+}
+
+/// A dirty file on disk that no one has flushed: its writer only closed it.
+async fn unflushed_file(v: &Vol) {
+    let h = v.create("/a").unwrap();
+    v.write(h, 0, b"data").await.unwrap();
+    v.close(h).unwrap();
+}
+
+// Explorer opens every file it deletes; each cleanup of a handle that changed nothing fsynced
+#[tokio::test]
+async fn settling_a_handle_that_wrote_nothing_flushes_nothing() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    unflushed_file(&v).await;
+    let reader = v.open_file("/a").unwrap();
+    let before = v.sync_counters();
+
+    v.settle_writes(reader).unwrap();
+
+    assert_eq!(v.sync_counters(), before);
+    assert_eq!(v.take_delete_costs().1, 0);
+}
+
+#[tokio::test]
+async fn settling_a_handle_that_wrote_makes_the_file_durable() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = v.create("/a").unwrap();
+    v.write(h, 0, b"data").await.unwrap();
+    let before = v.sync_counters();
+
+    v.settle_writes(h).unwrap();
+
+    let after = v.sync_counters();
+    assert_eq!(after.file_fsyncs, before.file_fsyncs + 1);
+    assert!(after.durable_commits > before.durable_commits);
+    assert_eq!(v.take_delete_costs().1, 1);
+}
+
+#[tokio::test]
+async fn the_time_spent_deleting_is_reported_once() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    unflushed_file(&v).await;
+    v.delete("/a").unwrap();
+
+    assert!(v.take_delete_costs().0 > Duration::ZERO);
+    assert_eq!(v.take_delete_costs().0, Duration::ZERO);
 }
 
 /// Two queued small files, and the next job that is given back fails to be.
@@ -3137,4 +3187,29 @@ async fn a_failed_cancel_all_keeps_the_data_on_disk() {
 #[tokio::test]
 async fn a_failed_cancel_all_keeps_the_data_in_ram() {
     a_failed_cancel_all_keeps_the_data_of(ram_fx(&crate::cache::RamBudget::new(8 * MIB))).await;
+}
+
+/// Regression (review 6562700305): the local copy went before the commit, so a delete whose
+/// commit failed kept the file listed with its only content gone.
+#[tokio::test]
+async fn a_delete_whose_commit_fails_keeps_the_local_copy() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let data = pattern(1000);
+    let h = put(&v, "/f.bin", &data).await;
+    v.close(h).unwrap();
+    let sql = |sql: &str| v.inner.db.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    // a deferred foreign key is only checked by COMMIT, so the delete fails exactly there
+    sql(
+        "CREATE TABLE refused(node REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse AFTER DELETE ON cache_entries
+         BEGIN INSERT INTO refused VALUES (-1); END;",
+    );
+    assert!(v.delete("/f.bin").is_err());
+    sql("DROP TRIGGER refuse");
+
+    let h = v.open_file("/f.bin").unwrap();
+    assert_eq!(v.read(h, 0, data.len()).await.unwrap(), data);
+    v.close(h).unwrap();
+    upload_all(&v).await;
 }

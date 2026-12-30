@@ -888,6 +888,10 @@ impl Transport for FakeTransport {
         self.upload_stats().flood_wait_remaining
     }
 
+    fn note_flood_wait(&self) {
+        self.flood_waits.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn upload_stats(&self) -> UploadTransportStats {
         let total_connections = self.upload_control.connections().max(1);
         let (confirmed_bytes, mut round_trips) = {

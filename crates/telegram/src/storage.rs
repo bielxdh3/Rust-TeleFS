@@ -340,6 +340,10 @@ impl<T: Transport> Inner<T> {
             Action::Flood(secs) => {
                 let wait = Duration::from_secs(u64::from(secs));
                 st.floods += 1;
+                // the upload chunks count their own; a copy check is met only here
+                if op.starts_with("get_message") {
+                    self.t.note_flood_wait();
+                }
                 {
                     let until = tokio::time::Instant::now() + wait;
                     let mut latest = self

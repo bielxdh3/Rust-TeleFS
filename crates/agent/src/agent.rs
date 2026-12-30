@@ -206,7 +206,9 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
         });
         let keep = fits.count();
         for file in drive.files.drain(keep..) {
-            drive.omitted.add(&file, now_ms);
+            drive
+                .omitted
+                .add_since(&file, now_ms, drive.transfer_since_ms);
         }
     }
 }
@@ -218,9 +220,11 @@ fn group_packs(
     files: Vec<CoreUploadFileProgress>,
     omitted: &mut UploadTotals,
     now_ms: i64,
+    since_ms: Option<i64>,
 ) -> (Vec<CoreUploadFileProgress>, Vec<UploadPack>) {
     use CoreUploadFileState as State;
     let mut rows = Vec::new();
+    let mut sent = Vec::new();
     // per package: its copy, its sums and whether it is still worth showing
     let mut packs = BTreeMap::<u64, (u64, UploadPack, bool)>::new();
     for file in files {
@@ -256,8 +260,10 @@ fn group_packs(
         }
         if kept {
             rows.push(file);
+        } else if file.state == State::Confirmed {
+            sent.push(file);
         } else {
-            omitted.add(&upload_file_info(file), now_ms);
+            omitted.add_since(&upload_file_info(file), now_ms, since_ms);
         }
     }
     // a copy stays whole on screen while any of it is unsent or just sent
@@ -266,6 +272,13 @@ fn group_packs(
         .filter(|(_, _, recent)| *recent)
         .map(|(first, _, _)| *first)
         .collect();
+    // the share sent is of the whole copy: what it sent long ago still counts while it is shown
+    for file in sent {
+        let part_of_shown = file.pack.is_some_and(|(_, first)| shown.contains(&first));
+        let at = file.finished_at_ms.filter(|_| part_of_shown);
+        let at = at.unwrap_or(now_ms);
+        omitted.add_since(&upload_file_info(file), at, since_ms);
+    }
     let mut last = BTreeMap::<u64, u64>::new();
     for (id, (first, _, _)) in &packs {
         last.insert(*first, *id);
@@ -280,6 +293,32 @@ fn group_packs(
         })
         .collect();
     (rows, packs)
+}
+
+/// Since when the transfer of `drive` goes on: `None` when it has nothing unsent.
+fn transfer_since(
+    transfers: &mut BTreeMap<String, i64>,
+    drive: &str,
+    unsent: bool,
+    now_ms: i64,
+) -> Option<i64> {
+    if !unsent {
+        transfers.remove(drive);
+        return None;
+    }
+    // what was recent when the transfer was first seen is part of it too
+    let since = now_ms.saturating_sub(RECENT_FINISHED_MS);
+    Some(*transfers.entry(drive.to_owned()).or_insert(since))
+}
+
+fn has_unsent(files: &[CoreUploadFileProgress]) -> bool {
+    use CoreUploadFileState as State;
+    files.iter().any(|file| {
+        matches!(
+            file.state,
+            State::Queued | State::Sending | State::Pausing | State::Paused
+        )
+    })
 }
 
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
@@ -1714,6 +1753,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     imports: Mutex<BTreeMap<u64, Arc<ImportJob>>>,
     next_import: std::sync::atomic::AtomicU64,
     upload_rates: Mutex<BTreeMap<String, UploadRateBaseline>>,
+    /// See [`transfer_since`].
+    transfers: Mutex<BTreeMap<String, i64>>,
     cancelled_uploads: Mutex<BTreeMap<(String, u64), UploadFileProgress>>,
 }
 
@@ -2179,6 +2220,25 @@ fn finished_deletions(pending: &mut u64, sampled: u64) -> Option<u64> {
     (sampled == 0 && *pending > 0).then(|| std::mem::take(pending))
 }
 
+/// Whether this sample turned a few deletions into a mass delete (said once per deletion).
+fn mass_delete_started(before: u64, now: u64) -> bool {
+    const MASS_DELETE_FILES: u64 = 100;
+    before < MASS_DELETE_FILES && now >= MASS_DELETE_FILES
+}
+
+/// While a long deletion goes on there is no quiet sample to end it: every sixth sample (half a
+/// minute) says how many files it has taken so far.
+fn deletion_progress(samples: &mut u32, pending: u64, sampled: u64) -> Option<u64> {
+    if sampled == 0 {
+        if pending == 0 {
+            *samples = 0;
+        }
+        return None;
+    }
+    *samples += 1;
+    samples.is_multiple_of(6).then_some(pending)
+}
+
 fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {
     if elapsed.is_zero() {
         0.0
@@ -2332,6 +2392,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             imports: Mutex::new(BTreeMap::new()),
             next_import: std::sync::atomic::AtomicU64::new(1),
             upload_rates: Mutex::new(BTreeMap::new()),
+            transfers: Mutex::new(BTreeMap::new()),
             cancelled_uploads: Mutex::new(BTreeMap::new()),
         });
         // Forward login state changes to subscribers.
@@ -2369,6 +2430,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             let mut deletions = 0;
+            let mut deletion_samples = 0;
+            let mut delete_time = Duration::ZERO;
+            let mut cleanup_flushes = 0;
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -2377,23 +2441,38 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let Some(agent) = weak.upgrade() else {
                     return;
                 };
-                let drives: Vec<_> = lock(&agent.drives).values().cloned().collect();
+                let drives: Vec<_> = lock(&agent.drives)
+                    .iter()
+                    .map(|(id, drive)| (id.clone(), drive.clone()))
+                    .collect();
                 let mut queued_parts = 0u64;
                 let mut in_flight_parts = 0u64;
                 let mut upload_buffers = 0u64;
                 let mut work = UploadWorkTimings::default();
                 let mut deleted = 0;
-                for drive in drives {
+                for (id, drive) in drives {
                     let volume = drive.run.lock().await.volume.clone();
                     let Some(volume) = volume else {
                         continue;
                     };
                     deleted += volume.take_deleted_files();
+                    let (time, flushes) = volume.take_delete_costs();
+                    delete_time += time;
+                    cleanup_flushes += flushes;
                     let report = volume.clone();
                     // only unfinished parts are counted here: leave the confirmed files out
                     let progress =
                         tokio::task::spawn_blocking(move || report.upload_progress(i64::MAX));
                     if let Ok(Ok((files, _))) = progress.await {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
+                        transfer_since(
+                            &mut lock(&agent.transfers),
+                            &id,
+                            has_unsent(&files),
+                            now_ms,
+                        );
                         queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
                         in_flight_parts = in_flight_parts.saturating_add(
                             files
@@ -2412,8 +2491,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     work.permit_wait_count += timings.permit_wait_count;
                     work.permit_wait_max = work.permit_wait_max.max(timings.permit_wait_max);
                 }
+                let before = deletions;
                 if let Some(files) = finished_deletions(&mut deletions, deleted) {
-                    tracing::info!(files, "files deleted");
+                    let avg_delete_ms = delete_time.as_secs_f64() * 1000.0 / files as f64;
+                    tracing::info!(files, avg_delete_ms, cleanup_flushes, "files deleted");
+                }
+                // costs only count towards a deletion: ordinary copying also flushes
+                if deletions == 0 {
+                    delete_time = Duration::ZERO;
+                    cleanup_flushes = 0;
+                }
+                if mass_delete_started(before, deletions) {
+                    tracing::info!("mass delete started");
+                }
+                if let Some(files) = deletion_progress(&mut deletion_samples, deletions, deleted) {
+                    tracing::info!(files, "files being deleted");
                 }
                 let stats = agent.transport.upload_stats();
                 let sampled_at = tokio::time::Instant::now();
@@ -2437,6 +2529,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     && queued_parts == 0
                     && in_flight_parts == 0
                     && confirmed_bytes == 0
+                    && flood_waits == 0
                 {
                     continue;
                 }
@@ -5291,9 +5384,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 continue;
             };
             let reader = volume.clone();
-            let (stats, (core_files, confirmed_today)) =
-                off_runtime(move || Ok((reader.stats()?, reader.upload_progress(day_start_ms)?)))
-                    .await?;
+            // a transfer that began before midnight keeps what it sent then
+            let from_ms = lock(&self.transfers)
+                .get(&id)
+                .map_or(day_start_ms, |&since| since.min(day_start_ms));
+            let (stats, (core_files, _), confirmed_today) = off_runtime(move || {
+                Ok((
+                    reader.stats()?,
+                    reader.upload_progress(from_ms)?,
+                    reader.confirmed_since(day_start_ms)?,
+                ))
+            })
+            .await?;
             // the journal counts a part whole when it is sent: only a fallback for the rate
             let current_bytes = volume.uploaded_bytes().unwrap_or_else(|| {
                 core_files
@@ -5322,9 +5424,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     }
                 })
             };
+            let since = transfer_since(
+                &mut lock(&self.transfers),
+                &id,
+                has_unsent(&core_files),
+                sampled_at_ms,
+            );
             let mut omitted = UploadTotals::default();
             let (core_files, packs) = if volume.bundle_limit() > 0 {
-                group_packs(core_files, &mut omitted, sampled_at_ms)
+                group_packs(core_files, &mut omitted, sampled_at_ms, since)
             } else {
                 (core_files, Vec::new())
             };
@@ -5347,6 +5455,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     left.as_secs() + u64::from(left.subsec_nanos() > 0)
                 }),
                 omitted,
+                transfer_since_ms: since,
                 packs,
             });
         }

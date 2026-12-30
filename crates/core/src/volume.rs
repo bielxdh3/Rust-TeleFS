@@ -513,8 +513,10 @@ struct Inner<S> {
     damaged_documents: Mutex<HashSet<String>>,
     /// Remote parts held for reuse or deletion (see `reuse.rs`).
     claims: Arc<Mutex<reuse::Claims>>,
-    /// When the grouper last asked the remote about the messages of copies.
-    copies_asked: Mutex<Option<tokio::time::Instant>>,
+    /// What the remote said about the messages of copies; held while it is asked.
+    copy_checks: tokio::sync::Mutex<bundle::CopyChecks>,
+    /// Files the gatherer found to be new content while grouping was off.
+    not_copies: Mutex<HashSet<NodeId>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -526,6 +528,9 @@ struct Inner<S> {
     check_off_file: OnceLock<std::path::PathBuf>,
     /// Files deleted since the agent last asked, for one summary log line.
     deleted_files: AtomicU64,
+    /// Microseconds spent deleting those files, and cleanups that had something to flush.
+    delete_micros: AtomicU64,
+    cleanup_flushes: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -978,13 +983,16 @@ impl<S: RemoteStorage> Volume<S> {
                 offline_retry: Mutex::default(),
                 offline_full: Mutex::default(),
                 claims: Arc::default(),
-                copies_asked: Mutex::default(),
+                copy_checks: Default::default(),
+                not_copies: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
                 verify_uploads: AtomicBool::new(false),
                 check_off_file: OnceLock::new(),
                 deleted_files: AtomicU64::new(0),
+                delete_micros: AtomicU64::new(0),
+                cleanup_flushes: AtomicU64::new(0),
                 previews,
                 recent_runs: Mutex::default(),
                 cfg,
@@ -1199,6 +1207,11 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(self.new_handle(node.id))
     }
 
+    /// The child `name` of the directory behind `h`, without listing the others.
+    pub fn lookup_handle(&self, h: Handle, name: &str) -> Result<Node> {
+        self.inner.catalog.lookup(self.node_of(h)?, name)
+    }
+
     /// Children of the directory behind `h`.
     pub fn list_handle(&self, h: Handle) -> Result<Vec<Node>> {
         self.inner.catalog.list(self.node_of(h)?)
@@ -1334,24 +1347,37 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     fn delete_node(&self, id: NodeId, node: Node, within: Option<(NodeId, NodeId)>) -> Result<()> {
+        let started = Instant::now();
         self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        let trashed = self.inner.catalog.trash(id, within)?;
-        if !trashed {
-            match within {
-                Some((parent, top)) => self.inner.catalog.delete_within(id, parent, top)?,
-                None => self.inner.catalog.delete(id)?,
+        // one commit for the rows; the local copy goes only once it is in, or a failed commit
+        // would keep the file listed with its content gone
+        let trashed = self.inner.db.tx(|tx| {
+            // moved to the trash: its rows and local copy stay
+            if Catalog::trash_tx(tx, id, within)? {
+                return Ok(true);
             }
-        }
+            match within {
+                Some((parent, top)) => crate::catalog::delete_within(tx, id, parent, top)?,
+                None => crate::catalog::delete(tx, id)?,
+            }
+            Cache::forget_tx(tx, id)?;
+            Ok(false)
+        })?;
+        // reported below: a local copy that cannot be removed does not bring the file back
+        let removed = (!trashed).then(|| self.inner.cache.discard_file(id));
         if node.kind == NodeKind::File {
             self.inner.deleted_files.fetch_add(1, Ordering::Relaxed);
+            let micros = started.elapsed().as_micros().max(1) as u64;
+            self.inner
+                .delete_micros
+                .fetch_add(micros, Ordering::Relaxed);
         }
-        if trashed {
+        let Some(removed) = removed else {
             return Ok(());
-        }
+        };
         st.bump_all();
-        let removed = self.inner.cache.remove(node.id);
         self.cancel_node(node.id);
         removed
     }
@@ -1659,6 +1685,30 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// The last user handle of a file is closing: make what it changed durable and complete.
+    pub fn settle_writes(&self, h: Handle) -> Result<()> {
+        let owes = lock(&self.inner.handles)
+            .get(&h.0)
+            .map(|open| open.wrote || open.creating)
+            .ok_or(CoreError::BadHandle)?;
+        // a handle that only read has nothing to make durable: its close still queues the file
+        if !owes {
+            return Ok(());
+        }
+        self.inner.cleanup_flushes.fetch_add(1, Ordering::Relaxed);
+        let flushed = self.flush(h);
+        // RAM-only data cannot be flushed, but the application is done with it all the same
+        self.finish_writes(h).and(flushed)
+    }
+
+    /// Time spent deleting files and cleanups that flushed, since the previous call.
+    pub fn take_delete_costs(&self) -> (Duration, u64) {
+        (
+            Duration::from_micros(self.inner.delete_micros.swap(0, Ordering::Relaxed)),
+            self.inner.cleanup_flushes.swap(0, Ordering::Relaxed),
+        )
+    }
+
     /// How many disk flushes the volume has issued (for latency guards and diagnostics).
     pub fn sync_counters(&self) -> SyncCounters {
         SyncCounters {
@@ -1681,6 +1731,11 @@ impl<S: RemoteStorage> Volume<S> {
                 .store(limit.min(MAX_MEMORY_STAGING_BYTES), Ordering::Relaxed);
             self.apply_staging_limit(&lock(&self.inner.pinned_parts));
         }
+    }
+
+    /// Catalog transactions committed since the volume was opened.
+    pub fn catalog_commits(&self) -> u64 {
+        self.inner.db.commits()
     }
 
     /// Current and peak app-managed write buffers (RAM staging plus active upload blocks).
@@ -2563,7 +2618,7 @@ impl<S: RemoteStorage> Volume<S> {
                     window_filling
                 };
                 let above = if gathering.available_permits() == 0 {
-                    Some(self.inner.bundle_limit.load(Ordering::SeqCst))
+                    Some(self.gather_limit())
                 } else {
                     None
                 };

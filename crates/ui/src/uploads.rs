@@ -22,6 +22,8 @@ use telefs_ipc::protocol::{
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
 /// The speed is averaged over this window, so one burst never shows as the speed.
 const SMOOTHING_MS: i64 = 15_000;
+/// A drive that handed over a new file this recently is still being copied to.
+const RECEIVING_MS: i64 = 15_000;
 const BUCKET_MS: i64 = 5_000;
 const BUCKETS: usize = (HISTORY_MS / BUCKET_MS) as usize;
 #[cfg(test)]
@@ -187,6 +189,8 @@ pub struct UploadsState {
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
     /// Totals of the rows each drive's last reply had no room for.
     omitted: BTreeMap<DriveId, UploadTotals>,
+    /// Since when the transfer of each drive with unsent files goes on.
+    transfer_since: BTreeMap<DriveId, i64>,
     /// Rows kept here that such a reply left out: its totals may already count them.
     unlisted: BTreeSet<(DriveId, u64)>,
     pub canceling: BTreeSet<(DriveId, u64)>,
@@ -201,6 +205,10 @@ pub struct UploadsState {
     /// Height of the details panel in the last frame; the file card fills the same height.
     pub detail_height: f32,
     row_heights: RowHeights,
+    /// Files each drive's last reply counted, and when that count last grew.
+    arrivals: BTreeMap<DriveId, (u64, Option<i64>)>,
+    /// Drives Windows is still copying to: their total is not the whole copy yet.
+    receiving: BTreeSet<DriveId>,
     /// Packages of small files of each drive, from the last reply.
     pub packs: BTreeMap<DriveId, Vec<UploadPack>>,
     /// The package whose files are on screen.
@@ -214,8 +222,10 @@ impl UploadsState {
         self.speed_by_drive.clear();
         self.confirmed_today_by_drive.clear();
         self.omitted.clear();
+        self.transfer_since.clear();
         self.unlisted.clear();
         self.packs.clear();
+        self.receiving.clear();
         self.current_speed_bytes_per_sec = 0;
         self.confirmed_today = 0;
         let mut total_speed = 0_u64;
@@ -234,6 +244,19 @@ impl UploadsState {
 
         for drive in drives {
             let id = drive.drive;
+            let count = drive.files.len() as u64 + drive.omitted.files;
+            let grew = match self.arrivals.get(&id) {
+                Some(&(before, _)) if count > before => Some(now_ms),
+                Some(&(_, at)) => at,
+                None => None,
+            };
+            self.arrivals.insert(id.clone(), (count, grew));
+            // staged: a file Windows has not closed yet
+            if drive.stats.staged > 0
+                || grew.is_some_and(|at| now_ms.saturating_sub(at) <= RECEIVING_MS)
+            {
+                self.receiving.insert(id.clone());
+            }
             self.history_by_drive
                 .entry(id.clone())
                 .or_default()
@@ -259,6 +282,9 @@ impl UploadsState {
             });
             if packed {
                 self.packs.insert(id.clone(), drive.packs);
+            }
+            if let Some(since) = drive.transfer_since_ms {
+                self.transfer_since.insert(id.clone(), since);
             }
             if drive.omitted.files > 0 {
                 let kept = self.files.keys();
@@ -312,10 +338,13 @@ impl UploadsState {
         }
 
         let session = &self.session;
+        let transfers = &self.transfer_since;
         self.files.retain(|key, file| {
-            let finished_recently = file
-                .finished_at_ms
-                .is_some_and(|finished| now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS);
+            let since = transfers.get(&key.0);
+            let finished_recently = file.finished_at_ms.is_some_and(|finished| {
+                now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS
+                    || since.is_some_and(|&since| finished >= since)
+            });
             is_active(file.state) || session.contains(key) || finished_recently
         });
         let files = &self.files;
@@ -341,7 +370,8 @@ impl UploadsState {
         let mut totals = UploadTotals::default();
         for (key, file) in &self.files {
             if shown(&key.0) && !self.unlisted.contains(key) {
-                totals.add(file, now_ms);
+                let since = self.transfer_since.get(&key.0).copied();
+                totals.add_since(file, now_ms, since);
             }
         }
         for (drive, omitted) in &self.omitted {
@@ -962,6 +992,11 @@ fn page(
     let totals = state.totals(now_ms);
     let batch = batch_of(&totals);
     let ring = ring_state(&batch);
+    let receiving = ring == RingState::Active
+        && match state.drive_filter.as_ref() {
+            Some(drive) => state.receiving.contains(drive),
+            None => !state.receiving.is_empty(),
+        };
     let history = match state.drive_filter.as_ref() {
         Some(drive) => state.history_by_drive.get(drive).unwrap_or(&state.history),
         None => &state.history,
@@ -1005,7 +1040,10 @@ fn page(
                 ui,
                 &tones,
                 &batch,
-                all_paused,
+                Moving {
+                    paused: all_paused,
+                    receiving,
+                },
                 natural,
                 ring_text_before,
                 &mut ring_text_measured,
@@ -1020,7 +1058,10 @@ fn page(
                     &mut columns[0],
                     &tones,
                     &batch,
-                    all_paused,
+                    Moving {
+                        paused: all_paused,
+                        receiving,
+                    },
                     height(0),
                     ring_text_before,
                     &mut ring_text_measured,
@@ -1080,7 +1121,8 @@ fn page(
             }
         },
     );
-    if !shown_packs.is_empty() {
+    // while Windows is still copying the ring's card already says this
+    if !shown_packs.is_empty() && !receiving {
         let received = totals.active + totals.finished_files;
         received_and_sent(
             ui,
@@ -1100,9 +1142,15 @@ fn page(
     // The file card fills the height of the details panel measured in the last frame.
     let column_height = state.detail_height;
     if ui.available_width() >= SIDE_BY_SIDE_MIN {
+        let (list_width, column_height) = if opened.is_some() {
+            let rest = ui.available_width() - LIST_WIDTH - COLUMN_GAP;
+            (rest, column_height.max(LIST_STACKED_HEIGHT))
+        } else {
+            (LIST_WIDTH, column_height)
+        };
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(LIST_WIDTH);
+                ui.set_width(list_width);
                 file_list(
                     ui,
                     &tones,
@@ -1346,24 +1394,40 @@ pub fn speed_value(ring: RingState, speed: u64) -> String {
     }
 }
 
+/// How the uploads on the card are moving.
+#[derive(Clone, Copy)]
+struct Moving {
+    paused: bool,
+    /// Windows is still copying: the total is not the whole copy yet.
+    receiving: bool,
+}
+
 fn progress_card(
     ui: &mut Ui,
     tones: &Tones,
     batch: &Batch,
-    paused: bool,
+    moving: Moving,
     height: CardHeight,
     text_before: f32,
     text_measured: &mut f32,
 ) -> f32 {
+    let Moving { paused, receiving } = moving;
     header_card(ui, tones, height, |ui| {
         // Narrow, or nothing moving: the ring sits above its text, centred in the card. It
         // shrinks to the width it has.
-        if ui.available_width() < RING_TEXT_MIN || ring_state(batch) != RingState::Active {
+        if receiving
+            || ui.available_width() < RING_TEXT_MIN
+            || ring_state(batch) != RingState::Active
+        {
             let size = RING_SIZE.min(ui.available_width());
             ui.vertical_centered(|ui| {
-                progress_ring(ui, tones, batch, size);
+                if receiving {
+                    receiving_ring(ui, tones, size);
+                } else {
+                    progress_ring(ui, tones, batch, size);
+                }
                 ui.add_space(theme::space::S);
-                progress_text(ui, tones, batch, paused);
+                progress_text(ui, tones, batch, paused, receiving);
             });
         } else {
             // Wide: the ring and its text share a row as tall as the ring. The text starts at the
@@ -1387,7 +1451,7 @@ fn progress_card(
                     ui.add_space(theme::space::L);
                     let text = ui.vertical(|ui| {
                         ui.add_space(offset);
-                        progress_text(ui, tones, batch, paused);
+                        progress_text(ui, tones, batch, paused, false);
                     });
                     *text_measured = (text.response.rect.height() - offset).max(0.0);
                 },
@@ -1413,8 +1477,24 @@ fn ring_text_width(ui: &Ui, batch: &Batch) -> f32 {
 }
 
 /// The lines beside the ring: the sent amount, or the finished or empty state.
-fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, paused: bool) {
+fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, paused: bool, receiving: bool) {
     match ring_state(batch) {
+        // no "of": the total is only what Windows handed over so far
+        RingState::Active if receiving => {
+            let heading = if paused {
+                "Paused"
+            } else {
+                "Windows is still copying"
+            };
+            caption(ui, heading, TEXT_CAPTION, tones.muted);
+            let sent = batch.finished_files as u64;
+            received_and_sent(
+                ui,
+                tones,
+                (batch.active as u64 + sent, batch.total_bytes),
+                (sent, batch.sent_bytes),
+            );
+        }
         RingState::Active => {
             let heading = if paused { "Paused" } else { "All in progress" };
             caption(ui, heading, TEXT_CAPTION, tones.muted);
@@ -1591,6 +1671,21 @@ fn ring_stroke(painter: &egui::Painter, center: Pos2, radius: f32, width: f32, c
     painter.circle_stroke(center, radius - width / 2.0, Stroke::new(width, color));
 }
 
+/// The ring while Windows is still copying: a plain track, with no share of a growing total.
+fn receiving_ring(ui: &mut Ui, tones: &Tones, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let radius = (size - RING_STROKE) / 2.0;
+    let painter = ui.painter();
+    ring_stroke(painter, rect.center(), radius, RING_STROKE, tones.track);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        widgets::icon::UPLOAD,
+        widgets::icon_font(26.0),
+        tones.accent,
+    );
+}
+
 fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let center = rect.center();
@@ -1754,6 +1849,28 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, 
             painter.line_segment([Pos2::new(x, y), Pos2::new(end, y)], stroke);
             x = end + gap;
         }
+    }
+    // the whole column answers, however short its bar is
+    let hovered = response.hover_pos().and_then(|pos| {
+        let index = ((pos.x - plot.left()) / bucket_width).max(0.0) as usize;
+        Some(bar_tip((*buckets.get(index)?)?, buckets.len() - 1 - index))
+    });
+    if let Some(tip) = hovered {
+        response.on_hover_text_at_pointer(tip);
+    }
+}
+
+/// A bar in words: its speed, and how many buckets ago it was.
+fn bar_tip(rate: u64, age: usize) -> String {
+    let speed = format_speed(rate);
+    let secs = age as i64 * BUCKET_MS / 1_000;
+    match (secs / 60, secs % 60) {
+        (0, 0) => trf("{} \u{b7} now", &[speed]),
+        (0, secs) => trf("{} \u{b7} {} s ago", &[speed, secs.to_string()]),
+        (mins, secs) => trf(
+            "{} \u{b7} {} min {} s ago",
+            &[speed, mins.to_string(), secs.to_string()],
+        ),
     }
 }
 
@@ -2016,7 +2133,8 @@ fn pack_row(ui: &mut Ui, tones: &Tones, drive: &str, pack: &UploadPack) -> egui:
                         .color(tones.text),
                 ));
                 caption(ui, &sent, TEXT_CAPTION, tones.muted);
-                let fraction = pack.sent_bytes as f32 / pack.bytes.max(1) as f32;
+                // by files, as the line above the bar counts
+                let fraction = pack.sent_files as f32 / pack.files.max(1) as f32;
                 ui.add(
                     egui::ProgressBar::new(fraction)
                         .desired_height(4.0)
@@ -2101,7 +2219,7 @@ fn pack_files(
         });
 }
 
-/// The package on screen: its own ring, with what Windows handed over beside it.
+/// The package on screen: what Windows handed over and what was sent. No share of its own.
 fn pack_panel(
     ui: &mut Ui,
     tones: &Tones,
@@ -2110,13 +2228,6 @@ fn pack_panel(
     actions: &mut Vec<Action>,
 ) -> f32 {
     let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
-    let batch = Batch {
-        sent_bytes: pack.sent_bytes,
-        total_bytes: pack.bytes,
-        active: (pack.files - pack.sent_files.min(pack.files)) as usize,
-        finished_files: pack.sent_files as usize,
-        finished_bytes: pack.sent_bytes,
-    };
     let (_, rect) = card(
         ui,
         tones,
@@ -2125,18 +2236,12 @@ fn pack_panel(
         |ui| {
             widgets::title(ui, &pack_title(pack), 16.0);
             ui.add_space(theme::space::M);
-            ui.horizontal_wrapped(|ui| {
-                progress_ring(ui, tones, &batch, RING_SIZE.min(ui.available_width()));
-                ui.add_space(theme::space::L);
-                ui.vertical(|ui| {
-                    received_and_sent(
-                        ui,
-                        tones,
-                        (pack.files, pack.bytes),
-                        (pack.sent_files, pack.sent_bytes),
-                    );
-                });
-            });
+            received_and_sent(
+                ui,
+                tones,
+                (pack.files, pack.bytes),
+                (pack.sent_files, pack.sent_bytes),
+            );
             if pack.paused > 0 {
                 ui.add_space(theme::space::M);
                 let icon = widgets::icon::PLAY;

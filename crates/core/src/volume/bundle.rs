@@ -23,6 +23,11 @@ const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
 const MAX_WAITS: u32 = 5;
 /// The least time between two questions about the messages of copies.
 const COPY_CHECK_SPACING: Duration = Duration::from_secs(1);
+/// With grouping off, copies up to this size are still gathered to be checked together.
+const COPY_BATCH_LIMIT: u64 = 1 << 20;
+/// How long a message the remote confirmed is not asked about again. Kept short: one removed
+/// meanwhile from outside this program would still be referenced by the next copy.
+const COPY_CHECK_VALID: Duration = Duration::from_secs(30);
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
@@ -73,6 +78,13 @@ impl Drop for Claims<'_> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CopyChecks {
+    asked: Option<tokio::time::Instant>,
+    /// Messages the remote confirmed, and when.
+    confirmed: HashMap<String, tokio::time::Instant>,
+}
+
 /// What keeps other workers from gathering small files.
 type Gathering<'a> = (
     tokio::sync::MutexGuard<'a, ()>,
@@ -115,6 +127,64 @@ enum Prepared {
     Done(UploadOutcome),
     /// The ordinary path handles this one.
     Alone,
+}
+
+/// A member of a document that is on the remote, to be recorded.
+#[derive(Clone, Copy)]
+struct Sent<'a> {
+    upload_id: UploadId,
+    member: &'a Member,
+    remote: &'a RemoteRef,
+    unchanged_since: Option<u64>,
+    /// the message is another file's: it must still be in use
+    shared: bool,
+}
+
+/// The catalog rows of one [`Sent`]; `current` is cleared when the message it shares is gone.
+fn record_member(c: &Connection, sent: &Sent, current: &mut bool) -> Result<()> {
+    let Sent {
+        upload_id,
+        member: m,
+        remote,
+        shared,
+        ..
+    } = *sent;
+    *current = *current && (!shared || reuse::still_live(c, remote)?);
+    let (state, at) = if *current {
+        ("staged", 0)
+    } else {
+        ("obsolete", next_retention_timestamp_tx(c)?)
+    };
+    c.execute(
+        "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
+                           block_size, block_hashes, overhead, obsolete_at, ref_offset, content_hash,
+                           seal_node, seal_version)
+         VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        (
+            m.node as i64,
+            m.target as i64,
+            m.len as i64,
+            m.hash.as_slice(),
+            &remote.0,
+            state,
+            m.block_size as i64,
+            &m.block_hashes,
+            m.overhead as i64,
+            at,
+            m.ref_offset as i64,
+            m.content_hash.as_slice(),
+            m.seal.0,
+            m.seal.1,
+        ),
+    )?;
+    c.execute(
+        "DELETE FROM bundle_members WHERE upload_id = ?1 AND node = ?2",
+        (upload_id.as_bytes().as_slice(), m.node as i64),
+    )?;
+    if *current {
+        publish(c, m.node, m.target - 1, m.len, 1)?;
+    }
+    Ok(())
 }
 
 impl<S: RemoteStorage> Volume<S> {
@@ -201,16 +271,31 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(Some(reports))
     }
 
+    /// The largest file the gatherer takes.
+    pub(super) fn gather_limit(&self) -> u64 {
+        match self.bundle_limit() {
+            0 => COPY_BATCH_LIMIT,
+            limit => limit,
+        }
+    }
+
+    /// Does `id` go to the gatherer: to share a document or, with grouping off, only because
+    /// it may be a copy.
     pub(super) fn bundles(&self, id: NodeId) -> Result<bool> {
-        let limit = self.inner.bundle_limit.load(Ordering::SeqCst);
-        if limit == 0 {
+        let (overhead, block_size, room) = self.part_geometry();
+        let size = match self.inner.catalog.get(id) {
+            Ok(node) => node.size,
+            Err(CoreError::NotFound) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if size == 0 || size > self.gather_limit().min(room) {
             return Ok(false);
         }
-        match self.inner.catalog.get(id) {
-            Ok(node) => Ok(node.size > 0 && node.size <= limit.min(self.part_geometry().2)),
-            Err(CoreError::NotFound) => Ok(false),
-            Err(e) => Err(e),
+        if self.bundle_limit() > 0 {
+            return Ok(true);
         }
+        Ok(!lock(&self.inner.not_copies).contains(&id)
+            && self.has_reuse_candidate(0, 0, size, block_size, overhead, false)?)
     }
 
     /// `turn` is held while the files are gathered, not while the remote is asked about them
@@ -312,8 +397,10 @@ impl<S: RemoteStorage> Volume<S> {
         // what the remote receives is longer than the files when they are sealed
         let stored = |len: u64| len + len.div_ceil(block_size) * overhead;
         // the buffer is charged to the RAM budget, which writers leave a share of free for it
-        let budget = self.inner.cfg.ram_budget.as_ref();
-        let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
+        // with grouping off nothing is kept to be sent, so there is nothing to charge
+        let grouping = self.bundle_limit() > 0;
+        let budget = self.inner.cfg.ram_budget.as_ref().filter(|_| grouping);
+        let limit = self.gather_limit().min(room);
         // each document takes its part of the share, so several are on the way at once; a share
         // too small to split still holds one of the largest files
         let slots = self.inner.max_upload_parts.max(1) as u64;
@@ -405,6 +492,7 @@ impl<S: RemoteStorage> Volume<S> {
                         namespace.as_deref(),
                         upload_namespace(&self.inner.catalog, &node)?.as_deref(),
                     )
+                    || (!grouping && !self.bundles(id)?)
                     || !self.inner.queue.claim(id)?
                 {
                     continue;
@@ -425,6 +513,17 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
             match self.prepare_member(id, &mut data).await {
+                // Grouping is off and it only had the size of a published file: it goes up on
+                // its own, and is not read here again.
+                Ok(Prepared::Member(_)) if !grouping => {
+                    data.clear();
+                    lock(&self.inner.not_copies).insert(id);
+                    if id == first {
+                        return Ok(Gathered::Alone(id));
+                    }
+                    self.inner.queue.requeue(id)?;
+                    claims.end(id);
+                }
                 // This read only showed that `first` groups. It is read again after the wait, so
                 // nothing is held meanwhile and an edit made during it is what gets sent.
                 Ok(Prepared::Member(_)) if !waited && !self.bundle_wait().is_zero() => {
@@ -547,18 +646,9 @@ impl<S: RemoteStorage> Volume<S> {
                 refs.len() - 1
             });
         }
-        // Explorer writes one file after another, so copies arrive one by one: spacing the
-        // questions lets those that came meanwhile share the next one.
-        if !refs.is_empty() {
-            let last = *lock(&self.inner.copies_asked);
-            if let Some(last) = last {
-                tokio::time::sleep_until(last + COPY_CHECK_SPACING).await;
-            }
-            *lock(&self.inner.copies_asked) = Some(tokio::time::Instant::now());
-        }
         // the remote can make the question wait for minutes: other files are gathered meanwhile
         drop(gathering);
-        let answers = self.inner.storage.check_parts(&refs).await;
+        let answers = self.check_copies(&refs).await;
         for (member, remote) in held {
             match &answers[asked[&remote.0]] {
                 Ok(()) => ready.push((member, remote, true)),
@@ -568,10 +658,20 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         }
+        let sent: Vec<Sent> = ready
+            .iter()
+            .map(|(m, remote, shared)| Sent {
+                upload_id: m.publication_id,
+                member: m,
+                remote,
+                unchanged_since: Some(m.epoch),
+                shared: *shared,
+            })
+            .collect();
+        let outcomes = self.commit_members(&sent)?;
         let mut committed = Vec::new();
-        for (m, remote, shared) in ready {
-            let id = m.publication_id;
-            let outcome = match self.commit_member(id, &m, &remote, Some(m.epoch), shared)? {
+        for ((m, ..), outcome) in ready.iter().zip(outcomes) {
+            let outcome = match outcome {
                 Some(outcome) => outcome,
                 None => self.superseded(m.node)?,
             };
@@ -585,6 +685,51 @@ impl<S: RemoteStorage> Volume<S> {
             });
         }
         self.release_published(&committed)
+    }
+
+    /// Whether the messages of `refs` are still there. One question is on the way at a time, so
+    /// a flood wait holds one request and not one per worker, and what was answered meanwhile
+    /// or a moment ago is not asked again.
+    async fn check_copies(&self, refs: &[RemoteRef]) -> Vec<std::result::Result<(), StorageError>> {
+        if refs.is_empty() {
+            return Vec::new();
+        }
+        let mut checks = self.inner.copy_checks.lock().await;
+        checks
+            .confirmed
+            .retain(|_, at| at.elapsed() < COPY_CHECK_VALID);
+        let unknown: Vec<RemoteRef> = refs
+            .iter()
+            .filter(|r| !checks.confirmed.contains_key(&r.0))
+            .cloned()
+            .collect();
+        let mut answers = Vec::new().into_iter();
+        if !unknown.is_empty() {
+            // Explorer writes one file after another, so copies arrive one by one: spacing the
+            // questions lets those that came meanwhile share the next one.
+            if let Some(last) = checks.asked {
+                tokio::time::sleep_until(last + COPY_CHECK_SPACING).await;
+            }
+            checks.asked = Some(tokio::time::Instant::now());
+            answers = self.inner.storage.check_parts(&unknown).await.into_iter();
+        }
+        refs.iter()
+            .map(|r| {
+                if checks.confirmed.contains_key(&r.0) {
+                    return Ok(());
+                }
+                let answer = answers.next().unwrap_or_else(|| {
+                    Err(StorageError::transient(
+                        "the remote did not answer about a part",
+                    ))
+                });
+                if answer.is_ok() {
+                    let now = tokio::time::Instant::now();
+                    checks.confirmed.insert(r.0.clone(), now);
+                }
+                answer
+            })
+            .collect()
     }
 
     /// Append the stored bytes of a claimed small file to `data`.
@@ -815,9 +960,18 @@ impl<S: RemoteStorage> Volume<S> {
             Ok(remote) => {
                 let mut committed = Vec::new();
                 self.record_document(&remote, data.len() as u64)?;
-                for m in &members {
-                    let outcome =
-                        self.commit_member(upload_id, m, &remote, Some(m.epoch), false)?;
+                let sent: Vec<Sent> = members
+                    .iter()
+                    .map(|m| Sent {
+                        upload_id,
+                        member: m,
+                        remote: &remote,
+                        unchanged_since: Some(m.epoch),
+                        shared: false,
+                    })
+                    .collect();
+                let outcomes = self.commit_members(&sent)?;
+                for (m, outcome) in members.iter().zip(outcomes) {
                     let outcome = match outcome {
                         Some(outcome) => outcome,
                         // changed or deleted while the bundle was on its way
@@ -871,97 +1025,86 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
-    /// Record the part of a member of a document that is on the remote, and drop its journal row.
-    /// It becomes the file's published version only if the file is still as it was read
-    /// (`unchanged_since`); otherwise the part is garbage and `None` is returned.
-    fn commit_member(
-        &self,
-        upload_id: UploadId,
-        m: &Member,
-        remote: &RemoteRef,
-        unchanged_since: Option<u64>,
-        // the message is another file's: it must still be in use
-        shared: bool,
-    ) -> Result<Option<UploadOutcome>> {
-        let guard = self.guard(m.node);
-        let mut st = lock(&guard);
-        // the job must still be the journaled generation, and not one held for the user: a
-        // rewrite of equal bytes rotates its identity while size and version stay the same
-        let same_job = self
-            .inner
-            .queue
-            .job(m.node)?
-            .is_some_and(|j| j.state != JobState::Unverified)
-            && self.inner.queue.upload_id(m.node)? == m.publication_id;
-        let current = unchanged_since == Some(st.epoch)
-            && same_job
-            && !self.inner.queue.is_paused(m.node)?
-            && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
-            && self.is_version_read(m.node, m.target, m.len)?;
-        let current = self.inner.db.tx(|c| {
-            let current = current && (!shared || reuse::still_live(c, remote)?);
-            let (state, at) = if current {
-                ("staged", 0)
-            } else {
-                ("obsolete", next_retention_timestamp_tx(c)?)
-            };
-            c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
-                                   block_size, block_hashes, overhead, obsolete_at, ref_offset, content_hash,
-                                   seal_node, seal_version)
-                 VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                (
-                    m.node as i64,
-                    m.target as i64,
-                    m.len as i64,
-                    m.hash.as_slice(),
-                    &remote.0,
-                    state,
-                    m.block_size as i64,
-                    &m.block_hashes,
-                    m.overhead as i64,
-                    at,
-                    m.ref_offset as i64,
-                    m.content_hash.as_slice(),
-                    m.seal.0,
-                    m.seal.1,
-                ),
-            )?;
-            c.execute(
-                "DELETE FROM bundle_members WHERE upload_id = ?1 AND node = ?2",
-                (upload_id.as_bytes().as_slice(), m.node as i64),
-            )?;
-            if current {
-                publish(c, m.node, m.target - 1, m.len, 1)?;
-            }
-            Ok(current)
-        })?;
-        if !current {
-            return Ok(None);
+    /// Record the parts of members of documents that are on the remote, and drop their journal
+    /// rows, all in one durable commit: one commit per file kept the next document waiting.
+    /// A part becomes its file's published version only if the file is still as it was read
+    /// (`unchanged_since`); otherwise the part is garbage and its outcome is `None`.
+    /// Each node must appear once.
+    fn commit_members(&self, sent: &[Sent]) -> Result<Vec<Option<UploadOutcome>>> {
+        if sent.is_empty() {
+            return Ok(Vec::new());
         }
-        st.staged = false;
-        st.unsynced = false;
-        Ok(Some(UploadOutcome::Confirmed))
+        // in node order, as whoever else holds several node guards takes them
+        let mut order: Vec<usize> = (0..sent.len()).collect();
+        order.sort_by_key(|&i| sent[i].member.node);
+        let guards: Vec<_> = order
+            .iter()
+            .map(|&i| self.guard(sent[i].member.node))
+            .collect();
+        let mut states: Vec<_> = guards.iter().map(|g| lock(g)).collect();
+        let mut current = Vec::with_capacity(order.len());
+        for (&i, st) in order.iter().zip(&states) {
+            let Sent {
+                member: m,
+                unchanged_since,
+                ..
+            } = sent[i];
+            // the job must still be the journaled generation, and not one held for the user: a
+            // rewrite of equal bytes rotates its identity while size and version stay the same
+            let same_job = self
+                .inner
+                .queue
+                .job(m.node)?
+                .is_some_and(|j| j.state != JobState::Unverified)
+                && self.inner.queue.upload_id(m.node)? == m.publication_id;
+            current.push(
+                unchanged_since == Some(st.epoch)
+                    && same_job
+                    && !self.inner.queue.is_paused(m.node)?
+                    && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
+                    && self.is_version_read(m.node, m.target, m.len)?,
+            );
+        }
+        self.inner.db.tx_durable(|c| {
+            for (&i, current) in order.iter().zip(&mut current) {
+                record_member(c, &sent[i], current)?;
+            }
+            Ok(())
+        })?;
+        let mut outcomes = vec![None; sent.len()];
+        for ((&i, st), current) in order.iter().zip(&mut states).zip(current) {
+            if current {
+                st.staged = false;
+                st.unsynced = false;
+                outcomes[i] = Some(UploadOutcome::Confirmed);
+            }
+        }
+        Ok(outcomes)
     }
 
-    /// Make the published members durable with one flush, then drop the local copies that are
-    /// not kept as cache.
+    /// Drop the local copies of published members that are not kept as cache.
+    /// [`Volume::commit_members`] has made their parts durable.
     fn release_published(&self, published: &[(NodeId, u64)]) -> Result<()> {
-        if published.is_empty() {
+        if published.is_empty()
+            || (self.inner.cache.read_cache_enabled() && !self.inner.cache.memory_staging_enabled())
+        {
             return Ok(());
         }
-        self.inner.db.retention_timestamp()?; // a durable commit: it flushes the ones before it
-        if self.inner.cache.read_cache_enabled() && !self.inner.cache.memory_staging_enabled() {
-            return Ok(());
-        }
-        for &(node, epoch) in published {
-            let guard = self.guard(node);
-            let st = lock(&guard);
-            if st.epoch == epoch {
-                self.inner.cache.remove(node)?;
+        let mut published = published.to_vec();
+        published.sort_unstable();
+        let guards: Vec<_> = published
+            .iter()
+            .map(|&(node, _)| self.guard(node))
+            .collect();
+        let states: Vec<_> = guards.iter().map(|g| lock(g)).collect();
+        self.inner.db.tx(|c| {
+            for (&(node, epoch), st) in published.iter().zip(&states) {
+                if st.epoch == epoch {
+                    self.inner.cache.drop_entry(c, node)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Ask the remote about journaled bundles: adopt what it holds, forget what it does not.
@@ -1045,7 +1188,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         self.record_document(remote, len)?;
-        let mut published = Vec::new();
+        let mut members = Vec::new();
         for (
             node,
             target,
@@ -1080,13 +1223,25 @@ impl<S: RemoteStorage> Volume<S> {
                 _uploading: uploading,
             };
             let unchanged = self.still_the_same(&member).await?.then_some(member.epoch);
-            if self
-                .commit_member(upload_id, &member, remote, unchanged, false)?
-                .is_some()
-            {
-                published.push((node, member.epoch));
-            }
+            members.push((member, unchanged));
         }
+        let sent: Vec<Sent> = members
+            .iter()
+            .map(|(member, unchanged)| Sent {
+                upload_id,
+                member,
+                remote,
+                unchanged_since: *unchanged,
+                shared: false,
+            })
+            .collect();
+        let published: Vec<(NodeId, u64)> = self
+            .commit_members(&sent)?
+            .iter()
+            .zip(&members)
+            .filter(|(outcome, _)| outcome.is_some())
+            .map(|(_, (m, _))| (m.node, m.epoch))
+            .collect();
         self.release_published(&published)
     }
 

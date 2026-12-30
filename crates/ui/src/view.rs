@@ -1552,7 +1552,7 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 );
                 let written = stats.local_write_staging_bytes + stats.local_write_read_cache_bytes;
                 let mut numbers = vec![
-                    ("Confirmed", format::bytes(stats.confirmed_bytes)),
+                    ("Sent since the start", format::bytes(stats.confirmed_bytes)),
                     ("Written to SSD", format::bytes(written)),
                 ];
                 if stats.failed > 0 {
@@ -2864,11 +2864,12 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             });
         });
         ui.add_space(theme::space::S);
+        let mut at_newest = true;
         let log = ui.scope(|ui| {
             // Sized from the window, not from what is left of the page: the page itself
             // scrolls, so the space left under the cards above can be a couple of lines.
             let height = (ui.ctx().content_rect().height() - LOG_CHROME).max(LOG_MIN_HEIGHT);
-            egui::ScrollArea::vertical()
+            let shown = egui::ScrollArea::vertical()
                 .max_height(height)
                 .min_scrolled_height(height)
                 .auto_shrink([false, false])
@@ -2886,7 +2887,19 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         }
                     }
                 });
+            at_newest = shown.state.clamped_offset().y + shown.inner_rect.height()
+                >= shown.content_size.y - 1.0;
         });
+        // new lines would move what is being read, and drop a selection
+        let selecting = ui
+            .ctx()
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        let held = selecting || !at_newest;
+        if held != model.logs_held {
+            actions.push(Action::HoldLogs(held));
+        }
         log.response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::accesskit::Role::Group, true, tr("Agent log lines"))
         });
@@ -5667,6 +5680,59 @@ mod tests {
             harness.run_steps(4);
             assert_eq!(harness.state().model.page, page, "{button:?}");
         }
+    }
+
+    #[test]
+    fn the_drive_card_says_its_total_counts_everything_ever_sent() {
+        for (lang, label) in [
+            (crate::i18n::Lang::EnUs, "Sent since the start"),
+            (crate::i18n::Lang::PtBr, "Enviado desde o in\u{ed}cio"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.page = Page::Uploads;
+            state.model.drives = vec![sample_drive("d1", DriveState::Mounted)];
+            let harness = harness_for(state, vec2(1_280.0, 2_000.0));
+            harness.get_by_label(label);
+        }
+        crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    }
+
+    #[test]
+    fn the_log_stops_updating_while_the_person_reads_older_lines() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.logs = (0..300).map(|line| format!("line {line}")).collect();
+        let mut harness = harness_for(state, vec2(1_280.0, 1_400.0));
+        let polls = |harness: &mut Harness<'static, TestUi>, after: u64| {
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(after);
+            let model = &mut harness.state_mut().model;
+            model.take_requests();
+            model.tick(later, 1_800_000_000);
+            model.take_requests().iter().any(|(_, body)| {
+                matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. })
+            })
+        };
+        assert!(polls(&mut harness, 10), "at the newest line it updates");
+
+        let log = harness
+            .get_by_role_and_label(egui::accesskit::Role::Group, "Agent log lines")
+            .rect();
+        harness.hover_at(log.center());
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 600.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(10);
+        // the first poll was answered
+        harness
+            .state_mut()
+            .model
+            .handle(crate::backend::Incoming::Connected);
+        assert!(!polls(&mut harness, 20), "scrolled up: the lines stay put");
     }
 
     fn sample_drive(id: &str, state: DriveState) -> DriveInfo {

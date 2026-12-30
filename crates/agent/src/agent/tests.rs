@@ -1439,6 +1439,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        transfer_since_ms: None,
         packs: Vec::new(),
     }];
 
@@ -1483,6 +1484,7 @@ fn package_totals_count_against_the_frame() {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        transfer_since_ms: None,
         packs,
     }];
 
@@ -1515,8 +1517,139 @@ fn a_failed_packaged_file_is_marked_as_having_its_own_row() {
         pack: Some((1, 1)),
     };
 
-    let (rows, packs) = group_packs(vec![failed], &mut UploadTotals::default(), 0);
+    let (rows, packs) = group_packs(vec![failed], &mut UploadTotals::default(), 0, None);
 
     assert_eq!(rows.len(), 1);
     assert_eq!((packs[0].files, packs[0].rows), (1, 1));
+}
+
+#[test]
+fn a_copy_still_being_sent_counts_the_files_it_sent_long_ago() {
+    let file = |node: u64, state, finished_at_ms| CoreUploadFileProgress {
+        node,
+        publication_id: [1; 16],
+        path: format!("/{node}"),
+        name: node.to_string(),
+        size: 10,
+        part_size_bytes: 10,
+        total_parts: 1,
+        confirmed_parts: 0,
+        in_flight_parts: 0,
+        started_at_ms: None,
+        finished_at_ms,
+        bytes_sent: 0,
+        state,
+        retries: 0,
+        error: None,
+        pack: Some((1, 1)),
+    };
+    let files = vec![
+        file(1, CoreUploadFileState::Confirmed, Some(0)),
+        file(2, CoreUploadFileState::Queued, None),
+    ];
+
+    let mut totals = UploadTotals::default();
+    group_packs(files, &mut totals, 2 * RECENT_FINISHED_MS, None);
+
+    assert_eq!((totals.finished_files, totals.sent_bytes), (1, 10));
+    assert_eq!(totals.total_bytes, 20);
+}
+
+#[test]
+fn a_long_deletion_reports_how_far_it_is_every_half_minute() {
+    let (mut pending, mut samples) = (0, 0);
+    // a mass deletion: every five-second sample brings more
+    let lines: Vec<_> = (0..13)
+        .filter_map(|_| {
+            assert_eq!(finished_deletions(&mut pending, 100), None);
+            deletion_progress(&mut samples, pending, 100)
+        })
+        .collect();
+    assert_eq!(lines, [600, 1_200]);
+    assert_eq!(finished_deletions(&mut pending, 0), Some(1_300));
+    assert_eq!(deletion_progress(&mut samples, pending, 0), None);
+}
+
+#[test]
+fn a_transfer_lasts_as_long_as_the_drive_has_unsent_files() {
+    let mut transfers = BTreeMap::new();
+    let start = 100 * RECENT_FINISHED_MS;
+    let since = Some(start - RECENT_FINISHED_MS);
+    assert_eq!(transfer_since(&mut transfers, "d1", true, start), since);
+    let later = start + 3 * RECENT_FINISHED_MS;
+    assert_eq!(transfer_since(&mut transfers, "d1", true, later), since);
+    assert_eq!(transfer_since(&mut transfers, "d1", false, later), None);
+    assert_eq!(
+        transfer_since(&mut transfers, "d1", true, later),
+        Some(later - RECENT_FINISHED_MS)
+    );
+}
+
+/// Regression: while a transfer that began before midnight went on, "confirmed today" also
+/// counted what was confirmed the day before.
+#[tokio::test(flavor = "current_thread")]
+async fn a_transfer_across_midnight_does_not_count_yesterday_as_confirmed_today() {
+    let fx = Routed::new().await;
+    // the fixture's drive has no write buffer: the file is left on disk for the mount to send
+    let seed = Volume::open(
+        &fx.agent.paths.volume_dir("d1"),
+        Arc::new(telefs_core::storage::MemoryStorage::new()),
+        telefs_core::volume::VolumeConfig {
+            staging_limit: Some(1 << 20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = seed.create("/yesterday.txt").unwrap();
+    seed.write(handle, 0, b"old").await.unwrap();
+    seed.flush(handle).unwrap();
+    seed.close(handle).unwrap();
+    drop(seed);
+    fx.agent.do_mount(&fx.drive, true).await.unwrap();
+    let volume = fx.drive.run.lock().await.volume.clone().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !volume
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .any(|file| file.state == CoreUploadFileState::Confirmed)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the file is confirmed");
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let midnight_ms = now_ms.div_euclid(86_400_000) * 86_400_000;
+    let catalog =
+        rusqlite::Connection::open(fx.agent.paths.volume_dir("d1").join("catalog.db")).unwrap();
+    catalog
+        .execute(
+            "UPDATE upload_jobs SET updated_at = ?1",
+            [midnight_ms - 1_000],
+        )
+        .unwrap();
+    lock(&fx.agent.transfers).insert("d1".into(), midnight_ms - 10_000);
+
+    let ResponseBody::UploadProgress { drives } =
+        fx.agent.upload_progress(Some("d1".into())).await.unwrap()
+    else {
+        panic!("expected upload progress");
+    };
+
+    assert_eq!(drives[0].files.len(), 1, "the transfer keeps its files");
+    assert_eq!(drives[0].confirmed_today, 0);
+}
+
+#[test]
+fn a_mass_delete_is_announced_once_when_it_starts() {
+    assert!(!mass_delete_started(0, 99));
+    assert!(mass_delete_started(99, 100));
+    assert!(mass_delete_started(0, 500));
+    assert!(!mass_delete_started(100, 900));
 }
