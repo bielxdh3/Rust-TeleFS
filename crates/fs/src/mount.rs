@@ -379,6 +379,7 @@ impl<S: RemoteStorage> Mount<S> {
         vp.Flags0 = w::VP_CASE_PRESERVED_NAMES
             | w::VP_UNICODE_ON_DISK
             | w::VP_PERSISTENT_ACLS
+            | w::VP_PASS_QUERY_DIRECTORY_FILE_NAME
             | w::VP_FLUSH_AND_PURGE_ON_CLEANUP
             | w::VP_UM_FILE_CONTEXT_IS_USER_CONTEXT2;
         for (i, c) in "TeleFS".encode_utf16().enumerate() {
