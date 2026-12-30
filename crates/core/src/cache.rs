@@ -347,6 +347,16 @@ fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     .optional()?)
 }
 
+/// Read on every write of every file: the bytes of all the entries but `?1`'s.
+const OTHERS_BYTES: &str = "SELECT bytes - COALESCE(
+    (SELECT bytes FROM cache_entries WHERE node = ?1), 0) FROM cache_totals WHERE id = 1";
+const OTHERS_DIRTY_BYTES: &str = "SELECT dirty - COALESCE(
+    (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 1), 0)
+    FROM cache_totals WHERE id = 1";
+const OTHERS_CLEAN_BYTES: &str = "SELECT bytes - dirty - COALESCE(
+    (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 0), 0)
+    FROM cache_totals WHERE id = 1";
+
 impl Cache {
     /// Open the cache directory, dropping stray files and clean entries whose file is gone.
     pub fn open(db: Db, dir: PathBuf, limit: u64) -> Result<Self> {
@@ -843,18 +853,10 @@ impl Cache {
         dirty: bool,
         bytes: u64,
     ) -> Result<()> {
-        let others: i64 = c.query_row(
-            "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE node <> ?1",
-            [node as i64],
-            |r| r.get(0),
-        )?;
+        let others: i64 = c.query_row(OTHERS_BYTES, [node as i64], |r| r.get(0))?;
         let staging_limit = self.staging_limit();
         if dirty && staging_limit != u64::MAX {
-            let others_dirty: i64 = c.query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1 AND node <> ?1",
-                [node as i64],
-                |r| r.get(0),
-            )?;
+            let others_dirty: i64 = c.query_row(OTHERS_DIRTY_BYTES, [node as i64], |r| r.get(0))?;
             if others_dirty as u64 + bytes > staging_limit {
                 return Err(CoreError::NoSpace);
             }
@@ -881,12 +883,7 @@ impl Cache {
             short_of_reserve = reserve.saturating_add(growth).saturating_sub(free);
             if dirty {
                 let reclaimable: i64 = if unlimited {
-                    c.query_row(
-                        "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
-                         WHERE dirty = 0 AND node <> ?1",
-                        [node as i64],
-                        |r| r.get(0),
-                    )?
+                    c.query_row(OTHERS_CLEAN_BYTES, [node as i64], |r| r.get(0))?
                 } else {
                     0
                 };

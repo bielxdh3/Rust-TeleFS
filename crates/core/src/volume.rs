@@ -441,8 +441,8 @@ struct Inner<S> {
     sync_lock: tokio::sync::Mutex<()>,
     /// Shared documents whose bytes did not match on download: left alone until restart.
     damaged_documents: Mutex<HashSet<String>>,
-    /// When the grouper last asked the remote about the messages of copies.
-    copies_asked: Mutex<Option<tokio::time::Instant>>,
+    /// What the remote said about the messages of copies; held while it is asked.
+    copy_checks: tokio::sync::Mutex<bundle::CopyChecks>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -811,7 +811,7 @@ impl<S: RemoteStorage> Volume<S> {
                 live_bundles: Mutex::default(),
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
-                copies_asked: Mutex::default(),
+                copy_checks: Default::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
@@ -1093,12 +1093,16 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        self.inner.catalog.delete(node.id)?;
+        // one commit: the file and its local copy go together
+        let removed = self.inner.db.tx(|tx| {
+            crate::catalog::delete(tx, node.id)?;
+            // not `?`: a local copy that cannot be removed does not bring the file back
+            Ok(self.inner.cache.drop_entry(tx, node.id))
+        })?;
         if node.kind == NodeKind::File {
             self.inner.deleted_files.fetch_add(1, Ordering::Relaxed);
         }
         st.bump_all();
-        let removed = self.inner.cache.remove(node.id);
         self.cancel_node(node.id);
         removed
     }
@@ -1410,6 +1414,11 @@ impl<S: RemoteStorage> Volume<S> {
                 .store(limit.min(MAX_MEMORY_STAGING_BYTES), Ordering::Relaxed);
             self.apply_staging_limit(&lock(&self.inner.pinned_parts));
         }
+    }
+
+    /// Catalog transactions committed since the volume was opened.
+    pub fn catalog_commits(&self) -> u64 {
+        self.inner.db.commits()
     }
 
     /// Current and peak app-managed write buffers (RAM staging plus active upload blocks).
