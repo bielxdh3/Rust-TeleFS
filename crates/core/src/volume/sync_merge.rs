@@ -4,7 +4,7 @@
 
 use super::sync::{adopt, inside, node_of_uid};
 use super::*;
-use crate::catalog::{ROOT_ID, delete_if_empty};
+use crate::catalog::{ROOT_ID, delete_if_empty, is_trash_uid, restore};
 use crate::path::{MAX_COMPONENT_UTF16, name_key, validate_component};
 
 pub(super) const CONTENT: i64 = 0;
@@ -419,7 +419,40 @@ fn step_aside(
 }
 
 /// Returns the node whose cached bytes went stale.
+///
+/// A delete into the recycle bin is a move, so it combines with a concurrent edit instead of
+/// losing to it: the edited file is taken back out, or the edit would expire in the bin.
 pub(super) fn merge(
+    c: &Connection,
+    record: &SyncRecord,
+    revision: i64,
+    from: &str,
+    me: &str,
+) -> Result<Option<NodeId>> {
+    let uid = target(c, record)?;
+    // moved here, by a record or not yet published, without the sender of this content knowing
+    let moved_unseen = matches!(
+        record.change,
+        SyncChange::Put {
+            content: Some(_),
+            ..
+        }
+    ) && (unseen(c, &uid, PLACE, record.base)?.is_some()
+        || local(c, &uid, None)?
+            .zip(shadow(c, &uid)?)
+            .is_some_and(|(here, sent)| here.parent != sent.parent));
+    let stale = merge_record(c, record, revision, from, me)?;
+    if moved_unseen
+        && let Some(node) = local(c, &uid, None)?
+        && !node.dir
+        && is_trash_uid(&node.parent)
+    {
+        restore(c, node.id)?;
+    }
+    Ok(stale)
+}
+
+fn merge_record(
     c: &Connection,
     record: &SyncRecord,
     revision: i64,
@@ -601,6 +634,10 @@ pub(super) fn merge(
         SyncChange::Move { parent, name } => {
             validate_component(name)?;
             if unseen(c, uid, PLACE, record.base)?.is_some_and(|winner| winner < revision) {
+                return Ok(None);
+            }
+            // into the recycle bin of a PC that has not seen the edit made here
+            if is_trash_uid(parent) && here.as_ref().is_some_and(|n| !n.dir && n.edited) {
                 return Ok(None);
             }
             // a move of something deleted here brings it back

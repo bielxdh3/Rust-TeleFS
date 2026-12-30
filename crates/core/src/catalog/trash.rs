@@ -179,6 +179,23 @@ fn contents(c: &Connection) -> Result<Vec<Node>> {
     Ok(out)
 }
 
+/// Put the trashed file `id` back where it was.
+pub(crate) fn restore(c: &Connection, id: NodeId) -> Result<Node> {
+    if !in_trash(c, id)? || get(c, id)?.kind != NodeKind::File {
+        return Err(CoreError::NotFound);
+    }
+    let path = names(c, id)?;
+    let folder = folders(c, &path[1..path.len() - 1])?;
+    let node = move_to(c, id, folder, 0)?;
+    prune(c)?;
+    Ok(node)
+}
+
+/// Whether `uid` is one every PC gives a folder of the trash.
+pub(crate) fn is_trash_uid(uid: &str) -> bool {
+    uid.starts_with("trash:")
+}
+
 /// Drop the folders of the trash that hold nothing any more.
 fn prune(c: &Connection) -> Result<()> {
     for node in contents(c)?.into_iter().rev() {
@@ -277,16 +294,7 @@ impl Catalog {
     }
 
     pub(crate) fn restore(&self, id: NodeId) -> Result<Node> {
-        self.db.tx(|c| {
-            if !in_trash(c, id)? || get(c, id)?.kind != NodeKind::File {
-                return Err(CoreError::NotFound);
-            }
-            let path = names(c, id)?;
-            let folder = folders(c, &path[1..path.len() - 1])?;
-            let node = move_to(c, id, folder, 0)?;
-            prune(c)?;
-            Ok(node)
-        })
+        self.db.tx(|c| restore(c, id))
     }
 
     pub(crate) fn prune_trash(&self) -> Result<()> {
