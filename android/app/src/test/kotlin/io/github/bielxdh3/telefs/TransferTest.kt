@@ -243,6 +243,15 @@ class TransferTest {
     }
 
     @Test
+    fun aCopyToShareIsNotReadFromADriveOtherThanTheFiles() {
+        val other = Held("another", writing())
+
+        assertThrows(IOException::class.java) { runBlocking { shareCopy(app, 1, "a.txt", other, from = "asked on") } }
+
+        assertTrue(copies.isEmpty())
+    }
+
+    @Test
     fun aShareIsReadFromTheDriveItWasAskedOn() {
         var open = "asked on"
         fun of(drive: () -> String) = FileExporter { _, dest ->

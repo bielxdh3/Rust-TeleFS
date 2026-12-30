@@ -242,6 +242,16 @@ class BackgroundBackupTest {
     }
 
     @Test
+    fun whatIsSavedOrSharedIsNamedByTheDriveOnTheScreen() {
+        val screens = screens()
+        screens.openDrive(1)
+        // Opened between the tap and the look at which drive to read from.
+        drives.open(drives.drives[2], null)
+
+        assertEquals("open", screens.screenKey)
+    }
+
+    @Test
     fun anOpeningStillOnItsWayDoesNotTakeTheDriveAfterTheAppReturns() {
         screens().openDrive(1)
         BackgroundBackup.hidden()

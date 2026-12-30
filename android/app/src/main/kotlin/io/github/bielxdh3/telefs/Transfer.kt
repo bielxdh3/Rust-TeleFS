@@ -155,7 +155,7 @@ private fun fitting(name: String): String {
 }
 
 /** A copy to share, in a folder of its own so that it keeps its name. */
-suspend fun shareCopy(context: Context, id: Int, name: String): File {
+suspend fun shareCopy(context: Context, id: Int, name: String, held: Held = ExportHost.hold(), from: String? = null): File {
     deleteShares(context, SHARE_KEPT_MS)
     val id36 = UUID.randomUUID().toString()
     val folder = File(shares(context), id36 + PART)

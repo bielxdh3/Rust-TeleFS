@@ -1376,6 +1376,9 @@ class AppModel(
         )
     }
 
+    /** The key of the drive on screen, which what is saved or shared has to be read from. */
+    val screenKey: String? get() = repository.openDrive
+
     /** Asks the system where to save this file. */
     var onSave: (Entry) -> Unit = {}
 
