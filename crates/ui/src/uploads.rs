@@ -2071,7 +2071,8 @@ fn pack_row(ui: &mut Ui, tones: &Tones, drive: &str, pack: &UploadPack) -> egui:
                         .color(tones.text),
                 ));
                 caption(ui, &sent, TEXT_CAPTION, tones.muted);
-                let fraction = pack.sent_bytes as f32 / pack.bytes.max(1) as f32;
+                // by files, as the line above the bar counts
+                let fraction = pack.sent_files as f32 / pack.files.max(1) as f32;
                 ui.add(
                     egui::ProgressBar::new(fraction)
                         .desired_height(4.0)
