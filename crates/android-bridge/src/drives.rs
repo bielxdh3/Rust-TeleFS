@@ -71,9 +71,14 @@ struct DriveList {
     drives: Vec<DriveRecord>,
 }
 
+/// Chunks of one part sent side by side, as on the PC. Each holds its 1 MiB of the phone's shared
+/// RAM budget while on the wire, so a smaller budget simply sends fewer.
+const UPLOAD_PARALLELISM: usize = 32;
+
 /// How a drive's Telegram storage is set up: uploads draw on the same RAM as the volume's buffer.
 pub fn storage_config(config: &VolumeConfig) -> StorageConfig {
     StorageConfig {
+        upload_parallelism: UPLOAD_PARALLELISM,
         upload_ram_budget: config.ram_budget.clone(),
         ..StorageConfig::default()
     }

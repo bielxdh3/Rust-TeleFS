@@ -14,6 +14,7 @@ use telefs_core::catalog::{ROOT_ID, RemoteViewFile};
 use telefs_core::crypto::{
     KdfParams, KeyStore, MemoryKeyStore, change_password, create_key, unlock_key,
 };
+use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{DeviceResourceProfile, UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::error::TgError;
 use telefs_telegram::snapshot::{RemoteRouting, SnapshotStore, catalog_bytes};
@@ -1458,4 +1459,29 @@ fn a_read_cache_larger_than_the_default_has_room() {
     let registry = registry(dir.path(), &Arc::new(FakeTransport::new()));
     // The test's device has 16 GiB free.
     assert!(registry.drive_config().cache_limit >= 16 * GIB);
+}
+
+/// One part keeps as many chunk requests on the wire as on the PC: with fewer, a send waits out a
+/// round trip per few MiB while the upload window stands empty.
+#[tokio::test]
+async fn a_part_sends_as_many_chunks_side_by_side_as_the_pc() {
+    const PC_CHUNKS_PER_PART: u64 = 32;
+    const PART: u64 = 32 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let channel = fake.seed_channel("volume", "telefs-volume:1:test").channel;
+    let config = registry(dir.path(), &fake).volume_config();
+    let storage = TelegramStorage::new(
+        fake.clone(),
+        channel,
+        storage_config(&config),
+        CancellationToken::new(),
+    );
+    // Long enough for every chunk the part lets out to be on the wire before the first answer.
+    fake.set_latency(Duration::from_millis(500));
+
+    let part = std::io::Cursor::new(vec![7_u8; PART as usize]);
+    storage.put_part(PART, part).await.unwrap();
+
+    assert_eq!(fake.max_upload_chunks_in_flight(), PC_CHUNKS_PER_PART);
 }

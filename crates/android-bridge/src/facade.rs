@@ -212,7 +212,7 @@ impl<S: RemoteStorage> OpenFile<S> {
     }
 
     /// Up to `len` bytes from `offset`; shorter at the end of the file, empty past it. More than
-    /// [`MAX_READ`] is refused. Reads that follow each other fetch the next chunk ahead.
+    /// [`MAX_READ`] is refused. Reads that follow each other fetch the next chunks ahead.
     pub async fn read_at(&self, offset: u64, len: u32, cancel: &Cancellation) -> Result<Vec<u8>> {
         if len > MAX_READ {
             return Err(ErrorCode::TooLarge.into());
