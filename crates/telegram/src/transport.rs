@@ -310,6 +310,9 @@ pub trait Transport: Send + Sync + 'static {
     fn main_call_stalled(&self) {}
 
     /// Snapshot upload connection and timing counters. Byte and wait counters are cumulative.
+    /// Count a flood wait met outside the upload chunks in [`UploadTransportStats`].
+    fn note_flood_wait(&self) {}
+
     fn upload_stats(&self) -> UploadTransportStats {
         UploadTransportStats::default()
     }

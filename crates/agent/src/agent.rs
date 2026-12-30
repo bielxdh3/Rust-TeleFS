@@ -203,7 +203,9 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
         });
         let keep = fits.count();
         for file in drive.files.drain(keep..) {
-            drive.omitted.add(&file, now_ms);
+            drive
+                .omitted
+                .add_since(&file, now_ms, drive.transfer_since_ms);
         }
     }
 }
@@ -215,6 +217,7 @@ fn group_packs(
     files: Vec<CoreUploadFileProgress>,
     omitted: &mut UploadTotals,
     now_ms: i64,
+    since_ms: Option<i64>,
 ) -> (Vec<CoreUploadFileProgress>, Vec<UploadPack>) {
     use CoreUploadFileState as State;
     let mut rows = Vec::new();
@@ -257,7 +260,7 @@ fn group_packs(
         } else if file.state == State::Confirmed {
             sent.push(file);
         } else {
-            omitted.add(&upload_file_info(file), now_ms);
+            omitted.add_since(&upload_file_info(file), now_ms, since_ms);
         }
     }
     // a copy stays whole on screen while any of it is unsent or just sent
@@ -271,7 +274,7 @@ fn group_packs(
         let part_of_shown = file.pack.is_some_and(|(_, first)| shown.contains(&first));
         let at = file.finished_at_ms.filter(|_| part_of_shown);
         let at = at.unwrap_or(now_ms);
-        omitted.add(&upload_file_info(file), at);
+        omitted.add_since(&upload_file_info(file), at, since_ms);
     }
     let mut last = BTreeMap::<u64, u64>::new();
     for (id, (first, _, _)) in &packs {
@@ -291,12 +294,28 @@ fn group_packs(
 
 /// Since when the transfer of `drive` goes on: `None` when it has nothing unsent.
 fn transfer_since(
-    _transfers: &mut BTreeMap<String, i64>,
-    _drive: &str,
-    _unsent: bool,
-    _now_ms: i64,
+    transfers: &mut BTreeMap<String, i64>,
+    drive: &str,
+    unsent: bool,
+    now_ms: i64,
 ) -> Option<i64> {
-    None
+    if !unsent {
+        transfers.remove(drive);
+        return None;
+    }
+    // what was recent when the transfer was first seen is part of it too
+    let since = now_ms.saturating_sub(RECENT_FINISHED_MS);
+    Some(*transfers.entry(drive.to_owned()).or_insert(since))
+}
+
+fn has_unsent(files: &[CoreUploadFileProgress]) -> bool {
+    use CoreUploadFileState as State;
+    files.iter().any(|file| {
+        matches!(
+            file.state,
+            State::Queued | State::Sending | State::Pausing | State::Paused
+        )
+    })
 }
 
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
@@ -2338,13 +2357,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let Some(agent) = weak.upgrade() else {
                     return;
                 };
-                let drives: Vec<_> = lock(&agent.drives).values().cloned().collect();
+                let drives: Vec<_> = lock(&agent.drives)
+                    .iter()
+                    .map(|(id, drive)| (id.clone(), drive.clone()))
+                    .collect();
                 let mut queued_parts = 0u64;
                 let mut in_flight_parts = 0u64;
                 let mut upload_buffers = 0u64;
                 let mut work = UploadWorkTimings::default();
                 let mut deleted = 0;
-                for drive in drives {
+                for (id, drive) in drives {
                     let volume = drive.run.lock().await.volume.clone();
                     let Some(volume) = volume else {
                         continue;
@@ -2355,6 +2377,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     let progress =
                         tokio::task::spawn_blocking(move || report.upload_progress(i64::MAX));
                     if let Ok(Ok((files, _))) = progress.await {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
+                        transfer_since(
+                            &mut lock(&agent.transfers),
+                            &id,
+                            has_unsent(&files),
+                            now_ms,
+                        );
                         queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
                         in_flight_parts = in_flight_parts.saturating_add(
                             files
@@ -2401,6 +2432,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     && queued_parts == 0
                     && in_flight_parts == 0
                     && confirmed_bytes == 0
+                    && flood_waits == 0
                 {
                     continue;
                 }
@@ -5099,8 +5131,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 continue;
             };
             let reader = volume.clone();
+            // a transfer that began before midnight keeps what it sent then
+            let from_ms = lock(&self.transfers)
+                .get(&id)
+                .map_or(day_start_ms, |&since| since.min(day_start_ms));
             let (stats, (core_files, confirmed_today)) =
-                off_runtime(move || Ok((reader.stats()?, reader.upload_progress(day_start_ms)?)))
+                off_runtime(move || Ok((reader.stats()?, reader.upload_progress(from_ms)?)))
                     .await?;
             // the journal counts a part whole when it is sent: only a fallback for the rate
             let current_bytes = volume.uploaded_bytes().unwrap_or_else(|| {
@@ -5130,10 +5166,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     }
                 })
             };
-            let key = id.clone();
+            let since = transfer_since(
+                &mut lock(&self.transfers),
+                &id,
+                has_unsent(&core_files),
+                sampled_at_ms,
+            );
             let mut omitted = UploadTotals::default();
             let (core_files, packs) = if volume.bundle_limit() > 0 {
-                group_packs(core_files, &mut omitted, sampled_at_ms)
+                group_packs(core_files, &mut omitted, sampled_at_ms, since)
             } else {
                 (core_files, Vec::new())
             };
@@ -5156,12 +5197,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     left.as_secs() + u64::from(left.subsec_nanos() > 0)
                 }),
                 omitted,
-                transfer_since_ms: transfer_since(
-                    &mut lock(&self.transfers),
-                    &key,
-                    false,
-                    sampled_at_ms,
-                ),
+                transfer_since_ms: since,
                 packs,
             });
         }

@@ -189,6 +189,8 @@ pub struct UploadsState {
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
     /// Totals of the rows each drive's last reply had no room for.
     omitted: BTreeMap<DriveId, UploadTotals>,
+    /// Since when the transfer of each drive with unsent files goes on.
+    transfer_since: BTreeMap<DriveId, i64>,
     /// Rows kept here that such a reply left out: its totals may already count them.
     unlisted: BTreeSet<(DriveId, u64)>,
     pub canceling: BTreeSet<(DriveId, u64)>,
@@ -220,6 +222,7 @@ impl UploadsState {
         self.speed_by_drive.clear();
         self.confirmed_today_by_drive.clear();
         self.omitted.clear();
+        self.transfer_since.clear();
         self.unlisted.clear();
         self.packs.clear();
         self.receiving.clear();
@@ -280,6 +283,9 @@ impl UploadsState {
             if packed {
                 self.packs.insert(id.clone(), drive.packs);
             }
+            if let Some(since) = drive.transfer_since_ms {
+                self.transfer_since.insert(id.clone(), since);
+            }
             if drive.omitted.files > 0 {
                 let kept = self.files.keys();
                 self.unlisted.extend(
@@ -332,10 +338,13 @@ impl UploadsState {
         }
 
         let session = &self.session;
+        let transfers = &self.transfer_since;
         self.files.retain(|key, file| {
-            let finished_recently = file
-                .finished_at_ms
-                .is_some_and(|finished| now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS);
+            let since = transfers.get(&key.0);
+            let finished_recently = file.finished_at_ms.is_some_and(|finished| {
+                now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS
+                    || since.is_some_and(|&since| finished >= since)
+            });
             is_active(file.state) || session.contains(key) || finished_recently
         });
         let files = &self.files;
@@ -361,7 +370,8 @@ impl UploadsState {
         let mut totals = UploadTotals::default();
         for (key, file) in &self.files {
             if shown(&key.0) && !self.unlisted.contains(key) {
-                totals.add(file, now_ms);
+                let since = self.transfer_since.get(&key.0).copied();
+                totals.add_since(file, now_ms, since);
             }
         }
         for (drive, omitted) in &self.omitted {

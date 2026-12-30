@@ -443,6 +443,8 @@ struct Inner<S> {
     damaged_documents: Mutex<HashSet<String>>,
     /// When the grouper last asked the remote about the messages of copies.
     copies_asked: Mutex<Option<tokio::time::Instant>>,
+    /// Files the gatherer found to be new content while grouping was off.
+    not_copies: Mutex<HashSet<NodeId>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -812,6 +814,7 @@ impl<S: RemoteStorage> Volume<S> {
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
                 copies_asked: Mutex::default(),
+                not_copies: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
@@ -2182,7 +2185,7 @@ impl<S: RemoteStorage> Volume<S> {
                     window_filling
                 };
                 let above = if gathering.available_permits() == 0 {
-                    Some(self.inner.bundle_limit.load(Ordering::SeqCst))
+                    Some(self.gather_limit())
                 } else {
                     None
                 };

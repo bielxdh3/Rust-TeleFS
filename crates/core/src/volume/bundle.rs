@@ -23,6 +23,8 @@ const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
 const MAX_WAITS: u32 = 5;
 /// The least time between two questions about the messages of copies.
 const COPY_CHECK_SPACING: Duration = Duration::from_secs(1);
+/// With grouping off, copies up to this size are still gathered to be checked together.
+const COPY_BATCH_LIMIT: u64 = 1 << 20;
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
@@ -201,16 +203,31 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(Some(reports))
     }
 
+    /// The largest file the gatherer takes.
+    pub(super) fn gather_limit(&self) -> u64 {
+        match self.bundle_limit() {
+            0 => COPY_BATCH_LIMIT,
+            limit => limit,
+        }
+    }
+
+    /// Does `id` go to the gatherer: to share a document or, with grouping off, only because
+    /// it may be a copy.
     pub(super) fn bundles(&self, id: NodeId) -> Result<bool> {
-        let limit = self.inner.bundle_limit.load(Ordering::SeqCst);
-        if limit == 0 {
+        let (overhead, block_size, room) = self.part_geometry();
+        let size = match self.inner.catalog.get(id) {
+            Ok(node) => node.size,
+            Err(CoreError::NotFound) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if size == 0 || size > self.gather_limit().min(room) {
             return Ok(false);
         }
-        match self.inner.catalog.get(id) {
-            Ok(node) => Ok(node.size > 0 && node.size <= limit.min(self.part_geometry().2)),
-            Err(CoreError::NotFound) => Ok(false),
-            Err(e) => Err(e),
+        if self.bundle_limit() > 0 {
+            return Ok(true);
         }
+        Ok(!lock(&self.inner.not_copies).contains(&id)
+            && self.has_reuse_candidate(0, 0, size, block_size, overhead)?)
     }
 
     /// `turn` is held while the files are gathered, not while the remote is asked about them
@@ -312,8 +329,10 @@ impl<S: RemoteStorage> Volume<S> {
         // what the remote receives is longer than the files when they are sealed
         let stored = |len: u64| len + len.div_ceil(block_size) * overhead;
         // the buffer is charged to the RAM budget, which writers leave a share of free for it
-        let budget = self.inner.cfg.ram_budget.as_ref();
-        let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
+        // with grouping off nothing is kept to be sent, so there is nothing to charge
+        let grouping = self.bundle_limit() > 0;
+        let budget = self.inner.cfg.ram_budget.as_ref().filter(|_| grouping);
+        let limit = self.gather_limit().min(room);
         // each document takes its part of the share, so several are on the way at once; a share
         // too small to split still holds one of the largest files
         let slots = self.inner.max_upload_parts.max(1) as u64;
@@ -405,6 +424,7 @@ impl<S: RemoteStorage> Volume<S> {
                         namespace.as_deref(),
                         upload_namespace(&self.inner.catalog, &node)?.as_deref(),
                     )
+                    || (!grouping && !self.bundles(id)?)
                     || !self.inner.queue.claim(id)?
                 {
                     continue;
@@ -425,6 +445,17 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
             match self.prepare_member(id, &mut data).await {
+                // Grouping is off and it only had the size of a published file: it goes up on
+                // its own, and is not read here again.
+                Ok(Prepared::Member(_)) if !grouping => {
+                    data.clear();
+                    lock(&self.inner.not_copies).insert(id);
+                    if id == first {
+                        return Ok(Gathered::Alone(id));
+                    }
+                    self.inner.queue.requeue(id)?;
+                    claims.end(id);
+                }
                 // This read only showed that `first` groups. It is read again after the wait, so
                 // nothing is held meanwhile and an edit made during it is what gets sent.
                 Ok(Prepared::Member(_)) if !waited && !self.bundle_wait().is_zero() => {
