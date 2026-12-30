@@ -18,6 +18,7 @@ import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.AndroidSecretStore
 import uniffi.telefs_android_bridge.LocalFile
 import uniffi.telefs_android_bridge.NodeKind
+import uniffi.telefs_android_bridge.StoreException
 import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.TransferProgress
 
@@ -335,10 +336,25 @@ class RememberedPasswords(
 
 /** The wrapped keys of encrypted drives: already locked with the drive's password. */
 class DriveKeys(private val dir: File) : DriveKeyStore {
-    override fun load(driveId: String): ByteArray? = File(dir, driveId).takeIf(File::exists)?.readBytes()
+    override fun load(driveId: String): ByteArray? = guarded {
+        File(dir, driveId).takeIf(File::exists)?.readBytes()
+    }
 
-    override fun save(driveId: String, blob: ByteArray) {
+    /** Written aside and renamed: a crash never leaves half a key, without which the drive stays shut. */
+    override fun save(driveId: String, blob: ByteArray) = guarded {
         dir.mkdirs()
-        File(dir, driveId).writeBytes(blob)
+        val aside = File(dir, "$driveId.new")
+        FileOutputStream(aside).use {
+            it.write(blob)
+            it.fd.sync()
+        }
+        if (!aside.renameTo(File(dir, driveId))) throw IOException("rename")
+    }
+
+    /** The bridge takes only its own error from a callback. */
+    private fun <T> guarded(work: () -> T): T = try {
+        work()
+    } catch (_: IOException) {
+        throw StoreException.Failed()
     }
 }

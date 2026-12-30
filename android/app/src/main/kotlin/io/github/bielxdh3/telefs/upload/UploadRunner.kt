@@ -24,7 +24,7 @@ class UploadRunner(
     interface Screen {
         fun update(notice: Notice)
 
-        /** The sending is over; null: an error ended it. */
+        /** The sending is over; null: an error ended it, or a button found no queue to act on. */
         fun end(notice: Notice?, startId: Int)
 
         /** The system's time is up. [unsent]: some edits are only in memory. */
@@ -45,13 +45,16 @@ class UploadRunner(
         lastStart = startId
         acting++
         scope.launch {
-            try {
+            val read = try {
                 show(action)
             } finally {
                 acting--
             }
             if (sending?.isActive == true) {
                 loop?.wake()
+            } else if (action != null && read && last.left == 0) {
+                // Left behind by a process that died: "done" would be untrue, so say to open the app.
+                screen.end(null, lastStart)
             } else {
                 val next = UploadLoop(executor, policy, now, sleep, io)
                 loop = next
@@ -60,9 +63,12 @@ class UploadRunner(
         }
     }
 
-    private suspend fun show(action: String?) {
+    /** False: the queue could not be read. */
+    private suspend fun show(action: String?): Boolean {
+        var read = false
         try {
             last = act(executor, action, io)
+            read = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -70,6 +76,7 @@ class UploadRunner(
         }
         if (last.phase == Phase.Sending && policy.holds()) last = last.copy(phase = Phase.Waiting)
         screen.update(last)
+        return read
     }
 
     private suspend fun send(loop: UploadLoop) {
