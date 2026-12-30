@@ -1599,5 +1599,5 @@ async fn deleting_a_file_costs_one_commit() {
     }
     let commits = fx.vol.catalog_commits() - before;
     assert_eq!(commits, 20, "commits to delete 20 files");
-    assert!(fx.vol.resolve("/f0").is_err());
+    assert!(fx.vol.stat("/f0").is_err());
 }
