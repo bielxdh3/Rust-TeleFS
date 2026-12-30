@@ -1366,6 +1366,7 @@ impl Model {
                 self.pending
                     .retain(|_, pending| pending.keep_after_disconnect());
                 self.busy.retain(Busy::keep_after_disconnect);
+                self.close_unlisted_trash();
                 self.login.qr_started = false;
                 self.login.qr_requested_at = None;
                 let restore_dialog_is_pending = matches!(
@@ -2857,6 +2858,15 @@ impl Model {
         }
     }
 
+    /// A bin with no listing to come would say "Loading…" for ever.
+    fn close_unlisted_trash(&mut self) {
+        if let Some(Dialog::Trash { drive, .. }) = &self.dialog
+            && !self.trash.contains_key(drive)
+        {
+            self.dialog = None;
+        }
+    }
+
     fn save_prefs(&mut self) {
         self.zoom_save_at = None;
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
@@ -3487,7 +3497,10 @@ impl Model {
                         self.trash.insert(id, entries);
                     }
                     Ok(_) => {}
-                    Err(e) => self.fail(&id, &e),
+                    Err(e) => {
+                        self.close_unlisted_trash();
+                        self.fail(&id, &e);
+                    }
                 }
             }
             (Pending::RestoreTrash(drive, id), r) => {
