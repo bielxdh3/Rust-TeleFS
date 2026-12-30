@@ -2145,8 +2145,9 @@ fn finished_deletions(pending: &mut u64, sampled: u64) -> Option<u64> {
 }
 
 /// Whether this sample turned a few deletions into a mass delete (said once per deletion).
-fn mass_delete_started(_before: u64, _now: u64) -> bool {
-    false
+fn mass_delete_started(before: u64, now: u64) -> bool {
+    const MASS_DELETE_FILES: u64 = 100;
+    before < MASS_DELETE_FILES && now >= MASS_DELETE_FILES
 }
 
 /// While a long deletion goes on there is no quiet sample to end it: every sixth sample (half a
@@ -2354,6 +2355,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             interval.tick().await;
             let mut deletions = 0;
             let mut deletion_samples = 0;
+            let mut delete_time = Duration::ZERO;
+            let mut cleanup_flushes = 0;
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -2377,6 +2380,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         continue;
                     };
                     deleted += volume.take_deleted_files();
+                    let (time, flushes) = volume.take_delete_costs();
+                    delete_time += time;
+                    cleanup_flushes += flushes;
                     let report = volume.clone();
                     // only unfinished parts are counted here: leave the confirmed files out
                     let progress =
@@ -2411,7 +2417,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 let before = deletions;
                 if let Some(files) = finished_deletions(&mut deletions, deleted) {
-                    tracing::info!(files, "files deleted");
+                    let avg_delete_ms = delete_time.as_secs_f64() * 1000.0 / files as f64;
+                    tracing::info!(files, avg_delete_ms, cleanup_flushes, "files deleted");
+                }
+                // costs only count towards a deletion: ordinary copying also flushes
+                if deletions == 0 {
+                    delete_time = Duration::ZERO;
+                    cleanup_flushes = 0;
                 }
                 if mass_delete_started(before, deletions) {
                     tracing::info!("mass delete started");
