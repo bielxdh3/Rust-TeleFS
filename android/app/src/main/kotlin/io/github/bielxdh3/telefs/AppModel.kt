@@ -294,6 +294,8 @@ class AppModel(
     private val kept: KeptFiles = NoKeptFiles,
     /** Removes what a download cut off by the app closing left in its document. */
     private val dropPartial: (Download) -> Unit = {},
+    /** Milliseconds, to time a send. */
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     var state = signedOut()
         private set
