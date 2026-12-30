@@ -1448,6 +1448,9 @@ class AppModel(
         return entries.map { if (!it.isFolder && kept.has(drive, it)) it.copy(onPhone = true) else it }
     }
 
+    /** Marks of the files asked for over mobile data: only these are copied over it. */
+    private val picked = mutableSetOf<String>()
+
     fun keepOffline(id: Int, keep: Boolean) {
         val drive = repository.openDrive ?: return
         val file = state.entries.find { it.id == id && !it.isFolder } ?: return
@@ -1455,6 +1458,7 @@ class AppModel(
         val mark = "${markPrefix()}$id"
         marks.kept = if (keep) marks.kept - mark + mark else marks.kept - mark
         marks.left = if (keep) marks.left - mark else marks.left - mark + mark
+        if (keep && metered()) picked += mark else picked -= mark
         if (!keep) {
             kept.drop(drive, file)
             return set(state.copy(entries = flagged(false)))
@@ -1467,6 +1471,7 @@ class AppModel(
             // Signed out while copying: what was written goes too.
             if (session0 !== mine) return@launch kept.clear()
             val here = repository.openDrive == drive
+            picked -= mark
             set(
                 state.copy(
                     keeping = null,
@@ -1487,7 +1492,9 @@ class AppModel(
         val prefix = markPrefix()
         if (keep) {
             // Asked for again as a whole: what was let go one by one comes back.
-            marks.left = marks.left - state.filesIn(id).map { "$prefix${it.id}" }.toSet()
+            val inside = state.filesIn(id).map { "$prefix${it.id}" }.toSet()
+            marks.left = marks.left - inside
+            if (metered()) picked += inside
             return keepMarked()
         }
         // What another kept folder also holds stays, and so does what was chosen by itself.
@@ -1509,12 +1516,15 @@ class AppModel(
 
     /**
      * Copies to the phone, one at a time, what was asked to be kept and is not there. [failed] is skipped until
-     * the next round. [onMobile]: the round was asked for over mobile data, so it goes on there.
+     * the next round. Over mobile data only what was asked for there is copied.
      */
-    private fun keepMarked(onMobile: Boolean = metered(), failed: Set<Int> = emptySet()) {
+    private fun keepMarked(failed: Set<Int> = emptySet()) {
         val drive = repository.openDrive ?: return
-        if (state.offline || state.keeping != null || (!onMobile && metered())) return
-        val file = wanted().firstOrNull { !it.onPhone && it.id !in failed } ?: return
+        if (state.offline || state.keeping != null) return
+        val prefix = markPrefix()
+        val file = wanted().firstOrNull {
+            !it.onPhone && it.id !in failed && (!metered() || "$prefix${it.id}" in picked)
+        } ?: return
         val mine = session0
         val earlier = if (failed.isEmpty()) null else state.handOutNote
         set(state.copy(keeping = file.id, handOutNote = earlier))
@@ -1523,6 +1533,7 @@ class AppModel(
             // Signed out while copying: what was written goes too.
             if (session0 !== mine) return@launch kept.clear()
             val here = repository.openDrive == drive
+            picked -= "$prefix${file.id}"
             // Switched off while copying: neither a copy nor a failure.
             val asked = !here || wanted().any { it.id == file.id }
             if (!asked) kept.drop(drive, file)
@@ -1536,7 +1547,7 @@ class AppModel(
             val note = if (broken) FileNote.KeepFailed else state.handOutNote
             val unkept = if (broken) state.unkept + file.id else state.unkept - file.id
             set(state.copy(keeping = null, entries = entries, handOutNote = note, unkept = unkept))
-            if (here) keepMarked(onMobile, if (broken) failed + file.id else failed)
+            if (here) keepMarked(if (broken) failed + file.id else failed)
         }
     }
 

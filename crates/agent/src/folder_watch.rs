@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use telefs_core::error::CoreError;
@@ -14,10 +15,12 @@ use tokio_util::sync::CancellationToken;
 const FILE: &str = "watch.json";
 /// What was sent, kept across restarts.
 const SENT: &str = "watch-sent.json";
+/// What was sent since the record was last saved, a line per file.
+const SENT_LOG: &str = "watch-sent.log";
 /// A file that keeps failing is left for 2, 4, ... up to 2^this looks.
 const MAX_BACKOFF: u32 = 7;
-/// During a pass the record is saved after this many files sent, or this long: a crash sends
-/// at most those again.
+/// During a pass the record is saved after this many files sent, or this long, which keeps
+/// the log short.
 const SAVE_FILES: u32 = 100;
 const SAVE_AFTER: Duration = Duration::from_secs(10);
 
@@ -28,7 +31,7 @@ pub(crate) fn load(drive_dir: &Path) -> Option<WatchFolder> {
 pub(crate) fn save(drive_dir: &Path, folder: Option<&WatchFolder>) -> Result<(), String> {
     let file = drive_dir.join(FILE);
     let Some(folder) = folder else {
-        for file in [file, drive_dir.join(SENT)] {
+        for file in [file, drive_dir.join(SENT), drive_dir.join(SENT_LOG)] {
             match std::fs::remove_file(file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
                 _ => {}
@@ -43,12 +46,34 @@ pub(crate) fn save(drive_dir: &Path, folder: Option<&WatchFolder>) -> Result<(),
 /// Size and modification time.
 type Stamp = (u64, Option<SystemTime>);
 
+/// A line of the log: folder, file, stamp and, when the original is to be deleted, its copy.
+type Logged = (String, PathBuf, Stamp, Option<String>);
+
+/// Adds to the log. It starts the line, so one cut short by a crash does not spoil the next.
+fn log_sent(drive_dir: &Path, line: &Logged) {
+    let written = serde_json::to_vec(line)
+        .map_err(std::io::Error::from)
+        .and_then(|bytes| {
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(drive_dir.join(SENT_LOG))?;
+            log.write_all(&[b"\n".as_slice(), &bytes].concat())
+        });
+    if let Err(e) = written {
+        tracing::warn!("watched folder: could not log what was sent: {e}");
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Watching {
     folder: String,
     /// What the last look found: a file is sent only once it holds still between two looks.
     seen: HashMap<PathBuf, Stamp>,
     sent: HashMap<PathBuf, Stamp>,
+    /// Sent before the folder listed empty, as an unmounted volume does: not sent again if
+    /// they come back unchanged.
+    away: HashMap<PathBuf, Stamp>,
     /// Originals to delete after the next backup of the file list: (original, stamp, on the drive).
     removable: Vec<(PathBuf, Stamp, String)>,
     /// No record of this folder yet: a file of the same name and size is taken to be the one here.
@@ -64,6 +89,8 @@ struct Record {
     sent: Vec<(PathBuf, Stamp)>,
     removable: Vec<(PathBuf, Stamp, String)>,
     adopt: bool,
+    #[serde(default)]
+    away: Vec<(PathBuf, Stamp)>,
 }
 
 fn stamp(path: &Path) -> Option<Stamp> {
@@ -204,6 +231,21 @@ impl Watching {
             state.sent = record.sent.into_iter().collect();
             state.removable = record.removable;
             state.adopt = record.adopt;
+            state.away = record.away.into_iter().collect();
+        }
+        if let Ok(log) = std::fs::read(drive_dir.join(SENT_LOG)) {
+            for line in log.split(|byte| *byte == b'\n') {
+                let Ok((of, path, sent, dest)) = serde_json::from_slice::<Logged>(line) else {
+                    continue;
+                };
+                if of != folder {
+                    continue;
+                }
+                if let Some(dest) = dest {
+                    state.removable.push((path.clone(), sent, dest));
+                }
+                state.sent.insert(path, sent);
+            }
         }
         state
     }
@@ -215,6 +257,7 @@ impl Watching {
             sent: self.sent.iter().map(|(p, s)| (p.clone(), *s)).collect(),
             removable: self.removable.clone(),
             adopt: self.adopt,
+            away: self.away.iter().map(|(p, s)| (p.clone(), *s)).collect(),
         };
         let drive_dir = drive_dir.to_path_buf();
         let saved = tokio::task::spawn_blocking(move || {
@@ -223,7 +266,12 @@ impl Watching {
                 return Ok(());
             }
             let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-            crate::drive::write_file_atomically(&drive_dir.join(SENT), &bytes)
+            crate::drive::write_file_atomically(&drive_dir.join(SENT), &bytes)?;
+            // the record has all the log had
+            match std::fs::remove_file(drive_dir.join(SENT_LOG)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            }
         })
         .await
         .map_err(|e| e.to_string())
@@ -237,6 +285,10 @@ impl Watching {
     fn forget_gone(&mut self, found: &Found) -> bool {
         let here: HashSet<&PathBuf> = found.iter().map(|(path, ..)| path).collect();
         let before = self.sent.len();
+        if found.is_empty() {
+            self.away
+                .extend(self.sent.iter().map(|(p, s)| (p.clone(), *s)));
+        }
         self.sent.retain(|path, _| here.contains(path));
         self.seen.retain(|path, _| here.contains(path));
         self.failed.retain(|path, _| here.contains(path));
@@ -296,11 +348,16 @@ impl Watching {
                 }
                 let changed = self.sent.contains_key(&path);
                 let parts: Vec<String> = std::iter::once(top.clone()).chain(below).collect();
-                let adopt = self.adopt && !changed;
+                let adopt = self.away.get(&path) == Some(&now) || (self.adopt && !changed);
                 match send(volume, &path, &parts, &name, now.0, adopt, cancel).await {
                     Ok((dest, uploaded)) => {
                         self.failed.remove(&path);
+                        self.away.remove(&path);
                         self.sent.insert(path.clone(), now);
+                        if uploaded {
+                            let copy = watch.remove_originals.then(|| dest.clone());
+                            log_sent(drive_dir, &(watch.path.clone(), path.clone(), now, copy));
+                        }
                         if uploaded && watch.remove_originals {
                             self.removable.push((path, now, dest));
                         }
