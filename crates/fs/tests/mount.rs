@@ -21,6 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryRestartInfo,
     GetFileInformationByHandleEx, SetFileTime,
 };
+use windows_sys::Win32::UI::Shell::{FO_COPY, SHFILEOPSTRUCTW, SHFileOperationW};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1225,4 +1226,111 @@ fn cancelled_copy(fx: Fx) {
         "the cancelled copy left a {}-byte partial file",
         fs::metadata(&target).map_or(0, |m| m.len())
     );
+}
+
+/// NTFS checks the read-only attribute when a file is opened, not on the handle that created it.
+#[test]
+fn a_file_created_read_only_takes_its_content_through_that_handle() {
+    let mut fx = fx!(mount(1 << 20));
+    let path = fx.p("sealed.txt");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .attributes(1) // FILE_ATTRIBUTE_READONLY
+        .open(&path)
+        .unwrap();
+
+    file.write_all(b"content").unwrap();
+    file.set_len(4).unwrap();
+    drop(file);
+
+    assert_eq!(fs::read(&path).unwrap(), b"cont");
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    // Every later open is still refused.
+    assert_eq!(
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(fx.finish().0);
+}
+
+/// The shell's own copy of a folder shaped like "3D Objects": a read-only folder, here also with
+/// a desktop.ini and a read-only file. An "access denied" here is what makes Explorer ask for
+/// administrator rights.
+#[test]
+fn the_shell_copies_a_read_only_folder_onto_the_drive() {
+    let mut fx = fx!(mount(1 << 20));
+    let source = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = source.path().join("3D Objects");
+    fs::create_dir_all(folder.join("models")).unwrap();
+    fs::write(folder.join("models").join("part.bin"), pattern(1 << 16)).unwrap();
+    fs::write(folder.join("sealed.txt"), b"sealed").unwrap();
+    fs::write(folder.join("desktop.ini"), b"[.ShellClassInfo]\r\n").unwrap();
+    for (name, flags) in [("sealed.txt", "+r"), ("desktop.ini", "+h +s"), ("", "+r")] {
+        let status = Command::new("attrib")
+            .args(flags.split(' '))
+            .arg(folder.join(name).to_str().unwrap().trim_end_matches('\\'))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let code = shell_copy(&folder, &fx.root);
+
+    assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
+    let copied = fx.p("3D Objects");
+    assert_eq!(fs::read(copied.join("sealed.txt")).unwrap(), b"sealed");
+    assert_eq!(
+        fs::read(copied.join("models").join("part.bin")).unwrap(),
+        pattern(1 << 16)
+    );
+    assert!(fx.finish().0);
+}
+
+/// The folder as found on the PC that asked for permission: read-only itself, nothing else special.
+#[test]
+fn the_shell_copies_a_read_only_folder_of_ordinary_files() {
+    let mut fx = fx!(mount(1 << 20));
+    let source = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = source.path().join("3D Objects");
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    fs::write(folder.join("nested").join("part.bin"), pattern(1 << 16)).unwrap();
+    fs::write(folder.join("tool.exe"), b"tool").unwrap();
+    let status = Command::new("attrib")
+        .arg("+r")
+        .arg(&folder)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let code = shell_copy(&folder, &fx.root);
+
+    assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
+    assert_eq!(
+        fs::read(fx.p("3D Objects").join("tool.exe")).unwrap(),
+        b"tool"
+    );
+    assert!(fx.finish().0);
+}
+
+fn shell_copy(from: &std::path::Path, into: &std::path::Path) -> i32 {
+    // Both lists end with two NULs.
+    let wide = |p: &std::path::Path| -> Vec<u16> {
+        p.to_str().unwrap().encode_utf16().chain([0, 0]).collect()
+    };
+    let (from, into) = (wide(from), wide(into));
+    // SAFETY: a zeroed SHFILEOPSTRUCTW is valid, and both lists outlive the call.
+    unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_COPY;
+        op.pFrom = from.as_ptr();
+        op.pTo = into.as_ptr();
+        // Silent, no confirmations, no error boxes.
+        op.fFlags = 0x614;
+        SHFileOperationW(&mut op)
+    }
 }
