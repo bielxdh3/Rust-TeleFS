@@ -1240,6 +1240,17 @@ class AppModel(
     private val downloading = mutableMapOf<Int, Pair<SaveControl, Job?>>()
     private var nextDownload = state.downloads.size + 1
 
+    init {
+        val cutOff = state.downloads.filter { it.cutOff }
+        if (cutOff.isNotEmpty()) {
+            scope.launch {
+                withContext(copies) { cutOff.forEach(dropPartial) }
+                // Written again as failed: once is enough, the place may be used by another file later.
+                marks.downloads = state.downloads.takeLast(50).map(::savedLine)
+            }
+        }
+    }
+
     private fun download(key: Int, change: (Download) -> Download) {
         if (state.downloads.none { it.key == key }) return
         set(state.copy(downloads = state.downloads.map { if (it.key == key) change(it) else it }))

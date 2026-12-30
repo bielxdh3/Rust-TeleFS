@@ -15,6 +15,8 @@ data class Download(
     val document: String,
     val done: Long = 0,
     val status: DownloadStatus = DownloadStatus.Active,
+    /** The app closed while this was being written: the document may hold part of the file. */
+    val cutOff: Boolean = false,
 )
 
 /** What the copy of a download reports to and waits on, found in its coroutine context. */
@@ -30,9 +32,16 @@ class SaveControl(private val report: (Long) -> Unit) : AbstractCoroutineContext
     }
 }
 
+private const val PARTIAL = "Partial"
+
 /** [download] as a line to keep across restarts. */
 fun savedLine(download: Download) = listOf(
-    download.status.name,
+    // "Partial" is an unfinished download that has written into its document.
+    if (download.done > 0 && download.status.let { it == DownloadStatus.Active || it == DownloadStatus.Paused }) {
+        PARTIAL
+    } else {
+        download.status.name
+    },
     download.size,
     download.document,
     download.name.replace('\t', ' ').replace('\n', ' '),
@@ -45,5 +54,5 @@ fun savedDownload(index: Int, line: String): Download? {
     val size = parts[1].toLongOrNull() ?: return null
     val done = parts[0] == DownloadStatus.Done.name
     val status = if (done) DownloadStatus.Done else DownloadStatus.Failed
-    return Download(index + 1, parts[3], size, parts[2], if (done) size else 0, status)
+    return Download(index + 1, parts[3], size, parts[2], if (done) size else 0, status, parts[0] == PARTIAL)
 }

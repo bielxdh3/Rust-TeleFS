@@ -83,7 +83,14 @@ fun openDocument(context: Context, document: String, name: String) {
 }
 
 /** Deletes [document] if it holds less than the [size] bytes of the file that was being saved into it. */
-fun dropPartialDocument(context: Context, document: String, size: Long) = Unit
+fun dropPartialDocument(context: Context, document: String, size: Long) {
+    // Gone, or a provider that no longer lets the app in: nothing to do about either.
+    runCatching {
+        val uri = Uri.parse(document)
+        val length = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: return
+        if (length in 0 until size) DocumentsContract.deleteDocument(context.contentResolver, uri)
+    }
+}
 
 /** The picked document already has something in it. */
 class DocumentOccupied : IOException("The document is not empty")

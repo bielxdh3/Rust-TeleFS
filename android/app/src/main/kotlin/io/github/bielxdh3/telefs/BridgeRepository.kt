@@ -236,7 +236,19 @@ class BridgeRepository(
             val node = drive().stat(id.toULong())
             val copy = kept.copy(drive, id, node.size.toLong(), node.mtimeMs)
             if (copy.isFile) {
-                copy.inputStream().use { it.copyTo(FileOutputStream(dest.fileDescriptor)) }
+                // In chunks too, so that the download's progress, pause and cancel work on a kept copy.
+                copy.inputStream().use { input ->
+                    val out = FileOutputStream(dest.fileDescriptor)
+                    val buffer = ByteArray(CHUNK)
+                    var done = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        done += read
+                        currentCoroutineContext()[SaveControl]?.step(done)
+                    }
+                }
                 return
             }
         }

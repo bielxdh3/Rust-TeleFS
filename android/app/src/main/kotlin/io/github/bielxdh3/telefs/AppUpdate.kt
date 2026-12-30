@@ -146,8 +146,25 @@ class Updater(
         }
     }
 
-    /** Whether the app's screens are in front, where Android lets it open the installer. */
-    fun shown(on: Boolean) = Unit
+    /** A checked APK waiting for the app to be in front: Android drops an installer opened from behind. */
+    private var ready: File? = null
+    private var shown = false
+
+    /** Whether the app's screens are in front. */
+    fun shown(on: Boolean) {
+        shown = on
+        if (on) install()
+    }
+
+    private fun install() {
+        val apk = ready ?: return
+        ready = null
+        try {
+            installUpdate(context, apk)
+        } catch (_: ActivityNotFoundException) {
+            failed()
+        }
+    }
 
     fun update() {
         val wanted = available ?: return
@@ -156,10 +173,9 @@ class Updater(
         scope.launch {
             try {
                 val dir = File(context.cacheDir, "updates")
-                installUpdate(context, withContext(io) { downloadUpdate(wanted, dir, get) })
+                ready = withContext(io) { downloadUpdate(wanted, dir, get) }
+                if (shown) install()
             } catch (_: IOException) {
-                failed()
-            } catch (_: ActivityNotFoundException) {
                 failed()
             } finally {
                 busy = false
