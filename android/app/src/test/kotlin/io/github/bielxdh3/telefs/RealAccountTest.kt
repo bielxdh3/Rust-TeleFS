@@ -1312,6 +1312,8 @@ class RealAccountTest {
 
     @Test
     fun deletingSeveralFilesStaysOnTheirDriveAfterASwitch() {
+        // Listed before signing in, so the list of drives has both.
+        secondDrive()
         onTheDrive()
         val mine = listOf("a.txt", "b.txt").map { drive.createFile(1uL, it).stat().id }
         model.refreshDrive()
@@ -1319,14 +1321,11 @@ class RealAccountTest {
         // The other drive numbers its files the same way.
         val other = FakeDrive()
         listOf("theirs-a.txt", "theirs-b.txt").forEach { other.createFile(1uL, it) }
-        secondDrive()
-        model.switchDrive()
-        model.back()
         drive.deleting = {
             drive.deleting = {}
             model.switchDrive()
             registry.current = other
-            model.openDrive(model.state.drives.first().id + 1)
+            model.openDrive(model.state.drives.first().id)
         }
 
         model.deleteSelected()
