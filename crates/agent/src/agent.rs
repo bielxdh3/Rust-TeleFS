@@ -2113,6 +2113,19 @@ fn finished_deletions(pending: &mut u64, sampled: u64) -> Option<u64> {
     (sampled == 0 && *pending > 0).then(|| std::mem::take(pending))
 }
 
+/// While a long deletion goes on there is no quiet sample to end it: every sixth sample (half a
+/// minute) says how many files it has taken so far.
+fn deletion_progress(samples: &mut u32, pending: u64, sampled: u64) -> Option<u64> {
+    if sampled == 0 {
+        if pending == 0 {
+            *samples = 0;
+        }
+        return None;
+    }
+    *samples += 1;
+    (*samples % 6 == 0).then_some(pending)
+}
+
 fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {
     if elapsed.is_zero() {
         0.0
@@ -2303,6 +2316,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             let mut deletions = 0;
+            let mut deletion_samples = 0;
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -2348,6 +2362,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 if let Some(files) = finished_deletions(&mut deletions, deleted) {
                     tracing::info!(files, "files deleted");
+                }
+                if let Some(files) = deletion_progress(&mut deletion_samples, deletions, deleted) {
+                    tracing::info!(files, "files being deleted");
                 }
                 let stats = agent.transport.upload_stats();
                 let sampled_at = tokio::time::Instant::now();

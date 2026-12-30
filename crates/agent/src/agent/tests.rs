@@ -1527,3 +1527,18 @@ fn a_copy_still_being_sent_counts_the_files_it_sent_long_ago() {
     assert_eq!((totals.finished_files, totals.sent_bytes), (1, 10));
     assert_eq!(totals.total_bytes, 20);
 }
+
+#[test]
+fn a_long_deletion_reports_how_far_it_is_every_half_minute() {
+    let (mut pending, mut samples) = (0, 0);
+    // a mass deletion: every five-second sample brings more
+    let lines: Vec<_> = (0..13)
+        .filter_map(|_| {
+            assert_eq!(finished_deletions(&mut pending, 100), None);
+            deletion_progress(&mut samples, pending, 100)
+        })
+        .collect();
+    assert_eq!(lines, [600, 1_200]);
+    assert_eq!(finished_deletions(&mut pending, 0), Some(1_300));
+    assert_eq!(deletion_progress(&mut samples, pending, 0), None);
+}
