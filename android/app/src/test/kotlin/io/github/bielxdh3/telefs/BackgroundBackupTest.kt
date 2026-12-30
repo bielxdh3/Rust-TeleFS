@@ -96,10 +96,27 @@ class BackgroundBackupTest {
     private var queuesSent = 0
 
     private fun run(state: LoginState = LoginState.LoggedIn, allowed: Boolean = true) = runBlocking {
+        var seen: AppModel? = null
+        val dump = kotlin.concurrent.thread(isDaemon = true) {
+            try {
+                Thread.sleep(40_000)
+            } catch (_: InterruptedException) {
+                return@thread
+            }
+            val model = seen
+            for (name in listOf("asking", "backingUp", "sending")) {
+                val field = AppModel::class.java.getDeclaredField(name).apply { isAccessible = true }
+                println("DUMP $name=${model?.let(field::get)}")
+            }
+            println("DUMP screen=${model?.state?.screen} opened=${drives.opened} added=${drives.added} sent=$queuesSent")
+            for ((thread, stack) in Thread.getAllStackTraces()) println("DUMP ${thread.name} ${stack.take(25).joinToString(" | ")}")
+            Runtime.getRuntime().halt(9)
+        }
         BackgroundBackup.run(
             { allowed },
-            { AppModel(drives, login = SignedIn(state), backups = chosen, phone = camera) },
+            { AppModel(drives, login = SignedIn(state), backups = chosen, phone = camera).also { seen = it } },
         ) { queuesSent++ }
+        dump.interrupt()
     }
 
     @Test
