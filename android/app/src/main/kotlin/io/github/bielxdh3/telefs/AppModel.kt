@@ -1129,6 +1129,7 @@ class AppModel(
     private fun open(drive: Drive, password: String?) {
         if (asking) return
         asking = true
+        watched.clear()
         val mine = session0
         scope.launch {
             val result = attempt {
@@ -1961,6 +1962,8 @@ class AppModel(
 
     /** The queue as the executor has it: the screen keeps no list of its own. */
     private fun mirror(jobs: List<Queued>) {
+        // A job that left the queue, or stopped sending, is timed afresh when it comes back.
+        watched.keys.retainAll(jobs.filter { it.state == UploadState.SENDING }.map { it.id.toInt() }.toSet())
         val uploads = jobs.map {
             val id = it.id.toInt()
             val sent = it.bytesSent.toLong()
@@ -1979,8 +1982,6 @@ class AppModel(
                 val (since, before) = watched.getOrPut(id) { clock() to sent }
                 seconds = ((clock() - since) / 1000).toInt()
                 from = before
-            } else {
-                watched.remove(id)
             }
             val unverified = it.state == UploadState.UNVERIFIED
             Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id), unverified, from = from)
