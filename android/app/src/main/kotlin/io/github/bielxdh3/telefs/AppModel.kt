@@ -347,14 +347,35 @@ class AppModel(
         set(state.copy(uploads = uploads, cancelId = state.cancelId?.takeIf { id -> uploads.any { it.id == id } }))
     }
 
-    private fun keepSends() = sends.save(sending.values.map { it.saved })
+    // Another model of this app writes the same list: only this one send is changed in it.
+    private fun SavedSend.isSame(other: SavedSend) =
+        drive == other.drive && parent == other.parent && name == other.name && source == other.source
+
+    private fun keepSend(saved: SavedSend) {
+        val all = sends.load()
+        val there = all.any { it.isSame(saved) }
+        sends.save(if (there) all.map { if (it.isSame(saved)) saved else it } else all + saved)
+    }
+
+    private fun dropSend(saved: SavedSend) = sends.save(sends.load().filterNot { it.isSame(saved) })
+
+    /** Takes in what another model did to the saved list: added, finished or stopped. */
+    fun reloadSends() {
+        val stored = sends.load()
+        sending.values.removeAll { send -> send.cancel == null && stored.none { it.isSame(send.saved) } }
+        for (saved in stored) {
+            val send = sending.values.find { it.saved.isSame(saved) }
+            if (send == null) sending[nextSend--] = Sending(saved) else if (send.cancel == null) send.saved = saved
+        }
+        showSends()
+    }
 
     private fun send(id: Int, into: Destination, open: () -> Int) {
         val send = sending[id] ?: return
         if (send.cancel != null) return
         if (send.saved.stopped) {
             send.saved = send.saved.copy(stopped = false)
-            keepSends()
+            keepSend(send.saved)
         }
         send.held = !maySend()
         if (send.held) return showSends()
@@ -377,15 +398,15 @@ class AppModel(
             // Cancelled ones are gone from the list already.
             if (done.isFailure && !asked && !send.held && id in sending) {
                 send.saved = send.saved.copy(stopped = true)
-                keepSends()
+                keepSend(send.saved)
             }
             if (done.isSuccess && sending.remove(id) != null) {
-                keepSends()
+                dropSend(send.saved)
                 attempt { sentByBackup(send.saved) }
                 val old = send.saved.replaces
                 // On another drive by now, both stay.
                 if (old != null && repository.openDrive == send.saved.drive) {
-                    attempt { swap(old, send.saved.parent, send.saved.name) }
+                    attempt { swap(repository.held(), old, send.saved.parent, send.saved.name) }
                 }
                 change()
             }
@@ -404,7 +425,7 @@ class AppModel(
     private suspend fun sendInParts(saved: SavedSend, into: Destination, open: () -> Int) = withContext(main) {
         val id = nextSend--
         sending[id] = Sending(saved)
-        keepSends()
+        keepSend(saved)
         send(id, into, open)
     }
 
@@ -414,7 +435,7 @@ class AppModel(
             resumeSend(id)
         } else {
             send.saved = send.saved.copy(paused = true)
-            keepSends()
+            keepSend(send.saved)
             send.cancel?.let {
                 paused[id] = it
                 it.pause()
@@ -426,7 +447,7 @@ class AppModel(
     private fun resumeSend(id: Int) {
         val send = sending[id] ?: return
         send.saved = send.saved.copy(paused = false)
-        keepSends()
+        keepSend(send.saved)
         val source = send.saved.source
         // Still stopping: it starts again once it has. With another drive open it waits for its own.
         if (send.cancel == null && repository.openDrive == send.saved.drive) {
@@ -477,7 +498,7 @@ class AppModel(
         // What was sent is removed from the open drive: it has to be the send's own.
         if (sending[id]?.let { it.cancel == null && it.saved.drive != repository.openDrive } == true) return reclaim()
         val send = sending.remove(id) ?: return
-        keepSends()
+        dropSend(send.saved)
         val running = send.cancel
         if (running != null) {
             running.cancel()
@@ -543,8 +564,12 @@ class AppModel(
                     val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
                     seen += folder
                     val backup = Backup(phone, backups)
+                    // Made here, while the drive checked above is still the open one.
+                    val target = backupDrive(drive, folder.tree)
                     val done = attempt {
-                        backup.run(folder, backupDrive(drive, folder.tree), wanted = { folder in backups.folders })
+                        backup.run(folder, target, wanted = {
+                            folder in backups.folders && repository.openDrive == drive
+                        })
                     }
                     if (session0 === mine) {
                         val before = state.backupUnreadable
@@ -663,10 +688,11 @@ class AppModel(
             val back = takenBack()
             if (session0 !== mine) return@launch
             if (!back) return@launch setCatalogError(true)
+            val target = backupDrive(drive)
             val sent = attempt {
                 // No record kept: what the drive already has, by name and size, is not sent again.
                 val walk = Backup(phone, NoBackups)
-                walk.run(BackupFolder(drive, tree, name), backupDrive(drive), into, root = null, wanted = {
+                walk.run(BackupFolder(drive, tree, name), target, into, root = null, wanted = {
                     session0 === mine && repository.openDrive == drive
                 })
                 if (walk.failed > 0) throw java.io.IOException("Some files did not go")
@@ -692,15 +718,13 @@ class AppModel(
 
     /** With [tree], the folder of the phone that is being backed up through this. */
     private fun backupDrive(drive: String, tree: String? = null) = object : BackupDrive {
-        private val into = repository.destination()
+        // Held: what is opened meanwhile does not get this drive's files or folders.
+        private val held = repository.held()
+        private val into = held.destination()
 
-        override val entries get() = same().entries
+        override val entries get() = held.entries
 
-        override fun createFolder(parent: Int?, name: String) = same().createFolder(parent, name)
-
-        private fun same() = repository.also {
-            if (it.openDrive != drive) throw java.io.IOException("Another drive is open")
-        }
+        override fun createFolder(parent: Int?, name: String) = held.createFolder(parent, name)
 
         override fun upToDate() = repository.openDrive == drive && repository.upToDate()
 
@@ -1190,7 +1214,7 @@ class AppModel(
             result.fold(
                 {
                     show(drive, onPhone(it))
-                    showSends()
+                    reloadSends()
                     resumeInterrupted()
                     showBackups()
                     change()
@@ -1924,6 +1948,7 @@ class AppModel(
                 // Asked once: the whole batch goes where it was picked for.
                 val into = repository.destination()
                 val drive = repository.openDrive
+                val held = repository.held()
                 // One that fails does not keep the rest from going.
                 var broken: Exception? = null
                 for (file in files) {
@@ -1944,8 +1969,7 @@ class AppModel(
                         } else {
                             content().use { into.add(folder, name, it) }
                             if (replacing != null) {
-                                // On another drive by now, both stay.
-                                if (repository.openDrive == drive) swap(replacing, folder, name)
+                                swap(held, replacing, folder, name)
                                 taken -= name.lowercase()
                             }
                         }
@@ -1966,13 +1990,13 @@ class AppModel(
     }
 
     /** The file [old] goes to the recycle bin and [sent], now whole beside it, takes its name. */
-    private fun swap(old: Int, parent: Int?, sent: String) {
-        val there = repository.entries.filter { it.parent == parent && !it.isFolder }
+    private fun swap(on: Repository, old: Int, parent: Int?, sent: String) {
+        val there = on.entries.filter { it.parent == parent && !it.isFolder }
         // Gone or moved meanwhile, or the new one not listed: nothing is removed.
         val before = there.find { it.id == old } ?: return
         val new = there.find { it.name == sent && it.id != old } ?: return
-        repository.delete(old)
-        repository.move(new.id, parent, before.name)
+        on.delete(old)
+        on.move(new.id, parent, before.name)
     }
 
     private fun add(
