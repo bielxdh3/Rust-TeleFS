@@ -362,6 +362,22 @@ async fn the_qr_link_is_handed_out_apart_from_the_state() {
 }
 
 #[tokio::test]
+async fn the_stored_session_is_gone_before_the_server_answers_the_sign_out() {
+    let (transport, secrets, login) = login();
+    let cancel = Cancellation::new();
+    login.request_code(PHONE.into(), &cancel).await.unwrap();
+    login.submit_code(CODE.into(), &cancel).await.unwrap();
+    assert!(secrets.get(KEY_SESSION).unwrap().is_some());
+
+    // No network: the app may be closed while this is still waiting.
+    transport.never_answer_next_call("log_out");
+    let answer = tokio::time::timeout(Duration::from_millis(500), login.log_out(&cancel)).await;
+
+    assert!(answer.is_err());
+    assert!(secrets.get(KEY_SESSION).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn signing_out_forgets_the_stored_session() {
     let (_, secrets, login) = login();
     let cancel = Cancellation::new();
