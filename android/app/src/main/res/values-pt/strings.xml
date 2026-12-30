@@ -265,6 +265,8 @@
     <string name="page_number">Página %1$d</string>
     <string name="play_media">Reproduzir</string>
     <string name="pause_media">Pausar</string>
+    <string name="seek_media">Posição da reprodução</string>
+    <string name="phone_folder">Celular</string>
     <string name="rename_drive">Renomear drive</string>
     <string name="rename_drive_failed">Não foi possível renomear o drive. Confira a conexão e tente de novo.</string>
     <string name="code_email">O Telegram enviou um código para o seu e-mail de login.</string>
@@ -302,7 +304,11 @@
     <string name="backup_move_warning">Os arquivos saem deste telefone quando já estiverem no drive.</string>
     <string name="turn_on">Ligar</string>
     <string name="trash_folder">Mostrar a lixeira como pasta</string>
-    <string name="delete_chosen">Apagar %1$d itens?</string>
+    <plurals name="delete_chosen">
+        <item quantity="one">Excluir %1$d item?</item>
+        <item quantity="many">Excluir %1$d itens?</item>
+        <item quantity="other">Excluir %1$d itens?</item>
+    </plurals>
     <string name="delete_chosen_folders">Inclui tudo o que está dentro das pastas.</string>
     <string name="keep_offline">Manter offline</string>
     <string name="keep_offline_unencrypted">A cópia neste telefone não fica protegida pela senha do drive.</string>

@@ -265,6 +265,8 @@
     <string name="page_number">Page %1$d</string>
     <string name="play_media">Play</string>
     <string name="pause_media">Pause</string>
+    <string name="seek_media">Playback position</string>
+    <string name="phone_folder">Phone</string>
     <string name="rename_drive">Rename drive</string>
     <string name="rename_drive_failed">The drive could not be renamed. Check the connection and try again.</string>
     <string name="code_email">Telegram sent a code to your login e-mail.</string>
@@ -302,7 +304,10 @@
     <string name="backup_move_warning">Files are deleted from this phone once the drive has them.</string>
     <string name="turn_on">Turn on</string>
     <string name="trash_folder">Show the recycle bin as a folder</string>
-    <string name="delete_chosen">Delete %1$d items?</string>
+    <plurals name="delete_chosen">
+        <item quantity="one">Delete %1$d item?</item>
+        <item quantity="other">Delete %1$d items?</item>
+    </plurals>
     <string name="delete_chosen_folders">Includes everything inside the folders.</string>
     <string name="keep_offline">Keep offline</string>
     <string name="keep_offline_unencrypted">The copy on this phone is not protected by the drive password.</string>

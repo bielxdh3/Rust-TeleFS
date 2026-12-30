@@ -194,6 +194,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             ReadCache(prefs, model)
         }
         if (!state.demo) {
+            val unnamed = stringResource(R.string.phone_folder)
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
                 if (tree == null) return@rememberLauncherForActivityResult
                 // Kept past a restart, or the folder could not be read then.
@@ -202,7 +203,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
                 val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
-                model.addBackupFolder(tree.toString(), name.ifBlank { "Phone" })
+                model.addBackupFolder(tree.toString(), name.ifBlank { unnamed })
             }
             BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder, model::moveBackupFolder)
         }
