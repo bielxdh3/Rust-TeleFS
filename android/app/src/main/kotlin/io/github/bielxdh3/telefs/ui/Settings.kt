@@ -193,7 +193,8 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
             ReadCache(prefs, model)
         }
-        if (!state.demo) {
+        // Nothing can be sent to a drive that only reads.
+        if (!state.demo && !state.readOnly) {
             val unnamed = stringResource(R.string.phone_folder)
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
                 if (tree == null) return@rememberLauncherForActivityResult

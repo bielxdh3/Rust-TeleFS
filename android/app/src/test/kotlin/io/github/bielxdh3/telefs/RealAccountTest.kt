@@ -118,9 +118,12 @@ internal class FakeDrive : RemoteDrive(NoHandle) {
 
     val deleted = mutableListOf<ULong>()
 
+    var deleting: () -> Unit = {}
+
     override fun delete(id: ULong) {
         deleted += id
         nodes.remove(id)
+        deleting()
     }
 
     override fun deleteTree(id: ULong, cancel: Cancellation) {
@@ -1359,6 +1362,29 @@ class RealAccountTest {
     }
 
     private fun secondDrive() = DriveRecord("other", "Other", 3L, 4L, false).also { registry.records += it }
+
+    @Test
+    fun deletingSeveralFilesStaysOnTheirDriveAfterASwitch() {
+        onTheDrive()
+        val mine = listOf("a.txt", "b.txt").map { drive.createFile(1uL, it).stat().id }
+        model.refreshDrive()
+        mine.forEach { model.toggleSelect(it.toInt()) }
+        // The other drive numbers its files the same way.
+        val other = FakeDrive()
+        listOf("theirs-a.txt", "theirs-b.txt").forEach { other.createFile(1uL, it) }
+        secondDrive()
+        drive.deleting = {
+            drive.deleting = {}
+            registry.current = other
+            // As an open on another thread does: not queued behind the deletes.
+            repository.open(repository.drives.last(), null)
+        }
+
+        model.deleteSelected()
+
+        assertEquals(emptyList<ULong>(), other.deleted)
+        assertEquals(mine.toSet(), drive.deleted.toSet())
+    }
 
     @Test
     fun aSendResumedAsTheDriveChangesDoesNotGoToTheOtherDrive() {
