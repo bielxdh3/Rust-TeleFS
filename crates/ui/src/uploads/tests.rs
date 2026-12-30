@@ -3293,3 +3293,38 @@ fn an_open_package_keeps_its_list_readable_and_its_buttons_on_one_line() {
     }
     set_lang(Lang::EnUs);
 }
+
+#[test]
+fn hovering_anywhere_over_a_bar_gives_its_speed_and_age() {
+    for (lang, newest, older) in [
+        (
+            Lang::EnUs,
+            "40.0 MB/s \u{b7} now",
+            "1.0 MB/s \u{b7} 1 min 0 s ago",
+        ),
+        (
+            Lang::PtBr,
+            "40,0 MB/s \u{b7} agora",
+            "1,0 MB/s \u{b7} h\u{e1} 1 min 0 s",
+        ),
+    ] {
+        set_lang(lang);
+        // the older bar is below the chart's floor: it has no height at all
+        for (column, text) in [(BUCKETS - 1, newest), (BUCKETS - 13, older)] {
+            let mut state = UploadsState::default();
+            state.history.push(sample(60_000, 1_000_000), 60_000);
+            state.history.push(sample(120_000, 40_000_000), 120_000);
+            let mut harness = uploads_harness_with(state);
+            let chart = harness
+                .get_all_by_role(Role::Image)
+                .map(|node| node.rect())
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap();
+            let x = chart.left() + chart.width() * (column as f32 + 0.5) / BUCKETS as f32;
+            harness.hover_at(egui::pos2(x, chart.top() + 8.0));
+            harness.run_steps(10);
+            harness.get_by_label(text);
+        }
+    }
+    set_lang(Lang::EnUs);
+}
