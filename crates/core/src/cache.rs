@@ -369,6 +369,32 @@ fn block_cached(c: &Connection, node: NodeId, version: u64, off: u64) -> Result<
     .is_some())
 }
 
+/// The clean bytes of the marked files but `?1`, which the size limits do not count. The join
+/// starts from the marks, so without any it reads no entry.
+macro_rules! pinned_clean_bytes {
+    () => {
+        "(SELECT COALESCE(SUM(cache_entries.bytes), 0) FROM pinned_nodes CROSS JOIN cache_entries
+          ON cache_entries.node = pinned_nodes.id
+          WHERE cache_entries.dirty = 0 AND cache_entries.node <> ?1)"
+    };
+}
+
+/// Read on every write of every file: the bytes of all the entries but `?1`'s.
+const OTHERS_BYTES: &str = concat!(
+    "SELECT bytes - COALESCE((SELECT bytes FROM cache_entries WHERE node = ?1), 0) - ",
+    pinned_clean_bytes!(),
+    " FROM cache_totals WHERE id = 1"
+);
+const OTHERS_DIRTY_BYTES: &str = "SELECT dirty - COALESCE(
+    (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 1), 0)
+    FROM cache_totals WHERE id = 1";
+const OTHERS_CLEAN_BYTES: &str = concat!(
+    "SELECT bytes - dirty - COALESCE(
+        (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 0), 0) - ",
+    pinned_clean_bytes!(),
+    " FROM cache_totals WHERE id = 1"
+);
+
 impl Cache {
     /// Open the cache directory, dropping stray files and clean entries whose file is gone.
     pub fn open(db: Db, dir: PathBuf, limit: u64) -> Result<Self> {
@@ -909,19 +935,10 @@ impl Cache {
         bytes: u64,
     ) -> Result<()> {
         let pinned = is_pinned(c, node)?;
-        let others: i64 = c.query_row(
-            "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE node <> ?1
-             AND (dirty = 1 OR node NOT IN (SELECT id FROM pinned_nodes))",
-            [node as i64],
-            |r| r.get(0),
-        )?;
+        let others: i64 = c.query_row(OTHERS_BYTES, [node as i64], |r| r.get(0))?;
         let staging_limit = self.staging_limit();
         if dirty && staging_limit != u64::MAX {
-            let others_dirty: i64 = c.query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1 AND node <> ?1",
-                [node as i64],
-                |r| r.get(0),
-            )?;
+            let others_dirty: i64 = c.query_row(OTHERS_DIRTY_BYTES, [node as i64], |r| r.get(0))?;
             if others_dirty as u64 + bytes > staging_limit {
                 return Err(CoreError::NoSpace);
             }
@@ -948,13 +965,7 @@ impl Cache {
             short_of_reserve = reserve.saturating_add(growth).saturating_sub(free);
             if dirty {
                 let reclaimable: i64 = if unlimited {
-                    c.query_row(
-                        "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
-                         WHERE dirty = 0 AND node <> ?1
-                           AND node NOT IN (SELECT id FROM pinned_nodes)",
-                        [node as i64],
-                        |r| r.get(0),
-                    )?
+                    c.query_row(OTHERS_CLEAN_BYTES, [node as i64], |r| r.get(0))?
                 } else {
                     0
                 };
@@ -975,13 +986,7 @@ impl Cache {
         let over_clean = if dirty || pinned || clean_limit == u64::MAX {
             0
         } else {
-            let clean: i64 = c.query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
-                 WHERE dirty = 0 AND node <> ?1
-                   AND node NOT IN (SELECT id FROM pinned_nodes)",
-                [node as i64],
-                |r| r.get(0),
-            )?;
+            let clean: i64 = c.query_row(OTHERS_CLEAN_BYTES, [node as i64], |r| r.get(0))?;
             (clean as u64 + bytes).saturating_sub(clean_limit)
         };
         let mut need = over_limit.max(short_of_reserve).max(over_clean);

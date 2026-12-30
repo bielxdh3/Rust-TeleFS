@@ -80,6 +80,7 @@ fn drive(id: &str, files: Vec<UploadFileProgress>) -> DriveUploadProgress {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        transfer_since_ms: None,
         packs: Vec::new(),
     }
 }
@@ -3180,4 +3181,186 @@ fn resume_all_asks_the_agent_to_resume_every_drive() {
         serde_json::to_value(&sent).unwrap(),
         serde_json::json!([{"type": "resume_all_uploads", "drive": null}])
     );
+}
+
+/// Every row of text painted, the ring's percentage included.
+fn painted(harness: &Harness<'static, UploadsState>) -> Vec<String> {
+    let mut rows = Vec::new();
+    for clipped in &harness.output().shapes {
+        text_rows_in(&clipped.shape, &mut rows);
+    }
+    rows
+}
+
+/// The ring must not give a share of a total that is still growing.
+fn assert_no_overall_percent(state: UploadsState) {
+    let harness = uploads_harness_with(state);
+    let rows = painted(&harness);
+    assert!(!rows.iter().any(|row| row.ends_with('%')), "{rows:?}");
+    assert!(harness.query_by_label("All in progress").is_none());
+    harness.get_by_label("Windows is still copying");
+    harness.get_by_label("Received from Windows: 1 files · 1.0 KB");
+    harness.get_by_label("Sent: 0 files · 375 B");
+}
+
+#[test]
+fn no_overall_percent_while_windows_is_writing_a_file() {
+    set_lang(Lang::EnUs);
+    let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+    reply.stats.staged = 1;
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    assert_no_overall_percent(state);
+}
+
+#[test]
+fn no_overall_percent_while_new_files_keep_arriving() {
+    set_lang(Lang::EnUs);
+    // between two small files none is open: the growing count still says the copy goes on
+    let reply = |omitted: u64| {
+        let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+        reply.omitted.files = omitted;
+        reply
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply(0)], 100_000);
+    state.update(vec![reply(5)], 101_000);
+    state.update(vec![reply(5)], 103_000);
+    assert_no_overall_percent(state);
+}
+
+#[test]
+fn the_percent_returns_once_windows_hands_nothing_more() {
+    set_lang(Lang::EnUs);
+    let reply = |files| drive("d1", files);
+    let one = file(UploadFileState::Sending);
+    let two = parts(8, "b.bin", UploadFileState::Queued, 4, 0, 0);
+    let mut state = UploadsState::default();
+    state.update(vec![reply(vec![one.clone()])], 100_000);
+    state.update(vec![reply(vec![one.clone(), two.clone()])], 101_000);
+    state.update(vec![reply(vec![one, two])], 120_000);
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("All in progress");
+    assert!(painted(&harness).iter().any(|row| row.ends_with('%')));
+}
+
+#[test]
+fn a_package_bar_says_what_its_text_says() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    let pack = &mut state.packs.get_mut("d1").unwrap()[1];
+    (pack.sent_files, pack.sent_bytes) = (54, pack.bytes * 9 / 10);
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("54 of 1000 files sent");
+    let bars: Vec<_> = harness
+        .query_all_by_role(Role::ProgressIndicator)
+        .map(|bar| bar.accesskit_node().numeric_value())
+        .collect();
+    assert_eq!(bars, [Some(40.0), Some(5.0)]);
+}
+
+#[test]
+fn an_open_package_has_no_percentage_of_its_own() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    state.open_pack = Some(OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 0,
+        total: 1,
+        files: vec![file(UploadFileState::Sending)],
+    });
+    let rows = painted(&uploads_harness_with(state));
+    let shares = rows.iter().filter(|row| row.ends_with('%')).count();
+    assert_eq!(shares, 1, "only the whole transfer's: {rows:?}");
+}
+
+#[test]
+fn an_open_package_keeps_its_list_readable_and_its_buttons_on_one_line() {
+    for (lang, names) in [
+        (Lang::EnUs, ["All packages", "Previous", "Next"]),
+        (Lang::PtBr, ["Todos os pacotes", "Anterior", "Próxima"]),
+    ] {
+        set_lang(lang);
+        // the page's widths, from the least window up
+        for width in [620.0, 720.0, 800.0, 880.0, 1_280.0] {
+            let mut state = packed_state();
+            state.open_pack = Some(OpenPack {
+                drive: "d1".into(),
+                pack: 2,
+                offset: 100,
+                total: 300,
+                files: vec![file(UploadFileState::Sending)],
+            });
+            let harness = harness_with(width, state);
+            let buttons =
+                names.map(|name| harness.get_by_role_and_label(Role::Button, name).rect());
+            for button in &buttons {
+                assert!(
+                    (button.top() - buttons[0].top()).abs() < 1.0 && button.right() <= width,
+                    "{width}: {buttons:?}"
+                );
+            }
+            let row = harness
+                .query_all_by_label_contains("notes.txt")
+                .map(|node| node.rect().width())
+                .fold(0.0, f32::max);
+            assert!(row >= 340.0, "{width}: the file row is {row} wide");
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn hovering_anywhere_over_a_bar_gives_its_speed_and_age() {
+    for (lang, newest, older) in [
+        (
+            Lang::EnUs,
+            "40.0 MB/s \u{b7} now",
+            "1.0 MB/s \u{b7} 1 min 0 s ago",
+        ),
+        (
+            Lang::PtBr,
+            "40,0 MB/s \u{b7} agora",
+            "1,0 MB/s \u{b7} h\u{e1} 1 min 0 s",
+        ),
+    ] {
+        set_lang(lang);
+        // the older bar is below the chart's floor: it has no height at all
+        for (column, text) in [(BUCKETS - 1, newest), (BUCKETS - 13, older)] {
+            let mut state = UploadsState::default();
+            state.history.push(sample(60_000, 1_000_000), 60_000);
+            state.history.push(sample(120_000, 40_000_000), 120_000);
+            let mut harness = uploads_harness_with(state);
+            let chart = harness
+                .get_all_by_role(Role::Image)
+                .map(|node| node.rect())
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap();
+            let x = chart.left() + chart.width() * (column as f32 + 0.5) / BUCKETS as f32;
+            harness.hover_at(egui::pos2(x, chart.top() + 8.0));
+            harness.run_steps(10);
+            harness.get_by_label(text);
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn a_large_file_stays_in_the_totals_until_the_whole_transfer_ends() {
+    let mut sent = file(UploadFileState::Confirmed);
+    sent.node = 1;
+    sent.size = 5 << 20;
+    sent.finished_at_ms = Some(1_000);
+    let mut sending = file(UploadFileState::Sending);
+    sending.node = 2;
+    let now = 3 * RECENT_FINISHED_MS;
+    let mut reply = drive("d1", vec![sent, sending]);
+    reply.transfer_since_ms = Some(0);
+    let mut state = UploadsState::default();
+    state.update(vec![reply], now);
+
+    let totals = state.totals(now);
+    assert_eq!(totals.finished_files, 1);
+    assert_eq!(totals.finished_bytes, 5 << 20);
 }

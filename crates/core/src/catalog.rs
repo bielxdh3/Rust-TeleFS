@@ -423,6 +423,21 @@ fn in_remote_view(c: &Connection, node: &Node) -> Result<bool> {
     .map_err(CoreError::from)
 }
 
+/// [`Catalog::delete_within`], inside the caller's transaction.
+pub(crate) fn delete_within(c: &Connection, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
+    let mut at = get(c, id)?.parent;
+    if at != Some(parent) {
+        return Err(CoreError::NotFound);
+    }
+    while at != Some(top) {
+        let Some(folder) = at else {
+            return Err(CoreError::NotFound);
+        };
+        at = get(c, folder)?.parent;
+    }
+    delete(c, id)
+}
+
 pub(crate) fn delete(c: &Connection, id: NodeId) -> Result<()> {
     if id == ROOT_ID {
         return Err(CoreError::InvalidMove("the root cannot be deleted"));
@@ -710,19 +725,7 @@ impl Catalog {
     /// [`Catalog::delete`], only while `id` is still in `parent` and `parent` still in `top` (or is
     /// `top`); `NotFound` once moved away. Checked and deleted in one transaction.
     pub fn delete_within(&self, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
-        self.db.tx(|c| {
-            let mut at = get(c, id)?.parent;
-            if at != Some(parent) {
-                return Err(CoreError::NotFound);
-            }
-            while at != Some(top) {
-                let Some(folder) = at else {
-                    return Err(CoreError::NotFound);
-                };
-                at = get(c, folder)?.parent;
-            }
-            delete(c, id)
-        })
+        self.db.tx(|c| delete_within(c, id, parent, top))
     }
 
     /// Set any of the creation, modification and access times (ms since the Unix epoch);

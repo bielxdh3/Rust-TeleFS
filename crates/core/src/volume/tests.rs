@@ -3138,3 +3138,28 @@ async fn a_failed_cancel_all_keeps_the_data_on_disk() {
 async fn a_failed_cancel_all_keeps_the_data_in_ram() {
     a_failed_cancel_all_keeps_the_data_of(ram_fx(&crate::cache::RamBudget::new(8 * MIB))).await;
 }
+
+/// Regression (review 6562700305): the local copy went before the commit, so a delete whose
+/// commit failed kept the file listed with its only content gone.
+#[tokio::test]
+async fn a_delete_whose_commit_fails_keeps_the_local_copy() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let data = pattern(1000);
+    let h = put(&v, "/f.bin", &data).await;
+    v.close(h).unwrap();
+    let sql = |sql: &str| v.inner.db.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    // a deferred foreign key is only checked by COMMIT, so the delete fails exactly there
+    sql(
+        "CREATE TABLE refused(node REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse AFTER DELETE ON cache_entries
+         BEGIN INSERT INTO refused VALUES (-1); END;",
+    );
+    assert!(v.delete("/f.bin").is_err());
+    sql("DROP TRIGGER refuse");
+
+    let h = v.open_file("/f.bin").unwrap();
+    assert_eq!(v.read(h, 0, data.len()).await.unwrap(), data);
+    v.close(h).unwrap();
+    upload_all(&v).await;
+}
