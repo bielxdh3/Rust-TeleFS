@@ -3140,6 +3140,73 @@ fn the_recycle_bin_lists_restores_and_empties_only_after_asking() {
 }
 
 #[test]
+fn a_recycle_bin_that_cannot_be_listed_does_not_stay_loading() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenTrash("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::ListTrash { .. }),
+        server(ErrorCode::Internal, "disk error"),
+    );
+    assert_eq!(r.m().dialog, None, "the listing failed");
+
+    r.act(Action::OpenTrash("d1".into()));
+    r.incoming(Incoming::Disconnected {
+        reason: "gone".into(),
+    });
+    assert_eq!(r.m().dialog, None, "the listing was lost with the agent");
+}
+
+#[test]
+fn the_new_login_errors_are_said_in_words() {
+    for (name, words) in [
+        (
+            "CODE_INVALID",
+            "That code is not right. Use the latest code Telegram sent.",
+        ),
+        ("EMAIL_INVALID", "Enter a valid e-mail address."),
+        (
+            "EMAIL_NOT_ALLOWED",
+            "Telegram does not accept this e-mail address. Use another one.",
+        ),
+        (
+            "EMAIL_VERIFY_EXPIRED",
+            "That code expired. Start over to get a new one.",
+        ),
+        (
+            "SEND_CODE_UNAVAILABLE",
+            "Telegram has no other way to send the code. Start over to try again.",
+        ),
+    ] {
+        let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+        r.c.model.login.code = SecretText("123456".into());
+        r.act(Action::SubmitCode);
+        r.reply(
+            |b| matches!(b, RequestBody::AuthSubmitCode { .. }),
+            server(ErrorCode::BadRequest, &format!("rpc error 400 {name}")),
+        );
+        assert_eq!(r.m().login.error.as_deref(), Some(words), "{name}");
+    }
+}
+
+#[test]
+fn the_problems_of_a_watched_folder_are_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    for (message, expected) in [
+        (
+            "Watched folder: backup before a move failed: disk full",
+            "Pasta vigiada: falha no backup antes de mover: disk full",
+        ),
+        (
+            "Watched folder: could not make /Backup/a: denied",
+            "Pasta vigiada: não foi possível criar /Backup/a: denied",
+        ),
+    ] {
+        assert_eq!(super::localized_message(message), expected, "{message}");
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+#[test]
 fn the_accent_colour_is_chosen_and_saved() {
     use crate::settings::AccentChoice;
     let mut r = Rig::logged_in(Vec::new());
