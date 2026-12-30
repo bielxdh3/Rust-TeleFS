@@ -349,6 +349,8 @@ impl<T: Transport> Auth<T> {
     /// `auth.logOut` and wipe the stored session. The user's api_id/api_hash are kept.
     /// The local session is wiped even when the server cannot be reached.
     pub async fn logout(&self) -> Result<(), AuthError> {
+        // Before the request too: an app closed while it waits must not start signed in.
+        let _ = self.secrets.remove(KEY_SESSION); // reported below
         let remote = self.transport.log_out().await;
         self.set(AuthState::LoggedOut);
         self.secrets.remove(KEY_SESSION)?;

@@ -703,16 +703,23 @@ class AppModel(
         if (asking || state.offline) return
         asking = true
         val mine = session0
+        val from = state.screen
         scope.launch {
             val result = attempt { Cancellation().use { call(login, it) } }
             asking = false
             if (session0 !== mine) return@launch
             result.fold(then) { failure ->
+                // The person moved on: what was wrong there is not wrong here.
+                if (state.screen != from) return@fold
                 when ((failure as? BridgeException.Failed)?.code) {
                     "network_timeout", "network_transient" -> unreachable()
                     "invalid_phone" -> fail(SignInError.PhoneInvalid)
                     "code_invalid" -> fail(SignInError.CodeWrong)
-                    "code_expired" -> fail(SignInError.CodeExpired)
+                    // Nothing is left to type it into: only the number can ask for another.
+                    "code_expired" -> {
+                        show(Screen.Phone)
+                        fail(SignInError.CodeExpired)
+                    }
                     "password_invalid" -> fail(SignInError.PasswordWrong)
                     "flood_wait", "too_many_requests" -> fail(SignInError.TooMany)
                     else -> fail(SignInError.Failed)
@@ -761,6 +768,8 @@ class AppModel(
             phone.isBlank() -> fail(SignInError.PhoneEmpty)
             digits !in 8..15 -> fail(SignInError.PhoneInvalid)
             login == null -> show(Screen.Code)
+            // A tap that sends nothing must remove nothing.
+            asking || state.offline -> Unit
             else -> {
                 // A sign-in from nothing, also after Telegram ended the old session by itself.
                 dropAccountCopies()
