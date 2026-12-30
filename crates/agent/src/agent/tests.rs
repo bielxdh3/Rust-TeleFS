@@ -1565,14 +1565,23 @@ fn a_transfer_lasts_as_long_as_the_drive_has_unsent_files() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_transfer_across_midnight_does_not_count_yesterday_as_confirmed_today() {
     let fx = Routed::new().await;
-    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    // the fixture's drive has no write buffer: the file is left on disk for the mount to send
+    let seed = Volume::open(
+        &fx.agent.paths.volume_dir("d1"),
+        Arc::new(telefs_core::storage::MemoryStorage::new()),
+        telefs_core::volume::VolumeConfig {
+            staging_limit: Some(1 << 20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = seed.create("/yesterday.txt").unwrap();
+    seed.write(handle, 0, b"old").await.unwrap();
+    seed.flush(handle).unwrap();
+    seed.close(handle).unwrap();
+    drop(seed);
+    fx.agent.do_mount(&fx.drive, true).await.unwrap();
     let volume = fx.drive.run.lock().await.volume.clone().unwrap();
-    let handle = volume.create("/yesterday.txt").unwrap();
-    volume
-        .write(handle, 0, b"sent before midnight")
-        .await
-        .unwrap();
-    volume.close(handle).unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while !volume
             .upload_progress(0)
