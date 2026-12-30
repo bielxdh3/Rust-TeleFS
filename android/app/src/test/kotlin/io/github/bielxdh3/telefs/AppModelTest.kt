@@ -328,6 +328,26 @@ class AppModelTest {
     }
 
     @Test
+    fun aRealQueueShowsItsSpeedOverTheTimeItWasWatched() {
+        var now = 0L
+        var sent = 40 * MB
+        val real = object : UploadExecutor by fake {
+            override fun uploads() = listOf(
+                Queued(1uL, ByteArray(16), "a.mp4", (100 * MB).toULong(), sent.toULong(), UploadState.SENDING),
+            )
+        }
+        val model = AppModel(executor = real, clock = { now })
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        model.tick()
+        now = 10_000
+        sent = 60 * MB
+        model.tick()
+        // What was sent before it was watched says nothing about how fast it goes.
+        assertEquals(2 * MB, model.state.uploads.single().speed())
+    }
+
+    @Test
     fun theScreenNeverCallsTheExecutorOnItsOwnThread() {
         val caller = Thread.currentThread()
         val threads = mutableSetOf<Thread>()

@@ -122,6 +122,8 @@ data class Upload(
     val unverified: Boolean = false,
     /** Sent from the original, with no copy on the phone. */
     val inParts: Boolean = false,
+    /** What had already been sent when [seconds] began to count. */
+    val from: Long = 0,
 ) {
     val parts get() = ((size + PART - 1) / PART).toInt()
     val partsSent get() = if (sent >= size) parts else (sent / PART).toInt()
@@ -129,7 +131,7 @@ data class Upload(
     val percent get() = if (size == 0L) 100 else (sent * 100 / size).toInt()
 
     /** Bytes a second; null until there is enough of a sample. */
-    fun speed(): Long? = if (seconds < SAMPLE_SECONDS) null else sent / seconds
+    fun speed(): Long? = if (seconds < SAMPLE_SECONDS) null else (sent - from) / seconds
 }
 
 data class AppState(
@@ -294,6 +296,8 @@ class AppModel(
     private val kept: KeptFiles = NoKeptFiles,
     /** Removes what a download cut off by the app closing left in its document. */
     private val dropPartial: (Download) -> Unit = {},
+    /** Milliseconds, to time a send. */
+    private val clock: () -> Long = System::currentTimeMillis,
     private val newCancellation: () -> Cancellation = { Cancellation() },
 ) {
     var state = signedOut()
@@ -1932,6 +1936,9 @@ class AppModel(
 
     private fun refresh() = queue()
 
+    /** When each real upload was first seen sending, and what it had sent by then. */
+    private val watched = mutableMapOf<Int, Pair<Long, Long>>()
+
     /** The queue as the executor has it: the screen keeps no list of its own. */
     private fun mirror(jobs: List<Queued>) {
         val uploads = jobs.map {
@@ -1944,10 +1951,19 @@ class AppModel(
                 UploadState.CONFIRMED -> UploadStatus.Done
                 UploadState.FAILED, UploadState.UNVERIFIED -> UploadStatus.Failed
             }
-            // shortcut: the bridge's record has no time sent, so a real queue shows no time left.
-            val seconds = (executor as? FakeUploadExecutor)?.secondsOf(id) ?: 0
+            // The bridge's record has no time sent: a real queue is timed from when it is first seen sending.
+            val fake = executor as? FakeUploadExecutor
+            var seconds = fake?.secondsOf(id) ?: 0
+            var from = 0L
+            if (fake == null && status == UploadStatus.Uploading) {
+                val (since, before) = watched.getOrPut(id) { clock() to sent }
+                seconds = ((clock() - since) / 1000).toInt()
+                from = before
+            } else {
+                watched.remove(id)
+            }
             val unverified = it.state == UploadState.UNVERIFIED
-            Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id), unverified)
+            Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id), unverified, from = from)
         }
         var entries = state.entries
         if (login != null) {
