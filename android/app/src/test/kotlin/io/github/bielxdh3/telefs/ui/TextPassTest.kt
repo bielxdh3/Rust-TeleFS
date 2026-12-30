@@ -24,7 +24,10 @@ import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.BackupFolder
+import io.github.bielxdh3.telefs.BackupStore
 import io.github.bielxdh3.telefs.FakeRepository
+import io.github.bielxdh3.telefs.NoBackups
 import io.github.bielxdh3.telefs.Repository
 import io.github.bielxdh3.telefs.Tab
 import io.github.bielxdh3.telefs.Trashed
@@ -53,7 +56,12 @@ class TextPassTest {
         override fun trash() = listOf(Trashed(1, "Fotos/ferias na praia.jpg", 1024))
     }
 
-    private val model = AppModel(repository = repository)
+    // NoBackups forgets what is chosen.
+    private val backups = object : BackupStore by NoBackups {
+        override var folders = emptyList<BackupFolder>()
+    }
+
+    private val model = AppModel(repository = repository, backups = backups)
 
     private fun signIn() {
         model.qrScanned()
