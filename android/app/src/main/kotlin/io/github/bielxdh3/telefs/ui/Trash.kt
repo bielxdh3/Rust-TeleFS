@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
@@ -68,6 +69,7 @@ fun TrashScreen(model: AppModel, state: AppState) {
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(24.dp))
             }
         }
+        val narrow = narrowScreen(LocalConfiguration.current.screenWidthDp, LocalDensity.current.fontScale)
         LazyColumn(Modifier.weight(1f)) {
             items(files, key = Trashed::id) { file ->
                 ListRow(
@@ -75,6 +77,7 @@ fun TrashScreen(model: AppModel, state: AppState) {
                     "${formatSize(file.size, locale)} \u00b7 ${file.path}",
                     null,
                     { RowIcon(Icons.trash) },
+                    below = narrow,
                     trailing = {
                         TextButton({ model.restoreTrashed(file.id) }) { Text(stringResource(R.string.trash_restore)) }
                     },

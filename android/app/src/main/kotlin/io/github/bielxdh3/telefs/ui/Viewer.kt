@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -224,13 +225,14 @@ private fun Player(file: File) {
                     stringResource(if (playing) R.string.pause_media else R.string.play_media),
                 )
             }
+            val seek = stringResource(R.string.seek_media)
             Slider(
                 position.toFloat(),
                 {
                     position = it.toInt()
                     view?.seekTo(position)
                 },
-                Modifier.weight(1f).padding(end = 12.dp),
+                Modifier.weight(1f).padding(end = 12.dp).semantics { contentDescription = seek },
                 valueRange = 0f..length.coerceAtLeast(1).toFloat(),
             )
         }

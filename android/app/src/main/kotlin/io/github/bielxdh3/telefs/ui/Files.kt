@@ -262,12 +262,13 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         }
     }
     val context = LocalContext.current
+    val unnamed = stringResource(R.string.phone_folder)
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
         if (tree == null) return@rememberLauncherForActivityResult
         // Kept past a restart: a large file is sent in parts, read again later.
         context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
-        model.sendFolder(tree.toString(), name.ifBlank { "Phone" })
+        model.sendFolder(tree.toString(), name.ifBlank { unnamed })
     }
     if (state.deletingFolder && folder != null) {
         AlertDialog(
@@ -297,7 +298,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         AlertDialog(
             onDismissRequest = { deletingChosen = false },
             shape = RoundedCornerShape(16.dp),
-            title = { Text(stringResource(R.string.delete_chosen, state.selected.size)) },
+            title = { Text(pluralStringResource(R.plurals.delete_chosen, state.selected.size, state.selected.size)) },
             text = if (state.entries.none { it.parent in state.selected }) null else ({
                 Text(stringResource(R.string.delete_chosen_folders))
             }),
