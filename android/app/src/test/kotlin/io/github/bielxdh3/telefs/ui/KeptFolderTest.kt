@@ -141,6 +141,24 @@ class KeptFolderTest {
     }
 
     @Test
+    fun aFileChosenOverMobileDataDoesNotBringTheKeptFoldersWithIt() {
+        meteredAfterFirst = true
+        model.keepFolderOffline(1, true)
+        model.keepOffline(11, true)
+
+        assertEquals(setOf(10, 11), held)
+    }
+
+    @Test
+    fun aFolderChosenOverMobileDataDoesNotBringTheOtherKeptFolders() {
+        meteredAfterFirst = true
+        model.keepFolderOffline(1, true)
+        model.keepFolderOffline(2, true)
+
+        assertEquals(setOf(10, 11), held)
+    }
+
+    @Test
     fun switchingAFolderOffDuringACopyIsNotAFailure() {
         val more = CompletableDeferred<Unit>()
         gate = more
