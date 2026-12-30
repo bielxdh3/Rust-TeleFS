@@ -25,8 +25,9 @@ const MAX_WAITS: u32 = 5;
 const COPY_CHECK_SPACING: Duration = Duration::from_secs(1);
 /// With grouping off, copies up to this size are still gathered to be checked together.
 const COPY_BATCH_LIMIT: u64 = 1 << 20;
-/// How long a message the remote confirmed is not asked about again.
-const COPY_CHECK_VALID: Duration = Duration::from_secs(600);
+/// How long a message the remote confirmed is not asked about again. Kept short: one removed
+/// meanwhile from outside this program would still be referenced by the next copy.
+const COPY_CHECK_VALID: Duration = Duration::from_secs(30);
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 

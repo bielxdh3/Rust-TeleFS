@@ -1096,12 +1096,14 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        // one commit: the file and its local copy go together
-        let removed = self.inner.db.tx(|tx| {
+        // one commit for the rows; the local copy goes only once it is in, or a failed commit
+        // would keep the file listed with its content gone
+        self.inner.db.tx(|tx| {
             crate::catalog::delete(tx, node.id)?;
-            // not `?`: a local copy that cannot be removed does not bring the file back
-            Ok(self.inner.cache.drop_entry(tx, node.id))
+            Cache::forget_tx(tx, node.id)
         })?;
+        // reported below: a local copy that cannot be removed does not bring the file back
+        let removed = self.inner.cache.discard_file(node.id);
         if node.kind == NodeKind::File {
             self.inner.deleted_files.fetch_add(1, Ordering::Relaxed);
         }
