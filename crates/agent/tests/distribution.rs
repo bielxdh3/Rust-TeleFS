@@ -1735,3 +1735,39 @@ fn installer_offers_drives_to_administrator_programs_as_an_opt_in_choice() {
     // Only what TeleFS set is taken away again.
     assert!(installer.contains("MountManagerSetByTeleFS"));
 }
+
+#[test]
+fn the_installer_can_always_turn_the_administrator_drives_option_back_off() {
+    let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
+    // The value from before is remembered, so turning the option off puts it back.
+    assert!(installer.contains(
+        "WriteRegDWORD HKCU \"Software\\TeleFS\\Installer\" \"MountManagerPrevious\" $2"
+    ));
+    assert!(installer.contains("/v MountUseMountmgrFromFSD /t REG_DWORD /d $2 /f /reg:32"));
+    // The mark that TeleFS turned it on is forgotten only after reading that it is really off.
+    let restore = installer
+        .split("Function ${un}RestoreMountManagerValue")
+        .nth(1)
+        .and_then(|rest| rest.split("FunctionEnd").next())
+        .expect("one restore routine for setup and uninstall");
+    let delete = restore.find("reg.exe\" \"delete ").expect("removes it");
+    let check = restore[delete..]
+        .find("StrCmp $0 1 restore_failed")
+        .expect("reads the value again after removing it");
+    let forget = restore
+        .find("DeleteRegValue HKCU \"Software\\TeleFS\\Installer\" \"MountManagerSetByTeleFS\"")
+        .expect("forgets the mark");
+    assert!(forget > delete + check);
+    assert!(restore.contains("MessageBox MB_ICONEXCLAMATION|MB_OK \"$(MSG_ADMIN_APPS_STILL_ON)\""));
+    for language in ["ENGLISH", "PORTUGUESEBR"] {
+        assert!(installer.contains(&format!(
+            "LangString MSG_ADMIN_APPS_STILL_ON ${{LANG_{language}}}"
+        )));
+    }
+    // Setup and uninstall both use it, and uninstall keeps the mark if it could not restore.
+    assert!(installer.contains("Call RestoreMountManagerValue"));
+    let uninstall = installer.split("Section \"Uninstall\"").nth(1).unwrap();
+    assert!(uninstall.contains("Call un.RestoreMountManagerValue"));
+    assert!(!uninstall.contains("DeleteRegKey HKCU \"Software\\TeleFS\\Installer\""));
+    assert!(uninstall.contains("DeleteRegKey /ifempty HKCU \"Software\\TeleFS\\Installer\""));
+}
