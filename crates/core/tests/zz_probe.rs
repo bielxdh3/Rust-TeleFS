@@ -54,6 +54,28 @@ async fn probe_small_file_accept_rate() {
             }
         }
         uploads.abort();
+        // what Explorer does for each file it deletes
+        let commits = fx.vol.catalog_commits();
+        let mut spent = [Duration::ZERO; 2];
+        for i in 0..20_000u32 {
+            let path = format!("/d/f{i}");
+            let at = Instant::now();
+            fx.vol.stat(&path).unwrap();
+            spent[0] += at.elapsed();
+            let at = Instant::now();
+            fx.vol.delete(&path).unwrap();
+            spent[1] += at.elapsed();
+            if (i + 1) % 2000 == 0 {
+                println!(
+                    "PROBE delete uploading={uploading} files={} stat/delete us per file={:?} \
+                     commits={}",
+                    i + 1,
+                    spent.map(|d| d.as_micros() / 2000),
+                    fx.vol.catalog_commits() - commits
+                );
+                spent = [Duration::ZERO; 2];
+            }
+        }
     }
     panic!("probe: read the PROBE lines");
 }

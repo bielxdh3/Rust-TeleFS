@@ -1585,3 +1585,19 @@ async fn a_sent_document_is_recorded_in_a_few_commits() {
     assert!(commits <= 6, "{commits} commits to record 50 files");
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
 }
+
+/// Explorer deletes one file at a time and waits for each, so a delete is one commit: the file
+/// and its local copy go together.
+#[tokio::test]
+async fn deleting_a_file_costs_one_commit() {
+    let fx = bundling(&[]).await;
+    many(&fx, "/f", 0, 20).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    let before = fx.vol.catalog_commits();
+    for i in 0..20 {
+        fx.vol.delete(&format!("/f{i}")).unwrap();
+    }
+    let commits = fx.vol.catalog_commits() - before;
+    assert_eq!(commits, 20, "commits to delete 20 files");
+    assert!(fx.vol.resolve("/f0").is_err());
+}

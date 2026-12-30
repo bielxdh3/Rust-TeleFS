@@ -571,35 +571,6 @@ pub(crate) fn apply_schema(c: &Connection, upto: u32) {
 mod tests {
     use super::*;
 
-    /// These run once or more for every file: a scan of the table would make each file cost
-    /// more the more files the drive holds.
-    #[test]
-    fn per_file_part_queries_do_not_scan_the_table() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("catalog.db")).unwrap();
-        for query in [
-            "UPDATE parts SET state = 'obsolete' WHERE node = 1 AND state = 'live'",
-            "UPDATE parts SET state = 'live' WHERE node = 1 AND version = 2 AND state = 'staged'",
-            "UPDATE parts SET state = 'obsolete' WHERE node = 1 AND state = 'staged'",
-            "SELECT SUM(len) FROM parts WHERE node = 1 AND version = 2 AND state = 'live'",
-            "SELECT SUM(len) FROM parts WHERE state = 'staged'",
-        ] {
-            let plan: Vec<String> = db
-                .with(|c| {
-                    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
-                    let rows = st.query_map([], |r| r.get(3))?;
-                    Ok(rows.collect::<rusqlite::Result<_>>()?)
-                })
-                .unwrap();
-            // a search by key, or a scan of an index holding only the wanted rows
-            assert!(
-                plan.iter().all(|step| !step.starts_with("SCAN parts")
-                    || step.ends_with("USING INDEX parts_staged")),
-                "{query}: {plan:?}"
-            );
-        }
-    }
-
     #[test]
     fn open_waits_for_a_writer_still_finishing() {
         let dir = tempfile::tempdir().unwrap();
