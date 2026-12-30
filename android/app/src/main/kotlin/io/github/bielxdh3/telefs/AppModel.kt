@@ -736,13 +736,17 @@ class AppModel(
             phone.isBlank() -> fail(SignInError.PhoneEmpty)
             digits !in 8..15 -> fail(SignInError.PhoneInvalid)
             login == null -> show(Screen.Code)
-            else -> telegram({ login, cancel ->
+            else -> {
                 // A sign-in from nothing, also after Telegram ended the old session by itself.
-                repository.forget()
-                login.requestCode((if (own) "+" else prefix) + number, cancel)
-            }) { delivery ->
-                set(state.copy(codeDelivery = delivery))
-                show(Screen.Code)
+                dropAccountCopies()
+                set(state.copy(downloads = emptyList()))
+                telegram({ login, cancel ->
+                    repository.forget()
+                    login.requestCode((if (own) "+" else prefix) + number, cancel)
+                }) { delivery ->
+                    set(state.copy(codeDelivery = delivery))
+                    show(Screen.Code)
+                }
             }
         }
     }
@@ -1419,13 +1423,20 @@ class AppModel(
 
     fun staySignedIn() = set(state.copy(askingSignOut = false))
 
-    fun signOut() {
+    /** What the phone holds of the account's files outside its drives, and the list of it. */
+    private fun dropAccountCopies() {
         downloading.values.toList().forEach { it.second?.cancel() }
         downloading.clear()
         marks.downloads = emptyList()
         // No copy stays, so no choice about one does.
         marks.kept = emptyList()
         marks.left = emptyList()
+        kept.clear()
+        onSignOut()
+    }
+
+    fun signOut() {
+        dropAccountCopies()
         place = null
         preparing = null
         search = null
@@ -1433,8 +1444,6 @@ class AppModel(
         catalogs.clear()
         listed.clear()
         set(signedOut().copy(offline = state.offline))
-        kept.clear()
-        onSignOut()
         if (login == null) return cancelJobs { true }
         // What is queued stays on the phone for the next sign-in: cancelling would delete the files.
         repository.close()
