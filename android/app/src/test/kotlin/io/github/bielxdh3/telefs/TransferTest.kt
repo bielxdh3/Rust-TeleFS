@@ -115,6 +115,17 @@ class TransferTest {
         model.openFile(state.entries.single { it.name == "Contrato aluguel.pdf" }.id)
     }
 
+    @Test
+    fun onlyACopyShorterThanItsFileIsRemovedAsPartial() {
+        documents.file.writeText("half")
+
+        dropPartialDocument(app, document.toString(), 4)
+        assertEquals(false, documents.deleted)
+        dropPartialDocument(app, document.toString(), 20)
+
+        assertEquals(true, documents.deleted)
+    }
+
     @After
     fun restore() {
         ExportHost.exporter = exporter

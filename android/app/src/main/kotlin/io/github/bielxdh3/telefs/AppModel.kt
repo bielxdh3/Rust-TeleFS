@@ -290,6 +290,8 @@ class AppModel(
     private val thumbnailMode: () -> String = { Thumbnails.ON },
     private val metered: () -> Boolean = { false },
     private val kept: KeptFiles = NoKeptFiles,
+    /** Removes what a download cut off by the app closing left in its document. */
+    private val dropPartial: (Download) -> Unit = {},
 ) {
     var state = signedOut()
         private set

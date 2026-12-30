@@ -82,6 +82,9 @@ fun openDocument(context: Context, document: String, name: String) {
     }
 }
 
+/** Deletes [document] if it holds less than the [size] bytes of the file that was being saved into it. */
+fun dropPartialDocument(context: Context, document: String, size: Long) = Unit
+
 /** The picked document already has something in it. */
 class DocumentOccupied : IOException("The document is not empty")
 

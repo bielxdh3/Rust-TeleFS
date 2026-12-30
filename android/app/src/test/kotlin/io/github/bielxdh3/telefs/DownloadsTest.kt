@@ -84,6 +84,30 @@ class DownloadsTest {
     }
 
     @Test
+    fun aDownloadCutOffByTheAppClosingHasItsPartialFileRemovedOnce() {
+        val marks = MemoryMarks()
+        val dropped = mutableListOf<Pair<String, Long>>()
+        fun started() = AppModel(marks = marks, dropPartial = { dropped += it.document to it.size }).apply {
+            qrScanned()
+            openDrive(state.drives.first().id)
+        }
+        val before = started()
+        val file = before.state.entries.first { !it.isFolder }
+        before.saving(file.id, "content://saved/done") {}
+        // Nothing written yet: the document may be one the person picked that already had something.
+        before.saving(file.id, "content://saved/untouched") { CompletableDeferred<Unit>().await() }
+        before.saving(file.id, "content://saved/partial") {
+            coroutineContext[SaveControl]?.step(10)
+            CompletableDeferred<Unit>().await()
+        }
+
+        started()
+        started()
+
+        assertEquals(listOf("content://saved/partial" to file.size), dropped)
+    }
+
+    @Test
     fun theListOfDownloadsIsStillThereAfterARestart() {
         val marks = MemoryMarks()
         fun started() = AppModel(marks = marks).apply {

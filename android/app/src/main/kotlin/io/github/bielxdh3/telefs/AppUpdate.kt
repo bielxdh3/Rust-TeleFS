@@ -16,6 +16,7 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -125,20 +126,28 @@ fun installUpdate(context: Context, apk: File) {
 }
 
 /** What the screen shows of an update. Nothing is downloaded until [update] is tapped. */
-class Updater(private val context: Context, private val scope: CoroutineScope) {
+class Updater(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val installed: String = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty(),
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val get: (String, Int) -> ByteArray = ::fetchHttps,
+) {
     var available by mutableStateOf<Update?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
 
     fun check() {
-        val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
         scope.launch {
-            available = withContext(Dispatchers.IO) {
-                checkUpdate(installed, Build.SUPPORTED_ABIS.toList(), ::fetchHttps)
+            available = withContext(io) {
+                checkUpdate(installed, Build.SUPPORTED_ABIS.toList(), get)
             }
         }
     }
+
+    /** Whether the app's screens are in front, where Android lets it open the installer. */
+    fun shown(on: Boolean) = Unit
 
     fun update() {
         val wanted = available ?: return
@@ -147,7 +156,7 @@ class Updater(private val context: Context, private val scope: CoroutineScope) {
         scope.launch {
             try {
                 val dir = File(context.cacheDir, "updates")
-                installUpdate(context, withContext(Dispatchers.IO) { downloadUpdate(wanted, dir, ::fetchHttps) })
+                installUpdate(context, withContext(io) { downloadUpdate(wanted, dir, get) })
             } catch (_: IOException) {
                 failed()
             } catch (_: ActivityNotFoundException) {

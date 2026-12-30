@@ -72,7 +72,7 @@ private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(N
     }
 }
 
-private class FakeFile(private val node: Node, private val closed: (ULong) -> Unit = {}) : OpenFile(NoHandle) {
+internal class FakeFile(private val node: Node, private val closed: (ULong) -> Unit = {}) : OpenFile(NoHandle) {
     var written = ByteArray(0)
     var complete = false
 
@@ -91,7 +91,7 @@ private class FakeFile(private val node: Node, private val closed: (ULong) -> Un
     override fun close() = Unit
 }
 
-private class FakeDrive : RemoteDrive(NoHandle) {
+internal class FakeDrive : RemoteDrive(NoHandle) {
     val nodes = mutableMapOf<ULong, Node>()
     val files = mutableListOf<FakeFile>()
     private var next = 2uL
@@ -181,7 +181,7 @@ private class FakeDrive : RemoteDrive(NoHandle) {
     }
 }
 
-private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
+internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     val records = mutableListOf<DriveRecord>()
 
     override fun drives() = records.toList()
@@ -293,7 +293,7 @@ private class FakeSends : SendStore {
     }
 }
 
-private object NoKeys : DriveKeyStore {
+internal object NoKeys : DriveKeyStore {
     override fun load(driveId: String): ByteArray? = null
 
     override fun save(driveId: String, blob: ByteArray) = Unit
