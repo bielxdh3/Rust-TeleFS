@@ -1363,7 +1363,9 @@ class RealAccountTest {
         drive.queued = List(3) {
             Queued(it.toULong() + 100uL, ByteArray(16), "p$it", 10uL, 0uL, UploadState.PAUSED)
         }
-        val model = withSends()
+        val executor = OpenDriveExecutor().also { it.drive = BridgeUploadExecutor(drive) }
+        val model =
+            AppModel(repository = repository, executor = executor, login = login, room = { 100 }, sends = sends)
         model.start()
         model.openDrive(model.state.drives.single().id)
 
