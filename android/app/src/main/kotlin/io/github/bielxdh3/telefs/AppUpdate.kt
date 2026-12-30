@@ -16,6 +16,7 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -125,18 +126,43 @@ fun installUpdate(context: Context, apk: File) {
 }
 
 /** What the screen shows of an update. Nothing is downloaded until [update] is tapped. */
-class Updater(private val context: Context, private val scope: CoroutineScope) {
+class Updater(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val installed: String = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty(),
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val get: (String, Int) -> ByteArray = ::fetchHttps,
+) {
     var available by mutableStateOf<Update?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
 
     fun check() {
-        val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
         scope.launch {
-            available = withContext(Dispatchers.IO) {
-                checkUpdate(installed, Build.SUPPORTED_ABIS.toList(), ::fetchHttps)
+            available = withContext(io) {
+                checkUpdate(installed, Build.SUPPORTED_ABIS.toList(), get)
             }
+        }
+    }
+
+    /** A checked APK waiting for the app to be in front: Android drops an installer opened from behind. */
+    private var ready: File? = null
+    private var shown = false
+
+    /** Whether the app's screens are in front. */
+    fun shown(on: Boolean) {
+        shown = on
+        if (on) install()
+    }
+
+    private fun install() {
+        val apk = ready ?: return
+        ready = null
+        try {
+            installUpdate(context, apk)
+        } catch (_: ActivityNotFoundException) {
+            failed()
         }
     }
 
@@ -147,10 +173,9 @@ class Updater(private val context: Context, private val scope: CoroutineScope) {
         scope.launch {
             try {
                 val dir = File(context.cacheDir, "updates")
-                installUpdate(context, withContext(Dispatchers.IO) { downloadUpdate(wanted, dir, ::fetchHttps) })
+                ready = withContext(io) { downloadUpdate(wanted, dir, get) }
+                if (shown) install()
             } catch (_: IOException) {
-                failed()
-            } catch (_: ActivityNotFoundException) {
                 failed()
             } finally {
                 busy = false

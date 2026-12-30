@@ -290,6 +290,8 @@ class AppModel(
     private val thumbnailMode: () -> String = { Thumbnails.ON },
     private val metered: () -> Boolean = { false },
     private val kept: KeptFiles = NoKeptFiles,
+    /** Removes what a download cut off by the app closing left in its document. */
+    private val dropPartial: (Download) -> Unit = {},
 ) {
     var state = signedOut()
         private set
@@ -1237,6 +1239,17 @@ class AppModel(
     /** The downloads still running, to pause them or to stop them on sign out. */
     private val downloading = mutableMapOf<Int, Pair<SaveControl, Job?>>()
     private var nextDownload = state.downloads.size + 1
+
+    init {
+        val cutOff = state.downloads.filter { it.cutOff }
+        if (cutOff.isNotEmpty()) {
+            scope.launch {
+                withContext(copies) { cutOff.forEach(dropPartial) }
+                // Written again as failed: once is enough, the place may be used by another file later.
+                marks.downloads = state.downloads.takeLast(50).map(::savedLine)
+            }
+        }
+    }
 
     private fun download(key: Int, change: (Download) -> Download) {
         if (state.downloads.none { it.key == key }) return

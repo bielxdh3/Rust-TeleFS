@@ -41,6 +41,8 @@ object Backend {
         private set
     var kept: KeptFiles = NoKeptFiles
         private set
+    var dropPartial: (Download) -> Unit = {}
+        private set
     private var tried = false
 
     /**
@@ -57,6 +59,7 @@ object Backend {
         sends = PrefSends(app)
         backups = PrefBackups(app)
         marks = PrefMarks(app)
+        dropPartial = { dropPartialDocument(app, it.document, it.size) }
         phone = TreeFolders(app)
         val ui = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
         thumbnailMode = { ui.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON }

@@ -80,6 +80,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         thumbnailMode = Backend.thumbnailMode,
         metered = Backend.metered,
         kept = Backend.kept,
+        dropPartial = Backend.dropPartial,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -137,8 +138,9 @@ class MainActivity : ComponentActivity() {
         }
         val app = applicationContext
         val from = viewModel.savingFrom
-        // So that the downloads list can still open it after a restart.
-        runCatching { app.contentResolver.takePersistableUriPermission(document, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        // So that the downloads list can still open it after a restart, and a half-written one be removed.
+        val access = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { app.contentResolver.takePersistableUriPermission(document, access) }
         viewModel.model.saving(id, document.toString()) { saveDocument(app, id, document, from) }
     }
 
@@ -182,10 +184,15 @@ class MainActivity : ComponentActivity() {
             viewModel.ready = it
             handOut()
         }
-        lifecycle.addObserver(LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_START) {
-            handOut()
-            viewModel.model.backUp()
-        } })
+        lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) {
+                handOut()
+                viewModel.model.backUp()
+                viewModel.updater(this).shown(true)
+            } else if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.updater(this).shown(false)
+            }
+        })
         val app = applicationContext
         viewModel.model.onShare = { file ->
             val name = viewModel.model.offeredName(file.name)
