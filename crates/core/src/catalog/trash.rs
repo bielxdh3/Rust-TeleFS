@@ -85,7 +85,7 @@ fn trash_roots(c: &Connection) -> Result<Vec<NodeId>> {
 }
 
 /// Whether `id` is somewhere inside the trash.
-fn in_trash(c: &Connection, mut id: NodeId) -> Result<bool> {
+pub(crate) fn in_trash(c: &Connection, mut id: NodeId) -> Result<bool> {
     let roots = trash_roots(c)?;
     while let Some(parent) = get(c, id)?.parent {
         if roots.contains(&parent) {
@@ -94,6 +94,12 @@ fn in_trash(c: &Connection, mut id: NodeId) -> Result<bool> {
         id = parent;
     }
     Ok(false)
+}
+
+/// Whether what is put in folder `id` goes into the trash. The place decides, not the uid: a trash
+/// folder made again after the trash was emptied has an ordinary one.
+pub(crate) fn holds_trash(c: &Connection, id: NodeId) -> Result<bool> {
+    Ok(trash_roots(c)?.contains(&id) || in_trash(c, id)?)
 }
 
 /// `name` itself for 0, else `stem (n).ext`, cut to fit the longest name.

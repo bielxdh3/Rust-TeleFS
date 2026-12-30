@@ -915,7 +915,7 @@ pub(crate) fn set_size_tx(c: &Connection, id: NodeId, size: u64) -> Result<()> {
 
 mod trash;
 pub use trash::TRASH_DIR;
-pub(crate) use trash::{is_trash_uid, restore};
+pub(crate) use trash::{holds_trash, in_trash, is_trash_uid, restore};
 
 #[cfg(test)]
 mod tests;

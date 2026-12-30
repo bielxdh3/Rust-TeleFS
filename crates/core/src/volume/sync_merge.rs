@@ -4,7 +4,7 @@
 
 use super::sync::{adopt, inside, node_of_uid};
 use super::*;
-use crate::catalog::{ROOT_ID, delete_if_empty, is_trash_uid, restore};
+use crate::catalog::{ROOT_ID, delete_if_empty, holds_trash, in_trash, is_trash_uid, restore};
 use crate::path::{MAX_COMPONENT_UTF16, name_key, validate_component};
 
 pub(super) const CONTENT: i64 = 0;
@@ -445,7 +445,7 @@ pub(super) fn merge(
     if moved_unseen
         && let Some(node) = local(c, &uid, None)?
         && !node.dir
-        && is_trash_uid(&node.parent)
+        && in_trash(c, node.id)?
     {
         restore(c, node.id)?;
         // the move back is made on top of the move into the bin, which may be newer than the
@@ -644,7 +644,12 @@ fn merge_record(
                 return Ok(None);
             }
             // into the recycle bin of a PC that has not seen the edit made here
-            if is_trash_uid(parent) && here.as_ref().is_some_and(|n| !n.dir && n.edited) {
+            let into_bin = is_trash_uid(parent)
+                || match node_of_uid(c, parent)? {
+                    Some(id) => holds_trash(c, id)?,
+                    None => false,
+                };
+            if into_bin && here.as_ref().is_some_and(|n| !n.dir && n.edited) {
                 return Ok(None);
             }
             // a move of something deleted here brings it back
