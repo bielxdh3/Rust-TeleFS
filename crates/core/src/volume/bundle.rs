@@ -295,7 +295,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(true);
         }
         Ok(!lock(&self.inner.not_copies).contains(&id)
-            && self.has_reuse_candidate(0, 0, size, block_size, overhead)?)
+            && self.has_reuse_candidate(0, 0, size, block_size, overhead, false)?)
     }
 
     /// `turn` is held while the files are gathered, not while the remote is asked about them
