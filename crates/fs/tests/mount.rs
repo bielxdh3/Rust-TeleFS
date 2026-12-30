@@ -1291,6 +1291,32 @@ fn the_shell_copies_a_read_only_folder_onto_the_drive() {
     assert!(fx.finish().0);
 }
 
+/// The folder as found on the PC that asked for permission: read-only itself, nothing else special.
+#[test]
+fn the_shell_copies_a_read_only_folder_of_ordinary_files() {
+    let mut fx = fx!(mount(1 << 20));
+    let source = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = source.path().join("3D Objects");
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    fs::write(folder.join("nested").join("part.bin"), pattern(1 << 16)).unwrap();
+    fs::write(folder.join("tool.exe"), b"tool").unwrap();
+    let status = Command::new("attrib")
+        .arg("+r")
+        .arg(&folder)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let code = shell_copy(&folder, &fx.root);
+
+    assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
+    assert_eq!(
+        fs::read(fx.p("3D Objects").join("tool.exe")).unwrap(),
+        b"tool"
+    );
+    assert!(fx.finish().0);
+}
+
 fn shell_copy(from: &std::path::Path, into: &std::path::Path) -> i32 {
     // Both lists end with two NULs.
     let wide = |p: &std::path::Path| -> Vec<u16> {

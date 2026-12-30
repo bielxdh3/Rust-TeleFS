@@ -132,6 +132,16 @@ impl ShellChangeNotifier for WindowsShellChangeNotifier {
     }
 }
 
+/// The mount points to try, in order, for the one asked for.
+fn mount_candidates(requested: &str, _mount_manager: bool) -> Vec<String> {
+    vec![requested.to_owned()]
+}
+
+/// The name of a mount point as the person knows it.
+fn shown_mount_point(mount_point: &str) -> &str {
+    mount_point
+}
+
 fn drive_root(mount_point: &str) -> Option<String> {
     let point = mount_point.strip_suffix('\\').unwrap_or(mount_point);
     let bytes = point.as_bytes();
@@ -551,6 +561,22 @@ mod tests {
             created::<u8>("FspFileSystemCreate", -1, &mut object as *mut u8),
             Err(MountError::Status { status: -1, .. })
         ));
+    }
+
+    #[test]
+    fn a_drive_letter_is_first_asked_of_the_mount_manager_when_it_is_enabled() {
+        assert_eq!(mount_candidates("T:", true), [r"\\.\T:", "T:"]);
+        assert_eq!(mount_candidates("T:", false), ["T:"]);
+        // A free letter and a folder are not the mount manager's to choose.
+        for point in ["*:", r"C:\folder\mnt"] {
+            assert_eq!(mount_candidates(point, true), [point]);
+        }
+    }
+
+    #[test]
+    fn a_mount_manager_drive_is_still_called_by_its_letter() {
+        assert_eq!(shown_mount_point(r"\\.\T:"), "T:");
+        assert_eq!(shown_mount_point("T:"), "T:");
     }
 
     #[test]
