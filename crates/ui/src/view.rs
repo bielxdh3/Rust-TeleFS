@@ -5369,10 +5369,9 @@ mod tests {
             let model = &mut harness.state_mut().model;
             model.take_requests();
             model.tick(later, 1_800_000_000);
-            model
-                .take_requests()
-                .iter()
-                .any(|(_, body)| matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. }))
+            model.take_requests().iter().any(|(_, body)| {
+                matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. })
+            })
         };
         assert!(polls(&mut harness, 10), "at the newest line it updates");
 
