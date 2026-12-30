@@ -62,6 +62,9 @@ pub fn prepare_directory_mount_point(mount_point: &str) -> Result<(), String> {
 
 /// Whether `path` links to a volume (`Volume{guid}`) that is not there any more. Anything that
 /// cannot be told apart from a live target counts as alive.
+///
+/// WinFsp links a folder drive to `\Device\Volume{guid}\`, a name the mount manager never learns,
+/// so a device path is asked for as it is.
 fn is_dead_volume_link(path: &std::path::Path) -> bool {
     let Ok(target) = std::fs::read_link(path) else {
         return false;
@@ -73,7 +76,12 @@ fn is_dead_volume_link(path: &std::path::Path) -> bool {
     else {
         return false;
     };
-    matches!(std::fs::metadata(format!(r"\\?\{volume}\")),
+    let probe = if target.starts_with(r"\Device\") {
+        format!(r"\\?\GLOBALROOT{target}")
+    } else {
+        format!(r"\\?\{volume}\")
+    };
+    matches!(std::fs::metadata(probe),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
@@ -196,9 +204,10 @@ mod tests {
         std::fs::symlink_metadata(link).expect("the junction exists");
     }
 
-    /// `mklink` refuses a volume that does not exist, so the reparse point is written directly.
+    /// `mklink` only takes Win32 paths, and refuses a volume that does not exist, so the reparse
+    /// point is written directly.
     #[cfg(windows)]
-    fn junction_to_nowhere(link: &std::path::Path) {
+    fn junction_raw(link: &std::path::Path, target: &str) {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -207,9 +216,7 @@ mod tests {
         const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
-        let target: Vec<u16> = r"\??\Volume{00000000-1111-2222-3333-444444444444}\"
-            .encode_utf16()
-            .collect();
+        let target: Vec<u16> = target.encode_utf16().collect();
         let bytes = (target.len() * 2) as u16;
         let mut data = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
         // Data length, reserved, then offset and length of the substitute and print names.
@@ -248,9 +255,60 @@ mod tests {
     fn a_junction_to_a_volume_that_is_gone_is_removed() {
         let base = tempfile::tempdir().unwrap();
         let folder = base.path().join("montagem");
-        junction_to_nowhere(&folder);
+        junction_raw(
+            &folder,
+            r"\??\Volume{00000000-1111-2222-3333-444444444444}\",
+        );
         prepare_directory_mount_point(folder.to_str().unwrap()).unwrap();
         assert!(std::fs::symlink_metadata(&folder).is_err(), "link kept");
+    }
+
+    /// WinFsp links a folder drive to its device name, not to a mount manager volume.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_device_that_is_gone_is_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("montagem");
+        junction_raw(
+            &folder,
+            r"\Device\Volume{00000000-1111-2222-3333-444444444444}\",
+        );
+        prepare_directory_mount_point(folder.to_str().unwrap()).unwrap();
+        assert!(std::fs::symlink_metadata(&folder).is_err(), "link kept");
+    }
+
+    /// A running WinFsp drive: its device path answers, but the mount manager does not know its
+    /// name. A folder called like a volume, reached through `\Device\`, is the same to the probe.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_live_device_is_refused_and_kept() {
+        use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+        let base = tempfile::tempdir().unwrap();
+        let live = base
+            .path()
+            .join("Volume{11111111-2222-3333-4444-555555555555}");
+        std::fs::create_dir(&live).unwrap();
+        let (drive, rest) = live.to_str().unwrap().split_at(2);
+        let drive: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+        let mut device = [0u16; 260];
+        // SAFETY: a NUL terminated name and a buffer of the stated length.
+        let len = unsafe { QueryDosDeviceW(drive.as_ptr(), device.as_mut_ptr(), 260) };
+        assert_ne!(len, 0, "{}", std::io::Error::last_os_error());
+        let end = device.iter().position(|&unit| unit == 0).unwrap();
+        let target = format!(r"{}{rest}\", String::from_utf16_lossy(&device[..end]));
+        assert!(target.starts_with(r"\Device\"), "{target}");
+        std::fs::metadata(format!(r"\\?\GLOBALROOT{target}")).expect("the device path answers");
+
+        let folder = base.path().join("montagem");
+        junction_raw(&folder, &target);
+        let result = prepare_directory_mount_point(folder.to_str().unwrap());
+        let kept = std::fs::symlink_metadata(&folder).is_ok();
+        // Unlink before the temp folder is cleaned up.
+        let _ = std::fs::remove_dir(&folder);
+        assert!(kept, "link removed");
+        let error = result.unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
     }
 
     #[cfg(windows)]
