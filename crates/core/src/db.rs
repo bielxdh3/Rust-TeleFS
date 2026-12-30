@@ -52,6 +52,7 @@ pub struct Db {
     read: Arc<Mutex<Connection>>,
     report: Arc<Mutex<Connection>>,
     durable_commits: Arc<AtomicU64>,
+    commits: Arc<AtomicU64>,
 }
 
 pub fn now_ms() -> i64 {
@@ -135,6 +136,7 @@ impl Db {
             read,
             report,
             durable_commits: Arc::default(),
+            commits: Arc::default(),
         })
     }
 
@@ -230,7 +232,13 @@ impl Db {
         let tx = conn.transaction()?;
         let out = f(&tx)?;
         tx.commit()?;
+        self.commits.fetch_add(1, Ordering::Relaxed);
         Ok(out)
+    }
+
+    /// Number of transactions so far, fsynced or not.
+    pub fn commits(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed) + self.durable_commits()
     }
 
     /// Number of fsynced commits so far (each costs a disk flush: keep them off hot paths).
@@ -562,6 +570,35 @@ pub(crate) fn apply_schema(c: &Connection, upto: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// These run once or more for every file: a scan of the table would make each file cost
+    /// more the more files the drive holds.
+    #[test]
+    fn per_file_part_queries_do_not_scan_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("catalog.db")).unwrap();
+        for query in [
+            "UPDATE parts SET state = 'obsolete' WHERE node = 1 AND state = 'live'",
+            "UPDATE parts SET state = 'live' WHERE node = 1 AND version = 2 AND state = 'staged'",
+            "UPDATE parts SET state = 'obsolete' WHERE node = 1 AND state = 'staged'",
+            "SELECT SUM(len) FROM parts WHERE node = 1 AND version = 2 AND state = 'live'",
+            "SELECT SUM(len) FROM parts WHERE state = 'staged'",
+        ] {
+            let plan: Vec<String> = db
+                .with(|c| {
+                    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+                    let rows = st.query_map([], |r| r.get(3))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            // a search by key, or a scan of an index holding only the wanted rows
+            assert!(
+                plan.iter().all(|step| !step.starts_with("SCAN parts")
+                    || step.ends_with("USING INDEX parts_staged")),
+                "{query}: {plan:?}"
+            );
+        }
+    }
 
     #[test]
     fn open_waits_for_a_writer_still_finishing() {

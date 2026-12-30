@@ -17,15 +17,16 @@ async fn probe_small_file_accept_rate() {
         fx.vol.mkdir("/d").unwrap();
         let worker = fx.vol.clone();
         let uploads = tokio::spawn(async move {
-            while uploading {
-                worker.run_uploads(4).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            if uploading {
+                loop {
+                    worker.run_uploads(4).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             }
         });
-        let data = vec![7u8; 6000];
         let mut spent = [Duration::ZERO; 3];
-        for i in 0..10_000u32 {
-            let mut data = data.clone();
+        for i in 0..20_000u32 {
+            let mut data = vec![7u8; 3000 + (i % 5000) as usize];
             data[..4].copy_from_slice(&i.to_le_bytes());
             let at = Instant::now();
             let h = fx.vol.create(&format!("/d/f{i}")).unwrap();

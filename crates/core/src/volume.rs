@@ -1412,6 +1412,11 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Catalog transactions committed since the volume was opened.
+    pub fn catalog_commits(&self) -> u64 {
+        self.inner.db.commits()
+    }
+
     /// Current and peak app-managed write buffers (RAM staging plus active upload blocks).
     pub fn write_buffer_stats(&self) -> (u64, u64) {
         self.inner.write_buffer_stats.snapshot()

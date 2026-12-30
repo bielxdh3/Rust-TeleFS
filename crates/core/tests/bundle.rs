@@ -1553,3 +1553,35 @@ async fn a_cancel_all_that_fails_loses_no_data() {
     fx.vol.run_uploads(1).await.unwrap();
     assert_reads(&mut fx, &THREE).await;
 }
+
+/// Once a document is sent, recording its files costs the same few commits however many they
+/// are: one commit per file kept the next document waiting.
+#[tokio::test]
+async fn a_sent_document_is_recorded_in_a_few_commits() {
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    let fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    for i in 0..50 {
+        let h = fx.put_file(&format!("/f{i}"), &[i as u8; 100]).await;
+        fx.vol.close(h).unwrap();
+    }
+    fx.storage.close_gate(Op::Put);
+    let worker = fx.vol.clone();
+    let uploading = tokio::spawn(async move { worker.run_uploads(1).await });
+    while fx.storage.calls(Op::Put) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let before = fx.vol.catalog_commits();
+    fx.storage.open_gate(Op::Put);
+    let reports = uploading.await.unwrap().unwrap();
+    assert_eq!(reports.len(), 50);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    let commits = fx.vol.catalog_commits() - before;
+    assert!(commits <= 6, "{commits} commits to record 50 files");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
