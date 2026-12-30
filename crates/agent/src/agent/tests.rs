@@ -1548,14 +1548,14 @@ fn a_long_deletion_reports_how_far_it_is_every_half_minute() {
 #[test]
 fn a_transfer_lasts_as_long_as_the_drive_has_unsent_files() {
     let mut transfers = BTreeMap::new();
-    let start = 100 * telefs_ipc::RECENT_FINISHED_MS;
-    let since = Some(start - telefs_ipc::RECENT_FINISHED_MS);
+    let start = 100 * RECENT_FINISHED_MS;
+    let since = Some(start - RECENT_FINISHED_MS);
     assert_eq!(transfer_since(&mut transfers, "d1", true, start), since);
-    let later = start + 3 * telefs_ipc::RECENT_FINISHED_MS;
+    let later = start + 3 * RECENT_FINISHED_MS;
     assert_eq!(transfer_since(&mut transfers, "d1", true, later), since);
     assert_eq!(transfer_since(&mut transfers, "d1", false, later), None);
     assert_eq!(
         transfer_since(&mut transfers, "d1", true, later),
-        Some(later - telefs_ipc::RECENT_FINISHED_MS)
+        Some(later - RECENT_FINISHED_MS)
     );
 }
