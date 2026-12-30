@@ -1095,7 +1095,9 @@ class AppModel(
             // Closed meanwhile, it stays closed.
             val trash = state.trash?.let { bin?.getOrNull() ?: it }
             val trashRead = state.trashRead || bin?.isSuccess == true
-            set(state.copy(entries = entries, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
+            // The open folder may be gone: hidden by a setting, or removed on another device.
+            val folderId = state.folderId?.takeIf { id -> entries.any { it.id == id } }
+            set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
             // On its own only off mobile data.
             if (!metered()) keepMarked()
         }

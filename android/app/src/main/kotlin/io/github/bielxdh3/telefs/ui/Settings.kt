@@ -1,6 +1,9 @@
 package io.github.bielxdh3.telefs.ui
 
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.collapse
+import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -122,7 +125,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             HorizontalDivider()
         }
         if (!state.demo && state.drive != null && !state.readOnly) {
-            var choosing by remember { mutableStateOf(false) }
+            var choosing by rememberSaveable { mutableStateOf(false) }
             val encrypted = state.drive.encrypted
             val label = stringResource(if (encrypted) R.string.password_change else R.string.password_add)
             if (choosing) {
@@ -191,7 +194,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             PrefRow(prefs, MainActivity.VERIFY_UPLOADS, true, R.string.verify_uploads) {
                 model.setVerifyUploads(prefs.getBoolean(MainActivity.VERIFY_UPLOADS, true))
             }
-            ReadCache(prefs, model)
+            Advanced { ReadCache(prefs, model) }
         }
         if (!state.demo) {
             val unnamed = stringResource(R.string.phone_folder)
@@ -346,9 +349,13 @@ private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, lab
 /** The size is typed, and applies when editing ends; an empty field changes nothing. */
 @Composable
 private fun ReadCache(prefs: SharedPreferences, model: AppModel) {
-    var size by remember { mutableStateOf(prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB).toString()) }
+    var size by rememberSaveable { mutableStateOf(prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB).toString()) }
+    var focused by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
+    val activity = LocalActivity.current
     fun commit() {
+        // Turning the phone is not the end of typing.
+        if (activity?.isChangingConfigurations == true) return
         val typed = size.toIntOrNull() ?: return
         if (typed == prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB)) return
         prefs.edit().putInt(MainActivity.CACHE_GB, typed).apply()
@@ -360,7 +367,10 @@ private fun ReadCache(prefs: SharedPreferences, model: AppModel) {
         size,
         { typed -> size = typed.filter { it in '0'..'9' }.take(4) },
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
-            .onFocusChanged { if (!it.isFocused) commit() },
+            .onFocusChanged {
+                if (focused && !it.isFocused) commit()
+                focused = it.isFocused
+            },
         label = { Text(stringResource(R.string.read_cache)) },
         suffix = { Text("GB") },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
@@ -375,6 +385,29 @@ private fun ReadCache(prefs: SharedPreferences, model: AppModel) {
         Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::clearReadCache)
             .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
     )
+}
+
+/** Technical settings, closed until asked for. */
+@Composable
+private fun Advanced(content: @Composable () -> Unit) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth().clickable(role = Role.Button) { open = !open }
+            .semantics {
+                val toggle = {
+                    open = !open
+                    true
+                }
+                if (open) collapse(action = toggle) else expand(action = toggle)
+            }
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.advanced), Modifier.weight(1f))
+        // For the eyes only: a screen reader is told by expand and collapse.
+        Text(if (open) "\u25BE" else "\u25B8", Modifier.clearAndSetSemantics {})
+    }
+    if (open) content()
 }
 
 private val LOCK_DELAYS = listOf(
@@ -412,8 +445,8 @@ fun BackupSection(
     onStop: (String) -> Unit,
     onMove: (String, Boolean) -> Unit = { _, _ -> },
 ) {
-    var leaving by remember { mutableStateOf<BackupFolder?>(null) }
-    var moving by remember { mutableStateOf<BackupFolder?>(null) }
+    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
+    var moving by rememberSaveable { mutableStateOf<String?>(null) }
     Section(stringResource(R.string.backup_title))
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (folders.isEmpty()) {
@@ -433,11 +466,11 @@ fun BackupSection(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                TextButton(onClick = { leaving = folder }) { Text(stringResource(R.string.backup_remove)) }
+                TextButton(onClick = { leaving = folder.tree }) { Text(stringResource(R.string.backup_remove)) }
             }
             Row(
                 Modifier.fillMaxWidth()
-                    .toggleable(folder.move, role = Role.Switch) { if (it) moving = folder else onMove(folder.tree, false) }
+                    .toggleable(folder.move, role = Role.Switch) { if (it) moving = folder.tree else onMove(folder.tree, false) }
                     .heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -448,14 +481,14 @@ fun BackupSection(
         }
         OutlinedButton(onClick = onChoose) { Text(stringResource(R.string.backup_choose)) }
     }
-    moving?.let { folder ->
+    folders.find { it.tree == moving }?.let { folder ->
         ConfirmDialog(
             stringResource(R.string.backup_move),
             stringResource(R.string.backup_move_warning),
             { moving = null },
         ) { onMove(folder.tree, true) }
     }
-    leaving?.let { folder ->
+    folders.find { it.tree == leaving }?.let { folder ->
         AlertDialog(
             onDismissRequest = { leaving = null },
             title = { Text(stringResource(R.string.backup_stop_title, folder.name)) },
@@ -479,7 +512,7 @@ private fun AppLockRow(lock: AppLock, ask: Ask) {
     val title = stringResource(R.string.app_lock)
     // A lock left on after the screen lock was removed can still be switched off.
     val usable = lock.canLock || lock.enabled
-    var warning by remember { mutableStateOf(false) }
+    var warning by rememberSaveable { mutableStateOf(false) }
     fun turn(on: Boolean) {
         if (lock.canLock) ask(title) { if (it) lock.set(on) } else lock.set(on)
     }
