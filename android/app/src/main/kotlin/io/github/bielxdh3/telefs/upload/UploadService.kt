@@ -216,8 +216,11 @@ class UploadService : Service() {
         return builder
     }
 
-    /** The invented queue sends nothing, and every notification of it has to say so. */
-    private fun demo() = UploadHost.executor is FakeUploadExecutor
+    /**
+     * The invented queue sends nothing, and every notification of it has to say so. An empty one is
+     * also what a new process holds before a drive is opened: that claims nothing.
+     */
+    private fun demo() = (UploadHost.executor as? FakeUploadExecutor)?.uploads()?.isNotEmpty() == true
 
     private fun Notification.Builder.markDemo() = apply {
         if (demo()) setSubText(text(R.string.demo_nothing_sent))

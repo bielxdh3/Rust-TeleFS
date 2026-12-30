@@ -336,6 +336,21 @@ class UploadServiceTest {
         assertEquals("Uploads", channel().name.toString())
     }
 
+    // The process died and took the queue: a button of the notification it left has nothing to act on.
+    @Test
+    fun aButtonWhoseQueueIsGoneSaysToOpenTheAppInsteadOfDone() {
+        val service = create().get()
+
+        service.command(1, RESUME)
+        idle(2)
+
+        assertNull(notification(PROGRESS))
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        val stopped = notification(STOPPED)!!
+        assertEquals("Open TeleFS to continue uploading", stopped.title)
+        assertNull(stopped.extras.getCharSequence(Notification.EXTRA_SUB_TEXT))
+    }
+
     @Test
     fun startAsksForTheForegroundServiceAndSaysWhetherAndroidAccepted() {
         assertTrue(UploadService.start(app))
