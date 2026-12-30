@@ -1089,7 +1089,8 @@ fn page(
             }
         },
     );
-    if !shown_packs.is_empty() {
+    // while Windows is still copying the ring's card already says this
+    if !shown_packs.is_empty() && !receiving {
         let received = totals.active + totals.finished_files;
         received_and_sent(
             ui,
@@ -1443,15 +1444,16 @@ fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, paused: bool, receiv
             let heading = if paused {
                 "Paused"
             } else {
-                "Still receiving from Windows"
+                "Windows is still copying"
             };
             caption(ui, heading, TEXT_CAPTION, tones.muted);
-            for (line, bytes) in [
-                ("Received: {}", batch.total_bytes),
-                ("Sent: {}", batch.sent_bytes),
-            ] {
-                widgets::title(ui, &trf(line, &[format::bytes(bytes)]), TEXT_STEP);
-            }
+            let sent = batch.finished_files as u64;
+            received_and_sent(
+                ui,
+                tones,
+                (batch.active as u64 + sent, batch.total_bytes),
+                (sent, batch.sent_bytes),
+            );
         }
         RingState::Active => {
             let heading = if paused { "Paused" } else { "All in progress" };
@@ -2154,7 +2156,7 @@ fn pack_files(
         });
 }
 
-/// The package on screen: its own ring, with what Windows handed over beside it.
+/// The package on screen: what Windows handed over and what was sent. No share of its own.
 fn pack_panel(
     ui: &mut Ui,
     tones: &Tones,
@@ -2163,13 +2165,6 @@ fn pack_panel(
     actions: &mut Vec<Action>,
 ) -> f32 {
     let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
-    let batch = Batch {
-        sent_bytes: pack.sent_bytes,
-        total_bytes: pack.bytes,
-        active: (pack.files - pack.sent_files.min(pack.files)) as usize,
-        finished_files: pack.sent_files as usize,
-        finished_bytes: pack.sent_bytes,
-    };
     let (_, rect) = card(
         ui,
         tones,
@@ -2178,19 +2173,12 @@ fn pack_panel(
         |ui| {
             widgets::title(ui, &pack_title(pack), 16.0);
             ui.add_space(theme::space::M);
-            ui.horizontal_wrapped(|ui| {
-                let size = RING_SIZE.min(ui.available_width());
-                progress_ring(ui, tones, &batch, size);
-                ui.add_space(theme::space::L);
-                ui.vertical(|ui| {
-                    received_and_sent(
-                        ui,
-                        tones,
-                        (pack.files, pack.bytes),
-                        (pack.sent_files, pack.sent_bytes),
-                    );
-                });
-            });
+            received_and_sent(
+                ui,
+                tones,
+                (pack.files, pack.bytes),
+                (pack.sent_files, pack.sent_bytes),
+            );
             if pack.paused > 0 {
                 ui.add_space(theme::space::M);
                 let icon = widgets::icon::PLAY;

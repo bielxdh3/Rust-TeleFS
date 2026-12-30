@@ -218,6 +218,7 @@ fn group_packs(
 ) -> (Vec<CoreUploadFileProgress>, Vec<UploadPack>) {
     use CoreUploadFileState as State;
     let mut rows = Vec::new();
+    let mut sent = Vec::new();
     // per package: its copy, its sums and whether it is still worth showing
     let mut packs = BTreeMap::<u64, (u64, UploadPack, bool)>::new();
     for file in files {
@@ -253,6 +254,8 @@ fn group_packs(
         }
         if kept {
             rows.push(file);
+        } else if file.state == State::Confirmed {
+            sent.push(file);
         } else {
             omitted.add(&upload_file_info(file), now_ms);
         }
@@ -263,6 +266,13 @@ fn group_packs(
         .filter(|(_, _, recent)| *recent)
         .map(|(first, _, _)| *first)
         .collect();
+    // the share sent is of the whole copy: what it sent long ago still counts while it is shown
+    for file in sent {
+        let part_of_shown = file.pack.is_some_and(|(_, first)| shown.contains(&first));
+        let at = file.finished_at_ms.filter(|_| part_of_shown);
+        let at = at.unwrap_or(now_ms);
+        omitted.add(&upload_file_info(file), at);
+    }
     let mut last = BTreeMap::<u64, u64>::new();
     for (id, (first, _, _)) in &packs {
         last.insert(*first, *id);
