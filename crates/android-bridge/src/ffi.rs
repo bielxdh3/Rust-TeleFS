@@ -55,8 +55,10 @@ type Result<T> = std::result::Result<T, BridgeError>;
 /// Where Telegram sent the sign-in code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum CodeDelivery {
-    /// Another signed-in app, an SMS or a call.
+    /// Another signed-in app.
     Phone,
+    Sms,
+    Call,
     Email,
     EmailSetupSent,
     /// No code yet: the account has to add a login e-mail first.

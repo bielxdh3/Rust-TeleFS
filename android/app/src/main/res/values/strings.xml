@@ -271,6 +271,8 @@
     <string name="phone_folder">Phone</string>
     <string name="rename_drive">Rename drive</string>
     <string name="rename_drive_failed">The drive could not be renamed. Check the connection and try again.</string>
+    <string name="code_sms">Telegram sent the code by SMS.</string>
+    <string name="code_call">Telegram is calling your phone to tell you the code.</string>
     <string name="code_email">Telegram sent a code to your login e-mail.</string>
     <string name="code_email_setup">Add a login e-mail to this account on another device or on the computer, then ask for a new code.</string>
     <string name="note_open_failed">Couldn’t open the file. Try again.</string>

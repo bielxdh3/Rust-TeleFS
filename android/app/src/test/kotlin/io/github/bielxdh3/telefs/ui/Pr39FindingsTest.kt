@@ -37,6 +37,12 @@ class Pr39FindingsTest {
     fun aCodeSentByEmailSaysSo() = code(CodeDelivery.EMAIL, R.string.code_email)
 
     @Test
+    fun aCodeSentBySmsSaysSo() = code(CodeDelivery.SMS, R.string.code_sms)
+
+    @Test
+    fun aCodeToldInACallSaysSo() = code(CodeDelivery.CALL, R.string.code_call)
+
+    @Test
     fun theCodeForANewLoginEmailSaysItWentToTheEmail() = code(CodeDelivery.EMAIL_SETUP_SENT, R.string.code_email)
 
     @Test
