@@ -1095,6 +1095,10 @@ pub struct DriveUploadProgress {
     /// Totals of the rows left out of `files` to fit one frame.
     #[serde(default)]
     pub omitted: UploadTotals,
+    /// While the drive has unsent files: uploads confirmed since this time are part of the
+    /// transfer still going on and stay in its totals.
+    #[serde(default)]
+    pub transfer_since_ms: Option<i64>,
     /// The small files grouped in packages: they are not in `files`, but count in `omitted`.
     #[serde(default)]
     pub packs: Vec<UploadPack>,

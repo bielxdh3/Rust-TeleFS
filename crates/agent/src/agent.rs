@@ -289,6 +289,16 @@ fn group_packs(
     (rows, packs)
 }
 
+/// Since when the transfer of `drive` goes on: `None` when it has nothing unsent.
+fn transfer_since(
+    _transfers: &mut BTreeMap<String, i64>,
+    _drive: &str,
+    _unsent: bool,
+    _now_ms: i64,
+) -> Option<i64> {
+    None
+}
+
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
 const MAX_REMOTE_NAME_UTF16: usize = MAX_COMPONENT_UTF16 - 40;
 
@@ -5142,6 +5152,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     left.as_secs() + u64::from(left.subsec_nanos() > 0)
                 }),
                 omitted,
+                transfer_since_ms: None,
                 packs,
             });
         }

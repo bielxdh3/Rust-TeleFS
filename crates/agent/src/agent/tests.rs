@@ -1414,6 +1414,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        transfer_since_ms: None,
         packs: Vec::new(),
     }];
 
@@ -1458,6 +1459,7 @@ fn package_totals_count_against_the_frame() {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        transfer_since_ms: None,
         packs,
     }];
 
@@ -1541,4 +1543,19 @@ fn a_long_deletion_reports_how_far_it_is_every_half_minute() {
     assert_eq!(lines, [600, 1_200]);
     assert_eq!(finished_deletions(&mut pending, 0), Some(1_300));
     assert_eq!(deletion_progress(&mut samples, pending, 0), None);
+}
+
+#[test]
+fn a_transfer_lasts_as_long_as_the_drive_has_unsent_files() {
+    let mut transfers = BTreeMap::new();
+    let start = 100 * telefs_ipc::RECENT_FINISHED_MS;
+    let since = Some(start - telefs_ipc::RECENT_FINISHED_MS);
+    assert_eq!(transfer_since(&mut transfers, "d1", true, start), since);
+    let later = start + 3 * telefs_ipc::RECENT_FINISHED_MS;
+    assert_eq!(transfer_since(&mut transfers, "d1", true, later), since);
+    assert_eq!(transfer_since(&mut transfers, "d1", false, later), None);
+    assert_eq!(
+        transfer_since(&mut transfers, "d1", true, later),
+        Some(later - telefs_ipc::RECENT_FINISHED_MS)
+    );
 }

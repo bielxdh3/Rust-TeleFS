@@ -1653,3 +1653,15 @@ async fn many_parts_are_checked_a_hundred_per_request() {
         assert_eq!(answer.is_err(), i == 7, "part {i}: {answer:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_on_a_copy_check_is_counted() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let remote = s.put_part(100, &data(100)[..]).await.unwrap();
+    t.fail_next("get_messages", 1, TgError::rpc(420, "FLOOD_WAIT", Some(30)));
+
+    let checked = s.check_parts(std::slice::from_ref(&remote)).await;
+
+    assert!(checked[0].is_ok(), "{checked:?}");
+    assert_eq!(t.upload_stats().flood_waits, 1);
+}

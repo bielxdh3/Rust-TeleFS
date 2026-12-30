@@ -198,3 +198,29 @@ async fn files_deleted_while_their_check_waits_leave_nothing_pending() {
     assert!(fx.vol.upload_progress(i64::MAX).unwrap().0.is_empty());
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
 }
+
+/// With grouping off each file has its own message, and the copies are still asked about
+/// together. A file that only has the size of a published one is sent on its own.
+#[tokio::test]
+async fn copies_are_checked_together_with_grouping_off() {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.vol.mkdir("/d").unwrap();
+    for i in 0..MANY {
+        put(&fx, "/d", i).await;
+    }
+    fx.vol.run_uploads(2).await.unwrap();
+    delete_all(&fx, "/d", MANY);
+    copy_again(&fx).await;
+
+    let puts = fx.storage.calls(Op::Put);
+    for i in MANY..MANY + 3 {
+        put(&fx, "/d", i).await;
+    }
+    fx.upload_all().await;
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts + 3,
+        "one message per new file"
+    );
+    assert_all_read(&fx, "/d", MANY + 3).await;
+}
