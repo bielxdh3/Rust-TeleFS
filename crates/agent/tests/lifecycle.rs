@@ -11458,7 +11458,10 @@ async fn files_back_after_the_folder_listed_empty_are_not_sent_twice() {
     })
     .await;
     std::fs::rename(&away, camera.join("a.jpg")).unwrap();
-    eventually("the file again", || async { sent_names(&record) == ["a.jpg"] }).await;
+    eventually("the file again", || async {
+        sent_names(&record) == ["a.jpg"]
+    })
+    .await;
 
     assert!(volume.stat("/Backup/Camera/a (2).jpg").is_err());
     fx.agent.shutdown().await;
