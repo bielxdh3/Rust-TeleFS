@@ -2716,11 +2716,12 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             });
         });
         ui.add_space(theme::space::S);
+        let mut at_newest = true;
         let log = ui.scope(|ui| {
             // Sized from the window, not from what is left of the page: the page itself
             // scrolls, so the space left under the cards above can be a couple of lines.
             let height = (ui.ctx().content_rect().height() - LOG_CHROME).max(LOG_MIN_HEIGHT);
-            egui::ScrollArea::vertical()
+            let shown = egui::ScrollArea::vertical()
                 .max_height(height)
                 .min_scrolled_height(height)
                 .auto_shrink([false, false])
@@ -2738,7 +2739,19 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         }
                     }
                 });
+            at_newest =
+                shown.state.offset.y + shown.inner_rect.height() >= shown.content_size.y - 1.0;
         });
+        // new lines would move what is being read, and drop a selection
+        let selecting = ui
+            .ctx()
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        let held = selecting || !at_newest;
+        if held != model.logs_held {
+            actions.push(Action::HoldLogs(held));
+        }
         log.response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::accesskit::Role::Group, true, tr("Agent log lines"))
         });

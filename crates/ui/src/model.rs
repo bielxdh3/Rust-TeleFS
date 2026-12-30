@@ -36,6 +36,8 @@ pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+/// The open log asks again this often.
+const LOGS_EVERY: Duration = Duration::from_secs(2);
 /// The agent syncs mapped folders on its own and sends no event, so their page asks again.
 const FOLDER_ROUTES_EVERY: Duration = Duration::from_secs(5);
 const COPY_CONFIRMATION_DURATION: Duration = Duration::from_secs(2);
@@ -186,6 +188,7 @@ pub enum Busy {
     Restore(DriveId),
     Unverified(DriveId),
     Logs,
+    LogsPoll,
     WriteMode,
     UpdateCheck,
     PrepareUpdate,
@@ -493,6 +496,8 @@ pub enum Action {
     LoadLogs,
     CopyLogs,
     ClearLogs,
+    /// The person is reading or selecting older lines: the open log stays as it is.
+    HoldLogs(bool),
     CheckWinFsp,
     GetWinFsp,
     OpenUrl(String),
@@ -574,6 +579,7 @@ enum Pending {
     SetFolderChannel(DriveId),
     Restore(DriveId),
     Logs,
+    LogsPoll,
     Logout,
     Shutdown,
     UpdateCheck,
@@ -637,14 +643,21 @@ fn log_stamp(now: Duration) -> String {
     )
 }
 
+/// The time a log line starts with, if it has one.
+fn line_stamp(line: &str) -> Option<&str> {
+    let first = line.split_whitespace().next()?;
+    (first.len() == "2000-01-01T00:00:00.000000Z".len() && first.ends_with('Z'))
+        .then_some(first)
+        .filter(|first| first.contains('T'))
+}
+
 /// The lines logged after `cleared`. A line without a time of its own goes with the one before.
 fn newer_lines(lines: Vec<String>, cleared: &str) -> Vec<String> {
     let mut newer = false;
     lines
         .into_iter()
         .filter(|line| {
-            let first = line.split_whitespace().next().unwrap_or_default();
-            if first.len() == cleared.len() && first.ends_with('Z') && first.contains('T') {
+            if let Some(first) = line_stamp(line) {
                 newer = first > cleared;
             }
             newer
@@ -798,6 +811,8 @@ pub struct Model {
     next_toast: u64,
     last_refresh: Instant,
     last_upload_refresh: Instant,
+    last_logs_refresh: Instant,
+    pub logs_held: bool,
     last_routes_refresh: Instant,
     zoom_save_at: Option<Instant>,
     log_copy_until: Option<Instant>,
@@ -990,6 +1005,8 @@ impl Model {
             next_toast: 1,
             last_refresh: now,
             last_upload_refresh: now,
+            last_logs_refresh: now,
+            logs_held: false,
             last_routes_refresh: now,
             zoom_save_at: None,
             log_copy_until: None,
@@ -1212,6 +1229,21 @@ impl Model {
         {
             self.last_upload_refresh = now;
             self.load_upload_progress();
+        }
+        if self.window_visible
+            && self.page == Page::About
+            && self.connection == Connection::Online
+            && !self.logs_held
+            && now.saturating_duration_since(self.last_logs_refresh) >= LOGS_EVERY
+            && self.busy.insert(Busy::LogsPoll)
+        {
+            self.last_logs_refresh = now;
+            self.request(
+                RequestBody::Diagnostics {
+                    max_lines: LOG_LINES,
+                },
+                Pending::LogsPoll,
+            );
         }
         if self.window_visible
             && self.page == Page::Backup
@@ -2373,11 +2405,17 @@ impl Model {
                 self.log_copy_until = None;
                 self.effects.push(Effect::CopyText(self.logs.join("\n")));
             }
+            Action::HoldLogs(held) => self.logs_held = held,
             Action::ClearLogs => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                self.prefs.logs_cleared_at = Some(log_stamp(now));
+                // up to the last line shown: what was logged after it was never seen
+                let shown = self.logs.iter().rev().find_map(|line| line_stamp(line));
+                let cleared = shown.map(str::to_owned).unwrap_or_else(|| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    log_stamp(now)
+                });
+                self.prefs.logs_cleared_at = Some(cleared);
                 self.logs.clear();
                 self.save_prefs();
             }
@@ -2536,6 +2574,13 @@ impl Model {
         if self.toasts.len() > MAX_TOASTS {
             self.toasts.remove(0);
         }
+    }
+
+    fn show_logs(&mut self, lines: Vec<String>) {
+        self.logs = match &self.prefs.logs_cleared_at {
+            Some(cleared) => newer_lines(lines, cleared),
+            None => lines,
+        };
     }
 
     fn save_prefs(&mut self) {
@@ -3336,14 +3381,18 @@ impl Model {
             (Pending::Logs, r) => {
                 self.busy.remove(&Busy::Logs);
                 match r {
-                    Ok(ResponseBody::Logs { lines }) => {
-                        self.logs = match &self.prefs.logs_cleared_at {
-                            Some(cleared) => newer_lines(lines, cleared),
-                            None => lines,
-                        };
-                    }
+                    Ok(ResponseBody::Logs { lines }) => self.show_logs(lines),
                     Ok(_) => {}
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                }
+            }
+            (Pending::LogsPoll, r) => {
+                self.busy.remove(&Busy::LogsPoll);
+                // nobody asked for it: a failure says nothing, and the next one tries again
+                if let Ok(ResponseBody::Logs { lines }) = r
+                    && !self.logs_held
+                {
+                    self.show_logs(lines);
                 }
             }
             (Pending::Logout, r) => {
