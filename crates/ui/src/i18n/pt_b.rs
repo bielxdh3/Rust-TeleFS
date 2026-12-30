@@ -1101,6 +1101,14 @@ pub static PT_B: &[(&str, &str)] = &[
         "o ponto de montagem {} é um arquivo, não uma pasta",
     ),
     (
+        "the mount point {} is a link to another place; choose an empty folder",
+        "o ponto de montagem {} é um atalho para outro lugar; escolha uma pasta vazia",
+    ),
+    (
+        "cannot remove the old link in the mount folder {}",
+        "não foi possível remover o atalho antigo da pasta de montagem {}",
+    ),
+    (
         "the mount folder {} is not empty; choose an empty folder",
         "a pasta de montagem {} não está vazia; escolha uma pasta vazia",
     ),

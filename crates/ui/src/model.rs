@@ -830,6 +830,7 @@ pub(crate) fn localized_message(message: &str) -> String {
         "could not delete the local files of the removed drive: {}",
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
+        "cannot remove the old link in the mount folder {}",
     ] {
         if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
             return crate::i18n::trf(template, &[localized_message(detail)]);
@@ -837,6 +838,7 @@ pub(crate) fn localized_message(message: &str) -> String {
     }
     for template in [
         "the mount point {} is a file, not a folder",
+        "the mount point {} is a link to another place; choose an empty folder",
         "the mount folder {} is not empty; choose an empty folder",
         ENCRYPTED_FILES,
     ] {

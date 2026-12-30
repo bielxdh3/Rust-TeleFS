@@ -28,6 +28,9 @@ pub trait Mounter<S: RemoteStorage>: Send + Sync + 'static {
 /// (0xC0000035) when the folder already exists. People naturally create the folder first, so an
 /// existing EMPTY folder is removed here and recreated by WinFsp. A folder with content, or a
 /// file, is refused with a plain explanation. Drive letters (`X:`, `*:`) are left alone.
+///
+/// A power loss leaves the folder as a junction to a volume that no longer exists; only that kind
+/// of link is removed. `remove_dir` removes the link itself, never what is behind it.
 pub fn prepare_directory_mount_point(mount_point: &str) -> Result<(), String> {
     let path = std::path::Path::new(mount_point);
     if mount_point.ends_with(':') && mount_point.len() <= 2 {
@@ -38,6 +41,16 @@ pub fn prepare_directory_mount_point(mount_point: &str) -> Result<(), String> {
         Err(e) => Err(format!(
             "cannot inspect the mount folder {mount_point}: {e}"
         )),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if !is_dead_volume_link(path) {
+                return Err(format!(
+                    "the mount point {mount_point} is a link to another place; choose an empty folder"
+                ));
+            }
+            std::fs::remove_dir(path).map_err(|e| {
+                format!("cannot remove the old link in the mount folder {mount_point}: {e}")
+            })
+        }
         Ok(meta) if !meta.is_dir() => Err(format!(
             "the mount point {mount_point} is a file, not a folder"
         )),
@@ -45,6 +58,23 @@ pub fn prepare_directory_mount_point(mount_point: &str) -> Result<(), String> {
             format!("the mount folder {mount_point} is not empty; choose an empty folder")
         }),
     }
+}
+
+/// Whether `path` links to a volume (`Volume{guid}`) that is not there any more. Anything that
+/// cannot be told apart from a live target counts as alive.
+fn is_dead_volume_link(path: &std::path::Path) -> bool {
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    let target = target.to_string_lossy();
+    let Some(volume) = target
+        .find("Volume{")
+        .and_then(|start| target[start..].split_inclusive('}').next())
+    else {
+        return false;
+    };
+    matches!(std::fs::metadata(format!(r"\\?\{volume}\")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(windows)]
@@ -151,6 +181,114 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(prepare_directory_mount_point(file.to_str().unwrap()).is_err());
         assert!(file.exists());
+    }
+
+    /// `mklink /J` needs no administrator rights.
+    #[cfg(windows)]
+    fn junction(link: &std::path::Path, target: &str) {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J {target}");
+        std::fs::symlink_metadata(link).expect("the junction exists");
+    }
+
+    /// `mklink` refuses a volume that does not exist, so the reparse point is written directly.
+    #[cfg(windows)]
+    fn junction_to_nowhere(link: &std::path::Path) {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+        let target: Vec<u16> = r"\??\Volume{00000000-1111-2222-3333-444444444444}\"
+            .encode_utf16()
+            .collect();
+        let bytes = (target.len() * 2) as u16;
+        let mut data = IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes().to_vec();
+        // Data length, reserved, then offset and length of the substitute and print names.
+        for field in [bytes + 12, 0, 0, bytes, bytes + 2, 0] {
+            data.extend(field.to_le_bytes());
+        }
+        for unit in target.into_iter().chain([0, 0]) {
+            data.extend(unit.to_le_bytes());
+        }
+        std::fs::create_dir(link).unwrap();
+        let dir = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)
+            .unwrap();
+        let mut returned = 0;
+        // SAFETY: an open directory handle and an input buffer of the stated length.
+        let ok = unsafe {
+            DeviceIoControl(
+                dir.as_raw_handle().cast(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// What a folder drive leaves behind after a power loss.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_volume_that_is_gone_is_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("montagem");
+        junction_to_nowhere(&folder);
+        prepare_directory_mount_point(folder.to_str().unwrap()).unwrap();
+        assert!(std::fs::symlink_metadata(&folder).is_err(), "link kept");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_real_folder_is_refused_and_kept() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("destino");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("a.txt"), b"x").unwrap();
+        let folder = base.path().join("atalho");
+        junction(&folder, target.to_str().unwrap());
+        let error = prepare_directory_mount_point(folder.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
+        assert!(std::fs::symlink_metadata(&folder).is_ok(), "link removed");
+        assert!(target.join("a.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_live_volume_is_refused_and_kept() {
+        let base = tempfile::tempdir().unwrap();
+        // The GUID name of the volume holding the temp folder.
+        let root: std::path::PathBuf = base.path().components().take(2).collect();
+        let output = std::process::Command::new("mountvol")
+            .arg(&root)
+            .arg("/L")
+            .output()
+            .unwrap();
+        let volume = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(volume.starts_with(r"\\?\Volume{"), "{volume}");
+        let folder = base.path().join("volume");
+        junction(&folder, &volume);
+        let error = prepare_directory_mount_point(folder.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
+        let kept = std::fs::symlink_metadata(&folder).is_ok();
+        // Unlink before the temp folder is cleaned up.
+        let _ = std::fs::remove_dir(&folder);
+        assert!(kept, "link removed");
     }
 
     #[test]
