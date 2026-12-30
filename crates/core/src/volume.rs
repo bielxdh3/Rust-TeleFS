@@ -1345,23 +1345,22 @@ impl<S: RemoteStorage> Volume<S> {
         self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        let trashed = self.inner.catalog.trash(id, within)?;
-        // `None`: moved to the trash, so its rows and local copy stay
-        let removed = if trashed {
-            None
-        } else {
-            // one commit for the rows; the local copy goes only once it is in, or a failed
-            // commit would keep the file listed with its content gone
-            self.inner.db.tx(|tx| {
-                match within {
-                    Some((parent, top)) => crate::catalog::delete_within(tx, id, parent, top)?,
-                    None => crate::catalog::delete(tx, id)?,
-                }
-                Cache::forget_tx(tx, id)
-            })?;
-            // reported below: a local copy that cannot be removed does not bring the file back
-            Some(self.inner.cache.discard_file(id))
-        };
+        // one commit for the rows; the local copy goes only once it is in, or a failed commit
+        // would keep the file listed with its content gone
+        let trashed = self.inner.db.tx(|tx| {
+            // moved to the trash: its rows and local copy stay
+            if Catalog::trash_tx(tx, id, within)? {
+                return Ok(true);
+            }
+            match within {
+                Some((parent, top)) => crate::catalog::delete_within(tx, id, parent, top)?,
+                None => crate::catalog::delete(tx, id)?,
+            }
+            Cache::forget_tx(tx, id)?;
+            Ok(false)
+        })?;
+        // reported below: a local copy that cannot be removed does not bring the file back
+        let removed = (!trashed).then(|| self.inner.cache.discard_file(id));
         if node.kind == NodeKind::File {
             self.inner.deleted_files.fetch_add(1, Ordering::Relaxed);
         }

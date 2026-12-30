@@ -242,41 +242,43 @@ impl Catalog {
 
     /// Move the file `id` to the trash instead of deleting it. `false`: delete it as usual (the
     /// trash is off, it is already there, or there is nothing to keep). `within` is the check of
-    /// [`Catalog::delete_within`].
-    pub(crate) fn trash(&self, id: NodeId, within: Option<(NodeId, NodeId)>) -> Result<bool> {
-        self.db.tx(|c| {
-            let node = get(c, id)?;
-            // never published and empty or still arriving (a cancelled copy): nothing to keep
-            let nothing: bool = c.query_row(
-                "SELECT version = 0 AND (size = 0 OR content_lost <> 0) FROM nodes WHERE id = ?1",
-                [id as i64],
-                |r| r.get(0),
-            )?;
-            if days(c)? == 0 || node.kind == NodeKind::Dir || nothing {
-                return Ok(false);
+    /// [`Catalog::delete_within`]. Inside the caller's transaction, so that a delete is one commit.
+    pub(crate) fn trash_tx(
+        c: &Connection,
+        id: NodeId,
+        within: Option<(NodeId, NodeId)>,
+    ) -> Result<bool> {
+        let node = get(c, id)?;
+        // never published and empty or still arriving (a cancelled copy): nothing to keep
+        let nothing: bool = c.query_row(
+            "SELECT version = 0 AND (size = 0 OR content_lost <> 0) FROM nodes WHERE id = ?1",
+            [id as i64],
+            |r| r.get(0),
+        )?;
+        if days(c)? == 0 || node.kind == NodeKind::Dir || nothing {
+            return Ok(false);
+        }
+        if let Some((parent, top)) = within {
+            let mut at = node.parent;
+            if at != Some(parent) {
+                return Err(CoreError::NotFound);
             }
-            if let Some((parent, top)) = within {
-                let mut at = node.parent;
-                if at != Some(parent) {
+            while at != Some(top) {
+                let Some(folder) = at else {
                     return Err(CoreError::NotFound);
-                }
-                while at != Some(top) {
-                    let Some(folder) = at else {
-                        return Err(CoreError::NotFound);
-                    };
-                    at = get(c, folder)?.parent;
-                }
+                };
+                at = get(c, folder)?.parent;
             }
-            if in_trash(c, id)? {
-                return Ok(false);
-            }
-            let mut path = names(c, id)?;
-            path.pop();
-            path.insert(0, TRASH_DIR.to_owned());
-            let folder = folders(c, &path)?;
-            move_to(c, id, folder, now_ms())?;
-            Ok(true)
-        })
+        }
+        if in_trash(c, id)? {
+            return Ok(false);
+        }
+        let mut path = names(c, id)?;
+        path.pop();
+        path.insert(0, TRASH_DIR.to_owned());
+        let folder = folders(c, &path)?;
+        move_to(c, id, folder, now_ms())?;
+        Ok(true)
     }
 
     /// The files in the trash: node, the path it was deleted from, and when.
