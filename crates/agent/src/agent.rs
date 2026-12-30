@@ -2123,7 +2123,7 @@ fn deletion_progress(samples: &mut u32, pending: u64, sampled: u64) -> Option<u6
         return None;
     }
     *samples += 1;
-    (*samples % 6 == 0).then_some(pending)
+    samples.is_multiple_of(6).then_some(pending)
 }
 
 fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {

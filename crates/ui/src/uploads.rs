@@ -1012,8 +1012,10 @@ fn page(
                 ui,
                 &tones,
                 &batch,
-                all_paused,
-                receiving,
+                Moving {
+                    paused: all_paused,
+                    receiving,
+                },
                 natural,
                 ring_text_before,
                 &mut ring_text_measured,
@@ -1028,8 +1030,10 @@ fn page(
                     &mut columns[0],
                     &tones,
                     &batch,
-                    all_paused,
-                    receiving,
+                    Moving {
+                        paused: all_paused,
+                        receiving,
+                    },
                     height(0),
                     ring_text_before,
                     &mut ring_text_measured,
@@ -1362,16 +1366,24 @@ pub fn speed_value(ring: RingState, speed: u64) -> String {
     }
 }
 
+/// How the uploads on the card are moving.
+#[derive(Clone, Copy)]
+struct Moving {
+    paused: bool,
+    /// Windows is still copying: the total is not the whole copy yet.
+    receiving: bool,
+}
+
 fn progress_card(
     ui: &mut Ui,
     tones: &Tones,
     batch: &Batch,
-    paused: bool,
-    receiving: bool,
+    moving: Moving,
     height: CardHeight,
     text_before: f32,
     text_measured: &mut f32,
 ) -> f32 {
+    let Moving { paused, receiving } = moving;
     header_card(ui, tones, height, |ui| {
         // Narrow, or nothing moving: the ring sits above its text, centred in the card. It
         // shrinks to the width it has.
