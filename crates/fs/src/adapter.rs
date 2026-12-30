@@ -34,6 +34,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
+    /// Whole directory listings built so far: the cost that grows with the folder.
+    pub listings: AtomicU64,
     /// Owns callback contexts until Close or dispatcher shutdown.
     pub contexts: ContextRegistry,
     /// Makes write-to-end-of-file atomic per file.
@@ -809,6 +811,7 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
         if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status)
             != 0
         {
+            sh.listings.fetch_add(1, Ordering::Relaxed);
             match sh
                 .vol
                 .node_id(c.handle)

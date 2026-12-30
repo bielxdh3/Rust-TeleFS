@@ -356,6 +356,7 @@ impl<S: RemoteStorage> Mount<S> {
             capacity: AtomicU64::new(opts.capacity),
             label,
             open_count: AtomicUsize::new(0),
+            listings: AtomicU64::new(0),
             contexts: adapter::ContextRegistry::default(),
             append_locks: Default::default(),
             reads_stop: tokio::sync::watch::channel(false).0,
@@ -462,6 +463,11 @@ impl<S: RemoteStorage> Mount<S> {
     }
 
     /// Number of opens not yet closed.
+    /// Whole directory listings built since the mount started.
+    pub fn listings_built(&self) -> u64 {
+        self.shared.listings.load(Ordering::Relaxed)
+    }
+
     pub fn open_handles(&self) -> usize {
         self.shared.open_count.load(Ordering::Acquire)
     }
