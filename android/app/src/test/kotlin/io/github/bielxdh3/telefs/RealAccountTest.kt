@@ -11,6 +11,8 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import java.util.concurrent.CountDownLatch
+import kotlin.concurrent.thread
 import org.junit.Test
 import uniffi.telefs_android_bridge.CodeDelivery
 import uniffi.telefs_android_bridge.AndroidSecretStore
@@ -229,7 +231,13 @@ internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     /** The drive the next open gives. */
     var current: RemoteDrive = drive
 
-    override fun open(id: String, cancel: Cancellation): RemoteDrive = current
+    /** Runs while a drive is being opened, to hold one open back. */
+    var opening: (String) -> Unit = {}
+
+    override fun open(id: String, cancel: Cancellation): RemoteDrive {
+        opening(id)
+        return current
+    }
 
     val passwords = mutableListOf<String>()
     val secured = mutableListOf<String>()
@@ -342,6 +350,28 @@ class RealAccountTest {
     private val state get() = model.state
 
     private fun names() = state.visible().map { it.name }
+
+    @Test
+    fun anOpenLeftBehindDoesNotTakeTheDriveFromTheNextOne() {
+        registry.records += DriveRecord("a", "a", 1L, 2L, false)
+        registry.records += DriveRecord("b", "b", 1L, 2L, false)
+        val entered = CountDownLatch(1)
+        val go = CountDownLatch(1)
+        registry.opening = {
+            if (it == "a") {
+                entered.countDown()
+                go.await()
+            }
+        }
+        // A background run's open, still under way when the person opens another drive.
+        val late = thread { repository.open(Drive(1, "a"), null) }
+        entered.await()
+        repository.open(Drive(2, "b"), null)
+        go.countDown()
+        late.join()
+
+        assertEquals("b", repository.openDrive)
+    }
 
     private fun onTheDrive() {
         login.stored = LoginState.LoggedIn

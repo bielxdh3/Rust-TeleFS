@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import android.os.ParcelFileDescriptor
+import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -48,6 +49,9 @@ class BridgeRepository(
 ) : Repository {
     private var open: RemoteDrive? = null
     private var openId: String? = null
+
+    /** Counts the opens asked for: a slow one that a newer one passed is dropped. */
+    private val asked = AtomicInteger()
 
     /** The list only grows, so a drive's place in it names it. */
     private fun listed(index: Int, record: DriveRecord) = Drive(index + 1, record.name, record.encrypted)
@@ -107,6 +111,7 @@ class BridgeRepository(
     }
 
     override fun open(drive: Drive, password: String?) {
+        val turn = asked.incrementAndGet()
         val id = registry.drives()[drive.id - 1].id
         val secret = password ?: passwords?.get(id)
         val opened = try {
@@ -118,9 +123,12 @@ class BridgeRepository(
             throw failure
         }
         if (secret != null) passwords?.put(id, secret)
-        open = opened
-        openId = id
-        onOpen(opened)
+        synchronized(asked) {
+            if (turn != asked.get()) return
+            open = opened
+            openId = id
+            onOpen(opened)
+        }
     }
 
     private fun drive() = open ?: throw IOException("No drive is open")

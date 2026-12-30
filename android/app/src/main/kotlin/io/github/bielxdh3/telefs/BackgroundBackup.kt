@@ -32,6 +32,8 @@ object BackgroundBackup {
 
     private var running: Job? = null
 
+    private var visible = false
+
     /** Stops the run's own model at once: cancelling [running] takes effect only later. */
     private var release: () -> Unit = {}
 
@@ -65,6 +67,27 @@ object BackgroundBackup {
     suspend fun run(allowed: () -> Boolean, model: () -> AppModel, send: suspend () -> Unit) {
         if (allowed()) model().backUpUnattended(send)
     }
+
+    /** The app is on the screen. */
+    fun shown() {
+        visible = true
+        yieldToScreens()
+        // A run that went on while the app was away may have left another drive open.
+        screens?.reclaim()
+    }
+
+    /** The app left the screen; its model may live on for long. */
+    fun hidden() {
+        visible = false
+    }
+
+    /**
+     * Whose model a run works with. The screens' one stays on the person's drive, so it is used while
+     * they look, or while it or the upload service is at work there; else a run has its [own], which
+     * goes through every drive.
+     */
+    internal fun model(own: () -> AppModel, serving: Boolean = false): AppModel =
+        screens?.takeIf { visible || serving || it.busy } ?: own()
 
     /** The screens are coming: the drive and the lists of sends become theirs. */
     fun yieldToScreens() {
@@ -109,22 +132,24 @@ object BackgroundBackup {
         release = stop
         try {
             run(rules::maySend, {
-                screens ?: AppModel(
-                    repository = repository,
-                    login = Backend.login,
-                    executor = UploadHost.executor,
-                    scope = scope,
-                    io = UploadHost.io.limitedParallelism(1),
-                    copies = UploadHost.io,
-                    room = Backend.room,
-                    sends = Backend.sends,
-                    backups = Backend.backups,
-                    phone = Backend.phone,
-                    maySend = Backend.maySend,
-                    marks = Backend.marks,
-                    metered = Backend.metered,
-                    kept = Backend.kept,
-                ).also { own = it }
+                model({
+                    AppModel(
+                        repository = repository,
+                        login = Backend.login,
+                        executor = UploadHost.executor,
+                        scope = scope,
+                        io = UploadHost.io.limitedParallelism(1),
+                        copies = UploadHost.io,
+                        room = Backend.room,
+                        sends = Backend.sends,
+                        backups = Backend.backups,
+                        phone = Backend.phone,
+                        maySend = Backend.maySend,
+                        marks = Backend.marks,
+                        metered = Backend.metered,
+                        kept = Backend.kept,
+                    ).also { own = it }
+                }, UploadService.running)
             }, send)
         } finally {
             stop()
