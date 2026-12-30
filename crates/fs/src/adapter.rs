@@ -273,7 +273,7 @@ fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(
 unsafe extern "C" fn get_volume_info<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     vi: *mut w::VolumeInfo,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("get_volume_info");
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let used = sh.vol.used_bytes().unwrap_or(0);
@@ -314,7 +314,7 @@ unsafe extern "C" fn get_security_by_name<S: RemoteStorage>(
     attrs: *mut u32,
     sd: *mut c_void,
     sd_len: *mut usize,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("get_security_by_name");
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let node = match sh.vol.stat(&pwstr(name)) {
@@ -333,7 +333,7 @@ unsafe extern "C" fn get_security<S: RemoteStorage>(
     _ctx: *mut c_void,
     sd: *mut c_void,
     sd_len: *mut usize,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("get_security");
     run(|| unsafe { copy_sd(shared::<S>(fs), sd, sd_len) })
 }
 
@@ -347,7 +347,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
     _alloc: u64,
     out_ctx: *mut *mut c_void,
     fi: *mut FileInfo,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("create");
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
@@ -407,7 +407,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
     access: u32,
     out_ctx: *mut *mut c_void,
     fi: *mut FileInfo,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("open");
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
@@ -494,7 +494,7 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
     c: *mut c_void,
     name: PWSTR,
     flags: u32,
-) {
+) { let _p = crate::probe::T::new("cleanup");
     let _ = run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
@@ -513,7 +513,7 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
     });
 }
 
-unsafe extern "C" fn close<S: RemoteStorage>(fs: *mut FspFileSystem, c: *mut c_void) {
+unsafe extern "C" fn close<S: RemoteStorage>(fs: *mut FspFileSystem, c: *mut c_void) { let _p = crate::probe::T::new("close");
     let _ = run(|| unsafe {
         let sh = shared::<S>(fs);
         if let Some(context) = sh.contexts.take(c) {
@@ -598,7 +598,7 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     c: *mut c_void,
     fi: *mut FileInfo,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("flush");
     run(|| unsafe {
         if c.is_null() {
             return w::STATUS_SUCCESS; // whole-volume flush: data is already durable locally
@@ -624,7 +624,7 @@ unsafe extern "C" fn get_file_info<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     c: *mut c_void,
     fi: *mut FileInfo,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("get_file_info");
     run(|| unsafe {
         match current_info(shared::<S>(fs), ctx(c)) {
             Ok(i) => {
@@ -646,7 +646,7 @@ unsafe extern "C" fn set_basic_info<S: RemoteStorage>(
     wt: u64,
     _cht: u64,
     fi: *mut FileInfo,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("set_basic_info");
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
@@ -718,7 +718,7 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     _c: *mut c_void,
     name: PWSTR,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("can_delete");
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
@@ -796,7 +796,7 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
     buf: *mut c_void,
     len: u32,
     done: *mut u32,
-) -> NTSTATUS {
+) -> NTSTATUS { let _p = crate::probe::T::new("read_directory");
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
@@ -809,6 +809,7 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
         if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status)
             != 0
         {
+            let _b = crate::probe::T::new("listing_built");
             match sh
                 .vol
                 .node_id(c.handle)

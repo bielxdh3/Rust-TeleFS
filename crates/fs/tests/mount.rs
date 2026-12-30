@@ -110,7 +110,7 @@ fn host_args(
         root,
         _state: state,
     };
-    match fx.lines.recv_timeout(Duration::from_secs(20)) {
+    match fx.lines.recv_timeout(Duration::from_secs(600)) {
         Ok(l) if l == "READY" => Some(fx),
         other => {
             fx.kill();
@@ -1225,4 +1225,54 @@ fn cancelled_copy(fx: Fx) {
         "the cancelled copy left a {}-byte partial file",
         fs::metadata(&target).map_or(0, |m| m.len())
     );
+}
+
+#[test]
+fn zz_probe_delete_rate() {
+    for seed in [2000usize, 20000] {
+        // SAFETY: run alone (test filter), no other thread reads the environment.
+        unsafe { std::env::set_var("SEED", seed.to_string()) };
+        let Some(mut fx) = mount(1 << 20) else { return };
+        let big = fx.p("big");
+        let report = |fx: &mut Fx, what: &str, n: usize, t: Instant| {
+            let s = t.elapsed().as_secs_f64();
+            eprintln!("PROBE seed={seed} {what}: n={n} secs={s:.2} rate={:.0}/s", n as f64 / s);
+            fx.send("puts");
+            fx.wait_line("PUTS", 60);
+        };
+        report(&mut fx, "seeded", seed, Instant::now());
+
+        let t = Instant::now();
+        for i in 0..300 {
+            fs::remove_file(big.join(format!("file-{i:06}.txt"))).unwrap();
+        }
+        report(&mut fx, "remove_file", 300, t);
+
+        let t = Instant::now();
+        for i in 300..400 {
+            let name = format!("file-{i:06}.txt");
+            let found = fs::read_dir(&big).map(|_| ()).is_ok();
+            assert!(found);
+            let out: Vec<u16> = big.join(name).to_str().unwrap().encode_utf16().chain([0]).collect();
+            // SAFETY: NUL-terminated path, zeroed out-struct, handle closed right away.
+            unsafe {
+                use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW};
+                let mut data = std::mem::zeroed();
+                let h = FindFirstFileW(out.as_ptr(), &mut data);
+                assert_ne!(h as isize, -1);
+                FindClose(h);
+            }
+        }
+        report(&mut fx, "find_by_name", 100, t);
+
+        let t = Instant::now();
+        let script = format!(
+            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{}','OnlyErrorDialogs','DeletePermanently')",
+            big.display()
+        );
+        let out = ps_run(&script, 600);
+        eprintln!("PROBE shell out: {out:?}");
+        report(&mut fx, "shell_delete", seed - 400, t);
+        fx.finish();
+    }
 }

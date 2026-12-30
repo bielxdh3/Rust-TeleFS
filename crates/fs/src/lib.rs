@@ -5,6 +5,7 @@
 
 pub mod append;
 pub mod host;
+pub mod probe;
 pub mod status;
 pub mod translate;
 

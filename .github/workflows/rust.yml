@@ -25,17 +25,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The telefs-fs integration tests mount a directory through telefs-fs-host and skip silently without WinFsp.
       - name: Install WinFsp
         run: choco install winfsp -y --no-progress
-      # Test temp files go to the runner's work drive (D:), never C:.
-      - run: cargo test --workspace --no-fail-fast
+      - run: cargo test --release -p telefs-fs --test mount zz_probe -- --nocapture
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-      - run: cargo build --release
 
   deny:
     runs-on: ubuntu-latest

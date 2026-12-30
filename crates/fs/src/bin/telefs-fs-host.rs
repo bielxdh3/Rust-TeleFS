@@ -85,7 +85,7 @@ mod host {
     }
 
     pub fn run() {
-        let wd = Watchdog::new(host::WATCHDOG);
+        let wd = Watchdog::new(Duration::from_secs(900));
         let args = parse_args().unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2)
@@ -115,6 +115,18 @@ mod host {
         let storage = Arc::new(MemoryStorage::new());
         storage.set_throughput(args.upload_rate);
         let vol = Volume::open(&args.state.join("vol"), storage.clone(), cfg).expect("open volume");
+        let seed: usize = std::env::var("SEED").map_or(0, |v| v.parse().unwrap());
+        if seed > 0 {
+            rt.block_on(async {
+                vol.mkdir("/big").unwrap();
+                for i in 0..seed {
+                    let h = vol.create(&format!("/big/file-{i:06}.txt")).unwrap();
+                    vol.write(h, 0, format!("{i:>10}").as_bytes()).await.unwrap();
+                    vol.close(h).unwrap();
+                }
+                vol.run_uploads(2).await.unwrap();
+            });
+        }
         let opts = MountOptions {
             mount_point: args.mount.clone(),
             drain_timeout: args.drain,
@@ -156,6 +168,7 @@ mod host {
                     }
                 }
                 Ok(Command::Puts) => {
+                    telefs_fs::probe::dump();
                     say(&format!(
                         "PUTS {}",
                         storage.calls(telefs_core::storage::Op::Put)
