@@ -1568,7 +1568,10 @@ async fn a_transfer_across_midnight_does_not_count_yesterday_as_confirmed_today(
     fx.agent.do_mount(&fx.drive, false).await.unwrap();
     let volume = fx.drive.run.lock().await.volume.clone().unwrap();
     let handle = volume.create("/yesterday.txt").unwrap();
-    volume.write(handle, 0, b"sent before midnight").await.unwrap();
+    volume
+        .write(handle, 0, b"sent before midnight")
+        .await
+        .unwrap();
     volume.close(handle).unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while !volume
@@ -1592,7 +1595,10 @@ async fn a_transfer_across_midnight_does_not_count_yesterday_as_confirmed_today(
     let catalog =
         rusqlite::Connection::open(fx.agent.paths.volume_dir("d1").join("catalog.db")).unwrap();
     catalog
-        .execute("UPDATE upload_jobs SET updated_at = ?1", [midnight_ms - 1_000])
+        .execute(
+            "UPDATE upload_jobs SET updated_at = ?1",
+            [midnight_ms - 1_000],
+        )
         .unwrap();
     lock(&fx.agent.transfers).insert("d1".into(), midnight_ms - 10_000);
 
