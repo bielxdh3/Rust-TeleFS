@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.BackgroundBackup
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.BackupFolder
 import io.github.bielxdh3.telefs.MainActivity
@@ -209,13 +210,18 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
                 model.addBackupFolder(tree.toString(), name.ifBlank { unnamed })
             }
+            var background by remember { mutableStateOf(BackgroundBackup.isOn(activity)) }
             BackupSection(
                 state.backupFolders,
                 { picker.launch(null) },
                 model::removeBackupFolder,
                 model::moveBackupFolder,
                 state.backupUnreadable,
-            )
+                background,
+            ) {
+                BackgroundBackup.set(activity, it)
+                background = it
+            }
         }
         if (!state.demo) {
             var thumbnails by remember { mutableStateOf(prefs.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON) }
@@ -457,6 +463,7 @@ fun BackupSection(
 ) {
     var leaving by rememberSaveable { mutableStateOf<String?>(null) }
     var moving by rememberSaveable { mutableStateOf<String?>(null) }
+    var warning by rememberSaveable { mutableStateOf(false) }
     Section(stringResource(R.string.backup_title))
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (folders.isEmpty()) {
@@ -491,6 +498,23 @@ fun BackupSection(
             }
         }
         OutlinedButton(onClick = onChoose) { Text(stringResource(R.string.backup_choose)) }
+        Row(
+            Modifier.fillMaxWidth()
+                .toggleable(background, role = Role.Switch) { if (it) warning = true else onBackground(false) }
+                .heightIn(min = 56.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(stringResource(R.string.background_backup), Modifier.weight(1f))
+            Switch(background, null)
+        }
+    }
+    if (warning) {
+        ConfirmDialog(
+            stringResource(R.string.background_backup),
+            stringResource(R.string.background_backup_warning),
+            { warning = false },
+        ) { onBackground(true) }
     }
     folders.find { it.tree == moving }?.let { folder ->
         ConfirmDialog(

@@ -304,6 +304,8 @@
     <string name="send_folder">Enviar pasta</string>
     <string name="backup_move">Apagar do telefone depois de enviar</string>
     <string name="backup_move_warning">Os arquivos saem deste telefone quando já estiverem no drive.</string>
+    <string name="background_backup">Backup em segundo plano</string>
+    <string name="background_backup_warning">O backup também roda com o app fechado. Isso gasta bateria e, se dados móveis estiverem liberados, o seu plano de dados.</string>
     <string name="turn_on">Ligar</string>
     <string name="trash_folder">Mostrar a lixeira como pasta</string>
     <plurals name="delete_chosen">

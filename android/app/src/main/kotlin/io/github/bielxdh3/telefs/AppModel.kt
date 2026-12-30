@@ -552,7 +552,41 @@ class AppModel(
     }
 
     /** Backs up every drive that can be opened with nobody to ask; [send] empties the open drive's queue. */
-    suspend fun backUpUnattended(send: suspend () -> Unit) = Unit
+    suspend fun backUpUnattended(send: suspend () -> Unit) {
+        // Screens in use stay on the drive the person is on.
+        if (state.screen == Screen.Main) return backUpAndSend(send)
+        if (state.screen != Screen.Phone) return
+        start()
+        settle()
+        if (state.screen == Screen.Phone) return
+        for (drive in state.drives) {
+            val key = repository.driveKey(drive) ?: continue
+            if (backups.folders.none { it.drive == key }) continue
+            // Its password is not kept: it waits for the person.
+            if (drive.encrypted && !repository.opensAlone(drive)) continue
+            openDrive(drive.id)
+            settle()
+            if (repository.openDrive == key) backUpAndSend(send)
+        }
+    }
+
+    private suspend fun backUpAndSend(send: suspend () -> Unit) {
+        backUp()
+        settle()
+        send()
+        // A "move" folder deletes only what the drive has confirmed: look again after sending.
+        backUp()
+        settle()
+    }
+
+    private suspend fun settle() {
+        while (asking || backingUp || sending.values.any { it.cancel != null }) delay(200)
+    }
+
+    /** This model is going away: what it is sending stops where it is, to go on another time. */
+    fun halt() {
+        for (send in sending.values) send.cancel?.pause()
+    }
 
     /** Sends the phone's folder [tree] into the open folder, as "name". Nothing there is replaced. */
     fun sendFolder(tree: String, name: String) {

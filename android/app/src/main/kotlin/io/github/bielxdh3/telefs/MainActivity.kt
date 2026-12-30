@@ -89,6 +89,10 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
 
     private var updater: Updater? = null
 
+    override fun onCleared() {
+        if (BackgroundBackup.screens === model) BackgroundBackup.screens = null
+    }
+
     /** Looks for a newer release once, when the screens first appear. */
     fun updater(context: Context): Updater =
         updater ?: Updater(context.applicationContext, viewModelScope).also { updater = it; it.check() }
@@ -118,6 +122,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
             state = it
             saved[SESSION] = model.session
         }
+        BackgroundBackup.screens = model
         // A real session is what Telegram and the disk say it is, not what was on screen.
         if (Backend.login == null) model.restore(saved[SESSION]) else model.start()
     }
@@ -159,11 +164,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Before the view model is first read: it is built over this.
         Backend.connect(this)
+        // Also before the view model is built: it reads the sends a background run may still be writing.
+        BackgroundBackup.yieldToScreens()
+        BackgroundBackup.ensure(this)
         viewModel.model.onUploadAction = { added ->
             // Only a new upload asks for notifications; the answer starts the service below.
-            if (!added || !askForUploadNotifications(0)) {
+            // A background backup can add files with this activity stopped: nothing is asked then.
+            val ask = added && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (!ask || !askForUploadNotifications(0)) {
                 UploadService.start(this)
-                if (added) askBatteryExemption()
+                if (ask) askBatteryExemption()
             }
         }
         viewModel.model.onEmptyQueue = { UploadService.clearProgress(this) }
@@ -327,6 +337,7 @@ class MainActivity : ComponentActivity() {
         const val HIDE_NAME = "hide_name"
         private const val BATTERY_ASKED = "battery_asked"
         const val MOBILE_DATA = "mobile_data"
+        const val BACKGROUND_BACKUP = "background_backup"
         const val THUMBNAILS = "thumbnails"
         const val TRASH_FOLDER = "trash_folder"
         const val VERIFY_UPLOADS = "verify_uploads"
