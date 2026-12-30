@@ -496,6 +496,28 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
          END;
          UPDATE upload_jobs SET blocked = 1 - blocked WHERE blocked <> EXISTS(
              SELECT 1 FROM cache_entries e WHERE e.node = upload_jobs.node AND e.write_pending = 1);
+         -- kept sums of `cache_entries`, which every write of every file asks for
+         CREATE TABLE IF NOT EXISTS cache_totals(
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             bytes INTEGER NOT NULL, dirty INTEGER NOT NULL);
+         INSERT OR REPLACE INTO cache_totals
+             SELECT 1, COALESCE(SUM(bytes), 0),
+                    COALESCE(SUM(CASE WHEN dirty = 1 THEN bytes END), 0)
+             FROM cache_entries;
+         CREATE TRIGGER IF NOT EXISTS cache_totals_insert AFTER INSERT ON cache_entries BEGIN
+             UPDATE cache_totals SET bytes = bytes + NEW.bytes,
+                 dirty = dirty + CASE WHEN NEW.dirty = 1 THEN NEW.bytes ELSE 0 END;
+         END;
+         CREATE TRIGGER IF NOT EXISTS cache_totals_delete AFTER DELETE ON cache_entries BEGIN
+             UPDATE cache_totals SET bytes = bytes - OLD.bytes,
+                 dirty = dirty - CASE WHEN OLD.dirty = 1 THEN OLD.bytes ELSE 0 END;
+         END;
+         CREATE TRIGGER IF NOT EXISTS cache_totals_update
+         AFTER UPDATE OF bytes, dirty ON cache_entries BEGIN
+             UPDATE cache_totals SET bytes = bytes + NEW.bytes - OLD.bytes,
+                 dirty = dirty + CASE WHEN NEW.dirty = 1 THEN NEW.bytes ELSE 0 END
+                     - CASE WHEN OLD.dirty = 1 THEN OLD.bytes ELSE 0 END;
+         END;
          CREATE INDEX IF NOT EXISTS upload_jobs_due
              ON upload_jobs(state, next_attempt_at, node);
          CREATE INDEX IF NOT EXISTS upload_jobs_claim
