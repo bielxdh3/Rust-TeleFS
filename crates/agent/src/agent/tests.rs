@@ -1559,3 +1559,49 @@ fn a_transfer_lasts_as_long_as_the_drive_has_unsent_files() {
         Some(later - RECENT_FINISHED_MS)
     );
 }
+
+/// Regression: while a transfer that began before midnight went on, "confirmed today" also
+/// counted what was confirmed the day before.
+#[tokio::test(flavor = "current_thread")]
+async fn a_transfer_across_midnight_does_not_count_yesterday_as_confirmed_today() {
+    let fx = Routed::new().await;
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    let volume = fx.drive.run.lock().await.volume.clone().unwrap();
+    let handle = volume.create("/yesterday.txt").unwrap();
+    volume.write(handle, 0, b"sent before midnight").await.unwrap();
+    volume.close(handle).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !volume
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .any(|file| file.state == CoreUploadFileState::Confirmed)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the file is confirmed");
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let midnight_ms = now_ms.div_euclid(86_400_000) * 86_400_000;
+    let catalog =
+        rusqlite::Connection::open(fx.agent.paths.volume_dir("d1").join("catalog.db")).unwrap();
+    catalog
+        .execute("UPDATE upload_jobs SET updated_at = ?1", [midnight_ms - 1_000])
+        .unwrap();
+    lock(&fx.agent.transfers).insert("d1".into(), midnight_ms - 10_000);
+
+    let ResponseBody::UploadProgress { drives } =
+        fx.agent.upload_progress(Some("d1".into())).await.unwrap()
+    else {
+        panic!("expected upload progress");
+    };
+
+    assert_eq!(drives[0].files.len(), 1, "the transfer keeps its files");
+    assert_eq!(drives[0].confirmed_today, 0);
+}
