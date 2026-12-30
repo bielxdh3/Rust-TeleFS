@@ -28,7 +28,13 @@ fun interface FileExporter {
     suspend fun export(id: Int, dest: ParcelFileDescriptor)
 }
 
+/** A drive and what writes its files: both stay, whichever drive is opened afterwards. */
+class Held(val drive: String?, val exporter: FileExporter)
+
 object ExportHost {
+    /** Takes the drive open now. */
+    var hold: () -> Held = { Held(openDrive(), exporter) }
+
     /** Names the drive whose files [exporter] writes now; null in the demonstration. */
     var openDrive: () -> String? = { null }
 

@@ -26,8 +26,8 @@ object NoKeptFiles : KeptFiles {
     override fun clear() = Unit
 }
 
-/** Copies in [dir], private to the app and left out of backups. [export] writes a file of the open drive. */
-class KeptStore(private val dir: File, private val export: suspend (Int, ParcelFileDescriptor) -> Unit) : KeptFiles {
+/** Copies in [dir], private to the app and left out of backups. [hold] takes the drive open now. */
+class KeptStore(private val dir: File, private val hold: () -> Held) : KeptFiles {
     /** Named after the size and time of the change, so an edited file is not taken for the old copy. */
     fun copy(drive: String, id: Int, size: Long, changedMs: Long) = File(File(dir, drive), "$id-$size-$changedMs")
 
@@ -42,7 +42,7 @@ class KeptStore(private val dir: File, private val export: suspend (Int, ParcelF
             done.parentFile?.mkdirs()
             val mode = ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or
                 ParcelFileDescriptor.MODE_WRITE_ONLY
-            ParcelFileDescriptor.open(part, mode).use { export(file.id, it) }
+            ParcelFileDescriptor.open(part, mode).use { hold().exporter.export(file.id, it) }
             drop(drive, file, except = part)
             if (!part.renameTo(done)) throw IOException("The copy was not kept")
         } finally {

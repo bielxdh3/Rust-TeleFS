@@ -221,6 +221,27 @@ class BackgroundBackupTest {
     }
 
     @Test
+    fun aFileIsNotSavedSharedOrOpenedWhileAnotherDriveIsOpen() {
+        val screens = screens()
+        screens.openDrive(1)
+        drives.entries += Entry(7, "a.txt", null, false, 3, LocalDate.EPOCH, false)
+        screens.refreshDrive()
+        screens.openFile(7)
+        val asked = mutableListOf<String>()
+        screens.onSave = { asked += "save" }
+        screens.onShare = { asked += "share" }
+
+        for (ask in listOf(screens::download, screens::share, screens::openWith)) {
+            drives.open(drives.drives[2], null)
+            ask()
+            // Its own drive is taken back, to be asked again.
+            assertEquals("open", drives.openDrive)
+        }
+
+        assertEquals(emptyList<String>(), asked)
+    }
+
+    @Test
     fun anOpeningStillOnItsWayDoesNotTakeTheDriveAfterTheAppReturns() {
         screens().openDrive(1)
         BackgroundBackup.hidden()

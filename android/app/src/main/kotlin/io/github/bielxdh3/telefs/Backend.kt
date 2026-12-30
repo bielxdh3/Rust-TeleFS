@@ -94,7 +94,7 @@ object Backend {
             prefs.getBoolean(MainActivity.APP_LOCK, false) && prefs.getBoolean(MainActivity.HIDE_DRIVE, false)
         }
         val trashFolder = { prefs.getBoolean(MainActivity.TRASH_FOLDER, true) }
-        val store = KeptStore(File(private, "offline")) { id, dest -> drives.export(id, dest) }
+        val store = KeptStore(File(private, "offline")) { ExportHost.hold() }
         kept = store
         drives = BridgeRepository(registry, keys, passwords, trashFolder, store) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
