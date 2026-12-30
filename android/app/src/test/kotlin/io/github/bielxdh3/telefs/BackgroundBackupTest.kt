@@ -8,6 +8,8 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Assert.assertSame
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -106,6 +108,50 @@ class BackgroundBackupTest {
             { allowed },
             { AppModel(drives, login = SignedIn(state), backups = chosen, phone = camera, newCancellation = ::QuietCancellation) },
         ) { queuesSent++ }
+    }
+
+    private fun screens() =
+        AppModel(drives, login = SignedIn(LoginState.LoggedIn), backups = chosen, phone = camera, newCancellation = ::QuietCancellation)
+            .also {
+                it.start()
+                BackgroundBackup.screens = it
+            }
+
+    @After
+    fun noScreensAreLeft() {
+        BackgroundBackup.hidden()
+        BackgroundBackup.screens = null
+    }
+
+    @Test
+    fun theModelOfAHiddenAppDoesNotKeepTheDrivesFromBeingBackedUp() {
+        screens()
+        BackgroundBackup.hidden()
+        val own = AppModel(drives, login = SignedIn(LoginState.LoggedIn), backups = chosen, phone = camera, newCancellation = ::QuietCancellation)
+
+        runBlocking { BackgroundBackup.run({ true }, { BackgroundBackup.model({ own }) }) { queuesSent++ } }
+
+        assertEquals(listOf("open"), drives.opened)
+    }
+
+    @Test
+    fun theModelOfAnAppOnTheScreenIsTheOneUsed() {
+        val screens = screens()
+        BackgroundBackup.shown()
+
+        assertSame(screens, BackgroundBackup.model({ error("no second model while the app is in use") }))
+    }
+
+    @Test
+    fun theDriveOnTheScreenIsTakenBackWhenTheAppReturns() {
+        screens().openDrive(1)
+        BackgroundBackup.hidden()
+        // What a run does in the meantime.
+        drives.open(drives.drives[2], null)
+
+        BackgroundBackup.shown()
+
+        assertEquals("open", drives.openDrive)
     }
 
     @Test

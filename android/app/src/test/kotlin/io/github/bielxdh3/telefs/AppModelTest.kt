@@ -348,6 +348,35 @@ class AppModelTest {
     }
 
     @Test
+    fun aSendThatLeftTheQueueIsTimedAfreshWhenItComesBack() {
+        var now = 0L
+        var sent = 40 * MB
+        var listed = true
+        val real = object : UploadExecutor by fake {
+            override fun uploads() = if (listed) {
+                listOf(Queued(1uL, ByteArray(16), "a.mp4", (100 * MB).toULong(), sent.toULong(), UploadState.SENDING))
+            } else {
+                emptyList()
+            }
+        }
+        val model = AppModel(executor = real, clock = { now })
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        model.tick()
+        // Another drive's queue is shown for a while, then this one's again.
+        listed = false
+        model.tick()
+        now = 100_000
+        listed = true
+        model.tick()
+        now = 110_000
+        sent = 60 * MB
+        model.tick()
+
+        assertEquals(2 * MB, model.state.uploads.single().speed())
+    }
+
+    @Test
     fun theScreenNeverCallsTheExecutorOnItsOwnThread() {
         val caller = Thread.currentThread()
         val threads = mutableSetOf<Thread>()

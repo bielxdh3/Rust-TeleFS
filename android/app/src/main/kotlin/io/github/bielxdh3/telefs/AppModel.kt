@@ -584,7 +584,27 @@ class AppModel(
     }
 
     private suspend fun settle() {
-        while (asking || backingUp || sending.values.any { it.cancel != null }) delay(200)
+        while (busy) delay(200)
+    }
+
+    /** Something here is at work on the open drive. */
+    val busy get() = asking || backingUp || sending.values.any { it.cancel != null }
+
+    /** Opens the drive on the screen again when another one was opened behind it. */
+    fun reclaim() {
+        val drive = state.drive ?: return
+        if (state.screen != Screen.Main || login == null || asking) return
+        val key = repository.driveKey(drive) ?: return
+        if (repository.openDrive == key) return
+        asking = true
+        val mine = session0
+        scope.launch {
+            val done = attempt { repository.open(drive, null) }
+            asking = false
+            if (session0 !== mine) return@launch
+            // Its password is not kept: only the person can open it again.
+            if (done.isFailure) set(state.copy(screen = Screen.DrivePassword, drive = drive, error = null)) else change()
+        }
     }
 
     /** This model is going away: what it is sending stops where it is, to go on another time. */
@@ -1109,6 +1129,7 @@ class AppModel(
     private fun open(drive: Drive, password: String?) {
         if (asking) return
         asking = true
+        watched.clear()
         val mine = session0
         scope.launch {
             val result = attempt {
@@ -1941,6 +1962,8 @@ class AppModel(
 
     /** The queue as the executor has it: the screen keeps no list of its own. */
     private fun mirror(jobs: List<Queued>) {
+        // A job that left the queue, or stopped sending, is timed afresh when it comes back.
+        watched.keys.retainAll(jobs.filter { it.state == UploadState.SENDING }.map { it.id.toInt() }.toSet())
         val uploads = jobs.map {
             val id = it.id.toInt()
             val sent = it.bytesSent.toLong()
@@ -1959,8 +1982,6 @@ class AppModel(
                 val (since, before) = watched.getOrPut(id) { clock() to sent }
                 seconds = ((clock() - since) / 1000).toInt()
                 from = before
-            } else {
-                watched.remove(id)
             }
             val unverified = it.state == UploadState.UNVERIFIED
             Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id), unverified, from = from)
