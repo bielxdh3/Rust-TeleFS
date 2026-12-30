@@ -218,6 +218,7 @@ fn group_packs(
 ) -> (Vec<CoreUploadFileProgress>, Vec<UploadPack>) {
     use CoreUploadFileState as State;
     let mut rows = Vec::new();
+    let mut sent = Vec::new();
     // per package: its copy, its sums and whether it is still worth showing
     let mut packs = BTreeMap::<u64, (u64, UploadPack, bool)>::new();
     for file in files {
@@ -253,6 +254,8 @@ fn group_packs(
         }
         if kept {
             rows.push(file);
+        } else if file.state == State::Confirmed {
+            sent.push(file);
         } else {
             omitted.add(&upload_file_info(file), now_ms);
         }
@@ -263,6 +266,13 @@ fn group_packs(
         .filter(|(_, _, recent)| *recent)
         .map(|(first, _, _)| *first)
         .collect();
+    // the share sent is of the whole copy: what it sent long ago still counts while it is shown
+    for file in sent {
+        let part_of_shown = file.pack.is_some_and(|(_, first)| shown.contains(&first));
+        let at = file.finished_at_ms.filter(|_| part_of_shown);
+        let at = at.unwrap_or(now_ms);
+        omitted.add(&upload_file_info(file), at);
+    }
     let mut last = BTreeMap::<u64, u64>::new();
     for (id, (first, _, _)) in &packs {
         last.insert(*first, *id);
@@ -2103,6 +2113,19 @@ fn finished_deletions(pending: &mut u64, sampled: u64) -> Option<u64> {
     (sampled == 0 && *pending > 0).then(|| std::mem::take(pending))
 }
 
+/// While a long deletion goes on there is no quiet sample to end it: every sixth sample (half a
+/// minute) says how many files it has taken so far.
+fn deletion_progress(samples: &mut u32, pending: u64, sampled: u64) -> Option<u64> {
+    if sampled == 0 {
+        if pending == 0 {
+            *samples = 0;
+        }
+        return None;
+    }
+    *samples += 1;
+    samples.is_multiple_of(6).then_some(pending)
+}
+
 fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {
     if elapsed.is_zero() {
         0.0
@@ -2293,6 +2316,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             let mut deletions = 0;
+            let mut deletion_samples = 0;
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
@@ -2338,6 +2362,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 if let Some(files) = finished_deletions(&mut deletions, deleted) {
                     tracing::info!(files, "files deleted");
+                }
+                if let Some(files) = deletion_progress(&mut deletion_samples, deletions, deleted) {
+                    tracing::info!(files, "files being deleted");
                 }
                 let stats = agent.transport.upload_stats();
                 let sampled_at = tokio::time::Instant::now();
