@@ -515,12 +515,12 @@ impl<S: RemoteStorage> Mount<S> {
         &self.mount_point
     }
 
-    /// Number of opens not yet closed.
     /// Whole directory listings built since the mount started.
     pub fn listings_built(&self) -> u64 {
         self.shared.listings.load(Ordering::Relaxed)
     }
 
+    /// Number of opens not yet closed.
     pub fn open_handles(&self) -> usize {
         self.shared.open_count.load(Ordering::Acquire)
     }
