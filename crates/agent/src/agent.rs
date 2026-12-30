@@ -1858,6 +1858,49 @@ fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
 
+/// What the window is told the recycle bin holds.
+fn trash_listing(mut entries: Vec<telefs_core::volume::TrashEntry>) -> Vec<TrashItem> {
+    if entries.len() > MAX_TRASH_LISTED {
+        entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_ms));
+        entries.truncate(MAX_TRASH_LISTED);
+    }
+    entries
+        .into_iter()
+        .map(|e| TrashItem {
+            id: e.id,
+            path: e.path,
+            size: e.size,
+            deleted_ms: e.deleted_ms,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod trash_listing_tests {
+    use super::*;
+
+    /// A deleted folder of small files must not make the bin too big to send.
+    #[test]
+    fn a_full_bin_lists_the_newest_files_within_one_frame() {
+        let count = 20_000_u64;
+        let entries = (0..count)
+            .map(|id| telefs_core::volume::TrashEntry {
+                id,
+                path: format!("/Photos/2026/holiday/picture-{id:05}.jpg"),
+                size: 1,
+                deleted_ms: id as i64,
+            })
+            .collect();
+
+        let listed = trash_listing(entries);
+
+        assert_eq!(listed.len(), MAX_TRASH_LISTED);
+        assert_eq!(listed[0].id, count - 1, "the newest first");
+        let sent = serde_json::to_vec(&ResponseBody::Trash { entries: listed }).unwrap();
+        assert!(sent.len() < telefs_ipc::frame::MAX_FRAME, "{}", sent.len());
+    }
+}
+
 /// Files of an imported chat the window lists, newest first.
 const LISTED_DOCUMENTS: usize = 2000;
 
@@ -6408,17 +6451,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             ListUnverified { drive } => self.list_unverified(&drive).await,
             ListTrash { drive } => {
                 let (_, vol) = self.volume_of(&drive).await?;
-                let entries = vol
-                    .trash()
-                    .map_err(core_err)?
-                    .into_iter()
-                    .map(|e| TrashItem {
-                        id: e.id,
-                        path: e.path,
-                        size: e.size,
-                        deleted_ms: e.deleted_ms,
-                    })
-                    .collect();
+                let entries = trash_listing(vol.trash().map_err(core_err)?);
                 Ok(ResponseBody::Trash { entries })
             }
             RestoreTrash { drive, id } => {

@@ -21,7 +21,8 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, RetentionUnit,
+    CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED,
+    RetentionUnit,
 };
 use telefs_ipc::protocol::{ChatKind, CodeVia, DriveInfo, DriveState, FolderSyncState};
 
@@ -3032,6 +3033,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 widgets::muted(ui, "The recycle bin is empty.");
                             }
                             Some(entries) => {
+                                if entries.len() >= MAX_TRASH_LISTED {
+                                    widgets::small_muted(ui, tf!("Showing the {} most recently deleted files.", MAX_TRASH_LISTED));
+                                    ui.add_space(theme::space::S);
+                                }
                                 for entry in entries {
                                     let days = (model.unix_now - entry.deleted_ms / 1000).max(0) / 86_400;
                                     ui.horizontal_wrapped(|ui| {
@@ -6508,6 +6513,30 @@ mod tests {
         let harness = harness_for(state, vec2(1_080.0, 1_100.0));
         harness.get_by_label("/f.txt");
         assert_eq!(harness.query_all_by_label_contains("days ago").count(), 0);
+    }
+
+    #[test]
+    fn a_full_recycle_bin_says_that_only_the_newest_files_are_listed() {
+        const NOTE: &str = "Showing the 1000 most recently deleted files.";
+        let item = |id: u64| telefs_ipc::protocol::TrashItem {
+            id,
+            path: format!("/{id}.txt"),
+            size: 1,
+            deleted_ms: 0,
+        };
+        for (files, shown) in [(2, false), (1000, true)] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            let entries = (0..files).map(item).collect();
+            state.model.trash.insert("a".into(), entries);
+            state.model.dialog = Some(Dialog::Trash {
+                drive: "a".into(),
+                name: "Drive a".into(),
+                confirm_empty: false,
+            });
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(harness.query_by_label(NOTE).is_some(), shown, "{files}");
+        }
     }
 
     /// Opens the collapsed Advanced section of the screen or dialog on top.

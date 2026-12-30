@@ -20,8 +20,9 @@ use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
     CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
-    MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret,
-    SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState, WriteMode,
+    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody,
+    ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState,
+    WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -3512,7 +3513,18 @@ impl Model {
                 match r {
                     Ok(_) => {
                         if let Some(list) = self.trash.get_mut(&drive) {
+                            let full = list.len() >= MAX_TRASH_LISTED;
                             list.retain(|e| e.id != id);
+                            // a full listing has older files waiting behind it
+                            if full {
+                                self.busy.insert(Busy::Trash(drive.clone()));
+                                self.request(
+                                    RequestBody::ListTrash {
+                                        drive: drive.clone(),
+                                    },
+                                    Pending::ListTrash(drive),
+                                );
+                            }
                         }
                         self.toast(
                             ToastKind::Success,
