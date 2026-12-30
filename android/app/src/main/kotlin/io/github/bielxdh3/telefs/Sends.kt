@@ -17,6 +17,8 @@ data class SavedSend(
     /** And which version of it: [PhoneFile.stamp] and [PhoneFile.hash]. */
     val stamp: String? = null,
     val hash: String? = null,
+    /** It ended in an error: only the person tries it again. One cut off with the process goes on. */
+    val stopped: Boolean = false,
 )
 
 /** The sends that have not finished, kept across restarts. */

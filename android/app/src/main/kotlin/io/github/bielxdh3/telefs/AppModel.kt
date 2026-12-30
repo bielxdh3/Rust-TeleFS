@@ -341,6 +341,10 @@ class AppModel(
         if (send.cancel != null) return
         val cancel = Cancellation()
         send.cancel = cancel
+        if (send.saved.stopped) {
+            send.saved = send.saved.copy(stopped = false)
+            keepSends()
+        }
         showSends()
         scope.launch {
             val done = attempt {
@@ -353,6 +357,11 @@ class AppModel(
             }
             send.cancel = null
             cancel.close()
+            // Cancelled ones are gone from the list already.
+            if (done.isFailure && id in sending) {
+                send.saved = send.saved.copy(stopped = true)
+                keepSends()
+            }
             if (done.isSuccess && sending.remove(id) != null) {
                 keepSends()
                 attempt { sentByBackup(send.saved) }
@@ -403,6 +412,14 @@ class AppModel(
         val source = send.saved.source
         // Still stopping: it starts again once it has.
         if (send.cancel == null) send(id, repository.destination()) { sends.open(source) } else showSends()
+    }
+
+    /** What the end of the process cut off goes on by itself, under the same rules as a new send. */
+    private fun resumeInterrupted() {
+        if (state.offline || !maySend()) return
+        sending.filterValues {
+            it.cancel == null && !it.saved.paused && !it.saved.stopped && it.saved.drive == repository.openDrive
+        }.keys.toList().forEach(::resumeSend)
     }
 
     /** The person asked for adding files to resume what they had paused. */
@@ -1008,6 +1025,7 @@ class AppModel(
                 {
                     show(drive, onPhone(it))
                     showSends()
+                    resumeInterrupted()
                     showBackups()
                     change()
                     backUp()
@@ -1456,6 +1474,8 @@ class AppModel(
                     handOutNote = if (result.isFailure) FileNote.KeepFailed else state.handOutNote,
                 ),
             )
+            // What was chosen while this one was being copied.
+            if (here) keepMarked(failed = if (result.isFailure) setOf(id) else emptySet())
         }
     }
 
@@ -1478,15 +1498,17 @@ class AppModel(
         set(state.copy(entries = state.entries.map { if (it.id in dropped) it.copy(onPhone = false) else it }))
     }
 
-    /** The ids the kept folders ask a copy of. */
+    /** The files a copy is asked of: those in the kept folders and those chosen by themselves. */
     private fun wanted(): List<Entry> {
         val prefix = markPrefix()
         val left = marks.left.toSet()
-        return state.keptFolders.flatMap(state::filesIn).filter { "$prefix${it.id}" !in left }
+        val chosen = marks.kept.toSet()
+        val folders = state.keptFolders.flatMap(state::filesIn).filter { "$prefix${it.id}" !in left }
+        return (folders + state.entries.filter { !it.isFolder && "$prefix${it.id}" in chosen }).distinctBy { it.id }
     }
 
     /**
-     * Copies to the phone, one at a time, what the kept folders still lack. [failed] is skipped until
+     * Copies to the phone, one at a time, what was asked to be kept and is not there. [failed] is skipped until
      * the next round. [onMobile]: the round was asked for over mobile data, so it goes on there.
      */
     private fun keepMarked(onMobile: Boolean = metered(), failed: Set<Int> = emptySet()) {
@@ -1677,29 +1699,38 @@ class AppModel(
             val copied = attempt {
                 // Asked once: the whole batch goes where it was picked for.
                 val into = repository.destination()
+                // One that fails does not keep the rest from going.
+                var broken: Exception? = null
                 for (file in files) {
-                    val content = file.content ?: continue
-                    // Removed once: a second file of that name in the batch is numbered.
-                    val replaced = old.remove(file.name.lowercase())
-                    if (replaced != null && choice == Duplicate.Skip) continue
-                    val replacing = replaced?.id?.takeIf { choice == Duplicate.Replace }
-                    // The old file stays until the new one is whole on the drive, so the new one is numbered.
-                    val name = freeName(file.name, taken)
-                    taken += name.lowercase()
-                    // Copied whole while that leaves as much room again, so the original can go at once.
-                    val descriptor = file.descriptor
-                    val drive = repository.openDrive
-                    if (descriptor != null && drive != null && file.size > room() / 2) {
-                        val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replacing)
-                        sendInParts(saved, into, descriptor)
-                    } else {
-                        content().use { into.add(folder, name, it) }
-                        if (replacing != null) {
-                            swap(replacing, folder, name)
-                            taken -= name.lowercase()
+                    try {
+                        val content = file.content ?: continue
+                        // Removed once: a second file of that name in the batch is numbered.
+                        val replaced = old.remove(file.name.lowercase())
+                        if (replaced != null && choice == Duplicate.Skip) continue
+                        val replacing = replaced?.id?.takeIf { choice == Duplicate.Replace }
+                        // The old file stays until the new one is whole on the drive, so the new one is numbered.
+                        val name = freeName(file.name, taken)
+                        taken += name.lowercase()
+                        // Copied whole while that leaves as much room again, so the original can go at once.
+                        val descriptor = file.descriptor
+                        val drive = repository.openDrive
+                        if (descriptor != null && drive != null && file.size > room() / 2) {
+                            val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replacing)
+                            sendInParts(saved, into, descriptor)
+                        } else {
+                            content().use { into.add(folder, name, it) }
+                            if (replacing != null) {
+                                swap(replacing, folder, name)
+                                taken -= name.lowercase()
+                            }
                         }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        broken = failure
                     }
                 }
+                broken?.let { throw it }
             }
             if (session0 !== mine) return@launch
             // One that did not copy, as when the phone is full, is said by the list's own error.
