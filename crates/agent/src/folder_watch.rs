@@ -332,6 +332,7 @@ impl Watching {
         if whole {
             unsaved |= self.forget_gone(&found);
         }
+        let listed = !found.is_empty();
         let (mut sent_since, mut saved_at) = (0, Instant::now());
         // false when the pass was cut short
         let through = 'files: {
@@ -400,8 +401,9 @@ impl Watching {
             }
             true
         };
-        // the second look is the first that can send what was there from the start
-        if through {
+        // the second look is the first that can send what was there from the start; one that
+        // read nothing, as of a folder out of reach, is no look
+        if through && (whole || listed) {
             self.looks += 1;
             if self.looks >= 2 && self.adopt {
                 self.adopt = false;
@@ -437,5 +439,59 @@ impl Watching {
             }
         }
         self.remember(drive_dir).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use telefs_core::storage::MemoryStorage;
+    use telefs_core::volume::VolumeConfig;
+
+    #[tokio::test]
+    async fn a_folder_unreachable_at_first_does_not_send_its_files_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &dir.path().join("volume"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        let camera = dir.path().join("Camera");
+        std::fs::create_dir_all(&camera).unwrap();
+        std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+        // the drive already has the file
+        volume.mkdir("/Backup").unwrap();
+        volume.mkdir("/Backup/Camera").unwrap();
+        volume
+            .import_file(
+                &camera.join("a.jpg"),
+                "/Backup/Camera/a.jpg",
+                &ImportOptions::default(),
+            )
+            .await
+            .unwrap();
+        let drive_dir = dir.path().join("drive");
+        std::fs::create_dir_all(&drive_dir).unwrap();
+        let watch = WatchFolder {
+            path: camera.to_string_lossy().into_owned(),
+            remove_originals: false,
+        };
+        save(&drive_dir, Some(&watch)).unwrap();
+        let cancel = CancellationToken::new();
+        let mut state = Watching::default();
+
+        let away = dir.path().join("away");
+        std::fs::rename(&camera, &away).unwrap();
+        for _ in 0..2 {
+            state.look(&volume, &watch, &drive_dir, &cancel).await;
+        }
+        std::fs::rename(&away, &camera).unwrap();
+        for _ in 0..2 {
+            state.look(&volume, &watch, &drive_dir, &cancel).await;
+        }
+
+        assert!(volume.stat("/Backup/Camera/a (2).jpg").is_err());
     }
 }
