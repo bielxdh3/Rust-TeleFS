@@ -5,6 +5,8 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import io.github.bielxdh3.telefs.AppLock
+import io.github.bielxdh3.telefs.Drive
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
@@ -73,6 +75,26 @@ class ReadOnlyDriveTest {
         showFile(readOnly = false)
 
         assertOffered(true, "Rename", "Move", "Delete file")
+    }
+
+    private fun showSettings(readOnly: Boolean) {
+        val state = AppState(screen = Screen.Main, drive = Drive(1, "PC"), readOnly = readOnly)
+        val lock = AppLock(false, { false }, { 0 }) {}
+        rule.setContent { TeleFsTheme(false) { SettingsScreen(AppModel(), state, "", {}, lock) { _, _ -> {} } } }
+    }
+
+    @Test
+    fun aReadOnlyDriveOffersNoBackupFolder() {
+        showSettings(readOnly = true)
+
+        rule.onNodeWithText("Choose folder").assertDoesNotExist()
+    }
+
+    @Test
+    fun aWritableDriveOffersOne() {
+        showSettings(readOnly = false)
+
+        rule.onNodeWithText("Choose folder").assertExists()
     }
 
     @Test
