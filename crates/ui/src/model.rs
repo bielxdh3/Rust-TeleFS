@@ -4026,6 +4026,24 @@ fn login_error(e: &ReplyError) -> String {
             "That code expired. Start over to get a new one.",
         ),
         ("PASSWORD_HASH_INVALID", "Wrong password. Try again."),
+        // the login e-mail and "send again"; after the PHONE_CODE_ names, which contain these
+        (
+            "EMAIL_VERIFY_EXPIRED",
+            "That code expired. Start over to get a new one.",
+        ),
+        (
+            "CODE_INVALID",
+            "That code is not right. Use the latest code Telegram sent.",
+        ),
+        ("EMAIL_INVALID", "Enter a valid e-mail address."),
+        (
+            "EMAIL_NOT_ALLOWED",
+            "Telegram does not accept this e-mail address. Use another one.",
+        ),
+        (
+            "SEND_CODE_UNAVAILABLE",
+            "Telegram has no other way to send the code. Start over to try again.",
+        ),
         (
             "PHONE_NUMBER_INVALID",
             "Telegram does not accept that phone number.",
