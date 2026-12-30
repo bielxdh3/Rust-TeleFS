@@ -106,6 +106,9 @@ interface Repository {
     /** What [openDrive] would be with [drive] open; null when that is not known. */
     fun driveKey(drive: Drive): String? = null
 
+    /** Drops any opening still on its way, and says which drive is open. */
+    fun claim(): String? = openDrive
+
     /** The open drive, as a send that outlives the process knows it. */
     val openDrive: String? get() = null
 

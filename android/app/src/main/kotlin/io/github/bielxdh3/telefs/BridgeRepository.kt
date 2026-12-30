@@ -131,6 +131,11 @@ class BridgeRepository(
         }
     }
 
+    override fun claim(): String? = synchronized(asked) {
+        asked.incrementAndGet()
+        openId
+    }
+
     private fun drive() = open ?: throw IOException("No drive is open")
 
     override fun held(): Repository {

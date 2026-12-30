@@ -73,6 +73,7 @@ object BackgroundBackup {
         visible = true
         yieldToScreens()
         // A run that went on while the app was away may have left another drive open.
+        screens?.reloadSends()
         screens?.reclaim()
     }
 
