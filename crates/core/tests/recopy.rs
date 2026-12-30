@@ -24,13 +24,18 @@ async fn put(fx: &Fx, dir: &str, i: u32) {
 
 /// `count` small files in `/d`, uploaded as shared documents.
 async fn uploaded(count: u32) -> Fx {
+    uploaded_by(count, 2).await
+}
+
+/// [`uploaded`] by `workers` uploaders: one of them puts everything in one document.
+async fn uploaded_by(count: u32, workers: usize) -> Fx {
     let fx = Fx::new(32 * MIB, 1 << 30);
     fx.vol.set_bundle_limit(MIB);
     fx.vol.mkdir("/d").unwrap();
     for i in 0..count {
         put(&fx, "/d", i).await;
     }
-    fx.vol.run_uploads(2).await.unwrap();
+    fx.vol.run_uploads(workers).await.unwrap();
     fx
 }
 
@@ -197,4 +202,53 @@ async fn files_deleted_while_their_check_waits_leave_nothing_pending() {
     uploading.await.unwrap().unwrap();
     assert!(fx.vol.upload_progress(i64::MAX).unwrap().0.is_empty());
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
+
+/// The remote answered about a document a moment ago: copies of the same files do not ask again.
+#[tokio::test]
+async fn a_document_confirmed_a_moment_ago_is_not_asked_about_again() {
+    let fx = uploaded_by(40, 1).await;
+    let asked = fx.storage.check_requests();
+    for round in 0..3 {
+        delete_all(&fx, "/d", 40);
+        for i in 0..40 {
+            put(&fx, "/d", i).await;
+        }
+        fx.vol.run_uploads(2).await.unwrap();
+        assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+        let asked = fx.storage.check_requests() - asked;
+        assert_eq!(asked, 1, "requests after round {round}");
+    }
+    assert_all_read(&fx, "/d", 40).await;
+}
+
+/// A question the remote holds back, as during a flood wait, is the only one on the way.
+#[tokio::test]
+async fn copy_checks_are_never_asked_side_by_side() {
+    let fx = uploaded_by(6, 1).await;
+    delete_all(&fx, "/d", 6);
+    for i in 0..3 {
+        put(&fx, "/d", i).await;
+    }
+    let asked = fx.storage.check_requests();
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let first = tokio::spawn(async move { vol.run_uploads(1).await.map(drop) });
+    while fx.storage.check_requests() == asked {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for i in 3..6 {
+        put(&fx, "/d", i).await;
+    }
+    let vol = fx.vol.clone();
+    let second = tokio::spawn(async move { vol.run_uploads(1).await.map(drop) });
+    // longer than the spacing between two questions
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let while_held = fx.storage.check_requests() - asked;
+    fx.storage.open_check_gate();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(while_held, 1, "requests while the first one waited");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 6).await;
 }
