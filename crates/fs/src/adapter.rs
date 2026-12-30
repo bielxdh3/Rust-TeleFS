@@ -516,14 +516,18 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
         let c = ctx(c);
         if flags & w::CLEANUP_DELETE != 0 && !name.is_null() {
             let path = pwstr(name);
-            if sh.vol.stat(&path).is_ok_and(|node| !node.readonly) {
-                let _ = sh.vol.delete(&path);
+            let deleted = match sh.vol.stat(&path) {
+                Ok(node) if !node.readonly => sh.vol.delete(&path),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = deleted {
+                // the kind only: an error's text may carry file names
+                tracing::warn!(kind = ?e.kind(), "could not delete");
             }
         } else if !c.is_dir() {
             // Make staged data durable and queue it for upload as soon as the last user handle closes.
-            let _ = sh.vol.flush(c.handle);
-            // RAM-only data cannot be flushed, but the application is done with it all the same
-            let _ = sh.vol.finish_writes(c.handle);
+            let _ = sh.vol.settle_writes(c.handle);
         }
         w::STATUS_SUCCESS
     });
