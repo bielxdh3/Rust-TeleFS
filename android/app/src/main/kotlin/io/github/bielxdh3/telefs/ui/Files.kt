@@ -409,17 +409,20 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            Button(
-                {
-                    // The system's own picker: it grants each chosen file, so no storage permission.
-                    picker.launch(arrayOf("*/*"))
-                },
-                Modifier.heightIn(min = 48.dp),
-                shape = RoundedCornerShape(8.dp),
-            ) {
-                Icon(Icons.upload, null)
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.upload))
+            // Nothing can be sent to a drive that only reads.
+            if (!state.readOnly) {
+                Button(
+                    {
+                        // The system's own picker: it grants each chosen file, so no storage permission.
+                        picker.launch(arrayOf("*/*"))
+                    },
+                    Modifier.heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Icon(Icons.upload, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.upload))
+                }
             }
         }
     }
