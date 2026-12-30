@@ -229,6 +229,39 @@ class BackupTest {
     }
 
     @Test
+    fun whatTheGalleryThrewAwayOrIsStillSavingIsNotSent() {
+        phone.put("a.jpg", 10)
+        phone.put(".trashed-1800000000-b.jpg", 20)
+        phone.put("trip/.pending-1800000000-c.mp4", 30)
+
+        assertEquals(1, run())
+        assertEquals(listOf("Backup/Camera/a.jpg"), drive.paths())
+    }
+
+    @Test
+    fun aFileOnlyTouchedIsNotSentAgain() {
+        phone.put("a.jpg", 10)
+        phone.content["content://camera/a.jpg"] = "photo"
+        run()
+        phone.put("a.jpg", 10, modified = 2)
+        phone.content["content://camera/a.jpg"] = "photo"
+
+        assertEquals(0, run())
+        assertEquals(listOf("Backup/Camera/a.jpg"), drive.paths())
+    }
+
+    @Test
+    fun aFileStillBeingWrittenWaitsForALaterRun() {
+        phone.put("a.mp4", 10, modified = System.currentTimeMillis())
+
+        assertEquals(0, run())
+        assertEquals(emptyList<String>(), drive.paths())
+
+        phone.put("a.mp4", 30, modified = System.currentTimeMillis() - 60_000)
+        assertEquals(1, run())
+    }
+
+    @Test
     fun aFileThatDidNotGoIsTriedAgain() {
         phone.put("a.jpg", 10)
         drive.failing = true

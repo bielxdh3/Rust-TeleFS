@@ -209,7 +209,13 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
                 model.addBackupFolder(tree.toString(), name.ifBlank { unnamed })
             }
-            BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder, model::moveBackupFolder)
+            BackupSection(
+                state.backupFolders,
+                { picker.launch(null) },
+                model::removeBackupFolder,
+                model::moveBackupFolder,
+                state.backupUnreadable,
+            )
         }
         if (!state.demo) {
             var thumbnails by remember { mutableStateOf(prefs.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON) }
@@ -445,6 +451,7 @@ fun BackupSection(
     onChoose: () -> Unit,
     onStop: (String) -> Unit,
     onMove: (String, Boolean) -> Unit = { _, _ -> },
+    unreadable: Set<String> = emptySet(),
 ) {
     var leaving by rememberSaveable { mutableStateOf<String?>(null) }
     var moving by rememberSaveable { mutableStateOf<String?>(null) }
@@ -461,9 +468,10 @@ fun BackupSection(
             Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(folder.name)
+                    val gone = folder.tree in unreadable
                     Text(
-                        stringResource(R.string.backup_to, folder.name),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        if (gone) stringResource(R.string.backup_unreadable) else stringResource(R.string.backup_to, folder.name),
+                        color = if (gone) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }

@@ -70,6 +70,13 @@ interface BackupDrive {
 
 private const val ROOT = "Backup"
 
+/** A file written to this recently may still be growing, as a video being recorded is. */
+private const val SETTLED_MS = 10_000L
+
+/** Android's media store renames what the gallery deletes, and what an app has not finished saving. */
+private fun passing(path: String) =
+    path.split('/').any { it.startsWith(".trashed-") || it.startsWith(".pending-") }
+
 /** The ids of the recycle bin's folder and of all in it. A deleted file keeps its number there. */
 fun binned(entries: List<Entry>): Set<Int> {
     val gone = entries.filter { it.parent == null && it.isFolder && it.name.equals(".Trash", ignoreCase = true) }
@@ -95,6 +102,10 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
     var failed = 0
         private set
 
+    /** Whether the last run could not list the folder: access taken back, card out, folder renamed. */
+    var unreadable = false
+        private set
+
     /**
      * How many files were queued. One that fails is left for the next run.
      * [wanted] is asked before each file: false once the folder is no longer chosen.
@@ -108,9 +119,14 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
         wanted: () -> Boolean = { true },
     ): Int {
         failed = 0
+        unreadable = false
         var queued = 0
-        for (file in phone.files(folder.tree)) {
+        val files = runCatching { phone.files(folder.tree) }.onFailure { unreadable = true }.getOrThrow()
+        for (file in files) {
             if (!wanted()) break
+            if (passing(file.path)) continue
+            // With no record the person asked for the folder now; no later run would pick it up.
+            if (store !== NoBackups && System.currentTimeMillis() - file.modified in 0 until SETTLED_MS) continue
             val stamp = file.stamp
             val before = store.sent(folder, file.path)
             if (before == stamp) {
@@ -118,6 +134,13 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                 continue
             }
             try {
+                val earlier = onDrive(folder, drive, file)
+                var hash = earlier?.let { hash(file.source) }
+                // Only touched: the drive still has this content.
+                if (hash != null && hash == earlier) {
+                    store.mark(folder, file.path, stamp)
+                    continue
+                }
                 val parts = listOfNotNull(root, folder.name) + file.path.split('/')
                 val parent = parts.dropLast(1).fold(into) { at, name -> drive.folder(at, name) }
                 val there = drive.entries.filter { it.parent == parent }
@@ -128,7 +151,7 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                 }
                 val name = freeName(parts.last(), there.map { it.name.lowercase() }.toSet())
                 // With no record kept there is no proof to keep, so the file is read only to be sent.
-                val hash = if (store === NoBackups) null else hash(file.source)
+                if (hash == null && store !== NoBackups) hash = hash(file.source)
                 drive.add(parent, name, file.copy(hash = hash.orEmpty()))
                 // Sent in parts, it is not listed yet, so it stays on the phone.
                 val node = drive.entries.find { it.parent == parent && !it.isFolder && it.name == name }
@@ -152,15 +175,21 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
      * a match by name, size or date proves nothing.
      */
     private fun held(folder: BackupFolder, drive: BackupDrive, file: PhoneFile): Boolean {
-        val (id, changed, hash) = store.sent(folder, nodeKey(file.path))?.split(' ')?.takeIf { it.size == 3 }
-            ?: return false
+        if (store.sent(folder, nodeKey(file.path)).isNullOrEmpty()) return false
         // Asked first and each time: it brings in what other devices did to the drive's file.
         if (!drive.upToDate()) return false
+        val sent = onDrive(folder, drive, file) ?: return false
+        return hash(file.source) == sent
+    }
+
+    /** The hash of what was sent from this path, while the drive's file it became is still as it was. */
+    private fun onDrive(folder: BackupFolder, drive: BackupDrive, file: PhoneFile): String? {
+        val (id, changed, hash) = store.sent(folder, nodeKey(file.path))?.split(' ')?.takeIf { it.size == 3 }
+            ?: return null
         val there = drive.entries
         // shortcut: an edit on the drive shows by size or time; the node's content version would be exact.
-        val node = there.find { "${it.id}" == id && !it.isFolder } ?: return false
-        return node.size == file.size && "${node.changedMs}" == changed && node.id !in binned(there) &&
-            hash(file.source) == hash
+        val node = there.find { "${it.id}" == id && !it.isFolder } ?: return null
+        return hash.takeIf { node.size == file.size && "${node.changedMs}" == changed && node.id !in binned(there) }
     }
 
     private fun hash(source: String): String? = runCatching {

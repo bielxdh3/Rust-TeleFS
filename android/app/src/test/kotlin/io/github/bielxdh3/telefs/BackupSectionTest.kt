@@ -36,6 +36,22 @@ class BackupSectionTest {
     }
 
     @Test
+    fun aFolderThatCannotBeReadSaysSo() {
+        rule.setContent {
+            TeleFsTheme(false) {
+                BackupSection(
+                    listOf(BackupFolder("d", "content://camera", "Camera")),
+                    {},
+                    {},
+                    unreadable = setOf("content://camera"),
+                )
+            }
+        }
+
+        rule.onNodeWithText("Cannot read this folder. Choose it again.").assertExists()
+    }
+
+    @Test
     fun noParagraphStaysOnTheScreen() {
         show(listOf(BackupFolder("d", "content://camera", "Camera")))
 

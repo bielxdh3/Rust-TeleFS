@@ -54,7 +54,10 @@ class TreeFolders(private val app: Context) : PhoneFolders {
                 Columns.COLUMN_SIZE,
                 Columns.COLUMN_LAST_MODIFIED,
             )
-            app.contentResolver.query(children, wanted, null, null, null)?.use {
+            val listing = app.contentResolver.query(children, wanted, null, null, null)
+            // Nothing at all from the folder itself is not an empty folder: its card or provider is gone.
+            if (listing == null && under.isEmpty()) throw IOException("The folder did not list")
+            listing?.use {
                 while (it.moveToNext()) {
                     val id = it.getString(0)
                     // A provider's name must not reach out of its folder on the drive.

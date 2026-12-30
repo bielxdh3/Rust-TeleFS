@@ -217,6 +217,7 @@
     <string name="backup_to">para Backup/%1$s</string>
     <string name="backup_remove">Remover</string>
     <string name="backup_stop_title">Parar o backup de %1$s?</string>
+    <string name="backup_unreadable">Não foi possível ler esta pasta. Escolha-a de novo.</string>
     <string name="backup_stop_text">O que já está no drive continua lá, e nada no celular é alterado.</string>
     <string name="backup_stop">Parar backup</string>
     <string name="backup_keep">Manter</string>

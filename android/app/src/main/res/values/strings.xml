@@ -217,6 +217,7 @@
     <string name="backup_to">to Backup/%1$s</string>
     <string name="backup_remove">Remove</string>
     <string name="backup_stop_title">Stop backing up %1$s?</string>
+    <string name="backup_unreadable">Cannot read this folder. Choose it again.</string>
     <string name="backup_stop_text">What is already on the drive stays there, and nothing on the phone is touched.</string>
     <string name="backup_stop">Stop backing up</string>
     <string name="backup_keep">Keep it</string>
