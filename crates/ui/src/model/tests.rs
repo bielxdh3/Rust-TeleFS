@@ -3636,3 +3636,37 @@ fn tray_quit_shows_the_window_with_its_confirmation() {
     assert!(r.m().window_visible);
     assert!(r.effects().contains(&Effect::ShowWindow));
 }
+
+/// Restoring from a full listing brings the next file into view.
+#[test]
+fn restoring_from_a_full_recycle_bin_lists_it_again() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenTrash("d1".into()));
+    let entries = (0..telefs_ipc::protocol::MAX_TRASH_LISTED as u64)
+        .map(|id| telefs_ipc::protocol::TrashItem {
+            id,
+            path: format!("/{id}.txt"),
+            size: 1,
+            deleted_ms: 0,
+        })
+        .collect();
+    r.reply(
+        |b| matches!(b, RequestBody::ListTrash { .. }),
+        Ok(ResponseBody::Trash { entries }),
+    );
+    r.act(Action::RestoreTrash {
+        drive: "d1".into(),
+        id: 7,
+    });
+    r.take_sent();
+
+    r.reply(
+        |b| matches!(b, RequestBody::RestoreTrash { .. }),
+        Ok(ResponseBody::Ack),
+    );
+
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListTrash { drive: "d1".into() }]
+    );
+}

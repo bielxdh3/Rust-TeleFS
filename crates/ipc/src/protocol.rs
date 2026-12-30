@@ -1337,6 +1337,10 @@ pub struct UpdateInfo {
     pub available: Option<AvailableUpdate>,
 }
 
+/// Most files one [`ResponseBody::Trash`] lists, the most recently deleted ones: more would not
+/// fit in one IPC frame.
+pub const MAX_TRASH_LISTED: usize = 1000;
+
 /// One file in a drive's recycle bin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashItem {

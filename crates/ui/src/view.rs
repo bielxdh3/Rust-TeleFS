@@ -6510,6 +6510,30 @@ mod tests {
         assert_eq!(harness.query_all_by_label_contains("days ago").count(), 0);
     }
 
+    #[test]
+    fn a_full_recycle_bin_says_that_only_the_newest_files_are_listed() {
+        const NOTE: &str = "Showing the 1000 most recently deleted files.";
+        let item = |id: u64| telefs_ipc::protocol::TrashItem {
+            id,
+            path: format!("/{id}.txt"),
+            size: 1,
+            deleted_ms: 0,
+        };
+        for (files, shown) in [(2, false), (1000, true)] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            let entries = (0..files).map(item).collect();
+            state.model.trash.insert("a".into(), entries);
+            state.model.dialog = Some(Dialog::Trash {
+                drive: "a".into(),
+                name: "Drive a".into(),
+                confirm_empty: false,
+            });
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(harness.query_by_label(NOTE).is_some(), shown, "{files}");
+        }
+    }
+
     /// Opens the collapsed Advanced section of the screen or dialog on top.
     fn open_advanced(harness: &mut Harness<'_, TestUi>) {
         open_advanced_titled(harness, "Advanced");
