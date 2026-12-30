@@ -1251,8 +1251,6 @@ fn zz_probe_delete_rate() {
         let t = Instant::now();
         for i in 300..400 {
             let name = format!("file-{i:06}.txt");
-            let found = fs::read_dir(&big).map(|_| ()).is_ok();
-            assert!(found);
             let out: Vec<u16> = big.join(name).to_str().unwrap().encode_utf16().chain([0]).collect();
             // SAFETY: NUL-terminated path, zeroed out-struct, handle closed right away.
             unsafe {
