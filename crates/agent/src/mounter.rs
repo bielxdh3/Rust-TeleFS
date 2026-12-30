@@ -153,6 +153,71 @@ mod tests {
         assert!(file.exists());
     }
 
+    /// `mklink /J` needs no administrator rights.
+    #[cfg(windows)]
+    fn junction(link: &std::path::Path, target: &str) {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J {target}");
+        std::fs::symlink_metadata(link).expect("the junction exists");
+    }
+
+    /// What a folder drive leaves behind after a power loss.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_volume_that_is_gone_is_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("montagem");
+        junction(
+            &folder,
+            r"\\?\Volume{00000000-1111-2222-3333-444444444444}\",
+        );
+        prepare_directory_mount_point(folder.to_str().unwrap()).unwrap();
+        assert!(std::fs::symlink_metadata(&folder).is_err(), "link kept");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_real_folder_is_refused_and_kept() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("destino");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("a.txt"), b"x").unwrap();
+        let folder = base.path().join("atalho");
+        junction(&folder, target.to_str().unwrap());
+        let error = prepare_directory_mount_point(folder.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
+        assert!(std::fs::symlink_metadata(&folder).is_ok(), "link removed");
+        assert!(target.join("a.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_live_volume_is_refused_and_kept() {
+        let base = tempfile::tempdir().unwrap();
+        // The GUID name of the volume holding the temp folder.
+        let root: std::path::PathBuf = base.path().components().take(2).collect();
+        let output = std::process::Command::new("mountvol")
+            .arg(&root)
+            .arg("/L")
+            .output()
+            .unwrap();
+        let volume = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(volume.starts_with(r"\\?\Volume{"), "{volume}");
+        let folder = base.path().join("volume");
+        junction(&folder, &volume);
+        let error = prepare_directory_mount_point(folder.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
+        let kept = std::fs::symlink_metadata(&folder).is_ok();
+        // Unlink before the temp folder is cleaned up.
+        let _ = std::fs::remove_dir(&folder);
+        assert!(kept, "link removed");
+    }
+
     #[test]
     fn drive_letters_are_not_touched() {
         for point in ["X:", "*:", "t:"] {
