@@ -1266,6 +1266,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Tudo o que está na lixeira será apagado de vez. Não dá para desfazer.",
     ),
     ("The file was restored.", "O arquivo foi restaurado."),
+    (
+        "Showing the {} most recently deleted files.",
+        "Mostrando os {} arquivos apagados mais recentemente.",
+    ),
     ("The recycle bin was emptied.", "A lixeira foi esvaziada."),
     ("Accent colour", "Cor de destaque"),
     ("Blue", "Azul"),

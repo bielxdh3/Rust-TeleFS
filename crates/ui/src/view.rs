@@ -21,7 +21,8 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, RetentionUnit,
+    CacheRetention, MAX_RETENTION_AMOUNT, MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED,
+    RetentionUnit,
 };
 use telefs_ipc::protocol::{ChatKind, CodeVia, DriveInfo, DriveState, FolderSyncState};
 
@@ -3032,6 +3033,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 widgets::muted(ui, "The recycle bin is empty.");
                             }
                             Some(entries) => {
+                                if entries.len() >= MAX_TRASH_LISTED {
+                                    widgets::small_muted(ui, tf!("Showing the {} most recently deleted files.", MAX_TRASH_LISTED));
+                                    ui.add_space(theme::space::S);
+                                }
                                 for entry in entries {
                                     let days = (model.unix_now - entry.deleted_ms / 1000).max(0) / 86_400;
                                     ui.horizontal_wrapped(|ui| {

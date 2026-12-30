@@ -1859,7 +1859,11 @@ fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
 }
 
 /// What the window is told the recycle bin holds.
-fn trash_listing(entries: Vec<telefs_core::volume::TrashEntry>) -> Vec<TrashItem> {
+fn trash_listing(mut entries: Vec<telefs_core::volume::TrashEntry>) -> Vec<TrashItem> {
+    if entries.len() > MAX_TRASH_LISTED {
+        entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_ms));
+        entries.truncate(MAX_TRASH_LISTED);
+    }
     entries
         .into_iter()
         .map(|e| TrashItem {
