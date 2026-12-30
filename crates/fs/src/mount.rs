@@ -9,6 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::Volume;
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6432KEY, RegGetValueW,
+};
 use windows_sys::Win32::UI::Shell::{
     SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT,
     SHCNF_PATHW, SHChangeNotify,
@@ -133,13 +136,45 @@ impl ShellChangeNotifier for WindowsShellChangeNotifier {
 }
 
 /// The mount points to try, in order, for the one asked for.
-fn mount_candidates(requested: &str, _mount_manager: bool) -> Vec<String> {
-    vec![requested.to_owned()]
+///
+/// A letter from the mount manager is seen by every program, those run as administrator too; the
+/// plain letter is only seen by programs run like the one that mounts it, and is what is left when
+/// the mount manager refuses.
+fn mount_candidates(requested: &str, mount_manager: bool) -> Vec<String> {
+    let letter = matches!(requested.as_bytes(), [l, b':'] if l.is_ascii_alphabetic());
+    let mut points = Vec::with_capacity(2);
+    if mount_manager && letter {
+        points.push(format!(r"\\.\{requested}"));
+    }
+    points.push(requested.to_owned());
+    points
+}
+
+/// Whether WinFsp may use the mount manager without administrator rights (set by the installer).
+fn mount_manager_enabled() -> bool {
+    let key = w::wide(r"SOFTWARE\WinFsp");
+    let name = w::wide("MountUseMountmgrFromFSD");
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated names, and `value` holds exactly `size` bytes. WinFsp keeps its
+    // settings in the 32-bit view of the registry.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY,
+            null_mut(),
+            std::ptr::from_mut(&mut value).cast(),
+            &mut size,
+        )
+    };
+    status == 0 && value == 1
 }
 
 /// The name of a mount point as the person knows it.
 fn shown_mount_point(mount_point: &str) -> &str {
-    mount_point
+    mount_point.strip_prefix(r"\\.\").unwrap_or(mount_point)
 }
 
 fn drive_root(mount_point: &str) -> Option<String> {
@@ -424,7 +459,7 @@ impl<S: RemoteStorage> Mount<S> {
             }
         }
         let mut rc = 0;
-        for point in mount_candidates(&opts.mount_point, false) {
+        for point in mount_candidates(&opts.mount_point, mount_manager_enabled()) {
             let mut mp = w::wide(&point);
             // SAFETY: valid NUL-terminated mount point.
             rc = unsafe { (shared.api.FspFileSystemSetMountPoint)(fs, mp.as_mut_ptr()) };
