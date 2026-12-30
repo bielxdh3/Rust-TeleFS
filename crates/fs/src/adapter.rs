@@ -45,6 +45,9 @@ pub(crate) struct Shared<S: RemoteStorage> {
 pub(crate) struct FileCtx {
     handle: Handle,
     is_dir: bool,
+    /// This handle created the file as read-only. As on NTFS, the attribute is checked when a
+    /// file is opened, so its creator still writes the content (a copy of a read-only file).
+    made_read_only: bool,
     dirbuf: AtomicPtr<c_void>,
 }
 
@@ -208,10 +211,20 @@ fn info_of<S: RemoteStorage>(vol: &Volume<S>, n: &Node) -> FileInfo {
 }
 
 fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *mut c_void {
+    insert_ctx(sh, handle, is_dir, false)
+}
+
+fn insert_ctx<S: RemoteStorage>(
+    sh: &Shared<S>,
+    handle: Handle,
+    is_dir: bool,
+    made_read_only: bool,
+) -> *mut c_void {
     sh.open_count.fetch_add(1, Ordering::AcqRel);
     sh.contexts.insert(FileCtx {
         handle,
         is_dir,
+        made_read_only,
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
     })
 }
@@ -258,7 +271,7 @@ fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInf
 }
 
 fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(), NTSTATUS> {
-    if c.is_dir {
+    if c.is_dir || c.made_read_only {
         return Ok(());
     }
     match sh.vol.fstat(c.handle) {
@@ -391,7 +404,8 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                         }
                     };
                     *fi = info_of(&sh.vol, &n);
-                    *out_ctx = new_ctx(sh, h, false);
+                    let read_only = attrs & translate::FILE_ATTRIBUTE_READONLY != 0;
+                    *out_ctx = insert_ctx(sh, h, false, read_only);
                     w::STATUS_SUCCESS
                 }
                 Err(e) => st_for_create(&e),
@@ -898,6 +912,7 @@ mod tests {
         contexts.insert(FileCtx {
             handle,
             is_dir: true,
+            made_read_only: false,
             dirbuf: AtomicPtr::new(directory_buffer),
         });
         let deleted_buffers = AtomicUsize::new(0);
@@ -936,6 +951,7 @@ mod tests {
         let context = Box::new(FileCtx {
             handle,
             is_dir: false,
+            made_read_only: false,
             dirbuf: AtomicPtr::new(std::ptr::null_mut()),
         });
 
