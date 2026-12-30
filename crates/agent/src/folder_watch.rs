@@ -87,6 +87,8 @@ pub(crate) struct Watching {
     removable: Vec<(PathBuf, Stamp, Copied)>,
     /// No record of this folder yet: a file of the same name and size is taken to be the one here.
     adopt: bool,
+    /// What could not be read while adopting: its files are still adopted once it can be.
+    unread: HashSet<PathBuf>,
     looks: u32,
     /// Files that failed: (stamp, failures, looks still to skip).
     failed: HashMap<PathBuf, (Stamp, u32, u32)>,
@@ -100,6 +102,8 @@ struct Record {
     adopt: bool,
     #[serde(default)]
     away: Vec<(PathBuf, Stamp)>,
+    #[serde(default)]
+    unread: Vec<PathBuf>,
 }
 
 fn stamp(path: &Path) -> Option<Stamp> {
@@ -118,20 +122,21 @@ fn unfinished(name: &str) -> bool {
             .any(|end| name.ends_with(end))
 }
 
-/// The files under `folder`, with their folder names below it. Links are not followed. False
-/// when something could not be read, so a file not listed may still be there.
+/// The files under `folder`, with their folder names below it. Links are not followed. What
+/// could not be read goes to `unread`: a file not listed may still be there.
 fn files(
     folder: &Path,
     below: &mut Vec<String>,
     out: &mut Vec<(PathBuf, Vec<String>, String)>,
-) -> bool {
+    unread: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(folder) else {
-        return false;
+        unread.push(folder.to_path_buf());
+        return;
     };
-    let mut whole = true;
     for entry in entries {
         let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
-            whole = false;
+            unread.push(folder.to_path_buf());
             continue;
         };
         let Ok(name) = entry.file_name().into_string() else {
@@ -139,30 +144,31 @@ fn files(
         };
         if kind.is_dir() {
             below.push(name);
-            whole &= files(&entry.path(), below, out);
+            files(&entry.path(), below, out, unread);
             below.pop();
         } else if kind.is_file() && !unfinished(&name) {
             out.push((entry.path(), below.clone(), name));
         }
     }
-    whole
 }
 
 type Found = Vec<(PathBuf, Vec<String>, String, Stamp)>;
 
-/// Every file under `root` with its stamp, and whether that is all of them.
-fn scan(root: &Path) -> (Found, bool) {
-    let mut listed = Vec::new();
-    let mut whole = files(root, &mut Vec::new(), &mut listed);
+/// Every file under `root` with its stamp, and what could not be read.
+fn scan(root: &Path) -> (Found, Vec<PathBuf>) {
+    let (mut listed, mut unread) = (Vec::new(), Vec::new());
+    files(root, &mut Vec::new(), &mut listed, &mut unread);
     let found = listed
         .into_iter()
         .filter_map(|(path, below, name)| {
             let now = stamp(&path);
-            whole &= now.is_some();
+            if now.is_none() {
+                unread.push(path.clone());
+            }
             Some((path, below, name, now?))
         })
         .collect();
-    (found, whole)
+    (found, unread)
 }
 
 /// `name`, then "stem (2).ext" and so on.
@@ -241,6 +247,7 @@ impl Watching {
             state.removable = record.removable;
             state.adopt = record.adopt;
             state.away = record.away.into_iter().collect();
+            state.unread = record.unread.into_iter().collect();
         }
         if let Ok(log) = std::fs::read(drive_dir.join(SENT_LOG)) {
             for line in log.split(|byte| *byte == b'\n') {
@@ -267,6 +274,7 @@ impl Watching {
             removable: self.removable.clone(),
             adopt: self.adopt,
             away: self.away.iter().map(|(p, s)| (p.clone(), *s)).collect(),
+            unread: self.unread.iter().cloned().collect(),
         };
         let drive_dir = drive_dir.to_path_buf();
         let saved = tokio::task::spawn_blocking(move || {
@@ -326,9 +334,15 @@ impl Watching {
             return problems;
         };
         let top = top.to_owned();
-        let Ok((found, whole)) = tokio::task::spawn_blocking(move || scan(&root)).await else {
+        let Ok((found, unread)) = tokio::task::spawn_blocking(move || scan(&root)).await else {
             return problems;
         };
+        let whole = unread.is_empty();
+        if self.adopt {
+            for path in &unread {
+                unsaved |= self.unread.insert(path.clone());
+            }
+        }
         if whole {
             unsaved |= self.forget_gone(&found);
         }
@@ -336,7 +350,8 @@ impl Watching {
         let (mut sent_since, mut saved_at) = (0, Instant::now());
         // false when the pass was cut short
         let through = 'files: {
-            for (path, below, name, now) in found {
+            for (path, below, name, now) in &found {
+                let (path, now) = (path.clone(), *now);
                 if cancel.is_cancelled() {
                     break 'files false;
                 }
@@ -357,9 +372,12 @@ impl Watching {
                     break 'files false;
                 }
                 let changed = self.sent.contains_key(&path);
-                let parts: Vec<String> = std::iter::once(top.clone()).chain(below).collect();
-                let adopt = self.away.get(&path) == Some(&now) || (self.adopt && !changed);
-                match send(volume, &path, &parts, &name, now.0, adopt, cancel).await {
+                let parts: Vec<String> = std::iter::once(top.clone())
+                    .chain(below.iter().cloned())
+                    .collect();
+                let first = self.adopt || self.unread.iter().any(|at| path.starts_with(at));
+                let adopt = self.away.get(&path) == Some(&now) || (first && !changed);
+                match send(volume, &path, &parts, name, now.0, adopt, cancel).await {
                     Ok((dest, uploaded)) => {
                         self.failed.remove(&path);
                         self.away.remove(&path);
@@ -409,6 +427,19 @@ impl Watching {
                 self.adopt = false;
                 unsaved = true;
             }
+        }
+        // what has now been read and sent in full is like the rest of the folder
+        if through && !self.adopt {
+            let before = self.unread.len();
+            self.unread.retain(|at| {
+                unread
+                    .iter()
+                    .any(|missed| missed.starts_with(at) || at.starts_with(missed))
+                    || found.iter().any(|(path, _, _, now)| {
+                        path.starts_with(at) && self.sent.get(path) != Some(now)
+                    })
+            });
+            unsaved |= self.unread.len() != before;
         }
         if unsaved {
             self.remember(drive_dir).await;
@@ -493,5 +524,67 @@ mod tests {
         }
 
         assert!(volume.stat("/Backup/Camera/a (2).jpg").is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_subfolder_unreadable_at_first_does_not_send_its_files_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &dir.path().join("volume"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        let camera = dir.path().join("Camera");
+        let trip = camera.join("Trip");
+        std::fs::create_dir_all(&trip).unwrap();
+        std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+        std::fs::write(trip.join("b.jpg"), b"another picture").unwrap();
+        // the drive already has the file of the subfolder
+        for folder in ["/Backup", "/Backup/Camera", "/Backup/Camera/Trip"] {
+            volume.mkdir(folder).unwrap();
+        }
+        volume
+            .import_file(
+                &trip.join("b.jpg"),
+                "/Backup/Camera/Trip/b.jpg",
+                &ImportOptions::default(),
+            )
+            .await
+            .unwrap();
+        let drive_dir = dir.path().join("drive");
+        std::fs::create_dir_all(&drive_dir).unwrap();
+        let watch = WatchFolder {
+            path: camera.to_string_lossy().into_owned(),
+            remove_originals: false,
+        };
+        save(&drive_dir, Some(&watch)).unwrap();
+        let cancel = CancellationToken::new();
+        let mut state = Watching::default();
+
+        // a handle that shares nothing: the subfolder is there but cannot be listed
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            // FILE_FLAG_BACKUP_SEMANTICS, which opening a folder needs
+            .custom_flags(0x0200_0000)
+            .open(&trip)
+            .unwrap();
+        assert!(std::fs::read_dir(&trip).is_err());
+        for _ in 0..2 {
+            state.look(&volume, &watch, &drive_dir, &cancel).await;
+        }
+        // and the agent restarts before the subfolder can be read
+        let mut state = Watching::default();
+        state.look(&volume, &watch, &drive_dir, &cancel).await;
+        drop(held);
+        for _ in 0..2 {
+            state.look(&volume, &watch, &drive_dir, &cancel).await;
+        }
+
+        assert!(volume.stat("/Backup/Camera/a.jpg").is_ok());
+        assert!(volume.stat("/Backup/Camera/Trip/b (2).jpg").is_err());
     }
 }
