@@ -22,12 +22,34 @@ fn days(c: &Connection) -> Result<i64> {
 fn names(c: &Connection, id: NodeId) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut node = get(c, id)?;
+    let trashed = in_trash(c, id)?;
     while let Some(parent) = node.parent {
-        out.push(node.name);
+        let folder = trashed && node.id != id;
+        out.push(if folder {
+            unnumbered(c, node.id, node.name)?
+        } else {
+            node.name
+        });
         node = get(c, parent)?;
     }
     out.reverse();
     Ok(out)
+}
+
+/// A folder of the trash is numbered when a file holds its name; its uid keeps the name it
+/// mirrors.
+fn unnumbered(c: &Connection, id: NodeId, name: String) -> Result<String> {
+    let uid: Option<String> =
+        c.query_row("SELECT uid FROM nodes WHERE id = ?1", [id as i64], |r| {
+            r.get(0)
+        })?;
+    let mirrored = uid
+        .as_deref()
+        .and_then(|uid| uid.strip_prefix("trash:")?.rsplit('/').next());
+    Ok(match name.rsplit_once(" (") {
+        Some((stem, _)) if mirrored == Some(name_key(stem).as_str()) => stem.to_owned(),
+        _ => name,
+    })
 }
 
 /// What every PC calls the trash folder of the root, in [`folders`].
