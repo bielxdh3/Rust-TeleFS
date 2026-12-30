@@ -45,6 +45,15 @@ pub struct UploadFileProgress {
     pub pack: Option<(u64, u64)>,
 }
 
+fn count_confirmed(c: &rusqlite::Connection, since_ms: i64) -> Result<u64> {
+    let count = c.query_row(
+        "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
+        [since_ms],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok(count as u64)
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Part streams currently inside the remote storage call, including dirty parts being
     /// streamed while a drive write is still open.
@@ -76,6 +85,11 @@ impl<S: RemoteStorage> Volume<S> {
         self.progress_of(day_start_ms, None)
     }
 
+    /// How many jobs were confirmed since `since_ms`.
+    pub fn confirmed_since(&self, since_ms: i64) -> Result<u64> {
+        self.inner.db.report(|c| count_confirmed(c, since_ms))
+    }
+
     fn progress_of(
         &self,
         day_start_ms: i64,
@@ -93,11 +107,7 @@ impl<S: RemoteStorage> Volume<S> {
             .collect::<Vec<_>>()
             .join(",");
         let (mut files, confirmed_today) = self.inner.db.report(|c| {
-            let confirmed_today = c.query_row(
-                "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
-                [day_start_ms],
-                |row| row.get::<_, i64>(0),
-            )? as u64;
+            let confirmed_today = count_confirmed(c, day_start_ms)?;
             let mut statement = c.prepare(
                 &"WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent, last_error) AS (
                      SELECT n.id, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent, j.last_error
