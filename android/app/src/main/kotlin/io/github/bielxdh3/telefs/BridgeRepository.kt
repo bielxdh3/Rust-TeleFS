@@ -311,6 +311,8 @@ class BridgeRepository(
         for (record in registry.drives()) passwords?.remove(record.id)
     }
 
+    override fun driveKey(drive: Drive) = registry.drives()[drive.id - 1].id
+
     override val openDrive get() = openId
 
     override suspend fun discard(parent: Int?, name: String) = drive().discardImport(node(parent), name)

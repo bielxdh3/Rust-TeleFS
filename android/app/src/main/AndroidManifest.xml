@@ -12,6 +12,8 @@
     <!-- Telegram. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- So that the background backup job is kept across a restart. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- The app lock asks for the system's fingerprint or screen lock prompt. -->
@@ -68,6 +70,11 @@
             android:name=".upload.UploadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- Background backup: only the system's scheduler may start it. -->
+        <service
+            android:name=".BackupJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <!-- Copies being shared: only cache/shared, only to whom the app hands a read grant. -->
         <provider
             android:name=".ShareProvider"
