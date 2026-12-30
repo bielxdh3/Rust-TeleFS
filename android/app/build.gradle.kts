@@ -120,6 +120,5 @@ tasks.withType<Test>().configureEach {
     // The host build of the bridge, so that unit tests call the real Rust code.
     systemProperty("jna.library.path", rootDir.resolve("../target/debug").absolutePath)
     // So that the CI log says what a failed assertion saw.
-    testLogging.events("started", "passed", "failed", "standardOut", "standardError") // temporary
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
 }

@@ -80,7 +80,8 @@ private class Chosen(override var folders: List<BackupFolder>) : BackupStore {
 }
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+// A real Cancellation: from SDK 33 the bindings use SystemCleaner, which the JVM refuses under Robolectric.
+@Config(sdk = [29])
 class BackgroundBackupTest {
     private val app get() = RuntimeEnvironment.getApplication()
     private val jobs get() = app.getSystemService(JobScheduler::class.java).allPendingJobs
@@ -96,27 +97,10 @@ class BackgroundBackupTest {
     private var queuesSent = 0
 
     private fun run(state: LoginState = LoginState.LoggedIn, allowed: Boolean = true) = runBlocking {
-        var seen: AppModel? = null
-        val dump = kotlin.concurrent.thread(isDaemon = true) {
-            try {
-                Thread.sleep(40_000)
-            } catch (_: InterruptedException) {
-                return@thread
-            }
-            val model = seen
-            for (name in listOf("asking", "backingUp", "sending")) {
-                val field = AppModel::class.java.getDeclaredField(name).apply { isAccessible = true }
-                println("DUMP $name=${model?.let(field::get)}")
-            }
-            println("DUMP screen=${model?.state?.screen} opened=${drives.opened} added=${drives.added} sent=$queuesSent")
-            for ((thread, stack) in Thread.getAllStackTraces()) println("DUMP ${thread.name} ${stack.take(25).joinToString(" | ")}")
-            Runtime.getRuntime().halt(9)
-        }
         BackgroundBackup.run(
             { allowed },
-            { AppModel(drives, login = SignedIn(state), backups = chosen, phone = camera).also { seen = it } },
+            { AppModel(drives, login = SignedIn(state), backups = chosen, phone = camera) },
         ) { queuesSent++ }
-        dump.interrupt()
     }
 
     @Test

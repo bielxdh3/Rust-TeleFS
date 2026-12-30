@@ -59,7 +59,7 @@ jobs:
             echo "::warning::No Telegram API keys: this build cannot sign in."
           bash android/build-bridge.sh
       - name: Test and assemble
-        run: gradle -p android testDebugUnitTest --tests "*BackgroundBackupTest"
+        run: gradle -p android testDebugUnitTest lintRelease assembleRelease
       - name: Check how a release tag becomes a version
         if: ${{ !cancelled() }}
         run: bash android/release-version-test.sh
