@@ -159,8 +159,13 @@ impl Catalog {
     pub(crate) fn trash(&self, id: NodeId, within: Option<(NodeId, NodeId)>) -> Result<bool> {
         self.db.tx(|c| {
             let node = get(c, id)?;
-            if days(c)? == 0 || node.kind == NodeKind::Dir || (node.version == 0 && node.size == 0)
-            {
+            // never published and empty or still arriving (a cancelled copy): nothing to keep
+            let nothing: bool = c.query_row(
+                "SELECT version = 0 AND (size = 0 OR content_lost <> 0) FROM nodes WHERE id = ?1",
+                [id as i64],
+                |r| r.get(0),
+            )?;
+            if days(c)? == 0 || node.kind == NodeKind::Dir || nothing {
                 return Ok(false);
             }
             if let Some((parent, top)) = within {

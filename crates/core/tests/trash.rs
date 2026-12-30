@@ -172,3 +172,19 @@ async fn a_trash_folder_that_was_already_there_never_expires() {
     assert_eq!(content(&fx, "/.Trash/mine.txt").await, pattern(50));
     assert!(fx.vol.stat("/.Trash/docs/a.txt").is_err());
 }
+
+#[tokio::test]
+async fn a_copy_cancelled_part_way_is_not_kept() {
+    let fx = fx().await;
+    let puts = fx.storage.calls(Op::Put);
+    // Explorer sets the length first, and cancels by deleting while its handle is still open
+    let h = fx.vol.create("/half").unwrap();
+    fx.vol.truncate(h, 3000).await.unwrap();
+    fx.vol.write(h, 0, &pattern(700)).await.unwrap();
+    fx.vol.delete("/half").unwrap();
+    let _ = fx.vol.close(h);
+    fx.upload_all().await;
+    assert!(fx.vol.trash().unwrap().is_empty());
+    assert!(fx.vol.stat("/.Trash/half").is_err());
+    assert_eq!(fx.storage.calls(Op::Put), puts);
+}
