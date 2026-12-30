@@ -1712,3 +1712,26 @@ fn only_the_portable_zip_carries_the_portable_marker() {
     );
     assert!(readme.contains("TeleFS-data"));
 }
+
+#[test]
+fn installer_offers_drives_to_administrator_programs_as_an_opt_in_choice() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    // Off unless the person ticks it, with what it costs said in both languages before it is done.
+    assert!(installer.contains("Section /o \"$(SEC_ADMIN_APPS)\" SecAdminApps"));
+    for language in ["ENGLISH", "PORTUGUESEBR"] {
+        assert!(installer.contains(&format!("LangString SEC_ADMIN_APPS ${{LANG_{language}}}")));
+        assert!(installer.contains(&format!(
+            "LangString MSG_ADMIN_APPS_WARNING ${{LANG_{language}}}"
+        )));
+    }
+    assert!(
+        installer.contains("MessageBox MB_ICONEXCLAMATION|MB_YESNO \"$(MSG_ADMIN_APPS_WARNING)\"")
+    );
+    // The WinFsp value lives in the 32-bit view and only an administrator may write it.
+    assert!(installer.contains(
+        "add HKLM\\SOFTWARE\\WinFsp /v MountUseMountmgrFromFSD /t REG_DWORD /d 1 /f /reg:32"
+    ));
+    assert!(installer.contains("ExecShellWait \"runas\" \"$SYSDIR\\reg.exe\""));
+    // Only what TeleFS set is taken away again.
+    assert!(installer.contains("MountManagerSetByTeleFS"));
+}
