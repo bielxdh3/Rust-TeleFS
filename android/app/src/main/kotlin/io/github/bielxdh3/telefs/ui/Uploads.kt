@@ -14,9 +14,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -75,20 +75,27 @@ fun UploadsScreen(model: AppModel, state: AppState) {
     val locale = LocalConfiguration.current.locales[0]
     val current = state.current
     val failed = state.uploads.filter { it.status == UploadStatus.Failed }
-    val queued = state.uploads.filter { it !in failed && it.status != UploadStatus.Done && it.id != current?.id }
+    val queued = state.uploads.filter {
+        it.status != UploadStatus.Failed && it.status != UploadStatus.Done && it.id != current?.id
+    }
     val done = state.uploads.filter { it.status == UploadStatus.Done }
 
     val narrow = narrowScreen(LocalConfiguration.current.screenWidthDp, LocalDensity.current.fontScale)
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Title(stringResource(R.string.tab_uploads), Modifier.padding(16.dp))
-        OfflineBanner(state.offline)
-        if (state.cancelled != null) Cancelled(model)
-        if (state.uploads.isEmpty() && state.downloads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
-        if (current != null) Current(model, state, current)
-        for (upload in failed) if (upload.unverified) Unverified(model, upload) else Failed(model, upload, state.demo)
-        if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
-        for (upload in queued) {
+    // Only what is near the screen is drawn: a queue can hold thousands of files.
+    LazyColumn(Modifier.fillMaxSize()) {
+        item {
+            Title(stringResource(R.string.tab_uploads), Modifier.padding(16.dp))
+            OfflineBanner(state.offline)
+            if (state.cancelled != null) Cancelled(model)
+            if (state.uploads.isEmpty() && state.downloads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
+            if (current != null) Current(model, state, current)
+        }
+        items(failed, key = { it.id }) { upload ->
+            if (upload.unverified) Unverified(model, upload) else Failed(model, upload, state.demo)
+        }
+        if (queued.isNotEmpty()) item { Section(stringResource(R.string.up_next)) }
+        items(queued, key = { it.id }) { upload ->
             val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}"
             ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name, state.demo, load = false) }, below = narrow) {
                 val paused = upload.status == UploadStatus.Paused
@@ -103,12 +110,12 @@ fun UploadsScreen(model: AppModel, state: AppState) {
                 }
             }
         }
-        if (done.isNotEmpty()) Section(stringResource(if (state.demo) R.string.demo_finished else R.string.completed))
-        for (upload in done) {
+        if (done.isNotEmpty()) item { Section(stringResource(if (state.demo) R.string.demo_finished else R.string.completed)) }
+        items(done, key = { it.id }) { upload ->
             ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}", null, { Thumbnail(upload.id, upload.name, state.demo, load = false) })
         }
-        if (state.downloads.isNotEmpty()) Section(stringResource(R.string.downloads_title))
-        for (download in state.downloads.asReversed()) DownloadRow(model, download, narrow)
+        if (state.downloads.isNotEmpty()) item { Section(stringResource(R.string.downloads_title)) }
+        items(state.downloads.asReversed()) { download -> DownloadRow(model, download, narrow) }
     }
 
     state.cancelling?.let { upload ->
