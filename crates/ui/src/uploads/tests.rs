@@ -3165,3 +3165,103 @@ fn resume_all_asks_the_agent_to_resume_every_drive() {
         serde_json::json!([{"type": "resume_all_uploads", "drive": null}])
     );
 }
+
+/// Every row of text painted, the ring's percentage included.
+fn painted(harness: &Harness<'static, UploadsState>) -> Vec<String> {
+    let mut rows = Vec::new();
+    for clipped in &harness.output().shapes {
+        text_rows_in(&clipped.shape, &mut rows);
+    }
+    rows
+}
+
+/// The ring must not give a share of a total that is still growing.
+fn assert_no_overall_percent(state: UploadsState) {
+    let harness = uploads_harness_with(state);
+    let rows = painted(&harness);
+    assert!(!rows.iter().any(|row| row.ends_with('%')), "{rows:?}");
+    assert!(harness.query_by_label("All in progress").is_none());
+    harness.get_by_label("Still receiving from Windows");
+    harness.get_by_label("Received: 1.0 KB");
+    harness.get_by_label("Sent: 375 B");
+}
+
+#[test]
+fn no_overall_percent_while_windows_is_writing_a_file() {
+    set_lang(Lang::EnUs);
+    let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+    reply.stats.staged = 1;
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    assert_no_overall_percent(state);
+}
+
+#[test]
+fn no_overall_percent_while_new_files_keep_arriving() {
+    set_lang(Lang::EnUs);
+    // between two small files none is open: the growing count still says the copy goes on
+    let reply = |omitted: u64| {
+        let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+        reply.omitted.files = omitted;
+        reply
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply(0)], 100_000);
+    state.update(vec![reply(5)], 101_000);
+    state.update(vec![reply(5)], 103_000);
+    assert_no_overall_percent(state);
+}
+
+#[test]
+fn the_percent_returns_once_windows_hands_nothing_more() {
+    set_lang(Lang::EnUs);
+    let reply = |files| drive("d1", files);
+    let one = file(UploadFileState::Sending);
+    let two = parts(8, "b.bin", UploadFileState::Queued, 4, 0, 0);
+    let mut state = UploadsState::default();
+    state.update(vec![reply(vec![one.clone()])], 100_000);
+    state.update(vec![reply(vec![one.clone(), two.clone()])], 101_000);
+    state.update(vec![reply(vec![one, two])], 120_000);
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("All in progress");
+    assert!(painted(&harness).iter().any(|row| row.ends_with('%')));
+}
+
+#[test]
+fn an_open_package_keeps_its_list_readable_and_its_buttons_on_one_line() {
+    for (lang, names) in [
+        (Lang::EnUs, ["All packages", "Previous", "Next"]),
+        (Lang::PtBr, ["Todos os pacotes", "Anterior", "Próxima"]),
+    ] {
+        set_lang(lang);
+        // the page's widths, from the least window up
+        for width in [620.0, 720.0, 800.0, 880.0, 1_280.0] {
+            let mut state = packed_state();
+            state.open_pack = Some(OpenPack {
+                drive: "d1".into(),
+                pack: 2,
+                offset: 100,
+                total: 300,
+                files: vec![file(UploadFileState::Sending)],
+            });
+            let harness = harness_with(width, state);
+            let buttons = names.map(|name| {
+                harness
+                    .get_by_role_and_label(Role::Button, name)
+                    .rect()
+            });
+            for button in &buttons {
+                assert!(
+                    (button.top() - buttons[0].top()).abs() < 1.0 && button.right() <= width,
+                    "{width}: {buttons:?}"
+                );
+            }
+            let row = harness
+                .query_all_by_label_contains("notes.txt")
+                .map(|node| node.rect().width())
+                .fold(0.0, f32::max);
+            assert!(row >= 340.0, "{width}: the file row is {row} wide");
+        }
+    }
+    set_lang(Lang::EnUs);
+}
