@@ -115,6 +115,16 @@ class GapsTest {
     }
 
     @Test
+    fun aLongQueueDrawsOnlyWhatIsNearTheScreen() {
+        signIn()
+        val uploads = List(500) { Upload(it + 1, "file$it.bin", null, 1L shl 20) }
+        show(model.state.copy(uploads = uploads)) { UploadsScreen(model, it) }
+
+        rule.onNodeWithText("file1.bin").assertExists()
+        rule.onNodeWithText("file499.bin").assertDoesNotExist()
+    }
+
+    @Test
     fun recentDatesAreSaidInWords() {
         val today = LocalDate.of(2026, 12, 24)
         fun said(date: LocalDate) = dayText(date, today, Locale.US, "Today", "Yesterday")
