@@ -1,7 +1,9 @@
 package io.github.bielxdh3.telefs.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
@@ -25,6 +27,52 @@ class ReadOnlyDriveTest {
         val file = Entry(5, "a.jpg", null, false, 10, LocalDate.of(2026, 1, 2), false)
         val state = AppState(screen = Screen.Main, entries = listOf(file), readOnly = readOnly)
         rule.setContent { TeleFsTheme(false) { FilesScreen(AppModel(), state) } }
+    }
+
+    private fun showFolder(readOnly: Boolean) {
+        val folder = Entry(5, "Docs", null, true, 0, LocalDate.of(2026, 1, 2), false)
+        val state = AppState(screen = Screen.Main, entries = listOf(folder), folderId = 5, readOnly = readOnly)
+        rule.setContent { TeleFsTheme(false) { FilesScreen(AppModel(), state) } }
+    }
+
+    private fun showFile(readOnly: Boolean) {
+        val file = Entry(5, "a.jpg", null, false, 10, LocalDate.of(2026, 1, 2), false)
+        val state = AppState(screen = Screen.Main, entries = listOf(file), fileId = 5, readOnly = readOnly)
+        rule.setContent { TeleFsTheme(false) { FileScreen(AppModel(), state) } }
+    }
+
+    private fun assertOffered(offered: Boolean, vararg labels: String) {
+        for (label in labels) {
+            rule.onAllNodesWithContentDescription(label).assertCountEquals(if (offered) 1 else 0)
+        }
+    }
+
+    @Test
+    fun aReadOnlyFolderOffersNoChange() {
+        showFolder(readOnly = true)
+
+        assertOffered(false, "New folder", "Rename folder", "Move", "Delete folder")
+    }
+
+    @Test
+    fun aWritableFolderOffersThem() {
+        showFolder(readOnly = false)
+
+        assertOffered(true, "New folder", "Rename folder", "Move", "Delete folder")
+    }
+
+    @Test
+    fun aReadOnlyFileOffersNoChange() {
+        showFile(readOnly = true)
+
+        assertOffered(false, "Rename", "Move", "Delete file")
+    }
+
+    @Test
+    fun aWritableFileOffersThem() {
+        showFile(readOnly = false)
+
+        assertOffered(true, "Rename", "Move", "Delete file")
     }
 
     @Test
