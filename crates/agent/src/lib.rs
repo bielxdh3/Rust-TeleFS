@@ -7,6 +7,7 @@ pub mod distribution;
 pub mod drive;
 mod folder_watch;
 mod listing;
+mod localday;
 pub mod logging;
 pub mod mounter;
 pub mod schedule;

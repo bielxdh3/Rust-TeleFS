@@ -12,6 +12,7 @@ use crate::drive::{
 };
 use crate::folder_watch;
 use crate::listing::Listings;
+use crate::localday::day_start_ms;
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
 use crate::schedule::{Clock, latest_occurrence_day};
@@ -5373,7 +5374,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map_or(0, |duration| {
                 duration.as_millis().min(i64::MAX as u128) as i64
             });
-        let day_start_ms = sampled_at_ms.div_euclid(86_400_000) * 86_400_000;
+        let day_start_ms = day_start_ms(sampled_at_ms);
         let mut out = Vec::new();
         for (id, drive) in all {
             if only.as_ref().is_some_and(|selected| *selected != id) {
@@ -5474,13 +5475,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         offset: u64,
     ) -> Result<ResponseBody, ErrorBody> {
         let (_, volume) = self.volume_of(&drive).await?;
-        let day_start_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| {
-                duration.as_millis().min(i64::MAX as u128) as i64
-            })
-            .div_euclid(86_400_000)
-            * 86_400_000;
+        let day_start_ms = day_start_ms(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| {
+                    duration.as_millis().min(i64::MAX as u128) as i64
+                }),
+        );
         let mut files =
             off_runtime(move || volume.upload_pack_progress(day_start_ms, pack)).await?;
         files.retain(|file| file.size <= BUNDLE_MAX_FILE);
@@ -6656,7 +6657,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .map_or(0, |duration| {
                         duration.as_millis().min(i64::MAX as u128) as i64
                     });
-                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let day_start_ms = day_start_ms(cancelled_at_ms);
                 let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
                 let before_delete = files.into_iter().find(|file| file.path == path);
                 if let Some(file) = before_delete
@@ -6688,7 +6689,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .map_or(0, |duration| {
                         duration.as_millis().min(i64::MAX as u128) as i64
                     });
-                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let day_start_ms = day_start_ms(cancelled_at_ms);
                 let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
                 let before_delete = files
                     .into_iter()
