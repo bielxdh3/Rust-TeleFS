@@ -52,6 +52,7 @@ current revision.
 | two contents for one file | the later one becomes `name (conflict from PC-x).ext`, a new file |
 | two new files with one name | the later one gets the conflict name |
 | change against delete, either order | the file survives with the change |
+| content change against a move into the recycle bin | the file is taken back out with the change |
 | two moves of one item | the earlier move stays |
 | move that would put a folder inside itself | skipped |
 | delete of a folder that received a new item | the folder survives |
