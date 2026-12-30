@@ -332,6 +332,7 @@ impl Watching {
         if whole {
             unsaved |= self.forget_gone(&found);
         }
+        let listed = !found.is_empty();
         let (mut sent_since, mut saved_at) = (0, Instant::now());
         // false when the pass was cut short
         let through = 'files: {
@@ -400,8 +401,9 @@ impl Watching {
             }
             true
         };
-        // the second look is the first that can send what was there from the start
-        if through {
+        // the second look is the first that can send what was there from the start; one that
+        // read nothing, as of a folder out of reach, is no look
+        if through && (whole || listed) {
             self.looks += 1;
             if self.looks >= 2 && self.adopt {
                 self.adopt = false;
