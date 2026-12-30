@@ -1495,3 +1495,50 @@ fn a_failed_packaged_file_is_marked_as_having_its_own_row() {
     assert_eq!(rows.len(), 1);
     assert_eq!((packs[0].files, packs[0].rows), (1, 1));
 }
+
+#[test]
+fn a_copy_still_being_sent_counts_the_files_it_sent_long_ago() {
+    let file = |node: u64, state, finished_at_ms| CoreUploadFileProgress {
+        node,
+        publication_id: [1; 16],
+        path: format!("/{node}"),
+        name: node.to_string(),
+        size: 10,
+        part_size_bytes: 10,
+        total_parts: 1,
+        confirmed_parts: 0,
+        in_flight_parts: 0,
+        started_at_ms: None,
+        finished_at_ms,
+        bytes_sent: 0,
+        state,
+        retries: 0,
+        error: None,
+        pack: Some((1, 1)),
+    };
+    let files = vec![
+        file(1, CoreUploadFileState::Confirmed, Some(0)),
+        file(2, CoreUploadFileState::Queued, None),
+    ];
+
+    let mut totals = UploadTotals::default();
+    group_packs(files, &mut totals, 2 * RECENT_FINISHED_MS);
+
+    assert_eq!((totals.finished_files, totals.sent_bytes), (1, 10));
+    assert_eq!(totals.total_bytes, 20);
+}
+
+#[test]
+fn a_long_deletion_reports_how_far_it_is_every_half_minute() {
+    let (mut pending, mut samples) = (0, 0);
+    // a mass deletion: every five-second sample brings more
+    let lines: Vec<_> = (0..13)
+        .filter_map(|_| {
+            assert_eq!(finished_deletions(&mut pending, 100), None);
+            deletion_progress(&mut samples, pending, 100)
+        })
+        .collect();
+    assert_eq!(lines, [600, 1_200]);
+    assert_eq!(finished_deletions(&mut pending, 0), Some(1_300));
+    assert_eq!(deletion_progress(&mut samples, pending, 0), None);
+}

@@ -3203,3 +3203,40 @@ fn tray_quit_shows_the_window_with_its_confirmation() {
     assert!(r.m().window_visible);
     assert!(r.effects().contains(&Effect::ShowWindow));
 }
+
+fn load_logs(r: &mut Rig, lines: &[&str]) {
+    r.act(Action::LoadLogs);
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+        }),
+    );
+}
+
+#[test]
+fn clearing_removes_only_what_was_shown() {
+    let shown = "2000-01-01T00:00:00.000000Z  INFO shown";
+    // logged before the click, but never on screen
+    let unseen = "2000-01-01T00:00:01.000000Z  INFO unseen";
+    let mut r = Rig::logged_in(vec![]);
+    load_logs(&mut r, &[shown]);
+    r.act(Action::ClearLogs);
+    load_logs(&mut r, &[shown, unseen]);
+    assert_eq!(r.m().logs, vec![unseen.to_string()]);
+}
+
+#[test]
+fn the_open_log_updates_by_itself() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.page = Page::About;
+    r.mark();
+    r.advance(10.0);
+    assert!(
+        r.sent()
+            .iter()
+            .any(|b| matches!(b, RequestBody::Diagnostics { .. })),
+        "{:?}",
+        r.sent()
+    );
+}
