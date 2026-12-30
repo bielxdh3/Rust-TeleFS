@@ -202,6 +202,8 @@ class AsyncWaitTest {
             model.sharing(file) { File(folder, file.name).apply { writeText("x") } }
         }
         model.onShareReady = { shared += it.name }
+        // Both are handed to the phone's app; without one a PDF is shown here instead.
+        model.hasDefaultApp = { true }
         signIn()
         model.openFile(4)
         model.openWith()
