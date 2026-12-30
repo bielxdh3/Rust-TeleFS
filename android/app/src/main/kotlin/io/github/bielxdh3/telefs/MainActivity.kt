@@ -295,11 +295,13 @@ class MainActivity : ComponentActivity() {
         viewModel.model.setOffline(connectivity.activeNetwork == null, holdUploads = false)
         connectivity.registerDefaultNetworkCallback(network, Handler(Looper.getMainLooper()))
         viewModel.lock(this).started(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(APP_LOCK, false))
+        BackgroundBackup.shown()
         viewModel.model.foregrounded()
     }
 
     override fun onStop() {
         super.onStop()
+        BackgroundBackup.hidden()
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
         viewModel.lock(this).stopped()
     }

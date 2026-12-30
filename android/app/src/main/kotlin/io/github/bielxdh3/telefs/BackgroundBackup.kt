@@ -32,6 +32,8 @@ object BackgroundBackup {
 
     private var running: Job? = null
 
+    private var visible = false
+
     /** Stops the run's own model at once: cancelling [running] takes effect only later. */
     private var release: () -> Unit = {}
 
@@ -67,13 +69,25 @@ object BackgroundBackup {
     }
 
     /** The app is on the screen. */
-    fun shown() = Unit
+    fun shown() {
+        visible = true
+        yieldToScreens()
+        // A run that went on while the app was away may have left another drive open.
+        screens?.reclaim()
+    }
 
     /** The app left the screen; its model may live on for long. */
-    fun hidden() = Unit
+    fun hidden() {
+        visible = false
+    }
 
-    /** Whose model a run works with: the screens' one, else its [own]. */
-    internal fun model(own: () -> AppModel, serving: Boolean = false): AppModel = screens ?: own()
+    /**
+     * Whose model a run works with. The screens' one stays on the person's drive, so it is used while
+     * they look, or while it or the upload service is at work there; else a run has its [own], which
+     * goes through every drive.
+     */
+    internal fun model(own: () -> AppModel, serving: Boolean = false): AppModel =
+        screens?.takeIf { visible || serving || it.busy } ?: own()
 
     /** The screens are coming: the drive and the lists of sends become theirs. */
     fun yieldToScreens() {

@@ -584,7 +584,27 @@ class AppModel(
     }
 
     private suspend fun settle() {
-        while (asking || backingUp || sending.values.any { it.cancel != null }) delay(200)
+        while (busy) delay(200)
+    }
+
+    /** Something here is at work on the open drive. */
+    val busy get() = asking || backingUp || sending.values.any { it.cancel != null }
+
+    /** Opens the drive on the screen again when another one was opened behind it. */
+    fun reclaim() {
+        val drive = state.drive ?: return
+        if (state.screen != Screen.Main || login == null || asking) return
+        val key = repository.driveKey(drive) ?: return
+        if (repository.openDrive == key) return
+        asking = true
+        val mine = session0
+        scope.launch {
+            val done = attempt { repository.open(drive, null) }
+            asking = false
+            if (session0 !== mine) return@launch
+            // Its password is not kept: only the person can open it again.
+            if (done.isFailure) set(state.copy(screen = Screen.DrivePassword, drive = drive, error = null)) else change()
+        }
     }
 
     /** This model is going away: what it is sending stops where it is, to go on another time. */
