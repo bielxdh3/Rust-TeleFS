@@ -15,7 +15,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+// A real Cancellation: from SDK 33 the bindings use SystemCleaner, which the JVM refuses under Robolectric.
+@Config(sdk = [29])
 class KeptExportTest {
     @get:Rule
     val folder = TemporaryFolder()
