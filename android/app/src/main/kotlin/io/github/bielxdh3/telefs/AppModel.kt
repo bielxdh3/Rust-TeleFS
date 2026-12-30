@@ -295,6 +295,7 @@ class AppModel(
     private val kept: KeptFiles = NoKeptFiles,
     /** Removes what a download cut off by the app closing left in its document. */
     private val dropPartial: (Download) -> Unit = {},
+    private val newCancellation: () -> Cancellation = { Cancellation() },
 ) {
     var state = signedOut()
         private set
@@ -354,7 +355,7 @@ class AppModel(
         }
         send.held = !maySend()
         if (send.held) return showSends()
-        val cancel = Cancellation()
+        val cancel = newCancellation()
         send.cancel = cancel
         showSends()
         scope.launch {
@@ -751,7 +752,7 @@ class AppModel(
         val mine = session0
         val from = state.screen
         scope.launch {
-            val result = attempt { Cancellation().use { call(login, it) } }
+            val result = attempt { newCancellation().use { call(login, it) } }
             asking = false
             if (session0 !== mine) return@launch
             result.fold(then) { failure ->
@@ -874,7 +875,7 @@ class AppModel(
         if (state.offline) return
         val mine = session0
         scope.launch {
-            val info = attempt { Cancellation().use { login.account(it) } }.getOrNull() ?: return@launch
+            val info = attempt { newCancellation().use { login.account(it) } }.getOrNull() ?: return@launch
             if (session0 !== mine) return@launch
             val digits = info.phone
             val shown = if (digits.length > 8) digits.take(4) + "••••" + digits.takeLast(4) else digits
@@ -1556,7 +1557,7 @@ class AppModel(
         // A list that cannot be removed now is removed before the next sign-in.
         runCatching { repository.forget() }
         onUploadAction(false)
-        scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
+        scope.launch { attempt { newCancellation().use { login.logOut(it) } } }
     }
 
     fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))

@@ -25,6 +25,12 @@ private class SignedIn(private val state: LoginState) : Login(NoHandle) {
     override suspend fun account(cancel: Cancellation) = AccountInfo("Ana Souza", "5511987654321")
 }
 
+/** The real one cannot be made under Robolectric: its cleaner is refused from SDK 33. */
+private class QuietCancellation : Cancellation(NoHandle) {
+    override fun cancel() = Unit
+    override fun close() = Unit
+}
+
 /** Three drives: "open", "locked" (its password is not kept) and "other", which has no folder. */
 private class Drives(private val fake: FakeRepository = FakeRepository()) : Repository by fake {
     val added = mutableListOf<String>()
@@ -80,8 +86,7 @@ private class Chosen(override var folders: List<BackupFolder>) : BackupStore {
 }
 
 @RunWith(RobolectricTestRunner::class)
-// A real Cancellation: from SDK 33 the bindings use SystemCleaner, which the JVM refuses under Robolectric.
-@Config(sdk = [29])
+@Config(sdk = [35])
 class BackgroundBackupTest {
     private val app get() = RuntimeEnvironment.getApplication()
     private val jobs get() = app.getSystemService(JobScheduler::class.java).allPendingJobs
@@ -99,7 +104,7 @@ class BackgroundBackupTest {
     private fun run(state: LoginState = LoginState.LoggedIn, allowed: Boolean = true) = runBlocking {
         BackgroundBackup.run(
             { allowed },
-            { AppModel(drives, login = SignedIn(state), backups = chosen, phone = camera) },
+            { AppModel(drives, login = SignedIn(state), backups = chosen, phone = camera, newCancellation = ::QuietCancellation) },
         ) { queuesSent++ }
     }
 
