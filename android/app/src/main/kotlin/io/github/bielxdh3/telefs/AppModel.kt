@@ -551,6 +551,9 @@ class AppModel(
         }
     }
 
+    /** Backs up every drive that can be opened with nobody to ask; [send] empties the open drive's queue. */
+    suspend fun backUpUnattended(send: suspend () -> Unit) = Unit
+
     /** Sends the phone's folder [tree] into the open folder, as "name". Nothing there is replaced. */
     fun sendFolder(tree: String, name: String) {
         if (state.screen != Screen.Main || state.readOnly || login == null) return

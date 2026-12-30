@@ -1,6 +1,9 @@
 package io.github.bielxdh3.telefs
 
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -56,6 +59,32 @@ class BackupSectionTest {
         show(listOf(BackupFolder("d", "content://camera", "Camera")))
 
         rule.onNodeWithText("never deletes", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun backgroundBackupWarnsOnlyWhenBeingTurnedOn() {
+        val asked = mutableListOf<Boolean>()
+        var on by mutableStateOf(false)
+        rule.setContent {
+            TeleFsTheme(false) {
+                BackupSection(emptyList(), {}, {}, background = on) {
+                    asked += it
+                    on = it
+                }
+            }
+        }
+
+        rule.onNodeWithText("battery", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Background backup").performClick()
+        rule.onNodeWithText("battery", substring = true).assertExists()
+        assertEquals(emptyList<Boolean>(), asked)
+        rule.onNodeWithText("Turn on").performClick()
+        rule.onNodeWithText("battery", substring = true).assertDoesNotExist()
+
+        rule.onNodeWithText("Background backup").performClick()
+
+        rule.onNodeWithText("battery", substring = true).assertDoesNotExist()
+        assertEquals(listOf(true, false), asked)
     }
 
     @Test

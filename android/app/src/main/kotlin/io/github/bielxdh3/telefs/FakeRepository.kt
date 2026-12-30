@@ -103,6 +103,9 @@ interface Repository {
     /** True when the drive can be opened without asking for its password. */
     fun opensAlone(drive: Drive): Boolean = false
 
+    /** What [openDrive] would be with [drive] open; null when that is not known. */
+    fun driveKey(drive: Drive): String? = null
+
     /** The open drive, as a send that outlives the process knows it. */
     val openDrive: String? get() = null
 

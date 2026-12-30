@@ -452,6 +452,8 @@ fun BackupSection(
     onStop: (String) -> Unit,
     onMove: (String, Boolean) -> Unit = { _, _ -> },
     unreadable: Set<String> = emptySet(),
+    background: Boolean = false,
+    onBackground: (Boolean) -> Unit = {},
 ) {
     var leaving by rememberSaveable { mutableStateOf<String?>(null) }
     var moving by rememberSaveable { mutableStateOf<String?>(null) }
