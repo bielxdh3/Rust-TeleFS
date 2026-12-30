@@ -138,7 +138,10 @@ impl<S: RemoteStorage> Volume<S> {
                                     AND j.paused = 0
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
                                     AND (a.publication_id = j.upload_id OR a.publication_id IN (ON_THE_WIRE))
-                                    AND a.dispatched = 1), 0),
+                                    AND a.dispatched = 1), 0)
+                          + COALESCE((SELECT SUM(b.len) FROM bundle_members b
+                             WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
+                               AND b.version = j.version + 1 AND b.publication_id = j.upload_id), 0),
                         COALESCE((SELECT listed_id FROM upload_jobs u WHERE u.node = j.node), j.upload_id),
                         j.last_error,
                         (SELECT pack FROM upload_jobs u WHERE u.node = j.node),
