@@ -423,9 +423,15 @@ impl<S: RemoteStorage> Mount<S> {
                 (shared.api.FspFileSystemSetDebugLogF)(fs, u32::MAX);
             }
         }
-        let mut mp = w::wide(&opts.mount_point);
-        // SAFETY: valid NUL-terminated mount point.
-        let rc = unsafe { (shared.api.FspFileSystemSetMountPoint)(fs, mp.as_mut_ptr()) };
+        let mut rc = 0;
+        for point in mount_candidates(&opts.mount_point, false) {
+            let mut mp = w::wide(&point);
+            // SAFETY: valid NUL-terminated mount point.
+            rc = unsafe { (shared.api.FspFileSystemSetMountPoint)(fs, mp.as_mut_ptr()) };
+            if rc >= 0 {
+                break;
+            }
+        }
         if rc < 0 {
             return Err(fail("FspFileSystemSetMountPoint", rc));
         }
@@ -444,7 +450,8 @@ impl<S: RemoteStorage> Mount<S> {
             while *p.add(n) != 0 {
                 n += 1;
             }
-            String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+            shown_mount_point(&String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
+                .to_owned()
         };
         let notification_mount_point = mount_point.clone();
         let mount = Self {
