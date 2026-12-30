@@ -2144,6 +2144,11 @@ fn finished_deletions(pending: &mut u64, sampled: u64) -> Option<u64> {
     (sampled == 0 && *pending > 0).then(|| std::mem::take(pending))
 }
 
+/// Whether this sample turned a few deletions into a mass delete (said once per deletion).
+fn mass_delete_started(_before: u64, _now: u64) -> bool {
+    false
+}
+
 /// While a long deletion goes on there is no quiet sample to end it: every sixth sample (half a
 /// minute) says how many files it has taken so far.
 fn deletion_progress(samples: &mut u32, pending: u64, sampled: u64) -> Option<u64> {
@@ -2404,8 +2409,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     work.permit_wait_count += timings.permit_wait_count;
                     work.permit_wait_max = work.permit_wait_max.max(timings.permit_wait_max);
                 }
+                let before = deletions;
                 if let Some(files) = finished_deletions(&mut deletions, deleted) {
                     tracing::info!(files, "files deleted");
+                }
+                if mass_delete_started(before, deletions) {
+                    tracing::info!("mass delete started");
                 }
                 if let Some(files) = deletion_progress(&mut deletion_samples, deletions, deleted) {
                     tracing::info!(files, "files being deleted");

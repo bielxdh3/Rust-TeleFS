@@ -1620,3 +1620,11 @@ async fn a_transfer_across_midnight_does_not_count_yesterday_as_confirmed_today(
     assert_eq!(drives[0].files.len(), 1, "the transfer keeps its files");
     assert_eq!(drives[0].confirmed_today, 0);
 }
+
+#[test]
+fn a_mass_delete_is_announced_once_when_it_starts() {
+    assert!(!mass_delete_started(0, 99));
+    assert!(mass_delete_started(99, 100));
+    assert!(mass_delete_started(0, 500));
+    assert!(!mass_delete_started(100, 900));
+}

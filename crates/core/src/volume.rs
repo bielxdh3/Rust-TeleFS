@@ -1402,6 +1402,18 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// The last user handle of a file is closing: make what it changed durable and complete.
+    pub fn settle_writes(&self, h: Handle) -> Result<()> {
+        let flushed = self.flush(h);
+        // RAM-only data cannot be flushed, but the application is done with it all the same
+        self.finish_writes(h).and(flushed)
+    }
+
+    /// Time spent deleting files and cleanups that flushed, since the previous call.
+    pub fn take_delete_costs(&self) -> (Duration, u64) {
+        (Duration::ZERO, 0)
+    }
+
     /// How many disk flushes the volume has issued (for latency guards and diagnostics).
     pub fn sync_counters(&self) -> SyncCounters {
         SyncCounters {

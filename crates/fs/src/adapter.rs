@@ -521,9 +521,7 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
             }
         } else if !c.is_dir() {
             // Make staged data durable and queue it for upload as soon as the last user handle closes.
-            let _ = sh.vol.flush(c.handle);
-            // RAM-only data cannot be flushed, but the application is done with it all the same
-            let _ = sh.vol.finish_writes(c.handle);
+            let _ = sh.vol.settle_writes(c.handle);
         }
         w::STATUS_SUCCESS
     });
