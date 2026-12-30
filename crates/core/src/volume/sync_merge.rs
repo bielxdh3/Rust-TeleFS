@@ -448,6 +448,13 @@ pub(super) fn merge(
         && is_trash_uid(&node.parent)
     {
         restore(c, node.id)?;
+        // the move back is made on top of the move into the bin, which may be newer than the
+        // content just merged: based on anything older, the other PCs would ignore it
+        c.execute(
+            "UPDATE sync_nodes SET revision = MAX(revision, COALESCE(
+                 (SELECT MAX(revision) FROM sync_history WHERE uid = ?1), 0)) WHERE uid = ?1",
+            [&uid],
+        )?;
     }
     Ok(stale)
 }
