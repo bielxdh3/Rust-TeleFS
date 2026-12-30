@@ -1,5 +1,17 @@
 package io.github.bielxdh3.telefs
 
+import java.text.Normalizer
+
+private val accents = Regex("[\\u0300-\\u036f]")
+
+/** A name as search and order take it: without case or accents, however the accents were stored. */
+fun folded(name: String) =
+    if (name.all { it < '\u0080' }) {
+        name.lowercase()
+    } else {
+        Normalizer.normalize(name, Normalizer.Form.NFD).replace(accents, "").lowercase()
+    }
+
 enum class Category { All, Photos, Videos, Albums, Audio, Documents, Apps, Archives, Books, Other }
 
 private val extensions = mapOf(
@@ -30,5 +42,5 @@ fun AppState.albums(): List<Pair<Entry, Int>> {
     val entries = live()
     val counts = entries.filter { !it.isFolder }.groupingBy { it.parent }.eachCount()
     return entries.filter { it.isFolder }.mapNotNull { folder -> counts[folder.id]?.let { folder to it } }
-        .sortedBy { it.first.name.lowercase() }
+        .sortedBy { folded(it.first.name) }
 }

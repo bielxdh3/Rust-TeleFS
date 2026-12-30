@@ -252,7 +252,7 @@ data class AppState(
     /** Folders first. */
     fun visible(): List<Entry> {
         val order = if (byName) {
-            compareBy<Entry> { it.name.lowercase() }
+            compareBy<Entry> { folded(it.name) }
         } else {
             compareByDescending { it.modified }
         }
@@ -262,7 +262,8 @@ data class AppState(
         val shown = if (wanted.isEmpty()) {
             entries.filter { it.parent == folderId }
         } else {
-            live().filter { it.name.contains(wanted, ignoreCase = true) }
+            val sought = folded(wanted)
+            live().filter { sought in folded(it.name) }
         }
         return shown.sortedWith(compareByDescending<Entry> { it.isFolder }.then(order))
     }
@@ -946,9 +947,12 @@ class AppModel(
         }
     }
 
-    private val thumbnails = object : android.util.LruCache<Triple<Any, Int, Int>, Bitmap>(16 * 1024 * 1024) {
-        override fun sizeOf(key: Triple<Any, Int, Int>, value: Bitmap) = value.byteCount
+    private val thumbnails = object : android.util.LruCache<List<Any?>, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: List<Any?>, value: Bitmap) = value.byteCount
     }
+
+    /** The files that were read and have no picture: reading them again would only spend data. */
+    private val pictureless = android.util.LruCache<List<Any?>, Unit>(20_000)
 
     /** Two at a time: each one may be a read from Telegram. */
     private val reading = Semaphore(2)
@@ -956,18 +960,22 @@ class AppModel(
     /** The picture of the file [id] of the open drive; null when there is none to show. */
     suspend fun thumbnail(id: Int): Bitmap? {
         val drive = state.drive?.id ?: return null
-        val key = Triple<Any, Int, Int>(session0, drive, id)
+        val mine = session0
+        val entry = state.entries.find { it.id == id }
+        // With its size and time of change: a file written again has another picture.
+        val key = listOf(mine, drive, id, entry?.size, entry?.changedMs)
         val mode = thumbnailMode()
         if (mode == Thumbnails.OFF) return null
         thumbnails.get(key)?.let { return it }
-        if (mode == Thumbnails.WIFI && metered()) return null
+        if (pictureless.get(key) != null || mode == Thumbnails.WIFI && metered()) return null
         // Offline, only what is on the phone can be read.
-        if (state.offline && state.entries.find { it.id == id }?.onPhone != true) return null
+        if (state.offline && entry?.onPhone != true) return null
         return reading.withPermit {
-            attempt { repository.thumbnail(id)?.let(::decodeThumbnail) }.getOrNull()
-                // Another drive opened meanwhile: the same number there is another file.
-                ?.takeIf { state.drive?.id == drive && key.first === session0 }
-                ?.also { thumbnails.put(key, it) }
+            // A failure is a read that did not happen; a success without a picture is a file with none.
+            val read = attempt { repository.thumbnail(id)?.let { runCatching { decodeThumbnail(it) }.getOrNull() } }
+            // Another drive opened meanwhile: the same number there is another file.
+            if (state.drive?.id != drive || mine !== session0) return@withPermit null
+            read.onSuccess { if (it == null) pictureless.put(key, Unit) else thumbnails.put(key, it) }.getOrNull()
         }
     }
 

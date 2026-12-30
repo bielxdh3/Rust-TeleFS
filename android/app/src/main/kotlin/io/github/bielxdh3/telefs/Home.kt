@@ -79,7 +79,9 @@ fun AppState.used(): Used {
 
 /** The files under [folder], at any depth, outside the recycle bin. */
 fun AppState.filesIn(folder: Int): List<Entry> {
-    val above = { at: Int? -> entries.find { it.id == at }?.parent }
+    // Looked up once: a search of the list for every step of every file stalls a huge folder.
+    val parents = entries.associate { it.id to it.parent }
+    val above = { at: Int -> parents[at] }
     return live().filter { !it.isFolder && generateSequence(it.parent, above).any { at -> at == folder } }
 }
 
