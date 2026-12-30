@@ -3245,11 +3245,8 @@ fn an_open_package_keeps_its_list_readable_and_its_buttons_on_one_line() {
                 files: vec![file(UploadFileState::Sending)],
             });
             let harness = harness_with(width, state);
-            let buttons = names.map(|name| {
-                harness
-                    .get_by_role_and_label(Role::Button, name)
-                    .rect()
-            });
+            let buttons =
+                names.map(|name| harness.get_by_role_and_label(Role::Button, name).rect());
             for button in &buttons {
                 assert!(
                     (button.top() - buttons[0].top()).abs() < 1.0 && button.right() <= width,

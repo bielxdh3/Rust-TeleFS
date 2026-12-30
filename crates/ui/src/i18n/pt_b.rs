@@ -1159,6 +1159,9 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Cancel all", "Cancelar tudo"),
     ("Package {} of {}", "Pacote {} de {}"),
     ("{} of {} files sent", "{} de {} arquivos enviados"),
+    ("Still receiving from Windows", "Ainda recebendo do Windows"),
+    ("Received: {}", "Recebido: {}"),
+    ("Sent: {}", "Enviado: {}"),
     (
         "Received from Windows: {} files · {}",
         "Recebido do Windows: {} arquivos · {}",

@@ -22,6 +22,8 @@ use telefs_ipc::protocol::{
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
 /// The speed is averaged over this window, so one burst never shows as the speed.
 const SMOOTHING_MS: i64 = 15_000;
+/// A drive that handed over a new file this recently is still being copied to.
+const RECEIVING_MS: i64 = 15_000;
 const BUCKET_MS: i64 = 5_000;
 const BUCKETS: usize = (HISTORY_MS / BUCKET_MS) as usize;
 #[cfg(test)]
@@ -201,6 +203,10 @@ pub struct UploadsState {
     /// Height of the details panel in the last frame; the file card fills the same height.
     pub detail_height: f32,
     row_heights: RowHeights,
+    /// Files each drive's last reply counted, and when that count last grew.
+    arrivals: BTreeMap<DriveId, (u64, Option<i64>)>,
+    /// Drives Windows is still copying to: their total is not the whole copy yet.
+    receiving: BTreeSet<DriveId>,
     /// Packages of small files of each drive, from the last reply.
     pub packs: BTreeMap<DriveId, Vec<UploadPack>>,
     /// The package whose files are on screen.
@@ -216,6 +222,7 @@ impl UploadsState {
         self.omitted.clear();
         self.unlisted.clear();
         self.packs.clear();
+        self.receiving.clear();
         self.current_speed_bytes_per_sec = 0;
         self.confirmed_today = 0;
         let mut total_speed = 0_u64;
@@ -234,6 +241,19 @@ impl UploadsState {
 
         for drive in drives {
             let id = drive.drive;
+            let count = drive.files.len() as u64 + drive.omitted.files;
+            let grew = match self.arrivals.get(&id) {
+                Some(&(before, _)) if count > before => Some(now_ms),
+                Some(&(_, at)) => at,
+                None => None,
+            };
+            self.arrivals.insert(id.clone(), (count, grew));
+            // staged: a file Windows has not closed yet
+            if drive.stats.staged > 0
+                || grew.is_some_and(|at| now_ms.saturating_sub(at) <= RECEIVING_MS)
+            {
+                self.receiving.insert(id.clone());
+            }
             self.history_by_drive
                 .entry(id.clone())
                 .or_default()
@@ -944,6 +964,11 @@ fn page(
     let totals = state.totals(now_ms);
     let batch = batch_of(&totals);
     let ring = ring_state(&batch);
+    let receiving = ring == RingState::Active
+        && match state.drive_filter.as_ref() {
+            Some(drive) => state.receiving.contains(drive),
+            None => !state.receiving.is_empty(),
+        };
     let history = match state.drive_filter.as_ref() {
         Some(drive) => state.history_by_drive.get(drive).unwrap_or(&state.history),
         None => &state.history,
@@ -988,6 +1013,7 @@ fn page(
                 &tones,
                 &batch,
                 all_paused,
+                receiving,
                 natural,
                 ring_text_before,
                 &mut ring_text_measured,
@@ -1003,6 +1029,7 @@ fn page(
                     &tones,
                     &batch,
                     all_paused,
+                    receiving,
                     height(0),
                     ring_text_before,
                     &mut ring_text_measured,
@@ -1082,9 +1109,15 @@ fn page(
     // The file card fills the height of the details panel measured in the last frame.
     let column_height = state.detail_height;
     if ui.available_width() >= SIDE_BY_SIDE_MIN {
+        let (list_width, column_height) = if opened.is_some() {
+            let rest = ui.available_width() - LIST_WIDTH - COLUMN_GAP;
+            (rest, column_height.max(LIST_STACKED_HEIGHT))
+        } else {
+            (LIST_WIDTH, column_height)
+        };
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(LIST_WIDTH);
+                ui.set_width(list_width);
                 file_list(
                     ui,
                     &tones,
@@ -1333,6 +1366,7 @@ fn progress_card(
     tones: &Tones,
     batch: &Batch,
     paused: bool,
+    receiving: bool,
     height: CardHeight,
     text_before: f32,
     text_measured: &mut f32,
@@ -1340,12 +1374,19 @@ fn progress_card(
     header_card(ui, tones, height, |ui| {
         // Narrow, or nothing moving: the ring sits above its text, centred in the card. It
         // shrinks to the width it has.
-        if ui.available_width() < RING_TEXT_MIN || ring_state(batch) != RingState::Active {
+        if receiving
+            || ui.available_width() < RING_TEXT_MIN
+            || ring_state(batch) != RingState::Active
+        {
             let size = RING_SIZE.min(ui.available_width());
             ui.vertical_centered(|ui| {
-                progress_ring(ui, tones, batch, size);
+                if receiving {
+                    receiving_ring(ui, tones, size);
+                } else {
+                    progress_ring(ui, tones, batch, size);
+                }
                 ui.add_space(theme::space::S);
-                progress_text(ui, tones, batch, paused);
+                progress_text(ui, tones, batch, paused, receiving);
             });
         } else {
             // Wide: the ring and its text share a row as tall as the ring. The text starts at the
@@ -1369,7 +1410,7 @@ fn progress_card(
                     ui.add_space(theme::space::L);
                     let text = ui.vertical(|ui| {
                         ui.add_space(offset);
-                        progress_text(ui, tones, batch, paused);
+                        progress_text(ui, tones, batch, paused, false);
                     });
                     *text_measured = (text.response.rect.height() - offset).max(0.0);
                 },
@@ -1395,8 +1436,23 @@ fn ring_text_width(ui: &Ui, batch: &Batch) -> f32 {
 }
 
 /// The lines beside the ring: the sent amount, or the finished or empty state.
-fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, paused: bool) {
+fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, paused: bool, receiving: bool) {
     match ring_state(batch) {
+        // no "of": the total is only what Windows handed over so far
+        RingState::Active if receiving => {
+            let heading = if paused {
+                "Paused"
+            } else {
+                "Still receiving from Windows"
+            };
+            caption(ui, heading, TEXT_CAPTION, tones.muted);
+            for (line, bytes) in [
+                ("Received: {}", batch.total_bytes),
+                ("Sent: {}", batch.sent_bytes),
+            ] {
+                widgets::title(ui, &trf(line, &[format::bytes(bytes)]), TEXT_STEP);
+            }
+        }
         RingState::Active => {
             let heading = if paused { "Paused" } else { "All in progress" };
             caption(ui, heading, TEXT_CAPTION, tones.muted);
@@ -1571,6 +1627,21 @@ pub fn monotone_curve(values: &[f32], per_segment: usize) -> Vec<f32> {
 /// the circle is set in by half the width: the band then lies exactly where the arc's does.
 fn ring_stroke(painter: &egui::Painter, center: Pos2, radius: f32, width: f32, color: Color32) {
     painter.circle_stroke(center, radius - width / 2.0, Stroke::new(width, color));
+}
+
+/// The ring while Windows is still copying: a plain track, with no share of a growing total.
+fn receiving_ring(ui: &mut Ui, tones: &Tones, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let radius = (size - RING_STROKE) / 2.0;
+    let painter = ui.painter();
+    ring_stroke(painter, rect.center(), radius, RING_STROKE, tones.track);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        widgets::icon::UPLOAD,
+        widgets::icon_font(26.0),
+        tones.accent,
+    );
 }
 
 fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
@@ -2108,7 +2179,8 @@ fn pack_panel(
             widgets::title(ui, &pack_title(pack), 16.0);
             ui.add_space(theme::space::M);
             ui.horizontal_wrapped(|ui| {
-                progress_ring(ui, tones, &batch, RING_SIZE.min(ui.available_width()));
+                let size = RING_SIZE.min(ui.available_width());
+                progress_ring(ui, tones, &batch, size);
                 ui.add_space(theme::space::L);
                 ui.vertical(|ui| {
                     received_and_sent(
