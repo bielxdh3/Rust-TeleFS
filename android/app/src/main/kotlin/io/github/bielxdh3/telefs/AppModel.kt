@@ -428,8 +428,12 @@ class AppModel(
         send.saved = send.saved.copy(paused = false)
         keepSends()
         val source = send.saved.source
-        // Still stopping: it starts again once it has.
-        if (send.cancel == null) send(id, repository.destination()) { sends.open(source) } else showSends()
+        // Still stopping: it starts again once it has. With another drive open it waits for its own.
+        if (send.cancel == null && repository.openDrive == send.saved.drive) {
+            send(id, repository.destination()) { sends.open(source) }
+        } else {
+            showSends()
+        }
     }
 
     /** The rules can stop allowing in the middle of a send: it stops where it is, keeping what went. */
@@ -470,6 +474,8 @@ class AppModel(
 
     /** Cancelled while running, the bridge removes what was sent; stopped, it is asked to. */
     private fun cancelSend(id: Int) {
+        // What was sent is removed from the open drive: it has to be the send's own.
+        if (sending[id]?.let { it.cancel == null && it.saved.drive != repository.openDrive } == true) return reclaim()
         val send = sending.remove(id) ?: return
         keepSends()
         val running = send.cancel
@@ -483,15 +489,18 @@ class AppModel(
 
     private var backingUp = false
 
+    /** The key of the drive on screen, whichever one is open. */
+    private fun screenDrive() = state.drive?.let(repository::driveKey) ?: repository.openDrive
+
     /** Sends what is new in the folders chosen for the open drive. Nothing chosen, nothing read. */
     private fun showBackups() {
-        val folders = backups.folders.filter { it.drive == repository.openDrive }
+        val folders = backups.folders.filter { it.drive == screenDrive() }
         set(state.copy(backupFolders = folders))
     }
 
     /** Backs [tree] up to the open drive, under a folder name no other one has there. */
     fun addBackupFolder(tree: String, name: String) {
-        val drive = repository.openDrive ?: return
+        val drive = screenDrive() ?: return
         val there = backups.folders.filter { it.drive == drive }
         // Picked again to give access back: nothing to add, but it can be read now.
         if (there.any { it.tree == tree }) return backUp()
@@ -503,7 +512,7 @@ class AppModel(
 
     /** Chooses whether [tree] is moved to the drive or only copied. */
     fun moveBackupFolder(tree: String, move: Boolean) {
-        val drive = repository.openDrive ?: return
+        val drive = screenDrive() ?: return
         backups.folders = backups.folders.map {
             if (it.drive == drive && it.tree == tree) it.copy(move = move) else it
         }
@@ -513,13 +522,13 @@ class AppModel(
 
     /** Only stops looking at it: nothing on the drive or the phone is touched. */
     fun removeBackupFolder(tree: String) {
-        val drive = repository.openDrive ?: return
+        val drive = screenDrive() ?: return
         backups.folders = backups.folders.filterNot { it.drive == drive && it.tree == tree }
         showBackups()
     }
 
     fun backUp() {
-        if (state.screen != Screen.Main || state.readOnly || login == null || backingUp) return
+        if (state.screen != Screen.Main || state.readOnly || login == null || backingUp || !onScreen()) return
         val drive = repository.openDrive ?: return
         if (backups.folders.none { it.drive == drive }) return
         backingUp = true
@@ -588,22 +597,52 @@ class AppModel(
     }
 
     /** Something here is at work on the open drive. */
-    val busy get() = asking || backingUp || sending.values.any { it.cancel != null }
+    val busy get() = asking || backingUp || state.keeping != null || sending.values.any { it.cancel != null }
+
+    /**
+     * Whether the drive open now is the one on the screen. A background run may have opened another:
+     * ids and names are each drive's own, so nothing is read or changed by them until it is taken back.
+     */
+    private fun onScreen(): Boolean {
+        val key = state.drive?.let(repository::driveKey) ?: return true
+        return repository.openDrive == key
+    }
+
+    /** False when the screen's drive could not be taken back: nothing is written then. */
+    private suspend fun takenBack(): Boolean {
+        if (!onScreen()) reclaim()
+        while (asking) delay(50)
+        return onScreen()
+    }
 
     /** Opens the drive on the screen again when another one was opened behind it. */
     fun reclaim() {
         val drive = state.drive ?: return
         if (state.screen != Screen.Main || login == null || asking) return
         val key = repository.driveKey(drive) ?: return
-        if (repository.openDrive == key) return
+        // Also with the drive still open: an opening on its way must not take it afterwards.
+        if (repository.claim() == key) return
+        fun askPassword() = set(state.copy(screen = Screen.DrivePassword, drive = drive, error = null))
+        // Its password is not kept: only the person can open it again.
+        if (drive.encrypted && !repository.opensAlone(drive)) return askPassword()
         asking = true
         val mine = session0
         scope.launch {
             val done = attempt { repository.open(drive, null) }
             asking = false
             if (session0 !== mine) return@launch
-            // Its password is not kept: only the person can open it again.
-            if (done.isFailure) set(state.copy(screen = Screen.DrivePassword, drive = drive, error = null)) else change()
+            val failure = done.exceptionOrNull()
+            when {
+                failure == null -> {
+                    showSends()
+                    showBackups()
+                    change()
+                    backUp()
+                }
+                (failure as? BridgeException.Failed)?.code == "bad_password" -> askPassword()
+                // Out of reach: the list's error offers to try again.
+                else -> set(state.copy(catalogError = true))
+            }
         }
     }
 
@@ -615,11 +654,15 @@ class AppModel(
     /** Sends the phone's folder [tree] into the open folder, as "name". Nothing there is replaced. */
     fun sendFolder(tree: String, name: String) {
         if (state.screen != Screen.Main || state.readOnly || login == null) return
-        val drive = repository.openDrive ?: return
+        val drive = screenDrive() ?: return
         val into = state.folderId
         val mine = session0
         select(Tab.Uploads)
         scope.launch {
+            // The system's picker answers before the app is shown again.
+            val back = takenBack()
+            if (session0 !== mine) return@launch
+            if (!back) return@launch setCatalogError(true)
             val sent = attempt {
                 // No record kept: what the drive already has, by name and size, is not sent again.
                 val walk = Backup(phone, NoBackups)
@@ -651,9 +694,13 @@ class AppModel(
     private fun backupDrive(drive: String, tree: String? = null) = object : BackupDrive {
         private val into = repository.destination()
 
-        override val entries get() = repository.entries
+        override val entries get() = same().entries
 
-        override fun createFolder(parent: Int?, name: String) = repository.createFolder(parent, name)
+        override fun createFolder(parent: Int?, name: String) = same().createFolder(parent, name)
+
+        private fun same() = repository.also {
+            if (it.openDrive != drive) throw java.io.IOException("Another drive is open")
+        }
 
         override fun upToDate() = repository.openDrive == drive && repository.upToDate()
 
@@ -1071,11 +1118,12 @@ class AppModel(
         if (pictureless.get(key) != null || mode == Thumbnails.WIFI && metered()) return null
         // Offline, only what is on the phone can be read.
         if (state.offline && entry?.onPhone != true) return null
+        if (!onScreen()) return null
         return reading.withPermit {
             // A failure is a read that did not happen; a success without a picture is a file with none.
             val read = attempt { repository.thumbnail(id)?.let { runCatching { decodeThumbnail(it) }.getOrNull() } }
             // Another drive opened meanwhile: the same number there is another file.
-            if (state.drive?.id != drive || mine !== session0) return@withPermit null
+            if (state.drive?.id != drive || mine !== session0 || !onScreen()) return@withPermit null
             read.onSuccess { if (it == null) pictureless.put(key, Unit) else thumbnails.put(key, it) }.getOrNull()
         }
     }
@@ -1161,8 +1209,16 @@ class AppModel(
 
     /** Makes a change on the drive open now: switching while it runs does not move it to another. */
     private fun edit(act: suspend Repository.() -> Unit) {
+        if (!onScreen()) return refuse()
         val drive = repository.held()
+        // Opened in between, what is held is not the screen's.
+        if (!onScreen()) return refuse()
         change { drive.act() }
+    }
+
+    private fun refuse() {
+        set(state.copy(catalogError = true))
+        reclaim()
     }
 
     /** Changes a real drive, then reads it again: what it holds is what is shown. */
@@ -1171,11 +1227,15 @@ class AppModel(
         val drive = state.drive
         scope.launch {
             val done = attempt { act() }
+            if (session0 !== mine || state.drive != drive) return@launch
+            // Another drive's list is not to be shown as this one's.
+            if (!onScreen()) return@launch if (done.isFailure) refuse() else reclaim()
             // Out of reach, it is tried again after the next change.
             val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
             val read = attempt { repository.entries }
             val bin = if (state.trash == null) null else attempt { repository.trash() }
             if (session0 !== mine || state.drive != drive) return@launch
+            if (!onScreen()) return@launch reclaim()
             val entries = read.map(::onPhone).getOrDefault(state.entries)
             val failed = done.isFailure || read.isFailure || bin?.isFailure == true
             // Closed meanwhile, it stays closed.
@@ -1275,7 +1335,7 @@ class AppModel(
         set(marked(state))
     }
 
-    private fun markPrefix() = "${repository.openDrive ?: state.drive?.id}/"
+    private fun markPrefix() = "${screenDrive() ?: state.drive?.id}/"
 
     /** [state] with the open drive's stars and opened files. */
     private fun marked(state: AppState): AppState {
@@ -1598,6 +1658,7 @@ class AppModel(
     private val picked = mutableSetOf<String>()
 
     fun keepOffline(id: Int, keep: Boolean) {
+        if (!onScreen()) return reclaim()
         val drive = repository.openDrive ?: return
         val file = state.entries.find { it.id == id && !it.isFolder } ?: return
         fun flagged(on: Boolean) = state.entries.map { if (it.id == id) it.copy(onPhone = on) else it }
@@ -1631,6 +1692,7 @@ class AppModel(
     }
 
     fun keepFolderOffline(id: Int, keep: Boolean) {
+        if (!onScreen()) return reclaim()
         val drive = repository.openDrive ?: return
         val mark = "${markPrefix()}$id"
         marks.folders = if (keep) marks.folders - mark + mark else marks.folders - mark
@@ -1666,7 +1728,7 @@ class AppModel(
      */
     private fun keepMarked(failed: Set<Int> = emptySet()) {
         val drive = repository.openDrive ?: return
-        if (state.offline || state.keeping != null) return
+        if (state.offline || state.keeping != null || !onScreen()) return
         val prefix = markPrefix()
         val file = wanted().firstOrNull {
             !it.onPhone && it.id !in failed && (!metered() || "$prefix${it.id}" in picked)
@@ -1780,8 +1842,10 @@ class AppModel(
                 show(Screen.Drives)
             }
             // It was open already, so no password again.
-            state.screen == Screen.Drives ->
+            state.screen == Screen.Drives -> {
                 set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
+                reclaim()
+            }
             state.screen != Screen.Main -> show(Screen.Phone)
             state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
@@ -1850,6 +1914,9 @@ class AppModel(
 
     private fun sendPicked(files: List<PickedFile>, folder: Int?, mine: Any, choice: Duplicate) {
         scope.launch {
+            val back = takenBack()
+            if (session0 !== mine) return@launch
+            if (!back) return@launch setCatalogError(true)
             val inside = state.entries.filter { it.parent == folder }
             val taken = inside.map { it.name.lowercase() }.toMutableSet()
             val old = inside.filterNot { it.isFolder }.associateBy { it.name.lowercase() }.toMutableMap()
@@ -1877,7 +1944,8 @@ class AppModel(
                         } else {
                             content().use { into.add(folder, name, it) }
                             if (replacing != null) {
-                                swap(replacing, folder, name)
+                                // On another drive by now, both stay.
+                                if (repository.openDrive == drive) swap(replacing, folder, name)
                                 taken -= name.lowercase()
                             }
                         }
@@ -2012,6 +2080,7 @@ class AppModel(
 
     private fun toggleJob(id: Int) = queue(
         act@{
+            if (!onScreen()) return@act false
             val job = job(id) ?: return@act false
             when (job.state) {
                 UploadState.QUEUED, UploadState.SENDING -> executor.pause(job)
@@ -2050,6 +2119,7 @@ class AppModel(
     /** [removed] runs only if every one is gone: the executor keeps what has finished meanwhile. */
     private fun cancel(uploads: List<Upload>, removed: () -> Unit = {}) {
         if (uploads.isEmpty()) return
+        if (!onScreen()) return reclaim()
         val ids = uploads.map { it.id }.toSet()
         cancelJobs(removed) { it.id.toInt() in ids }
     }
@@ -2088,6 +2158,7 @@ class AppModel(
     /** Sends what an interrupted write left, or throws it away. */
     fun resolveUpload(id: Int, keep: Boolean) {
         if (state.uploads.none { it.id == id && it.unverified }) return
+        if (!onScreen()) return reclaim()
         queue(
             act@{
                 executor.resolve(job(id) ?: return@act false, keep)
@@ -2101,9 +2172,11 @@ class AppModel(
 
     fun retryUpload(id: Int) {
         val upload = failed(id) ?: return
+        if (!onScreen()) return reclaim()
         if (upload.inParts) {
-            val source = sending[id]?.saved?.source ?: return
-            return send(id, repository.destination()) { sends.open(source) }
+            val saved = sending[id]?.saved ?: return
+            if (saved.drive != repository.openDrive) return
+            return send(id, repository.destination()) { sends.open(saved.source) }
         }
         queue(
             act@{
