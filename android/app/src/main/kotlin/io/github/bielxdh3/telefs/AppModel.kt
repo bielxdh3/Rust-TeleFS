@@ -489,7 +489,8 @@ class AppModel(
     fun addBackupFolder(tree: String, name: String) {
         val drive = repository.openDrive ?: return
         val there = backups.folders.filter { it.drive == drive }
-        if (there.any { it.tree == tree }) return
+        // Picked again to give access back: nothing to add, but it can be read now.
+        if (there.any { it.tree == tree }) return backUp()
         val free = freeName(name, there.map { it.name.lowercase() }.toSet())
         backups.folders = backups.folders + BackupFolder(drive, tree, free)
         showBackups()
@@ -528,8 +529,14 @@ class AppModel(
                     // Read again each time: one may have been added or removed meanwhile.
                     val folder = backups.folders.firstOrNull { it.drive == drive && it !in seen } ?: break
                     seen += folder
+                    val backup = Backup(phone, backups)
                     val done = attempt {
-                        Backup(phone, backups).run(folder, backupDrive(drive, folder.tree), wanted = { folder in backups.folders })
+                        backup.run(folder, backupDrive(drive, folder.tree), wanted = { folder in backups.folders })
+                    }
+                    if (session0 === mine) {
+                        val before = state.backupUnreadable
+                        val now = if (backup.unreadable) before + folder.tree else before - folder.tree
+                        set(state.copy(backupUnreadable = now))
                     }
                     queued += done.getOrDefault(0)
                 }
