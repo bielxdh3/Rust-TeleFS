@@ -815,11 +815,6 @@ un_files_locked:
   Abort
 
 un_files_removed:
-  ReadRegDWORD $3 HKCU "Software\TeleFS\Installer" "MountManagerSetByTeleFS"
-  StrCmp $3 1 0 un_admin_apps_done
-  ExecShellWait "runas" "$SYSDIR\reg.exe" "delete HKLM\SOFTWARE\WinFsp /v MountUseMountmgrFromFSD /f /reg:32" SW_HIDE
-  DeleteRegValue HKCU "Software\TeleFS\Installer" "MountManagerSetByTeleFS"
-un_admin_apps_done:
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
   StrCmp $3 '"$INSTDIR\telefs.exe"' un_remove_run_entry un_check_legacy_run
 un_check_legacy_run:
