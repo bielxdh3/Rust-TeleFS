@@ -277,7 +277,6 @@ impl<T: Transport> Registry<T> {
         store.save(&held.load()?.ok_or(ErrorCode::KeyUnavailable)?)?;
         self.update(id, |drive| drive.encrypted = true)?;
         lock(&self.open).remove(id);
-        self.republish(id)?;
         self.open(id, Some((store, password)), cancel)?;
         // The drive is encrypted now: a list that did not go is posted by the next sync.
         let _ = self.sync(id, cancel);
@@ -309,7 +308,6 @@ impl<T: Transport> Registry<T> {
         if let Some(opened) = lock(&self.open).get_mut(id) {
             opened.envelope = envelope;
         }
-        self.republish(id)?;
         // The new password is in use now: a list that did not go is posted by the next sync.
         let _ = self.sync(id, cancel);
         Ok(())
@@ -340,14 +338,6 @@ impl<T: Transport> Registry<T> {
             return Err(ErrorCode::ReadOnly.into());
         }
         Ok(())
-    }
-
-    /// The next sync posts a head even though no file changed.
-    fn republish(&self, id: &str) -> Result<()> {
-        match std::fs::remove_file(self.dir.join("drives").join(id).join(FINGERPRINT_FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CoreError::Io(e).into()),
-            _ => Ok(()),
-        }
     }
 
     /// Whether what is sent is read back before it counts, on open drives and later ones.
@@ -471,6 +461,7 @@ impl<T: Transport> Registry<T> {
     /// It is stored only once the password has opened it.
     fn unlock(
         &self,
+        id: &str,
         channel: ChannelRef,
         store: &dyn KeyStore,
         password: &str,
@@ -485,16 +476,34 @@ impl<T: Transport> Registry<T> {
                 .and_then(|(_, head)| head.key_envelope)
                 .ok_or(ErrorCode::KeyUnavailable)?,
         };
-        let held = MemoryKeyStore::new();
-        held.save(&blob)?;
-        let key = {
+        let open = |blob: &[u8]| -> telefs_core::error::Result<MasterKey> {
+            let held = MemoryKeyStore::new();
+            held.save(blob)?;
             let _one = lock(&self.deriving);
-            unlock_key(&held, password)?
+            unlock_key(&held, password)
         };
-        if is_new {
-            store.save(&blob)?;
+        match open(&blob) {
+            Ok(key) => {
+                if is_new {
+                    store.save(&blob)?;
+                }
+                Ok(key)
+            }
+            // Its password was changed on the PC: the channel has the key under the new one.
+            // Never from a head of this phone's, which may be older than the key kept here.
+            Err(CoreError::BadPassword) if !is_new => {
+                let folder = self.dir.join("drives").join(id);
+                let newer = (self.head(channel, cancel).ok().flatten())
+                    .filter(|head| !head_is_ours(&folder, Some(head)))
+                    .and_then(|(_, head)| head.key_envelope)
+                    .filter(|newer| *newer != blob)
+                    .ok_or(CoreError::BadPassword)?;
+                let key = open(&newer)?;
+                store.save(&newer)?;
+                Ok(key)
+            }
+            Err(error) => Err(error.into()),
         }
-        Ok(key)
     }
 
     /// The limits every drive of this phone opens with.
@@ -557,7 +566,7 @@ impl<T: Transport> Registry<T> {
         };
         let key = if record.encrypted {
             let (store, password) = unlock.ok_or(ErrorCode::KeyUnavailable)?;
-            Some(self.unlock(channel, store, password, &token)?)
+            Some(self.unlock(id, channel, store, password, &token)?)
         } else {
             None
         };
@@ -697,7 +706,14 @@ impl<T: Transport> Registry<T> {
         let (taken_ms, fingerprint) = volume.export_catalog_with_fingerprint(&export)?;
         let bytes = std::fs::read(&export).map_err(io)?;
         std::fs::remove_file(&export).map_err(io)?;
-        let fingerprint: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
+        // An encrypted head carries the wrapped key, as the PC's does, for a new device to open.
+        // Ours first: after a password change the channel's head still has the old one.
+        let envelope = envelope.or_else(|| latest.as_ref()?.1.key_envelope.clone());
+        // With the key: a new password is published although no file changed.
+        let fingerprint: String = (fingerprint.iter())
+            .chain(envelope.iter().flatten())
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let last = std::fs::read_to_string(folder.join(FINGERPRINT_FILE)).ok();
         if latest.is_some() && last.as_deref() == Some(&fingerprint) {
             return Ok(SyncState::UpToDate);
@@ -706,13 +722,8 @@ impl<T: Transport> Registry<T> {
             known_channels: storage.synced_channels(),
             ..load_routing(&folder)?
         };
-        // An encrypted head carries the wrapped key, as the PC's does, for a new device to open.
-        let held = latest
-            .as_ref()
-            .and_then(|(_, head)| head.key_envelope.clone());
-        // Ours first: after a password change the channel's head still has the old one.
         let store = store
-            .with_key_envelope(envelope.or(held))
+            .with_key_envelope(envelope)
             .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
         let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);
