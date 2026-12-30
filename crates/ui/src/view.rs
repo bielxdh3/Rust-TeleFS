@@ -5358,6 +5358,44 @@ mod tests {
         crate::i18n::set_lang(crate::i18n::Lang::EnUs);
     }
 
+    #[test]
+    fn the_log_stops_updating_while_the_person_reads_older_lines() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.logs = (0..300).map(|line| format!("line {line}")).collect();
+        let mut harness = harness_for(state, vec2(1_280.0, 1_400.0));
+        let polls = |harness: &mut Harness<'static, TestUi>, after: u64| {
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(after);
+            let model = &mut harness.state_mut().model;
+            model.take_requests();
+            model.tick(later, 1_800_000_000);
+            model
+                .take_requests()
+                .iter()
+                .any(|(_, body)| matches!(body, RequestBody::Diagnostics { .. }))
+        };
+        assert!(polls(&mut harness, 10), "at the newest line it updates");
+
+        let log = harness
+            .get_by_role_and_label(egui::accesskit::Role::Group, "Agent log lines")
+            .rect();
+        harness.hover_at(log.center());
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 600.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(10);
+        // the first poll was answered
+        harness
+            .state_mut()
+            .model
+            .handle(crate::backend::Incoming::Connected);
+        assert!(!polls(&mut harness, 20), "scrolled up: the lines stay put");
+    }
+
     fn sample_drive(id: &str, state: DriveState) -> DriveInfo {
         DriveInfo {
             id: id.into(),
