@@ -23,7 +23,11 @@ mod tests {
         let brazil = |_| -3 * HOUR_MS;
         // day 100 in UTC-3 runs from 03:00 UTC to 03:00 UTC of day 101
         let midnight = 100 * DAY_MS + 3 * HOUR_MS;
-        for now in [midnight, 100 * DAY_MS + 20 * HOUR_MS, 101 * DAY_MS + HOUR_MS] {
+        for now in [
+            midnight,
+            100 * DAY_MS + 20 * HOUR_MS,
+            101 * DAY_MS + HOUR_MS,
+        ] {
             assert_eq!(start_of_day(now, brazil), midnight);
         }
         assert_eq!(start_of_day(midnight - 1, brazil), midnight - DAY_MS);
