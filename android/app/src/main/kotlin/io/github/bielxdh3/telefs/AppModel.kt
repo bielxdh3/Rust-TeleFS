@@ -298,6 +298,7 @@ class AppModel(
     private val dropPartial: (Download) -> Unit = {},
     /** Milliseconds, to time a send. */
     private val clock: () -> Long = System::currentTimeMillis,
+    private val newCancellation: () -> Cancellation = { Cancellation() },
 ) {
     var state = signedOut()
         private set
@@ -357,7 +358,7 @@ class AppModel(
         }
         send.held = !maySend()
         if (send.held) return showSends()
-        val cancel = Cancellation()
+        val cancel = newCancellation()
         send.cancel = cancel
         showSends()
         scope.launch {
@@ -554,6 +555,43 @@ class AppModel(
         }
     }
 
+    /** Backs up every drive that can be opened with nobody to ask; [send] empties the open drive's queue. */
+    suspend fun backUpUnattended(send: suspend () -> Unit) {
+        // Screens in use stay on the drive the person is on.
+        if (state.screen == Screen.Main) return backUpAndSend(send)
+        if (state.screen != Screen.Phone) return
+        start()
+        settle()
+        if (state.screen == Screen.Phone) return
+        for (drive in state.drives) {
+            val key = repository.driveKey(drive) ?: continue
+            if (backups.folders.none { it.drive == key }) continue
+            // Its password is not kept: it waits for the person.
+            if (drive.encrypted && !repository.opensAlone(drive)) continue
+            openDrive(drive.id)
+            settle()
+            if (repository.openDrive == key) backUpAndSend(send)
+        }
+    }
+
+    private suspend fun backUpAndSend(send: suspend () -> Unit) {
+        backUp()
+        settle()
+        send()
+        // A "move" folder deletes only what the drive has confirmed: look again after sending.
+        backUp()
+        settle()
+    }
+
+    private suspend fun settle() {
+        while (asking || backingUp || sending.values.any { it.cancel != null }) delay(200)
+    }
+
+    /** This model is going away: what it is sending stops where it is, to go on another time. */
+    fun halt() {
+        for (send in sending.values) send.cancel?.pause()
+    }
+
     /** Sends the phone's folder [tree] into the open folder, as "name". Nothing there is replaced. */
     fun sendFolder(tree: String, name: String) {
         if (state.screen != Screen.Main || state.readOnly || login == null) return
@@ -717,7 +755,7 @@ class AppModel(
         val mine = session0
         val from = state.screen
         scope.launch {
-            val result = attempt { Cancellation().use { call(login, it) } }
+            val result = attempt { newCancellation().use { call(login, it) } }
             asking = false
             if (session0 !== mine) return@launch
             result.fold(then) { failure ->
@@ -840,7 +878,7 @@ class AppModel(
         if (state.offline) return
         val mine = session0
         scope.launch {
-            val info = attempt { Cancellation().use { login.account(it) } }.getOrNull() ?: return@launch
+            val info = attempt { newCancellation().use { login.account(it) } }.getOrNull() ?: return@launch
             if (session0 !== mine) return@launch
             val digits = info.phone
             val shown = if (digits.length > 8) digits.take(4) + "••••" + digits.takeLast(4) else digits
@@ -1522,7 +1560,7 @@ class AppModel(
         // A list that cannot be removed now is removed before the next sign-in.
         runCatching { repository.forget() }
         onUploadAction(false)
-        scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
+        scope.launch { attempt { newCancellation().use { login.logOut(it) } } }
     }
 
     fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))

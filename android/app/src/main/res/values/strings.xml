@@ -306,6 +306,8 @@
     <string name="send_folder">Send folder</string>
     <string name="backup_move">Delete from phone after sending</string>
     <string name="backup_move_warning">Files are deleted from this phone once the drive has them.</string>
+    <string name="background_backup">Background backup</string>
+    <string name="background_backup_warning">Backup also runs with the app closed. This uses battery and, if mobile data is allowed, your data plan.</string>
     <string name="turn_on">Turn on</string>
     <string name="trash_folder">Show the recycle bin as a folder</string>
     <plurals name="delete_chosen">

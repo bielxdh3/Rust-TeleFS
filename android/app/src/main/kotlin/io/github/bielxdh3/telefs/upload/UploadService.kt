@@ -65,6 +65,7 @@ class UploadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
         createChannel()
         runner = UploadRunner(
             UploadHost.executor,
@@ -141,6 +142,7 @@ class UploadService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) = runner.timeout()
 
     override fun onDestroy() {
+        running = false
         scope.cancel()
         super.onDestroy()
     }
@@ -244,6 +246,9 @@ class UploadService : Service() {
     }
 
     companion object {
+        @Volatile var running = false
+            private set
+
         /** Removes what a paused, failed or waiting queue left in the shade. */
         fun clearProgress(context: Context) =
             context.getSystemService(NotificationManager::class.java).cancel(PROGRESS_ID)
