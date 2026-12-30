@@ -3228,6 +3228,21 @@ fn the_percent_returns_once_windows_hands_nothing_more() {
 }
 
 #[test]
+fn a_package_bar_says_what_its_text_says() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    let pack = &mut state.packs.get_mut("d1").unwrap()[1];
+    (pack.sent_files, pack.sent_bytes) = (54, pack.bytes * 9 / 10);
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("54 of 1000 files sent");
+    let bars: Vec<_> = harness
+        .query_all_by_role(Role::ProgressIndicator)
+        .map(|bar| bar.accesskit_node().numeric_value())
+        .collect();
+    assert_eq!(bars, [Some(40.0), Some(5.0)]);
+}
+
+#[test]
 fn an_open_package_has_no_percentage_of_its_own() {
     set_lang(Lang::EnUs);
     let mut state = packed_state();
