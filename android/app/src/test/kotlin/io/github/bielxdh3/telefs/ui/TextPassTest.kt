@@ -20,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
@@ -112,7 +113,8 @@ class TextPassTest {
 
         val name = rule.onNodeWithText("ferias na praia.jpg", useUnmergedTree = true).getUnclippedBoundsInRoot()
         val restore = rule.onNodeWithText("Restaurar").getUnclippedBoundsInRoot()
-        assertTrue("$restore beside $name", restore.top >= name.bottom)
+        // Under the text it starts where the name does; beside it, far to the right.
+        assertTrue("$restore beside $name", restore.left - name.left < 8.dp)
     }
 
     // The top of a memory card has no name of its own.
