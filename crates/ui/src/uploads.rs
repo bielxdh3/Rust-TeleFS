@@ -1810,28 +1810,6 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, 
             x = end + gap;
         }
     }
-    // the whole column answers, however short its bar is
-    let hovered = response.hover_pos().and_then(|pos| {
-        let index = ((pos.x - plot.left()) / bucket_width).max(0.0) as usize;
-        Some(bar_tip((*buckets.get(index)?)?, buckets.len() - 1 - index))
-    });
-    if let Some(tip) = hovered {
-        response.on_hover_text_at_pointer(tip);
-    }
-}
-
-/// A bar in words: its speed, and how many buckets ago it was.
-fn bar_tip(rate: u64, age: usize) -> String {
-    let speed = format_speed(rate);
-    let secs = age as i64 * BUCKET_MS / 1_000;
-    match (secs / 60, secs % 60) {
-        (0, 0) => trf("{} \u{b7} now", &[speed]),
-        (0, secs) => trf("{} \u{b7} {} s ago", &[speed, secs.to_string()]),
-        (mins, secs) => trf(
-            "{} \u{b7} {} min {} s ago",
-            &[speed, mins.to_string(), secs.to_string()],
-        ),
-    }
 }
 
 /// The speed chart in words: the current rate and the five-minute average and peak.

@@ -1161,9 +1161,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("{} of {} files sent", "{} de {} arquivos enviados"),
     ("Windows is still copying", "O Windows ainda está copiando"),
     ("Sent since the start", "Enviado desde o início"),
-    ("{} \u{b7} now", "{} \u{b7} agora"),
-    ("{} \u{b7} {} s ago", "{} \u{b7} há {} s"),
-    ("{} \u{b7} {} min {} s ago", "{} \u{b7} há {} min {} s"),
     (
         "Received from Windows: {} files · {}",
         "Recebido do Windows: {} arquivos · {}",
