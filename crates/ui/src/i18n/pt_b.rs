@@ -1160,6 +1160,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Package {} of {}", "Pacote {} de {}"),
     ("{} of {} files sent", "{} de {} arquivos enviados"),
     ("Windows is still copying", "O Windows ainda está copiando"),
+    ("Sent since the start", "Enviado desde o início"),
     (
         "Received from Windows: {} files · {}",
         "Recebido do Windows: {} arquivos · {}",

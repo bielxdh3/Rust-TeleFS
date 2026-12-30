@@ -1442,7 +1442,7 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 );
                 let written = stats.local_write_staging_bytes + stats.local_write_read_cache_bytes;
                 let mut numbers = vec![
-                    ("Confirmed", format::bytes(stats.confirmed_bytes)),
+                    ("Sent since the start", format::bytes(stats.confirmed_bytes)),
                     ("Written to SSD", format::bytes(written)),
                 ];
                 if stats.failed > 0 {
