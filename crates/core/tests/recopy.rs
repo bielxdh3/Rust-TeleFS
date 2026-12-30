@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use std::time::Duration;
-use telefs_core::storage::Op;
+use telefs_core::storage::{Op, RemoteRef, RemoteStorage};
 use telefs_core::volume::UploadOutcome;
 
 const MIB: u64 = 1 << 20;
@@ -276,5 +276,33 @@ async fn copy_checks_are_never_asked_side_by_side() {
     second.await.unwrap().unwrap();
     assert_eq!(while_held, 1, "requests while the first one waited");
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 6).await;
+}
+
+/// Regression (review 6562700305): a confirmation was trusted for minutes, so a copy made after
+/// its message was removed elsewhere pointed at nothing and its own bytes were dropped.
+#[tokio::test]
+async fn a_message_removed_elsewhere_is_noticed_a_minute_later() {
+    let fx = uploaded_by(6, 1).await;
+    delete_all(&fx, "/d", 6);
+    for i in 0..6 {
+        put(&fx, "/d", i).await;
+    }
+    fx.vol.run_uploads(1).await.unwrap();
+    delete_all(&fx, "/d", 6);
+
+    let db = rusqlite::Connection::open(fx.dir.path().join("vol").join("catalog.db")).unwrap();
+    let remote: String = db
+        .query_row("SELECT remote_ref FROM parts LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    fx.storage.delete(&RemoteRef(remote)).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+
+    for i in 0..6 {
+        put(&fx, "/d", i).await;
+    }
+    fx.upload_all().await;
     assert_all_read(&fx, "/d", 6).await;
 }
