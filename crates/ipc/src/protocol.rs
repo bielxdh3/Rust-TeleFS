@@ -1095,6 +1095,10 @@ pub struct DriveUploadProgress {
     /// Totals of the rows left out of `files` to fit one frame.
     #[serde(default)]
     pub omitted: UploadTotals,
+    /// While the drive has unsent files: uploads confirmed since this time are part of the
+    /// transfer still going on and stay in its totals.
+    #[serde(default)]
+    pub transfer_since_ms: Option<i64>,
     /// The small files grouped in packages: they are not in `files`, but count in `omitted`.
     #[serde(default)]
     pub packs: Vec<UploadPack>,
@@ -1141,6 +1145,12 @@ pub struct UploadTotals {
 
 impl UploadTotals {
     pub fn add(&mut self, file: &UploadFileProgress, now_ms: i64) {
+        self.add_since(file, now_ms, None);
+    }
+
+    /// [`UploadTotals::add`], also counting what was confirmed since `since_ms`, when the
+    /// transfer still going on began.
+    pub fn add_since(&mut self, file: &UploadFileProgress, now_ms: i64, since_ms: Option<i64>) {
         use UploadFileState as State;
         let mut one = Self {
             files: 1,
@@ -1161,9 +1171,10 @@ impl UploadTotals {
                 one.sent_bytes = file.bytes_sent.min(file.size);
             }
             State::Confirmed
-                if file
-                    .finished_at_ms
-                    .is_some_and(|at| now_ms.saturating_sub(at) <= RECENT_FINISHED_MS) =>
+                if file.finished_at_ms.is_some_and(|at| {
+                    now_ms.saturating_sub(at) <= RECENT_FINISHED_MS
+                        || since_ms.is_some_and(|since| at >= since)
+                }) =>
             {
                 one.finished_files = 1;
                 one.finished_bytes = file.size;

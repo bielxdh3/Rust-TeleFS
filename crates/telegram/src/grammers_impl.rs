@@ -1438,6 +1438,10 @@ impl Transport for GrammersTransport {
             .unwrap_or_default()
     }
 
+    fn note_flood_wait(&self) {
+        self.flood_waits.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn upload_stats(&self) -> UploadTransportStats {
         let total_connections = self.upload_control.connections().clamp(
             crate::lanes::MIN_UPLOAD_CONNECTIONS,

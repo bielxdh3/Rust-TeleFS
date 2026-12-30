@@ -80,6 +80,7 @@ fn drive(id: &str, files: Vec<UploadFileProgress>) -> DriveUploadProgress {
         confirmed_today: 0,
         telegram_wait_secs: 0,
         omitted: Default::default(),
+        transfer_since_ms: None,
         packs: Vec::new(),
     }
 }
@@ -3327,4 +3328,23 @@ fn hovering_anywhere_over_a_bar_gives_its_speed_and_age() {
         }
     }
     set_lang(Lang::EnUs);
+}
+
+#[test]
+fn a_large_file_stays_in_the_totals_until_the_whole_transfer_ends() {
+    let mut sent = file(UploadFileState::Confirmed);
+    sent.node = 1;
+    sent.size = 5 << 20;
+    sent.finished_at_ms = Some(1_000);
+    let mut sending = file(UploadFileState::Sending);
+    sending.node = 2;
+    let now = 3 * RECENT_FINISHED_MS;
+    let mut reply = drive("d1", vec![sent, sending]);
+    reply.transfer_since_ms = Some(0);
+    let mut state = UploadsState::default();
+    state.update(vec![reply], now);
+
+    let totals = state.totals(now);
+    assert_eq!(totals.finished_files, 1);
+    assert_eq!(totals.finished_bytes, 5 << 20);
 }

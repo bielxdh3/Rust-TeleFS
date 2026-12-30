@@ -443,6 +443,8 @@ struct Inner<S> {
     damaged_documents: Mutex<HashSet<String>>,
     /// What the remote said about the messages of copies; held while it is asked.
     copy_checks: tokio::sync::Mutex<bundle::CopyChecks>,
+    /// Files the gatherer found to be new content while grouping was off.
+    not_copies: Mutex<HashSet<NodeId>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -812,6 +814,7 @@ impl<S: RemoteStorage> Volume<S> {
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
                 copy_checks: Default::default(),
+                not_copies: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
@@ -1098,12 +1101,14 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        // one commit: the file and its local copy go together
-        let removed = self.inner.db.tx(|tx| {
+        // one commit for the rows; the local copy goes only once it is in, or a failed commit
+        // would keep the file listed with its content gone
+        self.inner.db.tx(|tx| {
             crate::catalog::delete(tx, node.id)?;
-            // not `?`: a local copy that cannot be removed does not bring the file back
-            Ok(self.inner.cache.drop_entry(tx, node.id))
+            Cache::forget_tx(tx, node.id)
         })?;
+        // reported below: a local copy that cannot be removed does not bring the file back
+        let removed = self.inner.cache.discard_file(node.id);
         if node.kind == NodeKind::File {
             self.inner.deleted_files.fetch_add(1, Ordering::Relaxed);
         }
@@ -2196,7 +2201,7 @@ impl<S: RemoteStorage> Volume<S> {
                     window_filling
                 };
                 let above = if gathering.available_permits() == 0 {
-                    Some(self.inner.bundle_limit.load(Ordering::SeqCst))
+                    Some(self.gather_limit())
                 } else {
                     None
                 };
