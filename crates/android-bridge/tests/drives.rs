@@ -11,7 +11,9 @@ use telefs_android_bridge::facade::Drive;
 use telefs_android_bridge::ffi;
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::{ROOT_ID, RemoteViewFile};
-use telefs_core::crypto::{KdfParams, KeyStore, MemoryKeyStore, create_key};
+use telefs_core::crypto::{
+    KdfParams, KeyStore, MemoryKeyStore, change_password, create_key, unlock_key,
+};
 use telefs_core::volume::{DeviceResourceProfile, UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::error::TgError;
 use telefs_telegram::snapshot::{RemoteRouting, SnapshotStore, catalog_bytes};
@@ -43,6 +45,14 @@ fn record(fake: &FakeTransport, id: &str, encrypted: bool) -> DriveRecord {
         channel_id: channel.id,
         access_hash: channel.access_hash,
         encrypted,
+    }
+}
+
+fn cheap() -> KdfParams {
+    KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
     }
 }
 
@@ -935,6 +945,96 @@ async fn a_password_that_took_effect_is_not_reported_as_failed() {
             &cancel,
         )
         .unwrap();
+}
+
+/// The app was killed after the new key was saved and before the channel got it.
+#[tokio::test]
+async fn a_password_change_cut_off_halfway_reaches_the_channel_at_the_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let phone = registry(&dir.path().join("a"), &fake);
+    let cancel = Cancellation::new();
+    let record = phone.create("Secret", &cancel).unwrap();
+    let keys = MemoryKeyStore::new();
+    phone
+        .enable_encryption(&record.id, &keys, "first-password", &cancel)
+        .unwrap();
+    change_password(&keys, "first-password", "second-password", cheap()).unwrap();
+    drop(phone);
+
+    let phone = registry(&dir.path().join("a"), &fake);
+    phone
+        .open(&record.id, Some((&keys, "second-password")), &cancel)
+        .unwrap();
+    assert_eq!(
+        phone.sync(&record.id, &cancel).unwrap(),
+        SyncState::UpToDate
+    );
+
+    let other = registry(&dir.path().join("b"), &fake);
+    other.adopt(record.channel_id, &cancel).unwrap();
+    other
+        .open(
+            &record.id,
+            Some((&MemoryKeyStore::new(), "second-password")),
+            &cancel,
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_password_changed_on_the_pc_opens_the_drive_on_a_phone_that_had_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", true);
+    let envelope = published_by_an_encrypted_pc(dir.path(), &fake, &drive).await;
+    let keys = MemoryKeyStore::new();
+    let cancel = Cancellation::new();
+    let phone = registry(&dir.path().join("phone"), &fake);
+    phone.add(drive.clone()).unwrap();
+    phone
+        .open("aa", Some((&keys, "made-up-password")), &cancel)
+        .unwrap();
+    drop(phone);
+
+    // The PC wraps the same key under a new password and publishes it.
+    let pc = MemoryKeyStore::new();
+    pc.save(&envelope).unwrap();
+    change_password(&pc, "made-up-password", "newer-password", cheap()).unwrap();
+    let newer = pc.load().unwrap().unwrap();
+    let key = unlock_key(&pc, "newer-password").unwrap();
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    let storage = TelegramStorage::new(
+        fake.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let volume = Volume::open_encrypted(
+        &dir.path().join("pc"),
+        Arc::new(storage.clone()),
+        VolumeConfig::default(),
+        &key,
+    )
+    .unwrap();
+    let (bytes, taken) = catalog_bytes(&volume, dir.path()).unwrap();
+    SnapshotStore::new(storage, Some(key))
+        .with_key_envelope(Some(newer.clone()))
+        .publish(&bytes, taken)
+        .await
+        .unwrap();
+
+    let phone = registry(&dir.path().join("phone"), &fake);
+    let wrong = phone.open("aa", Some((&keys, "another-password")), &cancel);
+    assert_eq!(code(wrong), ErrorCode::BadPassword);
+    assert_eq!(keys.load().unwrap(), Some(envelope));
+    phone
+        .open("aa", Some((&keys, "newer-password")), &cancel)
+        .unwrap();
+    assert_eq!(keys.load().unwrap(), Some(newer));
 }
 
 #[test]

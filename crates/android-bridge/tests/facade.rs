@@ -351,6 +351,28 @@ async fn a_file_is_restored_from_the_recycle_bin_without_overwriting() {
     assert!(drive.trash().unwrap().is_empty());
 }
 
+/// The bin numbers its own folder when it already holds a file of that name.
+#[tokio::test]
+async fn a_file_is_restored_to_its_folder_although_the_bin_had_to_number_it() {
+    let (_dir, drive, _) = opened_with_a_deleted_file().await;
+    // The bin holds the file /doc.txt; now a folder of that name loses a file.
+    let folder = drive.mkdir(ROOT_ID, "doc.txt").unwrap();
+    let file = drive.create_file(folder.id, "inner").unwrap();
+    let id = file.stat().unwrap().id;
+    file.write_at(0, b"keep me".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+    drive.delete(id).unwrap();
+    let listed = drive.trash().unwrap();
+    let path = &listed.iter().find(|entry| entry.id == id).unwrap().path;
+    assert_eq!(path, "/doc.txt/inner");
+
+    let restored = drive.restore(id).unwrap();
+
+    assert_eq!(restored.parent, Some(folder.id));
+}
+
 #[tokio::test]
 async fn emptying_the_recycle_bin_deletes_for_good() {
     let (_dir, drive, id) = opened_with_a_deleted_file().await;
