@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.app.job.JobScheduler
 import android.content.pm.PackageManager
+import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
 import java.io.InputStream
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
@@ -38,10 +39,47 @@ private class Drives(private val fake: FakeRepository = FakeRepository()) : Repo
     val added = mutableListOf<String>()
     val opened = mutableListOf<String>()
     private var current: String? = null
+    private var turn = 0
+    val deleted = mutableListOf<String>()
+    var unreachable = false
+
+    /** An opening that takes long: it lands when called, unless a newer one was asked for. */
+    fun opening(drive: Drive): () -> Unit {
+        val mine = ++turn
+        return { if (mine == turn) current = drive.name }
+    }
+
+    override fun claim(): String? {
+        turn++
+        return current
+    }
+
+    /** As the bridge does: what is held stays on its drive, whichever is opened afterwards. */
+    override fun held(): Repository = on(current)
+
+    private fun on(drive: String?): Repository = object : Repository by this {
+        override val openDrive = drive
+        override val entries get() = list(drive)
+        override fun createFolder(parent: Int?, name: String) = make(drive, parent, name)
+        override fun destination() = into(drive)
+        override fun delete(id: Int) = remove(drive, id)
+        override fun move(id: Int, parent: Int?, name: String) = Unit
+    }
+
+    private fun remove(drive: String?, id: Int) {
+        deleted += "$drive/$id"
+    }
+
+    override fun delete(id: Int) = remove(current, id)
 
     override val demo get() = false
     override val drives = listOf(Drive(1, "open"), Drive(2, "locked", encrypted = true), Drive(3, "other"))
-    override val entries = mutableListOf<Entry>()
+    private val lists = mutableMapOf<String?, MutableList<Entry>>()
+    private fun list(drive: String?) = lists.getOrPut(drive) { mutableListOf() }
+    override val entries get() = list(current)
+
+    /** Run once, in the middle of the next file that is copied to a drive. */
+    var onCopy: (() -> Unit)? = null
 
     override fun driveKey(drive: Drive): String = drive.name
 
@@ -50,19 +88,34 @@ private class Drives(private val fake: FakeRepository = FakeRepository()) : Repo
     override fun opensAlone(drive: Drive) = false
 
     override fun open(drive: Drive, password: String?) {
-        current = drive.name
+        if (unreachable) throw java.io.IOException("No network")
+        opening(drive)()
         opened += drive.name
-        entries.clear()
     }
 
-    override fun createFolder(parent: Int?, name: String) {
-        entries += Entry(entries.size + 1, name, parent, true, 0, LocalDate.EPOCH, false)
+    override fun createFolder(parent: Int?, name: String) = make(current, parent, name)
+
+    private fun make(drive: String?, parent: Int?, name: String) {
+        list(drive) += Entry(list(drive).size + 1, name, parent, true, 0, LocalDate.EPOCH, false)
     }
 
-    override fun destination() = Destination { parent, name, _: InputStream ->
-        added += "$current/$name"
-        entries += Entry(entries.size + 1, name, parent, false, 3, LocalDate.EPOCH, false)
+    override fun destination() = into(current)
+
+    private fun into(drive: String?) = Destination { parent, name, _: InputStream ->
+        onCopy?.also { onCopy = null }?.invoke()
+        added += "$drive/$name"
+        list(drive) += Entry(list(drive).size + 1, name, parent, false, 3, LocalDate.EPOCH, false)
     }
+}
+
+private class Kept(var all: List<SavedSend>) : SendStore {
+    override fun load() = all
+
+    override fun save(all: List<SavedSend>) {
+        this.all = all.toList()
+    }
+
+    override fun open(source: String) = 9
 }
 
 private class Camera : PhoneFolders {
@@ -110,8 +163,8 @@ class BackgroundBackupTest {
         ) { queuesSent++ }
     }
 
-    private fun screens() =
-        AppModel(drives, login = SignedIn(LoginState.LoggedIn), backups = chosen, phone = camera, newCancellation = ::QuietCancellation)
+    private fun screens(sends: SendStore = NoSends) =
+        AppModel(drives, executor = OpenDriveExecutor(), login = SignedIn(LoginState.LoggedIn), sends = sends, backups = chosen, phone = camera, newCancellation = ::QuietCancellation)
             .also {
                 it.start()
                 BackgroundBackup.screens = it
@@ -152,6 +205,81 @@ class BackgroundBackupTest {
         BackgroundBackup.shown()
 
         assertEquals("open", drives.openDrive)
+    }
+
+    @Test
+    fun aFileIsNotDeletedWhileAnotherDriveIsOpen() {
+        val screens = screens()
+        screens.openDrive(1)
+        drives.entries += Entry(7, "a.txt", null, false, 3, LocalDate.EPOCH, false)
+        screens.refreshDrive()
+        drives.open(drives.drives[2], null)
+
+        screens.deleteFile(7)
+
+        assertEquals(emptyList<String>(), drives.deleted)
+    }
+
+    @Test
+    fun anOpeningStillOnItsWayDoesNotTakeTheDriveAfterTheAppReturns() {
+        screens().openDrive(1)
+        BackgroundBackup.hidden()
+        val late = drives.opening(drives.drives[2])
+
+        BackgroundBackup.shown()
+        late()
+
+        assertEquals("open", drives.openDrive)
+    }
+
+    @Test
+    fun aDriveThatCannotBeReachedOnReturnDoesNotAskForAPassword() {
+        val screens = screens()
+        screens.openDrive(1)
+        BackgroundBackup.hidden()
+        drives.open(drives.drives[2], null)
+        drives.unreachable = true
+
+        BackgroundBackup.shown()
+
+        assertEquals(Screen.Main, screens.state.screen)
+    }
+
+    @Test
+    fun aBackupKeepsToItsDriveWhenAnotherIsOpenedInTheMiddle() {
+        drives.onCopy = { drives.open(drives.drives[2], null) }
+
+        screens().openDrive(1)
+
+        assertEquals(listOf("open/camera.jpg"), drives.added)
+        // Recorded as sent, or the next run sends it a second time.
+        assertTrue(chosen.sent(chosen.folders[0], "camera.jpg") != null)
+    }
+
+    @Test
+    fun whatAnotherModelAddedToTheSavedSendsIsNotWrittenOver() {
+        val first = SavedSend("locked", null, "a.mp4", 9, "content://a", paused = true)
+        val store = Kept(listOf(first))
+        val screens = screens(store)
+        store.all = store.all + SavedSend("other", null, "b.mp4", 9, "content://b")
+
+        screens.togglePause(-1)
+
+        assertEquals(listOf("a.mp4", "b.mp4"), store.all.map { it.name })
+    }
+
+    @Test
+    fun aReplacementRemovesTheOldFileFromTheDriveItWasSentTo() {
+        val screens = screens()
+        screens.openDrive(3)
+        drives.entries += Entry(7, "a.txt", null, false, 3, LocalDate.EPOCH, false)
+        screens.refreshDrive()
+        screens.addFiles { listOf(PickedFile("a.txt", 3).apply { content = { "abc".byteInputStream() } }) }
+        drives.onCopy = { drives.open(drives.drives[0], null) }
+
+        screens.answerDuplicates(Duplicate.Replace)
+
+        assertEquals(listOf("other/7"), drives.deleted)
     }
 
     @Test
