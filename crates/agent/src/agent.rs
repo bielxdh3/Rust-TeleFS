@@ -1731,6 +1731,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     imports: Mutex<BTreeMap<u64, Arc<ImportJob>>>,
     next_import: std::sync::atomic::AtomicU64,
     upload_rates: Mutex<BTreeMap<String, UploadRateBaseline>>,
+    /// See [`transfer_since`].
+    transfers: Mutex<BTreeMap<String, i64>>,
     cancelled_uploads: Mutex<BTreeMap<(String, u64), UploadFileProgress>>,
 }
 
@@ -2289,6 +2291,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             imports: Mutex::new(BTreeMap::new()),
             next_import: std::sync::atomic::AtomicU64::new(1),
             upload_rates: Mutex::new(BTreeMap::new()),
+            transfers: Mutex::new(BTreeMap::new()),
             cancelled_uploads: Mutex::new(BTreeMap::new()),
         });
         // Forward login state changes to subscribers.
@@ -5127,6 +5130,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     }
                 })
             };
+            let key = id.clone();
             let mut omitted = UploadTotals::default();
             let (core_files, packs) = if volume.bundle_limit() > 0 {
                 group_packs(core_files, &mut omitted, sampled_at_ms)
@@ -5152,7 +5156,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     left.as_secs() + u64::from(left.subsec_nanos() > 0)
                 }),
                 omitted,
-                transfer_since_ms: None,
+                transfer_since_ms: transfer_since(
+                    &mut lock(&self.transfers),
+                    &key,
+                    false,
+                    sampled_at_ms,
+                ),
                 packs,
             });
         }
