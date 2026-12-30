@@ -900,6 +900,8 @@ pub(crate) fn localized_message(message: &str) -> String {
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
         "Watched folder: {}",
+        "backup before a move failed: {}",
+        "could not make {}",
     ] {
         if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
             return crate::i18n::trf(template, &[localized_message(detail)]);
@@ -1366,6 +1368,7 @@ impl Model {
                 self.pending
                     .retain(|_, pending| pending.keep_after_disconnect());
                 self.busy.retain(Busy::keep_after_disconnect);
+                self.close_unlisted_trash();
                 self.login.qr_started = false;
                 self.login.qr_requested_at = None;
                 let restore_dialog_is_pending = matches!(
@@ -2857,6 +2860,15 @@ impl Model {
         }
     }
 
+    /// A bin with no listing to come would say "Loading…" for ever.
+    fn close_unlisted_trash(&mut self) {
+        if let Some(Dialog::Trash { drive, .. }) = &self.dialog
+            && !self.trash.contains_key(drive)
+        {
+            self.dialog = None;
+        }
+    }
+
     fn save_prefs(&mut self) {
         self.zoom_save_at = None;
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
@@ -3487,7 +3499,10 @@ impl Model {
                         self.trash.insert(id, entries);
                     }
                     Ok(_) => {}
-                    Err(e) => self.fail(&id, &e),
+                    Err(e) => {
+                        self.close_unlisted_trash();
+                        self.fail(&id, &e);
+                    }
                 }
             }
             (Pending::RestoreTrash(drive, id), r) => {
@@ -4011,6 +4026,24 @@ fn login_error(e: &ReplyError) -> String {
             "That code expired. Start over to get a new one.",
         ),
         ("PASSWORD_HASH_INVALID", "Wrong password. Try again."),
+        // the login e-mail and "send again"; after the PHONE_CODE_ names, which contain these
+        (
+            "EMAIL_VERIFY_EXPIRED",
+            "That code expired. Start over to get a new one.",
+        ),
+        (
+            "CODE_INVALID",
+            "That code is not right. Use the latest code Telegram sent.",
+        ),
+        ("EMAIL_INVALID", "Enter a valid e-mail address."),
+        (
+            "EMAIL_NOT_ALLOWED",
+            "Telegram does not accept this e-mail address. Use another one.",
+        ),
+        (
+            "SEND_CODE_UNAVAILABLE",
+            "Telegram has no other way to send the code. Start over to try again.",
+        ),
         (
             "PHONE_NUMBER_INVALID",
             "Telegram does not accept that phone number.",

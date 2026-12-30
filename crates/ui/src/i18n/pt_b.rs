@@ -943,6 +943,19 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Watched folder: {}", "Pasta vigiada: {}"),
     (
+        "Telegram does not accept this e-mail address. Use another one.",
+        "O Telegram não aceita esse e-mail. Use outro.",
+    ),
+    (
+        "Telegram has no other way to send the code. Start over to try again.",
+        "O Telegram não tem outra forma de enviar o código. Recomece para tentar de novo.",
+    ),
+    (
+        "backup before a move failed: {}",
+        "falha no backup antes de mover: {}",
+    ),
+    ("could not make {}", "não foi possível criar {}"),
+    (
         "the originals stay until the file list is backed up",
         "os originais ficam até haver backup da lista de arquivos",
     ),
