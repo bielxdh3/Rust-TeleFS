@@ -943,6 +943,11 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Watched folder: {}", "Pasta vigiada: {}"),
     (
+        "backup before a move failed: {}",
+        "falha no backup antes de mover: {}",
+    ),
+    ("could not make {}", "não foi possível criar {}"),
+    (
         "the originals stay until the file list is backed up",
         "os originais ficam até haver backup da lista de arquivos",
     ),

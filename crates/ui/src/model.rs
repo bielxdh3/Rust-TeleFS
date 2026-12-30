@@ -900,6 +900,8 @@ pub(crate) fn localized_message(message: &str) -> String {
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
         "Watched folder: {}",
+        "backup before a move failed: {}",
+        "could not make {}",
     ] {
         if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
             return crate::i18n::trf(template, &[localized_message(detail)]);
