@@ -38,6 +38,26 @@ private class Drives(private val fake: FakeRepository = FakeRepository()) : Repo
     val added = mutableListOf<String>()
     val opened = mutableListOf<String>()
     private var current: String? = null
+    private var turn = 0
+    val deleted = mutableListOf<String>()
+    var unreachable = false
+
+    /** An opening that takes long: it lands when called, unless a newer one was asked for. */
+    fun opening(drive: Drive): () -> Unit {
+        val mine = ++turn
+        return { if (mine == turn) current = drive.name }
+    }
+
+    override fun claim(): String? {
+        turn++
+        return current
+    }
+
+    override fun held(): Repository = this
+
+    override fun delete(id: Int) {
+        deleted += "$current/$id"
+    }
 
     override val demo get() = false
     override val drives = listOf(Drive(1, "open"), Drive(2, "locked", encrypted = true), Drive(3, "other"))
@@ -50,7 +70,8 @@ private class Drives(private val fake: FakeRepository = FakeRepository()) : Repo
     override fun opensAlone(drive: Drive) = false
 
     override fun open(drive: Drive, password: String?) {
-        current = drive.name
+        if (unreachable) throw java.io.IOException("No network")
+        opening(drive)()
         opened += drive.name
         entries.clear()
     }
@@ -152,6 +173,44 @@ class BackgroundBackupTest {
         BackgroundBackup.shown()
 
         assertEquals("open", drives.openDrive)
+    }
+
+    @Test
+    fun aFileIsNotDeletedWhileAnotherDriveIsOpen() {
+        val screens = screens()
+        screens.openDrive(1)
+        drives.entries += Entry(7, "a.txt", null, false, 3, LocalDate.EPOCH, false)
+        screens.refreshDrive()
+        drives.open(drives.drives[2], null)
+
+        screens.deleteFile(7)
+
+        assertEquals(emptyList<String>(), drives.deleted)
+    }
+
+    @Test
+    fun anOpeningStillOnItsWayDoesNotTakeTheDriveAfterTheAppReturns() {
+        screens().openDrive(1)
+        BackgroundBackup.hidden()
+        val late = drives.opening(drives.drives[2])
+
+        BackgroundBackup.shown()
+        late()
+
+        assertEquals("open", drives.openDrive)
+    }
+
+    @Test
+    fun aDriveThatCannotBeReachedOnReturnDoesNotAskForAPassword() {
+        val screens = screens()
+        screens.openDrive(1)
+        BackgroundBackup.hidden()
+        drives.open(drives.drives[2], null)
+        drives.unreachable = true
+
+        BackgroundBackup.shown()
+
+        assertEquals(Screen.Main, screens.state.screen)
     }
 
     @Test
