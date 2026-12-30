@@ -104,6 +104,10 @@ object Backend {
         drives.setReadCacheLimit(cacheBytes(prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB)))
         ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
         ExportHost.openDrive = { drives.openDrive }
+        ExportHost.hold = {
+            val held = drives.held() as BridgeRepository
+            HeldDrive(held.openDrive) { id, dest -> held.export(id, dest) }
+        }
         login = backend.login()
         repository = drives
     }

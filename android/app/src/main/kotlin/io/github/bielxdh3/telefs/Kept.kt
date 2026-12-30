@@ -42,7 +42,10 @@ class KeptStore(private val dir: File, private val hold: () -> HeldDrive) : Kept
             done.parentFile?.mkdirs()
             val mode = ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or
                 ParcelFileDescriptor.MODE_WRITE_ONLY
-            ParcelFileDescriptor.open(part, mode).use { hold().exporter.export(file.id, it) }
+            val held = hold()
+            // The copy is filed under [drive]: read from another, it would pass for this file.
+            if (held.drive != drive) throw IOException("Another drive is open")
+            ParcelFileDescriptor.open(part, mode).use { held.exporter.export(file.id, it) }
             drop(drive, file, except = part)
             if (!part.renameTo(done)) throw IOException("The copy was not kept")
         } finally {

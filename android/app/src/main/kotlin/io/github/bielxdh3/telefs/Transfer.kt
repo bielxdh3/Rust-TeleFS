@@ -119,8 +119,9 @@ suspend fun saveDocument(context: Context, id: Int, document: Uri, from: String?
     try {
         dest.use {
             // Ids are the drive's own: on another drive this one is some other file.
-            if (from != null && from != ExportHost.openDrive()) throw IOException("Another drive is open")
-            ExportHost.exporter.export(id, it)
+            val held = ExportHost.hold()
+            if (from != null && from != held.drive) throw IOException("Another drive is open")
+            held.exporter.export(id, it)
         }
     } catch (failure: Throwable) {
         val deleted = runCatching { DocumentsContract.deleteDocument(resolver, document) }.getOrDefault(false)
@@ -154,8 +155,12 @@ private fun fitting(name: String): String {
     return stem + extension
 }
 
-/** A copy to share, in a folder of its own so that it keeps its name. */
+/**
+ * A copy to share, in a folder of its own so that it keeps its name. [held] is taken when it is asked for,
+ * and has to be the drive [from] when that is known.
+ */
 suspend fun shareCopy(context: Context, id: Int, name: String, held: HeldDrive = ExportHost.hold(), from: String? = null): File {
+    if (from != null && from != held.drive) throw IOException("Another drive is open")
     deleteShares(context, SHARE_KEPT_MS)
     val id36 = UUID.randomUUID().toString()
     val folder = File(shares(context), id36 + PART)
@@ -167,7 +172,7 @@ suspend fun shareCopy(context: Context, id: Int, name: String, held: HeldDrive =
         val safe = name.replace('/', '_').takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
         val copy = File(folder, fitting(safe))
         val mode = ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY
-        ParcelFileDescriptor.open(copy, mode).use { ExportHost.exporter.export(id, it) }
+        ParcelFileDescriptor.open(copy, mode).use { held.exporter.export(id, it) }
         // Signing out removes the folder under the export.
         if (!folder.renameTo(done)) throw IOException("The copy was removed while being made")
         // It is kept from when it is ready, however long it took.

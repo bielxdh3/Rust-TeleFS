@@ -1377,7 +1377,7 @@ class AppModel(
     }
 
     /** The key of the drive on screen, which what is saved or shared has to be read from. */
-    val screenKey: String? get() = repository.openDrive
+    val screenKey: String? get() = state.drive?.let(repository::driveKey)
 
     /** Asks the system where to save this file. */
     var onSave: (Entry) -> Unit = {}
@@ -1404,6 +1404,7 @@ class AppModel(
 
     fun download() {
         val file = reachable()?.takeUnless { state.offline } ?: return
+        if (!onScreen()) return refuse()
         set(state.copy(saveNote = null))
         onSave(file)
     }
@@ -1495,6 +1496,8 @@ class AppModel(
 
     private fun handOut(view: Boolean) {
         val file = reachable() ?: return
+        // The id is the screen's drive's: on another one it is some other file.
+        if (!onScreen()) return refuse()
         // Another file does not wait for this copy: asking for it drops this one.
         if (preparing?.file == file.id) return
         viewing = view
