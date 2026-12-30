@@ -154,6 +154,28 @@ class KeptFolderTest {
     }
 
     @Test
+    fun aFileChosenWhileAnotherIsBeingCopiedIsCopiedAfterIt() {
+        val more = CompletableDeferred<Unit>()
+        gate = more
+        model.keepOffline(10, true)
+        model.keepOffline(13, true)
+        more.complete(Unit)
+
+        assertEquals(setOf(10, 13), held)
+    }
+
+    @Test
+    fun aFileKeptByItselfIsCopiedAgainAfterItChangesOnTheDrive() {
+        model.keepOffline(10, true)
+        // Its copy is of an older version: it no longer counts.
+        held -= 10
+
+        model.refreshDrive()
+
+        assertEquals(true, 10 in held)
+    }
+
+    @Test
     fun aFailedDownloadCanBeRemovedFromTheList() {
         val file = model.state.entries.first { !it.isFolder }
         model.saving(file.id, "content://saved/1") { throw IOException("no space") }

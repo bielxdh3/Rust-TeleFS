@@ -1183,6 +1183,53 @@ class RealAccountTest {
     }
 
     @Test
+    fun aSendCutOffWithTheProcessGoesOnWhenTheAppIsReopened() {
+        // Never answers: the process dies in the middle of it.
+        drive.importing = { CompletableDeferred<Unit>().await() }
+        withSends().sendsTheLargeFile()
+
+        drive.importing = {}
+        val again = withSends()
+        again.start()
+        again.openDrive(again.state.drives.single().id)
+
+        assertEquals(listOf("content://big"), sends.opened)
+        assertEquals(emptyList<Upload>(), again.state.uploads)
+        assertEquals(emptyList<SavedSend>(), sends.kept)
+    }
+
+    @Test
+    fun aCutOffSendWaitsWhileThePhoneMayNotSend() {
+        drive.importing = { CompletableDeferred<Unit>().await() }
+        withSends().sendsTheLargeFile()
+
+        val again = AppModel(
+            repository = repository, executor = OpenDriveExecutor(), login = login,
+            room = { 0 }, sends = sends, maySend = { false },
+        )
+        again.start()
+        again.openDrive(again.state.drives.single().id)
+
+        assertEquals(emptyList<String>(), sends.opened)
+        assertEquals(UploadStatus.Failed, again.state.uploads.single().status)
+    }
+
+    @Test
+    fun aPickedFileThatDoesNotOpenDoesNotHoldBackTheNext() {
+        onTheDrive()
+
+        model.addFiles {
+            listOf(
+                PickedFile("gone", 1).also { it.content = { throw java.io.IOException("gone") } },
+                PickedFile("here", 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } },
+            )
+        }
+
+        assertEquals(listOf("here"), model.state.entries.map { it.name })
+        assertEquals(true, state.catalogError)
+    }
+
+    @Test
     fun removingAStoppedSendRemovesWhatItSent() {
         drive.importing = { throw BridgeException.Failed("offline", null) }
         val model = withSends()
