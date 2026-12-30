@@ -5361,8 +5361,8 @@ mod tests {
             (crate::i18n::Lang::EnUs, "Sent since the start"),
             (crate::i18n::Lang::PtBr, "Enviado desde o in\u{ed}cio"),
         ] {
-            crate::i18n::set_lang(lang);
             let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
             state.model.page = Page::Uploads;
             state.model.drives = vec![sample_drive("d1", DriveState::Mounted)];
             let harness = harness_for(state, vec2(1_280.0, 2_000.0));
