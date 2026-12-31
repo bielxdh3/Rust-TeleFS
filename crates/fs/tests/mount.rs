@@ -1396,7 +1396,12 @@ fn a_folder_with_a_read_only_file_is_deleted_by_the_shell() {
         .expect("a read-only file opens for delete");
 
     // ends with two NULs
-    let from: Vec<u16> = folder.to_str().unwrap().encode_utf16().chain([0, 0]).collect();
+    let from: Vec<u16> = folder
+        .to_str()
+        .unwrap()
+        .encode_utf16()
+        .chain([0, 0])
+        .collect();
     // SAFETY: a zeroed SHFILEOPSTRUCTW is valid, and the list outlives the call.
     let code = unsafe {
         let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
