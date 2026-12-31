@@ -12,9 +12,23 @@ use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1 << 20;
 const PER_CONNECTION: u64 = 3_000_000;
-const TOLERATED: u64 = 12_000_000;
 
-async fn run(scenario: &str, files: u64, file_mib: u64, buffered: bool, flood: bool) {
+#[derive(Clone, Copy)]
+struct Net {
+    name: &'static str,
+    shared: bool,
+    tolerated: Option<u64>,
+}
+
+const fn net(name: &'static str, shared: bool, tolerated: Option<u64>) -> Net {
+    Net {
+        name,
+        shared,
+        tolerated,
+    }
+}
+
+async fn run(scenario: &str, files: u64, file_mib: u64, buffered: bool, net: Net) {
     let jobs: usize = std::env::var("TELEFS_BENCH_JOBS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -30,8 +44,12 @@ async fn run(scenario: &str, files: u64, file_mib: u64, buffered: bool, flood: b
     for n in (100..20_000).step_by(150) {
         t.stall_upload_call(n, Duration::from_secs(6));
     }
-    if flood {
-        t.set_upload_rate_limit(TOLERATED, 32 * MIB, 10);
+    if net.shared {
+        // the owner's 188 Mbit/s uplink, one queue for every connection
+        t.set_shared_upload_cap(23_500_000);
+    }
+    if let Some(rate) = net.tolerated {
+        t.set_upload_rate_limit(rate, 32 * MIB, 10);
     }
     let storage = Arc::new(TelegramStorage::new(
         t.clone(),
@@ -101,8 +119,8 @@ async fn run(scenario: &str, files: u64, file_mib: u64, buffered: bool, flood: b
     let secs = started.elapsed().as_secs_f64();
     let sent = t.saved_bytes();
     println!(
-        "BENCH {label:<10} {scenario:<8} flood={} seconds={secs:.1} mb_per_s={:.2} flood_waits={} sent_mib={}",
-        u8::from(flood),
+        "BENCH {label:<10} {scenario:<8} net={:<6} seconds={secs:.1} mb_per_s={:.2} flood_waits={} sent_mib={}",
+        net.name,
         sent as f64 / secs / 1e6,
         t.upload_stats().flood_waits,
         sent / MIB,
@@ -114,9 +132,21 @@ async fn upload_throughput() {
     if std::env::var_os("TELEFS_BENCH").is_none() {
         return;
     }
-    for flood in [false, true] {
-        run("iso", 1, 512, false, flood).await;
-        run("8files", 8, 64, false, flood).await;
-        run("ramcopy", 1, 512, true, flood).await;
+    for net in [
+        net("clean", false, None),
+        net("flood", false, Some(12_000_000)),
+        net("shared", true, None),
+    ] {
+        run("iso", 1, 512, false, net).await;
+        run("8files", 8, 64, false, net).await;
+        run("ramcopy", 1, 512, true, net).await;
+    }
+    // long enough for several flood waits
+    for net in [
+        net("tight", false, Some(4_000_000)),
+        net("both", true, Some(4_000_000)),
+    ] {
+        run("iso", 1, 1536, false, net).await;
+        run("ramcopy", 1, 1536, true, net).await;
     }
 }
