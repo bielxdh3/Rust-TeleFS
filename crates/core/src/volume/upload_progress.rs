@@ -90,32 +90,31 @@ pub struct UploadWindow {
 /// The jobs of the upload list (?1 day start, ?2 one package), without the sent files of up to ?3
 /// bytes that are summed per package. `listed` is false for what is only summed: of the files that
 /// show no progress and of the sent ones, all but the newest ?5, and every waiting file of up to
-/// ?4 bytes that the window shows inside a package or not at all.
-const PICKED: &str = "picked AS (
+/// ?4 bytes that the window shows inside a package or not at all. Only narrow columns: ranking
+/// tens of thousands of rows with their names was most of a refresh.
+const PICKED: &str = "marked AS MATERIALIZED (
+    SELECT n.id AS node, n.size, j.attempts, j.updated_at, j.pack, j.pack_first,
+           COALESCE(j.remote_confirmed_at, j.updated_at) AS at,
+           CASE WHEN j.state = 'remote_confirmed' THEN 'confirmed'
+                WHEN j.state IN ('staged', 'queued') AND j.node NOT IN (BUSY)
+                     AND j.node NOT IN (
+                         SELECT node FROM parts WHERE state = 'staged'
+                         UNION ALL SELECT node FROM upload_attempts WHERE dispatched = 1)
+                THEN CASE WHEN j.paused = 1 THEN 'paused' ELSE 'queued' END
+           END AS class
+    FROM upload_jobs j JOIN nodes n ON n.id = j.node
+    WHERE n.deleted = 0 AND n.kind = 1
+      AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
+      AND (?2 IS NULL OR j.pack = ?2)
+      AND NOT (j.state = 'remote_confirmed' AND j.pack IS NOT NULL
+               AND j.pack_first IS NOT NULL AND n.size <= ?3)
+), picked AS MATERIALIZED (
     SELECT *, class IS NULL OR (NOT grouped AND ROW_NUMBER() OVER (
                PARTITION BY class, grouped ORDER BY updated_at DESC, node) <= ?5) AS listed
     FROM (
         SELECT *, IFNULL(size <= ?4 AND (class = 'queued' OR (class = 'paused' AND pack IS NOT NULL
                                    AND pack_first IS NOT NULL)), 0) AS grouped
-        FROM (
-            SELECT n.id AS node, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at,
-                   j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent,
-                   j.last_error, j.pack, j.pack_first,
-                   CASE WHEN j.state = 'remote_confirmed' THEN 'confirmed'
-                        WHEN j.state IN ('staged', 'queued') AND j.node NOT IN (BUSY)
-                             AND NOT EXISTS (SELECT 1 FROM parts p WHERE p.node = j.node
-                                 AND p.version = n.version + 1 AND p.state = 'staged')
-                             AND NOT EXISTS (SELECT 1 FROM upload_attempts a WHERE a.node = j.node
-                                 AND a.version = n.version + 1 AND a.dispatched = 1)
-                        THEN CASE WHEN j.paused = 1 THEN 'paused' ELSE 'queued' END
-                   END AS class
-            FROM upload_jobs j JOIN nodes n ON n.id = j.node
-            WHERE n.deleted = 0 AND n.kind = 1
-              AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
-              AND (?2 IS NULL OR j.pack = ?2)
-              AND NOT (j.state = 'remote_confirmed' AND j.pack IS NOT NULL
-                       AND j.pack_first IS NOT NULL AND n.size <= ?3)
-        )
+        FROM marked
     )
 )";
 
@@ -142,8 +141,7 @@ fn unlisted_files(
                 COUNT(*), SUM(size), SUM((size + ?6 - 1) / ?6), SUM(attempts > 0),
                 SUM(at >= ?7), SUM(CASE WHEN at >= ?7 THEN size ELSE 0 END),
                 SUM(at >= ?8), SUM(CASE WHEN at >= ?8 THEN size ELSE 0 END)
-         FROM (SELECT *, COALESCE(remote_confirmed_at, updated_at) AS at FROM picked
-               WHERE NOT listed)
+         FROM picked WHERE NOT listed
          GROUP BY 1, 2, 3"
     ))?;
     let (day_start_ms, only_pack, summed_max) = scope;
@@ -347,7 +345,13 @@ impl<S: RemoteStorage> Volume<S> {
             };
             let shown = shown.unwrap_or(all);
             let mut statement = c.prepare(
-                &"WITH RECURSIVE PICKED, jobs AS (SELECT * FROM picked WHERE listed),
+                &"WITH RECURSIVE PICKED, jobs AS (
+                     SELECT n.id AS node, j.state, j.paused, j.attempts, j.updated_at,
+                            j.first_byte_at, j.remote_confirmed_at, n.size, n.version,
+                            j.upload_id, n.name, n.parent, j.last_error
+                     FROM picked k JOIN upload_jobs j ON j.node = k.node JOIN nodes n ON n.id = k.node
+                     WHERE k.listed
+                 ),
                  paths(node, parent, path) AS (
                      SELECT node, parent, name FROM jobs
                      UNION ALL
