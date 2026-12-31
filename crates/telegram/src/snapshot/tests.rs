@@ -291,6 +291,7 @@ async fn encrypted_legacy_snapshot_refuses_untrusted_head_routes() {
         routing: routed_to("tampered", 99),
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -317,6 +318,7 @@ async fn encrypted_legacy_snapshot_does_not_trust_a_plaintext_head_flag() {
         routing: routed_to("tampered", 99),
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -354,6 +356,7 @@ async fn encrypted_legacy_fallback_refuses_untrusted_previous_routes() {
         routing: RemoteRouting::default(),
         prev_routing: routed_to("tampered-previous", 99),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -391,6 +394,7 @@ async fn encrypted_legacy_fallback_uses_document_encryption_not_head_flag() {
         routing: RemoteRouting::default(),
         prev_routing: routed_to("tampered-previous", 99),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -571,6 +575,7 @@ async fn a_forked_snapshot_head_is_not_selected_as_the_writable_base() {
             routing: RemoteRouting::default(),
             prev_routing: parent.routing.clone(),
             key_envelope: None,
+            password_hint: None,
         };
         let text = format!("{HEAD_PREFIX}{}", serde_json::to_string(&head).unwrap());
         let message = transport.send_text(peer, &text).await.unwrap();
@@ -824,6 +829,7 @@ fn the_retention_floor_is_the_oldest_retained_snapshot() {
         routing: RemoteRouting::default(),
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     assert_eq!(head(r(500), None).retention_floor_ms(), 500);
     assert_eq!(head(r(500), Some((7, r(300)))).retention_floor_ms(), 300);

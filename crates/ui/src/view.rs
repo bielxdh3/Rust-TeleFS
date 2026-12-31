@@ -709,6 +709,25 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
     });
 }
 
+/// The hint the person wrote for this drive's password, where the password is asked.
+fn saved_hint(ui: &mut egui::Ui, drives: &[telefs_ipc::protocol::DriveInfo], id: &str) {
+    if let Some(hint) = (drives.iter().find(|d| d.id == id)).and_then(|d| d.password_hint.as_ref())
+    {
+        widgets::small_muted(ui, tf!("Password hint: {}", hint));
+    }
+}
+
+fn hint_field(ui: &mut egui::Ui, value: &mut String) {
+    widgets::field(
+        ui,
+        "Password hint (optional)",
+        value,
+        "Not the password itself",
+        false,
+        telefs_core::crypto::MAX_HINT_CHARS,
+    );
+}
+
 fn render_password_step(
     ui: &mut egui::Ui,
     model: &mut Model,
@@ -3191,17 +3210,20 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save settings", busy, false);
                     }
-                    Dialog::Unlock { password, error, .. } => {
+                    Dialog::Unlock { drive, password, error } => {
                         ui.add_space(theme::space::M);
+                        saved_hint(ui, &model.drives, drive);
                         widgets::field(ui, "Drive password", &mut password.0, "Password", true, 256);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitUnlock, "Unlock drive", busy, false);
                     }
-                    Dialog::EnableEncryption { password, confirm, understood, error, .. } => {
+                    Dialog::EnableEncryption { drive, password, confirm, hint, understood, error } => {
                         widgets::banner(ui, widgets::Tone::Warning, widgets::icon::WARNING, "Keep this password safe", "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.", |_| {});
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "New encryption password", &mut password.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm password", &mut confirm.0, "Enter it again", true, 256);
+                        saved_hint(ui, &model.drives, drive);
+                        hint_field(ui, &mut hint.0);
                         ui.checkbox(understood, tr("I understand that losing this password can make encrypted files unreadable."));
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitEnableEncryption, "Enable encryption", busy, false);
@@ -3218,10 +3240,11 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         }
                         dialog_buttons(ui, actions, Action::ConfirmDisableEncryption, "Turn encryption off", busy, true);
                     }
-                    Dialog::ChangePassword { old, new, confirm, error, .. } => {
+                    Dialog::ChangePassword { old, new, confirm, hint, error, .. } => {
                         widgets::field(ui, "Current password", &mut old.0, "Current password", true, 256);
                         widgets::field(ui, "New password", &mut new.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm new password", &mut confirm.0, "Enter it again", true, 256);
+                        hint_field(ui, &mut hint.0);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
@@ -4286,6 +4309,7 @@ mod tests {
             drive: "drive-1".into(),
             password: crate::model::SecretText::default(),
             confirm: crate::model::SecretText::default(),
+            hint: Default::default(),
             understood: false,
             error: None,
         });
@@ -4429,6 +4453,7 @@ mod tests {
                     old: crate::model::SecretText::default(),
                     new: crate::model::SecretText::default(),
                     confirm: crate::model::SecretText::default(),
+                    hint: Default::default(),
                     error: None,
                 },
                 egui::accesskit::Role::PasswordInput,
@@ -4514,6 +4539,7 @@ mod tests {
             last_error: None,
             partly_unmounted: false,
             sync_setting_damaged: false,
+            password_hint: None,
         });
         state.model.available_chats = vec![
             ChatInfo {
@@ -5213,6 +5239,7 @@ mod tests {
             last_error: None,
             partly_unmounted: false,
             sync_setting_damaged: true,
+            password_hint: None,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5270,6 +5297,7 @@ mod tests {
             last_error: None,
             partly_unmounted: false,
             sync_setting_damaged: false,
+            password_hint: None,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5484,6 +5512,7 @@ mod tests {
             drive: "drive-1".into(),
             password: crate::model::SecretText::default(),
             confirm: crate::model::SecretText::default(),
+            hint: Default::default(),
             understood: false,
             error: None,
         });
@@ -5778,6 +5807,7 @@ mod tests {
             last_error: None,
             partly_unmounted: false,
             sync_setting_damaged: false,
+            password_hint: None,
         }
     }
 
@@ -6012,6 +6042,7 @@ mod tests {
             drive: "a".into(),
             password: Default::default(),
             confirm: Default::default(),
+            hint: Default::default(),
             understood: false,
             error: None,
         });

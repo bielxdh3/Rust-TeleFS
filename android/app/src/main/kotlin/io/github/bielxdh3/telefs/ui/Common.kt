@@ -223,13 +223,16 @@ fun PasswordDialog(
     title: String,
     warning: String,
     askOld: Boolean,
-    onDone: (old: String, new: String) -> Unit,
+    onDone: (old: String, new: String, hint: String) -> Unit,
     onClose: () -> Unit,
 ) {
     // Not saveable: a password is never written to the saved state.
     var old by remember { mutableStateOf("") }
     var new by remember { mutableStateOf("") }
     var again by remember { mutableStateOf("") }
+    // Nor the hint: it may hold the password by mistake.
+    var hint by remember { mutableStateOf("") }
+    val revealing = !hintIsSafe(new, hint) || (askOld && !hintIsSafe(old, hint))
     AlertDialog(
         onDismissRequest = onClose,
         shape = RoundedCornerShape(16.dp),
@@ -239,6 +242,17 @@ fun PasswordDialog(
                 if (askOld) SecretField(old, R.string.password_current) { old = it }
                 SecretField(new, R.string.password_new) { new = it }
                 SecretField(again, R.string.password_again) { again = it }
+                TextField(
+                    hint,
+                    { hint = it.take(MAX_HINT) },
+                    Modifier.width(232.dp),
+                    label = { Text(stringResource(R.string.password_hint_label)) },
+                    singleLine = true,
+                    isError = revealing,
+                )
+                if (revealing && new.isNotEmpty()) {
+                    Text(stringResource(R.string.password_hint_reveals), color = MaterialTheme.colorScheme.error)
+                }
                 Text(warning, style = MaterialTheme.typography.bodySmall)
             }
         },
@@ -247,15 +261,31 @@ fun PasswordDialog(
                 MainButton(
                     stringResource(R.string.save),
                     {
-                        onDone(old, new)
+                        onDone(old, new, hint)
                         onClose()
                     },
-                    new.length >= 6 && new == again && (!askOld || old.isNotEmpty()),
+                    new.length >= 6 && new == again && (!askOld || old.isNotEmpty()) && !revealing,
                 )
                 OutlineButton(stringResource(R.string.cancel), onClose)
             }
         },
     )
+}
+
+private const val MAX_HINT = 100
+
+/** As the Rust side decides it: the hint is kept in the clear, so it may not give the password away. */
+internal fun hintIsSafe(password: String, hint: String): Boolean {
+    if (hint.length > MAX_HINT) return false
+    var word = password.filter(Char::isLetterOrDigit).lowercase()
+    var text = hint.filter(Char::isLetterOrDigit).lowercase()
+    // A password that is mostly symbols is compared as typed.
+    if (word.length < 4) {
+        word = password.lowercase()
+        text = hint.lowercase()
+    }
+    if (word.isEmpty()) return true
+    return !(word in text || word.reversed() in text || text.length >= 4 && text.length * 2 >= word.length && text in word)
 }
 
 @Composable

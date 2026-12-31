@@ -200,6 +200,13 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Save cache limit", "Salvar o limite do cache"),
     ("Drive password", "Senha do drive"),
+    ("Password hint: {}", "Dica de senha: {}"),
+    ("Password hint (optional)", "Dica de senha (opcional)"),
+    ("Not the password itself", "Não a própria senha"),
+    (
+        "The hint cannot contain the password.",
+        "A dica não pode conter a senha.",
+    ),
     ("Unlock drive", "Desbloquear o drive"),
     ("Keep this password safe", "Guarde bem esta senha"),
     (

@@ -1485,3 +1485,43 @@ async fn a_part_sends_as_many_chunks_side_by_side_as_the_pc() {
 
     assert_eq!(fake.max_upload_chunks_in_flight(), PC_CHUNKS_PER_PART);
 }
+
+#[test]
+fn a_password_hint_reaches_another_phone_and_never_holds_the_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    fake.set_authorized(true);
+    let phone = registry(&dir.path().join("a"), &fake);
+    let cancel = Cancellation::new();
+    let record = phone.create("Secret", &cancel).unwrap();
+    let keys = MemoryKeyStore::new();
+    phone
+        .enable_encryption(&record.id, &keys, "first-password", &cancel)
+        .unwrap();
+
+    let set = |password: &str, hint: &str| {
+        phone.set_password_hint(&record.id, &keys, password, hint, &cancel)
+    };
+    assert_eq!(
+        code(set("first-password", "the First-Password")),
+        ErrorCode::InvalidName
+    );
+    assert_eq!(code(set("not-it-at-all", "a hint")), ErrorCode::BadPassword);
+    set("first-password", "the usual one").unwrap();
+
+    let other = registry(&dir.path().join("b"), &fake);
+    other.adopt(record.channel_id, &cancel).unwrap();
+    let shown = other.password_hint(&record.id, &cancel).unwrap();
+    assert_eq!(shown.as_deref(), Some("the usual one"));
+
+    phone
+        .change_password(
+            &record.id,
+            &keys,
+            "first-password",
+            "second-password",
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(other.password_hint(&record.id, &cancel).unwrap(), None);
+}

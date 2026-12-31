@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telefs_core::crypto::{
-    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
+    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, hint_is_safe,
+    unlock_key,
 };
 use telefs_core::error::CoreError;
 use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, try_holds_a_catalog};
@@ -116,6 +117,8 @@ pub enum SyncState {
 const PUBLISHED_FILE: &str = "published";
 /// What that head's catalog held.
 const FINGERPRINT_FILE: &str = "fingerprint";
+/// The drive password's hint chosen here; empty once taken away.
+const HINT_FILE: &str = "hint.txt";
 /// This installation's name in the sync log.
 const DEVICE_FILE: &str = "device";
 /// The catalog is an untouched copy of the PC's: it may be thrown away and restored anew.
@@ -309,11 +312,71 @@ impl<T: Transport> Registry<T> {
             let _one = lock(&self.deriving);
             change_password(store, old, new, KdfParams::default())?;
         }
+        // The old password's hint goes with it: a new one is set after this.
+        self.keep_hint(id, "")?;
         let envelope = store.load()?;
         if let Some(opened) = lock(&self.open).get_mut(id) {
             opened.envelope = envelope;
         }
         // The new password is in use now: a list that did not go is posted by the next sync.
+        let _ = self.sync(id, cancel);
+        Ok(())
+    }
+
+    fn keep_hint(&self, id: &str, hint: &str) -> Result<()> {
+        let folder = self.dir.join("drives").join(id);
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| write_atomic(&folder, HINT_FILE, hint.as_bytes()))
+            .map_err(|e| CoreError::Io(e).into())
+    }
+
+    /// What the person wrote to remember the drive's password by, to show where it is asked.
+    /// The channel's, when somebody else posted its list; else what was chosen here.
+    pub fn password_hint(&self, id: &str, cancel: &Cancellation) -> Result<Option<String>> {
+        let record = self.record(id)?;
+        let channel = ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        };
+        let folder = self.dir.join("drives").join(&record.id);
+        let local = std::fs::read_to_string(folder.join(HINT_FILE)).ok();
+        // Out of reach, what is here is shown.
+        let latest = self.head(channel, &cancel.token()).ok().flatten();
+        let ours = latest.is_none() || head_is_ours(&folder, latest.as_ref());
+        let posted = latest.and_then(|(_, head)| head.password_hint);
+        let hint = if ours {
+            local.or(posted)
+        } else {
+            posted.or(local)
+        };
+        Ok(hint.filter(|hint| !hint.is_empty()))
+    }
+
+    /// Keep and publish the hint of the drive's `password`, which it may not contain. An empty
+    /// one takes the hint away. Only for a drive whose file list this phone publishes.
+    pub fn set_password_hint(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        hint: &str,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        let record = self.record(id)?;
+        if !record.encrypted {
+            return Err(ErrorCode::WrongState.into());
+        }
+        let hint = hint.trim();
+        if !hint_is_safe(password, hint) {
+            return Err(ErrorCode::InvalidName.into());
+        }
+        {
+            let _one = lock(&self.deriving);
+            unlock_key(store, password)?;
+        }
+        self.require_ours(&record, cancel)?;
+        self.keep_hint(id, hint)?;
+        // Kept: a list that did not go is posted by the next sync.
         let _ = self.sync(id, cancel);
         Ok(())
     }
@@ -714,9 +777,14 @@ impl<T: Transport> Registry<T> {
         // An encrypted head carries the wrapped key, as the PC's does, for a new device to open.
         // Ours first: after a password change the channel's head still has the old one.
         let envelope = envelope.or_else(|| latest.as_ref()?.1.key_envelope.clone());
-        // With the key: a new password is published although no file changed.
+        let chosen = std::fs::read_to_string(folder.join(HINT_FILE)).ok();
+        let hint = (chosen.clone())
+            .or_else(|| latest.as_ref()?.1.password_hint.clone())
+            .unwrap_or_default();
+        // With the key and its hint: either is published although no file changed.
         let fingerprint: String = (fingerprint.iter())
             .chain(envelope.iter().flatten())
+            .chain(hint.as_bytes())
             .map(|b| format!("{b:02x}"))
             .collect();
         let last = std::fs::read_to_string(folder.join(FINGERPRINT_FILE)).ok();
@@ -729,6 +797,7 @@ impl<T: Transport> Registry<T> {
         };
         let store = store
             .with_key_envelope(envelope)
+            .with_password_hint(chosen)
             .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
         let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);

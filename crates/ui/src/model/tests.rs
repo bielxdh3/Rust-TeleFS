@@ -59,6 +59,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         last_error: None,
         partly_unmounted: false,
         sync_setting_damaged: false,
+        password_hint: None,
     }
 }
 
@@ -1139,7 +1140,8 @@ fn turning_encryption_on_needs_matching_passwords_and_an_acknowledgement() {
         vec![RequestBody::SetEncryption {
             drive: "d1".into(),
             enabled: true,
-            password: Secret::new("correct horse")
+            password: Secret::new("correct horse"),
+            hint: None,
         }]
     );
     let mut enc = drive("d1", DriveState::Stopped);
@@ -1176,7 +1178,8 @@ fn turning_encryption_off_only_affects_new_uploads_and_asks_first() {
         vec![RequestBody::SetEncryption {
             drive: "d1".into(),
             enabled: false,
-            password: Secret::new("")
+            password: Secret::new(""),
+            hint: None,
         }]
     );
 }
@@ -1211,7 +1214,8 @@ fn changing_the_password_checks_both_new_fields_and_the_old_one() {
         vec![RequestBody::ChangePassword {
             drive: "d1".into(),
             old: Secret::new("old password"),
-            new: Secret::new("new password")
+            new: Secret::new("new password"),
+            hint: None,
         }]
     );
     r.reply(
@@ -3708,6 +3712,32 @@ fn the_open_log_updates_by_itself() {
         "{:?}",
         r.sent()
     );
+}
+
+#[test]
+fn a_hint_holding_the_password_is_refused_where_it_is_chosen() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskEnableEncryption("d1".into()));
+    let Some(Dialog::EnableEncryption {
+        password,
+        confirm,
+        hint,
+        understood,
+        ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    *password = SecretText("correct horse".into());
+    *confirm = SecretText("correct horse".into());
+    *hint = SecretText("Correct Horse!".into());
+    *understood = true;
+    r.act(Action::SubmitEnableEncryption);
+    assert!(r.sent().is_empty());
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::EnableEncryption { error: Some(e), .. }) if e.contains("hint")
+    ));
 }
 
 #[test]

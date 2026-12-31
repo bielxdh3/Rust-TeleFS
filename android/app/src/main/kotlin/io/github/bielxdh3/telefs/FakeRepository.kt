@@ -54,6 +54,12 @@ interface Repository {
 
     fun changePassword(id: Int, old: String, password: String): Unit = throw UnsupportedOperationException()
 
+    /** What the person wrote to remember the drive's password by. Asks Telegram: not for the main thread. */
+    fun drivePasswordHint(id: Int): String? = null
+
+    /** Keeps [hint] for the drive's [password], which it may not contain. */
+    fun setPasswordHint(id: Int, password: String, hint: String) = Unit
+
     fun open(drive: Drive, password: String?) = Unit
 
     fun createFolder(parent: Int?, name: String) = Unit

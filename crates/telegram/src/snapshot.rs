@@ -235,6 +235,10 @@ pub struct Head {
     /// password. The blob is authenticated and encrypted independently of the snapshot body.
     #[serde(default)]
     pub key_envelope: Option<Vec<u8>>,
+    /// What the person wrote to remember the drive's password by. In the clear, as it is read
+    /// before the password is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hint: Option<String>,
 }
 
 impl Head {
@@ -253,6 +257,7 @@ pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
+    password_hint: Option<String>,
     sync_position: Option<i64>,
     trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
@@ -268,6 +273,7 @@ impl<T: Transport> SnapshotStore<T> {
             storage,
             key,
             key_envelope: None,
+            password_hint: None,
             sync_position: None,
             trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
@@ -283,6 +289,12 @@ impl<T: Transport> SnapshotStore<T> {
 
     pub fn with_key_envelope(mut self, key_envelope: Option<Vec<u8>>) -> Self {
         self.key_envelope = key_envelope;
+        self
+    }
+
+    /// `None` keeps the hint the current head has; an empty one takes it away.
+    pub fn with_password_hint(mut self, password_hint: Option<String>) -> Self {
+        self.password_hint = password_hint;
         self
     }
 
@@ -424,6 +436,9 @@ impl<T: Transport> SnapshotStore<T> {
                 .as_ref()
                 .map_or_else(RemoteRouting::default, |(_, head)| head.routing.clone()),
             key_envelope: self.key_envelope.clone(),
+            password_hint: (self.password_hint.clone())
+                .or_else(|| current.as_ref()?.1.password_hint.clone())
+                .filter(|hint| self.key.is_some() && !hint.is_empty()),
         };
         let text = format!(
             "{HEAD_PREFIX}{}",
