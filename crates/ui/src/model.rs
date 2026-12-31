@@ -25,6 +25,7 @@ use telefs_ipc::protocol::{
     ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState,
     WriteMode,
 };
+use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
 pub const WINFSP_URL: &str = "https://winfsp.dev/rel/";
@@ -400,6 +401,7 @@ pub enum Action {
         publication_id: [u8; 16],
         paused: bool,
     },
+    DismissLostFiles(DriveId),
     ResumeAllUploads {
         drive: Option<DriveId>,
     },
@@ -596,6 +598,7 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Status,
+    DismissLostFiles,
     ListDrives,
     Transfers,
     UploadProgress,
@@ -710,28 +713,6 @@ fn log_stamp(now: Duration) -> String {
         of_day % 60,
         now.subsec_micros()
     )
-}
-
-/// The time a log line starts with, if it has one.
-fn line_stamp(line: &str) -> Option<&str> {
-    let first = line.split_whitespace().next()?;
-    (first.len() == "2000-01-01T00:00:00.000000Z".len() && first.ends_with('Z'))
-        .then_some(first)
-        .filter(|first| first.contains('T'))
-}
-
-/// The lines logged after `cleared`. A line without a time of its own goes with the one before.
-fn newer_lines(lines: Vec<String>, cleared: &str) -> Vec<String> {
-    let mut newer = false;
-    lines
-        .into_iter()
-        .filter(|line| {
-            if let Some(first) = line_stamp(line) {
-                newer = first > cleared;
-            }
-            newer
-        })
-        .collect()
 }
 
 /// How far back an import reaches.
@@ -896,6 +877,8 @@ pub struct Model {
     last_upload_refresh: Instant,
     last_logs_refresh: Instant,
     pub logs_held: bool,
+    /// Cleared: the panel stays empty until "Refresh" or until the page is opened again.
+    logs_emptied: bool,
     last_routes_refresh: Instant,
     zoom_save_at: Option<Instant>,
     log_copy_until: Option<Instant>,
@@ -1101,6 +1084,7 @@ impl Model {
             last_upload_refresh: now,
             last_logs_refresh: now,
             logs_held: false,
+            logs_emptied: false,
             last_routes_refresh: now,
             zoom_save_at: None,
             log_copy_until: None,
@@ -1218,8 +1202,21 @@ impl Model {
             t.cache_used += s.cache_used;
             t.cache_limit = t.cache_limit.saturating_add(s.cache_limit);
             t.cache_dirty_bytes += s.cache_dirty_bytes;
+            t.ram_only_files += s.ram_only_files;
         }
         t
+    }
+
+    /// What Windows shows when a shutdown or sign-out would lose files.
+    pub fn shutdown_block_reason(&self) -> Option<String> {
+        // an agent that is gone holds nothing any more
+        let files = self.total_transfers().ram_only_files;
+        (matches!(self.connection, Connection::Online) && files > 0).then(|| {
+            tf!(
+                "{} files are only in memory. Wait for TeleFS to upload them.",
+                files
+            )
+        })
     }
 
     /// Files not yet confirmed in Telegram, over every drive.
@@ -1335,6 +1332,7 @@ impl Model {
             self.request(
                 RequestBody::Diagnostics {
                     max_lines: LOG_LINES,
+                    cleared: self.prefs.logs_cleared.clone(),
                 },
                 Pending::LogsPoll,
             );
@@ -1498,6 +1496,9 @@ impl Model {
 
     fn show_page(&mut self, p: Page) {
         self.page = p;
+        if p == Page::About {
+            self.logs_emptied = false;
+        }
         if p == Page::Uploads {
             self.uploads.drive_filter = None;
             self.uploads.ensure_selection();
@@ -1664,6 +1665,15 @@ impl Model {
                 self.request(
                     RequestBody::ResumeUploadPack { drive, pack },
                     Pending::ResumeUploads,
+                );
+            }
+            Action::DismissLostFiles(drive) => {
+                if let Some(d) = self.drives.iter_mut().find(|d| d.id == drive) {
+                    d.lost = Default::default();
+                }
+                self.request(
+                    RequestBody::DismissLostFiles { drive },
+                    Pending::DismissLostFiles,
                 );
             }
             Action::ResumeAllUploads { drive } => {
@@ -2756,10 +2766,12 @@ impl Model {
                 }
             }
             Action::LoadLogs => {
+                self.logs_emptied = false;
                 if self.busy.insert(Busy::Logs) {
                     self.request(
                         RequestBody::Diagnostics {
                             max_lines: LOG_LINES,
+                            cleared: self.prefs.logs_cleared.clone(),
                         },
                         Pending::Logs,
                     );
@@ -2771,16 +2783,33 @@ impl Model {
             }
             Action::HoldLogs(held) => self.logs_held = held,
             Action::ClearLogs => {
-                // up to the last line shown: what was logged after it was never seen
-                let shown = self.logs.iter().rev().find_map(|line| line_stamp(line));
-                let cleared = shown.map(str::to_owned).unwrap_or_else(|| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default();
-                    log_stamp(now)
+                // only from the first to the last line shown: the others were never seen
+                let stamps = || self.logs.iter().filter_map(|line| line_stamp(line));
+                let (mut from, mut to) = match (stamps().min(), stamps().max()) {
+                    (Some(from), Some(to)) => (from.to_owned(), to.to_owned()),
+                    _ => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        (String::new(), log_stamp(now))
+                    }
+                };
+                let ranges = &mut self.prefs.logs_cleared;
+                ranges.retain(|(a, b)| {
+                    let apart = *a > to || *b < from;
+                    if !apart {
+                        from = from.as_str().min(a).to_owned();
+                        to = to.as_str().max(b).to_owned();
+                    }
+                    apart
                 });
-                self.prefs.logs_cleared_at = Some(cleared);
+                ranges.push((from, to));
+                // the oldest goes first: its lines come back, nothing unseen is lost
+                if ranges.len() > MAX_CLEARED_RANGES {
+                    ranges.remove(0);
+                }
                 self.logs.clear();
+                self.logs_emptied = true;
                 self.save_prefs();
             }
             Action::CheckForUpdates => {
@@ -2970,10 +2999,15 @@ impl Model {
     }
 
     fn show_logs(&mut self, lines: Vec<String>) {
-        self.logs = match &self.prefs.logs_cleared_at {
-            Some(cleared) => newer_lines(lines, cleared),
-            None => lines,
-        };
+        // the automatic update goes on, but shows nothing until the user asks
+        if self.logs_emptied {
+            return;
+        }
+        // a reply asked for before a clear still has what was cleared
+        self.logs = uncleared(lines.iter().map(String::as_str), &self.prefs.logs_cleared)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
     }
 
     fn save_prefs(&mut self) {

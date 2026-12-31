@@ -1232,7 +1232,11 @@ impl GrammersTransport {
             );
         }
         if crate::lanes::cuts_pool(error, stalled)
-            && let Some((old, new)) = self.upload_control.failed()
+            && let Some((old, new)) = if crate::lanes::flood_wait(error).is_some() {
+                self.upload_control.flooded_at(crate::lanes::now())
+            } else {
+                self.upload_control.failed()
+            }
         {
             self.lanes.set_connections(new);
             self.close_idle_upload_lanes(new);
@@ -2060,6 +2064,8 @@ impl Transport for GrammersTransport {
         // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
         // retried on the next free connection. The main connection's errors reach the caller.
         let ok = loop {
+            let pace = self.upload_control.pace(bytes.len(), crate::lanes::now());
+            tokio::time::sleep(pace).await;
             // A flood wait pauses every connection: until it is over nothing is sent, and the
             // caller gets the wait that remains.
             if let Some(wait) = self.lanes.pause_error(crate::lanes::now()) {

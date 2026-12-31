@@ -824,6 +824,7 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                 ui.add_space(theme::space::S);
                 restore_outcome_banner(ui);
             }
+            lost_files_banners(ui, model, actions);
             ui.add_space(theme::space::S);
             let content_height = ui.available_height();
             ui.horizontal(|ui| {
@@ -905,6 +906,43 @@ fn restore_outcome_banner(ui: &mut egui::Ui) {
         "The agent may still be processing this restore or may have completed it. Wait for its reply and check the drive before trying again.",
         |_| {},
     );
+}
+
+fn lost_files_banners(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    for drive in model.drives.iter().filter(|d| d.lost.total > 0) {
+        ui.add_space(theme::space::S);
+        let body = tf!(
+            "{}: {} files were only in memory when TeleFS stopped.",
+            drive.name,
+            drive.lost.total
+        );
+        widgets::banner(
+            ui,
+            widgets::Tone::Danger,
+            widgets::icon::WARNING,
+            "Copy these files again",
+            &body,
+            |ui| {
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("lost-files", &drive.id))
+                        .max_height(96.0)
+                        .show(ui, |ui| {
+                            for path in &drive.lost.paths {
+                                widgets::small_muted(ui, path);
+                            }
+                            let more = drive.lost.total - drive.lost.paths.len() as u64;
+                            if more > 0 {
+                                widgets::small_muted(ui, tf!("and {} more", more));
+                            }
+                        });
+                    if widgets::button(ui, widgets::Kind::Ghost, None, "Dismiss", true).clicked() {
+                        actions.push(Action::DismissLostFiles(drive.id.clone()));
+                    }
+                });
+            },
+        );
+    }
 }
 
 fn has_uncovered_restore_uncertainty(model: &Model) -> bool {
@@ -2975,6 +3013,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         }
         _ => false,
     };
+    let in_memory = model.total_transfers().ram_only_files;
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3368,9 +3407,14 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     }
                     Dialog::StopAgent { pending_files, pending_bytes } => {
                         widgets::muted(ui, "Stop the background agent? The desktop window will close after the request completes.");
-                        if *pending_files > 0 {
+                        if *pending_files > 0 || in_memory > 0 {
                             ui.add_space(theme::space::S);
-                            widgets::banner(ui, widgets::Tone::Danger, widgets::icon::WARNING, "Uploads are still pending", &tf!("{} files · {} not yet confirmed", pending_files, format::bytes(*pending_bytes)), |_| {});
+                            let body = if in_memory > 0 {
+                                tf!("{} files are only in memory and are lost if the PC shuts down. Wait for the upload to finish.", in_memory)
+                            } else {
+                                tf!("{} files · {} not yet confirmed", pending_files, format::bytes(*pending_bytes))
+                            };
+                            widgets::banner(ui, widgets::Tone::Danger, widgets::icon::WARNING, "Uploads are still pending", &body, |_| {});
                         }
                         dialog_buttons(ui, actions, Action::ConfirmStopAgent, "Stop agent", busy, true);
                     }
@@ -3676,6 +3720,7 @@ pub struct DesktopApp {
     platform: PlatformRuntime,
     cache: ViewCache,
     tray_entries: Vec<TrayEntry>,
+    shutdown_reason: Option<String>,
     first_frame: crate::window::FirstFrameVisibility,
 }
 
@@ -3691,6 +3736,7 @@ impl DesktopApp {
             platform,
             cache: ViewCache::default(),
             tray_entries: Vec::new(),
+            shutdown_reason: None,
             first_frame: crate::window::FirstFrameVisibility::new(start_visible),
         }
     }
@@ -3740,6 +3786,16 @@ impl eframe::App for DesktopApp {
                     .effect_failed("update the notification-area menu", &error);
             }
             self.tray_entries = entries;
+        }
+
+        let reason = self.controller.model.shutdown_block_reason();
+        if self.shutdown_reason != reason {
+            if let Err(error) = self.platform.sync_shutdown_block(reason.as_deref()) {
+                self.controller
+                    .model
+                    .effect_failed("ask Windows to wait", &error);
+            }
+            self.shutdown_reason = reason;
         }
 
         let effects = self.controller.model.take_effects();
@@ -3936,6 +3992,59 @@ mod tests {
                     .is_some(),
                 on_phone,
                 "phone line for {via:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_says_how_many_files_are_only_in_memory() {
+        for (lang, words) in [
+            (Lang::EnUs, "3 files are only in memory"),
+            (Lang::PtBr, "3 arquivos estão só na memória"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.transfers.insert(
+                "drive-1".into(),
+                telefs_ipc::protocol::TransferInfo {
+                    queued: 3,
+                    ram_only_files: 3,
+                    ..Default::default()
+                },
+            );
+            state.model.dialog = Some(Dialog::StopAgent {
+                pending_files: 3,
+                pending_bytes: 512,
+            });
+            let harness = harness_for(state, vec2(1_080.0, 900.0));
+            harness.get_by_label_contains(words);
+        }
+    }
+
+    #[test]
+    fn lost_files_are_named_on_screen_until_dismissed() {
+        for (lang, title, button) in [
+            (Lang::EnUs, "Copy these files again", "Dismiss"),
+            (Lang::PtBr, "Copie estes arquivos novamente", "Dispensar"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("drive-1", DriveState::Mounted)];
+            state.model.drives[0].lost = telefs_ipc::protocol::LostFiles {
+                paths: vec!["/photos/new.bin".into()],
+                total: 3,
+            };
+            let id = "drive-1".to_string();
+            let mut harness = harness_for(state, vec2(1_080.0, 900.0));
+            assert!(harness.query_all_by_label_contains(title).next().is_some());
+            harness.get_by_label_contains("/photos/new.bin");
+            harness.get_by_label(button).click();
+            harness.run_steps(3);
+            assert!(
+                harness
+                    .state()
+                    .actions
+                    .contains(&Action::DismissLostFiles(id))
             );
         }
     }
@@ -4538,6 +4647,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: false,
             password_hint: None,
         });
@@ -5238,6 +5348,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: true,
             password_hint: None,
         });
@@ -5296,6 +5407,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: false,
             password_hint: None,
         });
@@ -5780,6 +5892,58 @@ mod tests {
         assert!(!polls(&mut harness, 20), "scrolled up: the lines stay put");
     }
 
+    /// The log page with 300 lines, and whether the model asks for the log `after` seconds on.
+    fn log_page() -> Harness<'static, TestUi> {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.logs = (0..300).map(|line| format!("line {line}")).collect();
+        harness_for(state, vec2(1_280.0, 1_400.0))
+    }
+
+    fn asks_for_the_log(harness: &mut Harness<'static, TestUi>, after: u64) -> bool {
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(after);
+        let model = &mut harness.state_mut().model;
+        model.handle(crate::backend::Incoming::Connected);
+        model.take_requests();
+        model.tick(later, 1_800_000_000);
+        model
+            .take_requests()
+            .iter()
+            .any(|(_, body)| matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. }))
+    }
+
+    #[test]
+    fn a_click_on_a_log_line_selects_nothing_and_holds_nothing() {
+        let mut harness = log_page();
+        harness.get_by_label("line 299").click();
+        harness.run_steps(5);
+        assert!(asks_for_the_log(&mut harness, 10));
+    }
+
+    #[test]
+    fn a_log_cleared_while_scrolled_up_follows_the_new_lines() {
+        let mut harness = log_page();
+        let log = harness
+            .get_by_role_and_label(egui::accesskit::Role::Group, "Agent log lines")
+            .rect();
+        harness.hover_at(log.center());
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 600.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(10);
+        harness.get_by_label("Clear logs").click();
+        harness.run_steps(5);
+        for count in [1, 300] {
+            harness.state_mut().model.logs = (0..count).map(|n| format!("new {n}")).collect();
+            harness.run_steps(5);
+        }
+        assert!(asks_for_the_log(&mut harness, 10));
+    }
+
     fn sample_drive(id: &str, state: DriveState) -> DriveInfo {
         DriveInfo {
             id: id.into(),
@@ -5806,6 +5970,7 @@ mod tests {
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: false,
             password_hint: None,
         }

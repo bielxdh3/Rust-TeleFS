@@ -153,6 +153,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Clipboard text is not valid Unicode",
         "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
     ),
+    (
+        "cleared is too large",
+        "o hist\u{00f3}rico de limpeza \u{00e9} grande demais",
+    ),
     ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
     (
@@ -390,6 +394,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Cancel", "Cancelar"),
     ("Working…", "Trabalhando…"),
     ("Dismiss notification", "Dispensar o aviso"),
+    ("Dismiss", "Dispensar"),
     ("{} pending", "{} pendentes"),
     (
         "{} pending · {} dirty cache data",
@@ -1302,6 +1307,21 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Sent: {} files · {}", "Enviado: {} arquivos · {}"),
     ("All packages", "Todos os pacotes"),
+    ("Previous package", "Pacote anterior"),
+    ("Next package", "Próximo pacote"),
+    ("Package {}", "Pacote {}"),
+    (
+        "1 package so far · Windows is still copying",
+        "1 pacote até agora · o Windows ainda está copiando",
+    ),
+    (
+        "{} packages so far · Windows is still copying",
+        "{} pacotes até agora · o Windows ainda está copiando",
+    ),
+    (
+        "{} files sent, {} waiting so far",
+        "{} arquivos enviados, {} na fila até agora",
+    ),
     ("Previous", "Anterior"),
     ("Cancel all uploads?", "Cancelar todos os envios?"),
     ("Cancel all uploads", "Cancelar todos os envios"),
@@ -1391,4 +1411,19 @@ pub static PT_B: &[(&str, &str)] = &[
         "Uploads are still running from memory; change this after they finish.",
         "Ainda há envios saindo da memória; mude isto depois que terminarem.",
     ),
+    (
+        "{} files are only in memory. Wait for TeleFS to upload them.",
+        "{} arquivos estão só na memória. Espere o TeleFS enviá-los.",
+    ),
+    (
+        "{} files are only in memory and are lost if the PC shuts down. Wait for the upload to finish.",
+        "{} arquivos estão só na memória e serão perdidos se o PC desligar. Espere o envio terminar.",
+    ),
+    ("Copy these files again", "Copie estes arquivos novamente"),
+    (
+        "{}: {} files were only in memory when TeleFS stopped.",
+        "{}: {} arquivos estavam só na memória quando o TeleFS parou.",
+    ),
+    ("and {} more", "e mais {}"),
+    ("ask Windows to wait", "pedir ao Windows para esperar"),
 ];

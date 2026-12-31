@@ -1463,6 +1463,57 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
     assert_eq!(all.retrying, half);
 }
 
+/// Regression: waiting rows were left out of a full frame before finished ones.
+#[test]
+fn a_full_frame_drops_finished_rows_before_waiting_ones() {
+    let row = |node: u64, state| UploadFileProgress {
+        node,
+        publication_id: [1; 16],
+        path: "p".repeat(1_000),
+        name: "n".into(),
+        size: 100,
+        part_size_bytes: 25,
+        total_parts: 4,
+        confirmed_parts: 0,
+        in_flight_parts: 0,
+        started_at_ms: None,
+        finished_at_ms: None,
+        bytes_sent: 0,
+        state,
+        retries: 0,
+        error: None,
+    };
+    let frame = (telefs_ipc::frame::MAX_FRAME / 1_000) as u64;
+    let waiting = frame / 2;
+    let files = (0..frame)
+        .map(|node| row(node, UploadFileState::Confirmed))
+        .chain((frame..frame + waiting).map(|node| row(node, UploadFileState::Queued)))
+        .collect();
+    let mut drives = [DriveUploadProgress {
+        drive: "d1".into(),
+        stats: Default::default(),
+        files,
+        sample: UploadThroughputSample {
+            sampled_at_ms: 0,
+            bytes_per_sec: 0,
+        },
+        confirmed_today: 0,
+        telegram_wait_secs: 0,
+        omitted: Default::default(),
+        transfer_since_ms: None,
+        packs: Vec::new(),
+    }];
+
+    fit_one_frame(&mut drives, 0);
+
+    let kept = drives[0]
+        .files
+        .iter()
+        .filter(|file| file.state == UploadFileState::Queued)
+        .count() as u64;
+    assert_eq!(kept, waiting);
+}
+
 #[test]
 fn package_totals_count_against_the_frame() {
     let count = (telefs_ipc::frame::MAX_FRAME / 100) as u64;
@@ -1520,7 +1571,7 @@ fn a_failed_packaged_file_is_marked_as_having_its_own_row() {
         pack: Some((1, 1)),
     };
 
-    let (rows, packs) = group_packs(vec![failed], &mut UploadTotals::default(), 0, None);
+    let (rows, packs) = group_packs(vec![failed], &[], &mut UploadTotals::default(), 0, None);
 
     assert_eq!(rows.len(), 1);
     assert_eq!((packs[0].files, packs[0].rows), (1, 1));
@@ -1552,7 +1603,7 @@ fn a_copy_still_being_sent_counts_the_files_it_sent_long_ago() {
     ];
 
     let mut totals = UploadTotals::default();
-    group_packs(files, &mut totals, 2 * RECENT_FINISHED_MS, None);
+    group_packs(files, &[], &mut totals, 2 * RECENT_FINISHED_MS, None);
 
     assert_eq!((totals.finished_files, totals.sent_bytes), (1, 10));
     assert_eq!(totals.total_bytes, 20);
@@ -1655,4 +1706,114 @@ fn a_mass_delete_is_announced_once_when_it_starts() {
     assert!(mass_delete_started(99, 100));
     assert!(mass_delete_started(0, 500));
     assert!(!mass_delete_started(100, 900));
+}
+
+/// 55 000 small files still to send, plus paused, sent and large ones.
+fn large_backlog(dir: &Path, now_ms: i64) -> Volume<telefs_core::storage::MemoryStorage> {
+    let volume = Volume::open(
+        &dir.join("volume"),
+        Arc::new(telefs_core::storage::MemoryStorage::new()),
+        telefs_core::volume::VolumeConfig::default(),
+    )
+    .unwrap();
+    let mut db = rusqlite::Connection::open(dir.join("volume").join("catalog.db")).unwrap();
+    let tx = db.transaction().unwrap();
+    // (prefix, files, size, final state, paused)
+    for (prefix, count, size, state, paused) in [
+        ("s", 8_000, 700, "remote_confirmed", 0),
+        ("q", 55_000, 900, "queued", 0),
+        ("p", 6_000, 500, "queued", 1),
+        ("l", 10, 3 << 20, "queued", 0),
+        ("f", 3, 800, "failed", 0),
+    ] {
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime)
+             SELECT 1, ?1 || i, upper(?1) || i, 1, ?3, 0, 0 FROM n",
+            (prefix, count, size),
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO upload_jobs(node, state, updated_at, paused)
+             SELECT id, 'staged', ?2 - id % 1000, ?3 FROM nodes WHERE name GLOB ?1 || '[0-9]*'",
+            (prefix, now_ms, paused),
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE upload_jobs SET state = ?2
+             WHERE node IN (SELECT id FROM nodes WHERE name GLOB ?1 || '[0-9]*')",
+            (prefix, state),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    volume
+}
+
+/// The owner's copy of 55 000 small files: every refresh read each unsent one as a row.
+#[test]
+fn a_large_backlog_is_summed_and_the_screen_says_the_same() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = 1_800_000_000_000;
+    let recent = now_ms - RECENT_FINISHED_MS;
+    let volume = large_backlog(dir.path(), now_ms);
+    for grouping in [false, true] {
+        // `None`: every file read as before, `Some`: what a refresh reads
+        let reply = |rows: Option<usize>| {
+            let started = Instant::now();
+            let small = grouping.then_some(BUNDLE_MAX_FILE);
+            let window = match rows {
+                Some(rows) => volume
+                    .upload_progress_window(0, small, recent, recent, rows)
+                    .unwrap(),
+                None => {
+                    let (files, sent) = match small {
+                        Some(max) => volume.upload_progress_grouped(0, max, recent).unwrap(),
+                        None => (volume.upload_progress(0).unwrap().0, Vec::new()),
+                    };
+                    UploadWindow {
+                        files,
+                        sent,
+                        unlisted: Vec::new(),
+                    }
+                }
+            };
+            let read = window.files.len();
+            assert!(window_has_unsent(&window));
+            let (files, packs, omitted) = drive_rows(window, grouping, now_ms, Some(recent));
+            let mut drives = [DriveUploadProgress {
+                drive: "d1".into(),
+                stats: transfer_info(&volume.stats().unwrap()),
+                files,
+                sample: UploadThroughputSample {
+                    sampled_at_ms: now_ms,
+                    bytes_per_sec: 0,
+                },
+                confirmed_today: 0,
+                telegram_wait_secs: 0,
+                omitted,
+                transfer_since_ms: Some(recent),
+                packs,
+            }];
+            fit_one_frame(&mut drives, now_ms);
+            let [drive] = drives;
+            // not captured by the test harness: the numbers show in the CI log
+            let _ = writeln!(
+                std::io::stderr(),
+                "uploads refresh: grouping={grouping} limit={rows:?} rows_read={read} took={:?}",
+                started.elapsed()
+            );
+            (drive, read)
+        };
+        let (all, _) = reply(None);
+        let (shown, read) = reply(Some(ROWS_LISTED));
+        assert!(read <= 3 * ROWS_LISTED + 100, "rows read: {read}");
+        assert_eq!(shown.files, all.files);
+        assert_eq!(shown.packs, all.packs);
+        assert_eq!(shown.omitted, all.omitted);
+        for row in &shown.files {
+            assert!(serde_json::to_vec(row).unwrap().len() > 200);
+        }
+    }
 }

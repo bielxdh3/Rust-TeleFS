@@ -260,6 +260,8 @@ struct Inner {
     /// Bytes per second an upload is paced to (0 = unlimited).
     throughput: u64,
     max_part_size: Option<u64>,
+    /// (chunk requests per part, bytes per chunk request); `None` sends a part in one request.
+    upload_chunks: Option<(usize, u64)>,
     get_bytes: u64,
     inflight: [u64; 3],
     max_inflight: [u64; 3],
@@ -346,6 +348,11 @@ impl MemoryStorage {
 
     pub fn set_max_part_size(&self, n: u64) {
         self.inner().max_part_size = Some(n);
+    }
+
+    /// Split every upload into chunk requests, as a chunked backend does.
+    pub fn set_upload_chunks(&self, per_part: usize, size: u64) {
+        self.inner().upload_chunks = Some((per_part, size));
     }
 
     /// Total bytes returned by `get_range`.
@@ -527,6 +534,18 @@ impl MemoryStorage {
 }
 
 impl RemoteStorage for MemoryStorage {
+    fn upload_chunks_per_part(&self) -> usize {
+        self.inner()
+            .upload_chunks
+            .map_or(1, |(per_part, _)| per_part)
+    }
+
+    fn upload_chunk_size(&self) -> u64 {
+        self.inner()
+            .upload_chunks
+            .map_or(u64::MAX, |(_, size)| size)
+    }
+
     fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
         true // one namespace
     }

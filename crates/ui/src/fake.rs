@@ -82,6 +82,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
         partly_unmounted: false,
+        lost: Default::default(),
         sync_setting_damaged: false,
         password_hint: None,
     }
@@ -300,6 +301,7 @@ impl FakeAgent {
                     mounted_at: None,
                     last_error: None,
                     partly_unmounted: false,
+                    lost: Default::default(),
                     sync_setting_damaged: false,
                     password_hint: None,
                 };
@@ -430,6 +432,7 @@ impl FakeAgent {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::Ack)
             }
+            DismissLostFiles { .. } => Ok(ResponseBody::Ack),
             PauseAllUploads { drive } | ResumeAllUploads { drive } => {
                 if let Some(drive) = drive {
                     Self::find(&mut s, &drive)?;
@@ -782,7 +785,7 @@ impl FakeAgent {
                     drive,
                 })
             }
-            Diagnostics { max_lines } => {
+            Diagnostics { max_lines, .. } => {
                 let n = s.logs.len().saturating_sub(max_lines as usize);
                 Ok(ResponseBody::Logs {
                     lines: s.logs[n..].to_vec(),

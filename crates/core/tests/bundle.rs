@@ -1551,6 +1551,24 @@ async fn the_progress_of_one_package_holds_only_its_files() {
     assert_eq!(paths, ["/a", "/b", "/c"]);
 }
 
+/// The window only sums packaged files already sent: reading each one as a row, every second,
+/// took most of a refresh with tens of thousands of them.
+#[tokio::test]
+async fn sent_packaged_files_are_summed_instead_of_listed() {
+    let fx = bundling(&THREE).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    let (rows, sent) = fx.vol.upload_progress_grouped(0, MIB, 0).unwrap();
+
+    assert!(rows.is_empty(), "{rows:?}");
+    let [pack] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let bytes: u64 = THREE.iter().map(|file| file.2 as u64).sum();
+    assert_eq!((pack.files, pack.bytes), (3, bytes));
+    assert_eq!((pack.since_files, pack.since_bytes), (3, bytes));
+}
+
 /// "Cancel all" that cannot commit must leave every file as it was, bytes included.
 #[tokio::test]
 async fn a_cancel_all_that_fails_loses_no_data() {

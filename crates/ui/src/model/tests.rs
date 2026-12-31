@@ -58,6 +58,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
         partly_unmounted: false,
+        lost: Default::default(),
         sync_setting_damaged: false,
         password_hint: None,
     }
@@ -2504,7 +2505,8 @@ fn diagnostics_fetch_and_copy_the_log() {
     assert_eq!(
         r.sent(),
         vec![RequestBody::Diagnostics {
-            max_lines: LOG_LINES
+            max_lines: LOG_LINES,
+            cleared: Vec::new(),
         }]
     );
     r.reply(
@@ -3687,6 +3689,64 @@ fn load_logs(r: &mut Rig, lines: &[&str]) {
     );
 }
 
+/// Ask for the log and answer with what the agent would read from `dir`.
+fn load_from_files(r: &mut Rig, dir: &std::path::Path) {
+    r.mark();
+    r.act(Action::LoadLogs);
+    let request = r
+        .sent()
+        .into_iter()
+        .find(|b| matches!(b, RequestBody::Diagnostics { .. }))
+        .expect("the log is asked for");
+    let lines = telefs_agent::logging::diagnostics(dir, &request);
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs { lines }),
+    );
+}
+
+#[test]
+fn clearing_keeps_every_line_that_was_never_on_screen() {
+    let line = |day: &str, n: usize| {
+        format!(
+            "{day}T10:{:02}:{:02}.000000Z  INFO line {n}",
+            n / 60,
+            n % 60
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let write = |day: &str, lines: &[String]| {
+        let text = lines.join("\n") + "\n";
+        std::fs::write(dir.path().join(format!("agent.log.{day}")), text).unwrap();
+    };
+    let mut yesterday: Vec<String> = (0..100).map(|n| line("2026-12-30", n)).collect();
+    yesterday.insert(51, "  a line without a time".into());
+    let mut today: Vec<String> = (0..250).map(|n| line("2026-12-31", n)).collect();
+    write("2026-12-30", &yesterday);
+    write("2026-12-31", &today);
+
+    let mut r = Rig::logged_in(vec![]);
+    load_from_files(&mut r, dir.path());
+    assert_eq!(r.m().logs, today[50..]);
+    r.act(Action::ClearLogs);
+    load_from_files(&mut r, dir.path());
+    let unseen = [&yesterday[..], &today[..50]].concat();
+    assert_eq!(r.m().logs, unseen);
+
+    // a new line, then the next day's file
+    today.push(line("2026-12-31", 250));
+    write("2026-12-31", &today);
+    let tomorrow = [line("2027-01-01", 0)];
+    write("2027-01-01", &tomorrow);
+    load_from_files(&mut r, dir.path());
+    let fresh = [&unseen[..], &today[250..], &tomorrow[..]].concat();
+    assert_eq!(r.m().logs, fresh);
+
+    r.act(Action::ClearLogs);
+    load_from_files(&mut r, dir.path());
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+}
+
 #[test]
 fn clearing_removes_only_what_was_shown() {
     let shown = "2000-01-01T00:00:00.000000Z  INFO shown";
@@ -3783,4 +3843,94 @@ fn a_refused_compression_switch_goes_back() {
         Err(ReplyError::Transport("request timed out".into())),
     );
     assert!(!r.m().compress_offline.contains("d1"));
+}
+
+/// Owner decision: after "Clear logs" the panel stays empty until the user asks again.
+#[test]
+fn a_cleared_log_stays_empty_until_the_user_asks() {
+    let older = "2000-01-01T00:00:00.000000Z  INFO never shown";
+    let shown = "2000-01-01T00:00:01.000000Z  INFO shown";
+    let asked = |r: &mut Rig| {
+        r.sent()
+            .iter()
+            .any(|b| matches!(b, RequestBody::Diagnostics { .. }))
+    };
+    let answer = |r: &mut Rig| {
+        r.reply(
+            |b| matches!(b, RequestBody::Diagnostics { .. }),
+            Ok(ResponseBody::Logs {
+                lines: vec![older.into(), shown.into()],
+            }),
+        );
+    };
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::Navigate(Page::About));
+    load_logs(&mut r, &[shown]);
+
+    // the automatic update was already on its way at the click
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    r.act(Action::ClearLogs);
+    answer(&mut r);
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // nor do the next ones fill it
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    answer(&mut r);
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // "Refresh": the line never shown is there, and the log updates by itself again
+    r.act(Action::LoadLogs);
+    answer(&mut r);
+    assert_eq!(r.m().logs, vec![older.to_string()]);
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    answer(&mut r);
+
+    // opening the page again does the same
+    r.act(Action::ClearLogs);
+    r.act(Action::Navigate(Page::Drives));
+    r.act(Action::Navigate(Page::About));
+    r.mark();
+    r.advance(10.0);
+    let fresh = "2000-01-01T00:00:02.000000Z  INFO fresh";
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: vec![fresh.into()],
+        }),
+    );
+    assert_eq!(r.m().logs, vec![fresh.to_string()]);
+}
+
+#[test]
+fn windows_is_told_how_many_files_are_only_in_memory() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    let mut count = |ram_only_files| {
+        r.event(Event::Transfers(DriveTransfers {
+            drive: "d1".into(),
+            stats: TransferInfo {
+                ram_only_files,
+                ..TransferInfo::default()
+            },
+        }));
+        r.m().shutdown_block_reason()
+    };
+    assert!(count(3).unwrap().contains('3'));
+    assert_eq!(count(0), None);
+}
+
+#[test]
+fn dismissing_the_lost_files_tells_the_agent() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.mark();
+    r.act(Action::DismissLostFiles("d1".into()));
+    assert!(
+        r.sent()
+            .contains(&RequestBody::DismissLostFiles { drive: "d1".into() })
+    );
 }

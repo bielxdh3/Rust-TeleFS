@@ -344,7 +344,10 @@ mod tests {
         let mut client = Client::new(client);
 
         match client
-            .call(RequestBody::Diagnostics { max_lines: 1000 })
+            .call(RequestBody::Diagnostics {
+                max_lines: 1000,
+                cleared: Vec::new(),
+            })
             .await
         {
             Err(ClientError::Server(error)) => assert_eq!(error.code, ErrorCode::TooLarge),
