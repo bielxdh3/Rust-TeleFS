@@ -1265,6 +1265,8 @@ impl Transport for FakeTransport {
         }
 
         loop {
+            let pace = self.upload_control.pace(byte_count, crate::lanes::now());
+            tokio::time::sleep(pace).await;
             if let Some(wait) = self.lane_board.pause_error(crate::lanes::now()) {
                 return Err(wait);
             }
@@ -1331,7 +1333,11 @@ impl Transport for FakeTransport {
                     let fixed = self.g().fixed_upload_connections;
                     if crate::lanes::cuts_pool(&error, false)
                         && (!fixed || flood_wait.is_some())
-                        && let Some((old, new)) = self.upload_control.failed_at(now)
+                        && let Some((old, new)) = if flood_wait.is_some() {
+                            self.upload_control.flooded_at(now)
+                        } else {
+                            self.upload_control.failed_at(now)
+                        }
                     {
                         self.lane_board.set_connections(new);
                         crate::lanes::log_connection_change(old, new, "fake upload failure");

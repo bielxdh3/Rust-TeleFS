@@ -741,7 +741,28 @@ struct ChunkBatch {
     rtt_nanos: u128,
 }
 
+/// Share of the rate that ran into a flood wait that is sent afterwards: the first guess, and
+/// each later cut.
+const FIRST_PACE: f64 = 0.7;
+const PACE_CUT: f64 = 0.8;
+/// How often, and by how much, a held rate is tried higher while no flood wait answers.
+const PACE_PROBE_EVERY: Duration = Duration::from_secs(10);
+const PACE_PROBE: f64 = 1.03;
+/// The slowest rate ever held, in bytes per second.
+const PACE_FLOOR: f64 = (512 * 1024) as f64;
+
+/// Spaces chunk starts so that the rate Telegram tolerated is held.
+struct Pace {
+    rate: f64,
+    /// When the next chunk may start.
+    next: Instant,
+    /// The last cut or probe.
+    changed: Instant,
+}
+
 struct ControllerState {
+    /// Set by the first flood wait.
+    pace: Option<Pace>,
     connections: usize,
     window: usize,
     last_throughput: Option<f64>,
@@ -792,6 +813,7 @@ impl Default for UploadController {
     fn default() -> Self {
         Self {
             state: Mutex::new(ControllerState {
+                pace: None,
                 connections: INITIAL_UPLOAD_CONNECTIONS,
                 window: INITIAL_UPLOAD_CHUNK_WINDOW,
                 last_throughput: None,
@@ -974,10 +996,52 @@ impl UploadController {
     }
 
     pub fn failed_at(&self, now: Instant) -> Option<(usize, usize)> {
+        self.cut_at(now, FAILURE_FLOOR)
+    }
+
+    /// A flood wait is about the rate, not about a connection: the rate is lowered and held, and
+    /// the pool is not cut below the size it starts with.
+    pub fn flooded_at(&self, now: Instant) -> Option<(usize, usize)> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let repeated = state
+                .last_decrease
+                .is_some_and(|last| now.saturating_duration_since(last) < ONE_BURST);
+            let measured = match &state.pace {
+                Some(pace) => Some(pace.rate * PACE_CUT),
+                None => state.last_throughput.map(|rate| rate * FIRST_PACE),
+            };
+            if let Some(rate) = measured.filter(|_| !repeated) {
+                state.pace = Some(Pace {
+                    rate: rate.max(PACE_FLOOR),
+                    next: now,
+                    changed: now,
+                });
+            }
+        }
+        self.cut_at(now, INITIAL_UPLOAD_CONNECTIONS)
+    }
+
+    /// How long a chunk of `bytes` waits before it starts, so that the held rate is not passed.
+    pub fn pace(&self, bytes: usize, now: Instant) -> Duration {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pace) = state.pace.as_mut() else {
+            return Duration::ZERO;
+        };
+        if now.saturating_duration_since(pace.changed) >= PACE_PROBE_EVERY {
+            pace.rate *= PACE_PROBE;
+            pace.changed = now;
+        }
+        let start = pace.next.max(now);
+        pace.next = start + Duration::from_secs_f64(bytes as f64 / pace.rate);
+        start.saturating_duration_since(now)
+    }
+
+    fn cut_at(&self, now: Instant, floor: usize) -> Option<(usize, usize)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.no_growth_until = Some(now + GROWTH_COOLDOWN);
         let old = state.connections;
-        let new = (old / 2).max(FAILURE_FLOOR).min(old);
+        let new = (old / 2).max(floor).min(old);
         let same_burst = state
             .last_decrease
             .is_some_and(|last| now.saturating_duration_since(last) < ONE_BURST);
