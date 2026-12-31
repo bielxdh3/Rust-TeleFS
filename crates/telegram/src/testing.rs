@@ -1807,7 +1807,7 @@ mod tests {
         for job in 0..32u32 {
             let (fake, sent) = (fake.clone(), sent.clone());
             jobs.spawn(async move {
-                for n in 0.. {
+                for n in 0..125 {
                     let part = n * 32 + job;
                     let data = vec![7; CHUNK];
                     while Transport::save_file_part(&*fake, 1, part, 4000, true, data.clone())
