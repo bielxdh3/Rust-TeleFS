@@ -23,6 +23,7 @@ use telefs_ipc::protocol::{
     MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
     TransferInfo, UploadFileState, WriteMode,
 };
+use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
 pub const WINFSP_URL: &str = "https://winfsp.dev/rel/";
@@ -643,28 +644,6 @@ fn log_stamp(now: Duration) -> String {
     )
 }
 
-/// The time a log line starts with, if it has one.
-fn line_stamp(line: &str) -> Option<&str> {
-    let first = line.split_whitespace().next()?;
-    (first.len() == "2000-01-01T00:00:00.000000Z".len() && first.ends_with('Z'))
-        .then_some(first)
-        .filter(|first| first.contains('T'))
-}
-
-/// The lines logged after `cleared`. A line without a time of its own goes with the one before.
-fn newer_lines(lines: Vec<String>, cleared: &str) -> Vec<String> {
-    let mut newer = false;
-    lines
-        .into_iter()
-        .filter(|line| {
-            if let Some(first) = line_stamp(line) {
-                newer = first > cleared;
-            }
-            newer
-        })
-        .collect()
-}
-
 /// How far back an import reaches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ImportPeriod {
@@ -1241,6 +1220,7 @@ impl Model {
             self.request(
                 RequestBody::Diagnostics {
                     max_lines: LOG_LINES,
+                    cleared: self.prefs.logs_cleared.clone(),
                 },
                 Pending::LogsPoll,
             );
@@ -2396,6 +2376,7 @@ impl Model {
                     self.request(
                         RequestBody::Diagnostics {
                             max_lines: LOG_LINES,
+                            cleared: self.prefs.logs_cleared.clone(),
                         },
                         Pending::Logs,
                     );
@@ -2407,15 +2388,31 @@ impl Model {
             }
             Action::HoldLogs(held) => self.logs_held = held,
             Action::ClearLogs => {
-                // up to the last line shown: what was logged after it was never seen
-                let shown = self.logs.iter().rev().find_map(|line| line_stamp(line));
-                let cleared = shown.map(str::to_owned).unwrap_or_else(|| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default();
-                    log_stamp(now)
+                // only from the first to the last line shown: the others were never seen
+                let stamps = || self.logs.iter().filter_map(|line| line_stamp(line));
+                let (mut from, mut to) = match (stamps().min(), stamps().max()) {
+                    (Some(from), Some(to)) => (from.to_owned(), to.to_owned()),
+                    _ => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        (String::new(), log_stamp(now))
+                    }
+                };
+                let ranges = &mut self.prefs.logs_cleared;
+                ranges.retain(|(a, b)| {
+                    let apart = *a > to || *b < from;
+                    if !apart {
+                        from = from.as_str().min(a).to_owned();
+                        to = to.as_str().max(b).to_owned();
+                    }
+                    apart
                 });
-                self.prefs.logs_cleared_at = Some(cleared);
+                ranges.push((from, to));
+                // the oldest goes first: its lines come back, nothing unseen is lost
+                if ranges.len() > MAX_CLEARED_RANGES {
+                    ranges.remove(0);
+                }
                 self.logs.clear();
                 self.save_prefs();
             }
@@ -2577,10 +2574,11 @@ impl Model {
     }
 
     fn show_logs(&mut self, lines: Vec<String>) {
-        self.logs = match &self.prefs.logs_cleared_at {
-            Some(cleared) => newer_lines(lines, cleared),
-            None => lines,
-        };
+        // a reply asked for before a clear still has what was cleared
+        self.logs = uncleared(lines.iter().map(String::as_str), &self.prefs.logs_cleared)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
     }
 
     fn save_prefs(&mut self) {

@@ -388,7 +388,9 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
 
 /// Numbers the small files of the queue in packages of up to 1000, in the order they are queued
 /// (`pack`), for the upload list. `pack_first` is the first package of the same copy: the count
-/// starts over once nothing packaged is left to send. 1048576 is the agent's small-file limit.
+/// starts over once nothing packaged is left to send and the file queued began over 30 s after the
+/// last one was sent, as uploads that catch up with a copy leave nothing to send in the middle of
+/// it. 1048576 is the agent's small-file limit.
 /// Additive like the rest of [`index_upload_queue`]; a queue older than this is packaged once.
 fn package_upload_queue(tx: &Connection) -> Result<()> {
     let present: bool = tx.query_row(
@@ -421,13 +423,19 @@ fn package_upload_queue(tx: &Connection) -> Result<()> {
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS upload_jobs_unsent_pack ON upload_jobs(pack)
              WHERE pack IS NOT NULL AND state <> 'remote_confirmed';
-         CREATE TRIGGER IF NOT EXISTS upload_jobs_pack AFTER UPDATE OF state ON upload_jobs
+         CREATE INDEX IF NOT EXISTS upload_jobs_sent_at ON upload_jobs(updated_at)
+             WHERE state = 'remote_confirmed';
+         DROP TRIGGER IF EXISTS upload_jobs_pack;
+         CREATE TRIGGER upload_jobs_pack AFTER UPDATE OF state ON upload_jobs
          WHEN NEW.state = 'queued' AND NEW.pack IS NULL
              AND (SELECT size FROM nodes WHERE id = NEW.node) <= 1048576
          BEGIN
              UPDATE upload_pack_cursor SET first = pack + 1, filled = 1000
                  WHERE NOT EXISTS (SELECT 1 FROM upload_jobs
-                                   WHERE pack IS NOT NULL AND state <> 'remote_confirmed');
+                                   WHERE pack IS NOT NULL AND state <> 'remote_confirmed')
+                     AND COALESCE(NEW.first_byte_at, NEW.updated_at) > 30000 + COALESCE(
+                         (SELECT MAX(updated_at) FROM upload_jobs
+                          WHERE state = 'remote_confirmed'), 0);
              UPDATE upload_pack_cursor SET pack = pack + 1, filled = 0 WHERE filled >= 1000;
              UPDATE upload_pack_cursor SET filled = filled + 1;
              UPDATE upload_jobs SET pack = (SELECT pack FROM upload_pack_cursor),
@@ -463,6 +471,36 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
         tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN listed_id BLOB")?;
     }
     package_upload_queue(&tx)?;
+    // `send_rank`: what is sent first, highest first. Files that are packaged (up to 1 MiB) are
+    // above every other, which rank by size. Kept here so claiming reads it from an index.
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'send_rank')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch(
+            "ALTER TABLE upload_jobs ADD COLUMN send_rank INTEGER NOT NULL
+                 DEFAULT 9223372036854775807",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS upload_jobs_rank_job AFTER INSERT ON upload_jobs BEGIN
+             UPDATE upload_jobs SET send_rank = COALESCE(
+                 (SELECT size FROM nodes WHERE id = NEW.node AND size > 1048576),
+                 9223372036854775807)
+             WHERE node = NEW.node;
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_rank_size AFTER UPDATE OF size ON nodes BEGIN
+             UPDATE upload_jobs SET send_rank =
+                 CASE WHEN NEW.size > 1048576 THEN NEW.size ELSE 9223372036854775807 END
+             WHERE node = NEW.id;
+         END;
+         UPDATE upload_jobs SET send_rank = n.size FROM nodes n
+             WHERE n.id = upload_jobs.node AND n.size > 1048576 AND send_rank <> n.size;
+         CREATE INDEX IF NOT EXISTS upload_jobs_send
+             ON upload_jobs(state, blocked, send_rank DESC, next_attempt_at, node);",
+    )?;
     // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
     // file whose empty node is not its content (1: bytes lost or discarded, 2: being created,
     // 3: being saved over after 1, 4: being imported).
