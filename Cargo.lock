@@ -4488,6 +4488,7 @@ dependencies = [
  "qrcodegen",
  "serde",
  "serde_json",
+ "telefs-core",
  "telefs-ipc",
  "tempfile",
  "tokio",

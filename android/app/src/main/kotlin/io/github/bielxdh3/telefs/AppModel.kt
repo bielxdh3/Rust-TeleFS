@@ -1031,7 +1031,7 @@ class AppModel(
         }
     }
 
-    fun createDrive(name: String = NEW_DRIVE_NAME, password: String = "") {
+    fun createDrive(name: String = NEW_DRIVE_NAME, password: String = "", hint: String = "") {
         val wanted = name.trim()
         if (wanted.isEmpty()) return
         if (login == null) return set(state.copy(drives = state.drives + Drive(nextId++, wanted)))
@@ -1047,6 +1047,7 @@ class AppModel(
                 val drive = repository.create(wanted).also { made = it }
                 if (password.isEmpty()) return@attempt drive
                 repository.encryptDrive(drive.id, password)
+                keepHint(drive.id, password, hint)
                 drive.copy(encrypted = true)
             }
             asking = false
@@ -1063,9 +1064,24 @@ class AppModel(
         }
     }
 
-    fun encryptDrive(password: String) = secure { repository.encryptDrive(it.id, password) }
+    fun encryptDrive(password: String, hint: String = "") = secure {
+        repository.encryptDrive(it.id, password)
+        keepHint(it.id, password, hint)
+    }
 
-    fun changeDrivePassword(old: String, new: String) = secure { repository.changePassword(it.id, old, new) }
+    fun changeDrivePassword(old: String, new: String, hint: String = "") = secure {
+        repository.changePassword(it.id, old, new)
+        keepHint(it.id, new, hint)
+    }
+
+    /** The password is set by now: a hint that could not be kept does not say it failed. */
+    private fun keepHint(id: Int, password: String, hint: String) {
+        if (hint.isNotBlank()) runCatching { repository.setPasswordHint(id, password, hint.trim()) }
+    }
+
+    /** The hint to show where drive [id]'s password is asked. */
+    suspend fun drivePasswordHint(id: Int): String? =
+        withContext(io) { runCatching { repository.drivePasswordHint(id) }.getOrNull() }
 
     private fun secure(act: (Drive) -> Unit) {
         val drive = state.drive ?: return

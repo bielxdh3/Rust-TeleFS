@@ -297,6 +297,8 @@
     <string name="password_current">Current password</string>
     <string name="password_new">New password (6 or more)</string>
     <string name="password_again">Repeat it</string>
+    <string name="password_hint_label">Password hint (optional)</string>
+    <string name="password_hint_reveals">The hint cannot contain the password.</string>
     <string name="password_lost">A forgotten password cannot be recovered.</string>
     <string name="password_add_warning">Files already there stay unencrypted. A forgotten password cannot be recovered.</string>
     <string name="password_done">Password saved.</string>

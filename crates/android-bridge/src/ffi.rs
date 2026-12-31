@@ -854,6 +854,15 @@ trait DriveRegistryOps: Send + Sync {
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
     fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation)
     -> Result<drives::DriveRecord>;
+    fn password_hint(&self, id: &str, cancel: &runtime::Cancellation) -> Result<Option<String>>;
+    fn set_password_hint(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        hint: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()>;
     fn open(
         &self,
         id: &str,
@@ -917,6 +926,23 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
     ) -> Result<()> {
         Ok(drives::Registry::change_password(
             self, id, store, old, new, cancel,
+        )?)
+    }
+
+    fn password_hint(&self, id: &str, cancel: &runtime::Cancellation) -> Result<Option<String>> {
+        Ok(drives::Registry::password_hint(self, id, cancel)?)
+    }
+
+    fn set_password_hint(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        hint: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()> {
+        Ok(drives::Registry::set_password_hint(
+            self, id, store, password, hint, cancel,
         )?)
     }
 

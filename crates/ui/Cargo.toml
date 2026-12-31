@@ -16,6 +16,7 @@ name = "telefs"
 path = "src/main.rs"
 
 [dependencies]
+telefs-core = { path = "../core", version = "1.2.0" }
 telefs-ipc = { path = "../ipc", version = "1.2.0" }
 egui = { version = "=0.38.0", default-features = false }
 eframe = { version = "=0.38.0", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "glow"] }

@@ -110,6 +110,12 @@ class BridgeRepository(
         passwords?.put(record, password)
     }
 
+    override fun drivePasswordHint(id: Int): String? =
+        Cancellation().use { registry.passwordHint(registry.drives()[id - 1].id, it) }
+
+    override fun setPasswordHint(id: Int, password: String, hint: String) =
+        Cancellation().use { registry.setPasswordHint(registry.drives()[id - 1].id, keys, password, hint, it) }
+
     override fun open(drive: Drive, password: String?) {
         val turn = asked.incrementAndGet()
         val id = registry.drives()[drive.id - 1].id

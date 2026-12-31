@@ -526,6 +526,9 @@ pub enum RequestBody {
         drive: DriveId,
         enabled: bool,
         password: Secret,
+        /// Kept in the clear to remember the password by; may not contain it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<Secret>,
     },
     /// Delete the files only the drive's key can read, then turn encryption off.
     RemoveEncryptedFiles {
@@ -535,6 +538,9 @@ pub enum RequestBody {
         drive: DriveId,
         old: Secret,
         new: Secret,
+        /// The new password's hint; without one the old hint is taken away.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<Secret>,
     },
     /// Unlock an encrypted drive so it can be mounted.
     UnlockDrive {
@@ -887,15 +893,28 @@ impl RequestBody {
             AuthLoginEmail { email } => s("email", email.expose(), 254),
             AuthConfirmLoginEmail { code } => s("code", code.expose(), 16),
             SetEncryption {
-                drive, password, ..
+                drive,
+                password,
+                hint,
+                ..
+            } => {
+                d(drive)?;
+                s("password", password.expose(), MAX_SECRET)?;
+                s("hint", hint.as_ref().map_or("", |h| h.expose()), MAX_SECRET)
             }
-            | UnlockDrive { drive, password } => {
+            UnlockDrive { drive, password } => {
                 d(drive)?;
                 s("password", password.expose(), MAX_SECRET)
             }
             RemoveEncryptedFiles { drive } => d(drive),
-            ChangePassword { drive, old, new } => {
+            ChangePassword {
+                drive,
+                old,
+                new,
+                hint,
+            } => {
                 d(drive)?;
+                s("hint", hint.as_ref().map_or("", |h| h.expose()), MAX_SECRET)?;
                 s("old", old.expose(), MAX_SECRET)?;
                 s("new", new.expose(), MAX_SECRET)
             }
@@ -1030,6 +1049,9 @@ pub struct DriveInfo {
     /// Turning sync off removes the file.
     #[serde(default)]
     pub sync_setting_damaged: bool,
+    /// What the person wrote to remember the drive's password by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hint: Option<String>,
 }
 
 /// Where Telegram sends a login code.
@@ -1505,6 +1527,7 @@ mod tests {
                 drive: "d1".into(),
                 old: Secret::new("hunter2"),
                 new: Secret::new("correct horse"),
+                hint: None,
             },
         };
         let s = format!("{r:?}");
@@ -1538,6 +1561,7 @@ mod tests {
                 drive: "d".into(),
                 enabled: true,
                 password: Secret::new("pw-secret"),
+                hint: None,
             },
         ] {
             let s = format!("{body:?}");
@@ -1863,6 +1887,7 @@ mod wire_tests {
             last_error: None,
             partly_unmounted: false,
             sync_setting_damaged: false,
+            password_hint: None,
         }
     }
 

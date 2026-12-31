@@ -82,6 +82,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         last_error: None,
         partly_unmounted: false,
         sync_setting_damaged: false,
+        password_hint: None,
     }
 }
 
@@ -298,6 +299,7 @@ impl FakeAgent {
                     last_error: None,
                     partly_unmounted: false,
                     sync_setting_damaged: false,
+                    password_hint: None,
                 };
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
@@ -562,6 +564,7 @@ impl FakeAgent {
                 drive,
                 enabled,
                 password,
+                hint,
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 if enabled {
@@ -578,14 +581,23 @@ impl FakeAgent {
                     }
                 }
                 s.drives[i].encrypted = enabled;
+                if let Some(hint) = hint {
+                    s.drives[i].password_hint = Some(hint.expose().into());
+                }
                 let d = s.drives[i].clone();
                 Ok(self.changed(&d))
             }
-            ChangePassword { drive, old, new } => {
-                Self::find(&mut s, &drive)?;
+            ChangePassword {
+                drive,
+                old,
+                new,
+                hint,
+            } => {
+                let i = Self::find(&mut s, &drive)?;
                 if s.passwords.get(&drive).map(String::as_str) != Some(old.expose()) {
                     return Err(err(ErrorCode::Locked, "wrong password"));
                 }
+                s.drives[i].password_hint = hint.map(|h| h.expose().into());
                 s.passwords.insert(drive, new.expose().into());
                 Ok(ResponseBody::Ack)
             }
