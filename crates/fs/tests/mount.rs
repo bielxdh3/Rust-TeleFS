@@ -21,7 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryRestartInfo, FindClose,
     FindFirstFileW, GetFileInformationByHandleEx, SetFileTime, WIN32_FIND_DATAW,
 };
-use windows_sys::Win32::UI::Shell::{FO_COPY, SHFILEOPSTRUCTW, SHFileOperationW};
+use windows_sys::Win32::UI::Shell::{FO_COPY, FO_DELETE, SHFILEOPSTRUCTW, SHFileOperationW};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1374,4 +1374,39 @@ fn shell_copy(from: &std::path::Path, into: &std::path::Path) -> i32 {
         op.fFlags = 0x614;
         SHFileOperationW(&mut op)
     }
+}
+
+/// As on NTFS: a read-only file can be opened to be deleted, so Explorer can warn about the
+/// attribute and clear it instead of asking for an administrator.
+#[test]
+fn a_folder_with_a_read_only_file_is_deleted_by_the_shell() {
+    const DELETE: u32 = 0x0001_0000;
+    let mut fx = fx!(mount(1 << 20));
+    let folder = fx.p("repo");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("pack.idx");
+    fs::write(&path, b"index").unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .open(&path)
+        .expect("a read-only file opens for delete");
+
+    // ends with two NULs
+    let from: Vec<u16> = folder.to_str().unwrap().encode_utf16().chain([0, 0]).collect();
+    // SAFETY: a zeroed SHFILEOPSTRUCTW is valid, and the list outlives the call.
+    let code = unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        // Silent, no confirmations, no error boxes.
+        op.fFlags = 0x614;
+        SHFileOperationW(&mut op)
+    };
+    assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
+    assert!(!folder.exists());
+    assert!(fx.finish().0);
 }
