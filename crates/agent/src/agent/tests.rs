@@ -1492,7 +1492,7 @@ fn a_failed_packaged_file_is_marked_as_having_its_own_row() {
         pack: Some((1, 1)),
     };
 
-    let (rows, packs) = group_packs(vec![failed], &mut UploadTotals::default(), 0, None);
+    let (rows, packs) = group_packs(vec![failed], &[], &mut UploadTotals::default(), 0, None);
 
     assert_eq!(rows.len(), 1);
     assert_eq!((packs[0].files, packs[0].rows), (1, 1));
@@ -1524,7 +1524,7 @@ fn a_copy_still_being_sent_counts_the_files_it_sent_long_ago() {
     ];
 
     let mut totals = UploadTotals::default();
-    group_packs(files, &mut totals, 2 * RECENT_FINISHED_MS, None);
+    group_packs(files, &[], &mut totals, 2 * RECENT_FINISHED_MS, None);
 
     assert_eq!((totals.finished_files, totals.sent_bytes), (1, 10));
     assert_eq!(totals.total_bytes, 20);

@@ -3243,6 +3243,87 @@ fn a_package_bar_says_what_its_text_says() {
     assert_eq!(bars, [Some(40.0), Some(5.0)]);
 }
 
+/// [`packed_state`] while Windows still has a file open: more files and packages may come.
+fn growing_state() -> UploadsState {
+    let reply = {
+        let state = packed_state();
+        let mut reply = drive("d1", Vec::new());
+        reply.packs = state.packs["d1"].clone();
+        reply.stats.staged = 1;
+        reply
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    state
+}
+
+#[test]
+fn no_package_total_while_windows_is_still_copying() {
+    set_lang(Lang::EnUs);
+    let harness = uploads_harness_with(growing_state());
+    harness.get_by_label("2 packages so far · Windows is still copying");
+    harness.get_by_label("Package 1");
+    harness.get_by_label("Package 2");
+    // a full package is final; the last one is still filling up
+    harness.get_by_label("400 of 1000 files sent");
+    harness.get_by_label("0 files sent, 1000 waiting so far");
+    assert!(harness.query_by_label("Package 2 of 2").is_none());
+    assert_eq!(
+        harness.query_all_by_role(Role::ProgressIndicator).count(),
+        1,
+        "no bar for a total that still grows"
+    );
+
+    set_lang(Lang::PtBr);
+    let harness = uploads_harness_with(growing_state());
+    harness.get_by_label("2 pacotes até agora · o Windows ainda está copiando");
+    harness.get_by_label("0 arquivos enviados, 1000 na fila até agora");
+    set_lang(Lang::EnUs);
+}
+
+/// The upload catching up with Windows starts the agent's numbering over.
+#[test]
+fn packages_are_numbered_in_the_order_listed() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    for pack in state.packs.get_mut("d1").unwrap() {
+        (pack.number, pack.of) = (1, 1);
+    }
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("Package 1 of 2");
+    harness.get_by_label("Package 2 of 2");
+}
+
+#[test]
+fn an_open_package_goes_to_the_one_before_and_after() {
+    for (lang, previous, next) in [
+        (Lang::EnUs, "Previous package", "Next package"),
+        (Lang::PtBr, "Pacote anterior", "Próximo pacote"),
+    ] {
+        set_lang(lang);
+        for (open, button, target) in [(1, next, 2), (2, previous, 1)] {
+            let mut state = packed_state();
+            state.open_pack = Some(OpenPack {
+                drive: "d1".into(),
+                pack: open,
+                ..OpenPack::default()
+            });
+            let (mut harness, actions) = acting_harness(state);
+            harness.get_by_role_and_label(Role::Button, button).click();
+            harness.run();
+            assert_eq!(
+                *actions.borrow(),
+                [Action::OpenPack {
+                    drive: "d1".into(),
+                    pack: target,
+                    offset: 0,
+                }]
+            );
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
 #[test]
 fn an_open_package_has_no_percentage_of_its_own() {
     set_lang(Lang::EnUs);
@@ -3347,4 +3428,46 @@ fn a_large_file_stays_in_the_totals_until_the_whole_transfer_ends() {
     let totals = state.totals(now);
     assert_eq!(totals.finished_files, 1);
     assert_eq!(totals.finished_bytes, 5 << 20);
+}
+
+/// Old finished files used to sit on top, with the one being sent at the bottom.
+#[test]
+fn the_list_shows_what_is_being_sent_then_waiting_then_finished_largest_first() {
+    set_lang(Lang::EnUs);
+    let sized = |node, name, state, confirmed, size| {
+        let mut file = parts(node, name, state, 4, confirmed, 0);
+        file.size = size;
+        file.finished_at_ms = (state == UploadFileState::Confirmed).then_some(119_000);
+        file
+    };
+    let mut state = UploadsState::default();
+    state.update(
+        vec![drive(
+            "d1",
+            vec![
+                sized(1, "old-small", UploadFileState::Confirmed, 4, 5_000),
+                sized(2, "waiting-small", UploadFileState::Queued, 0, 10),
+                sized(3, "sending", UploadFileState::Sending, 1, 100),
+                sized(4, "waiting-large", UploadFileState::Queued, 0, 900),
+                sized(5, "old-large", UploadFileState::Confirmed, 4, 9_000),
+            ],
+        )],
+        120_000,
+    );
+    let harness = uploads_harness_with(state);
+    let top = |name| {
+        harness
+            .get_by_role_and_label(Role::Button, name)
+            .rect()
+            .top()
+    };
+    let tops = [
+        "sending",
+        "waiting-large",
+        "waiting-small",
+        "old-large",
+        "old-small",
+    ]
+    .map(top);
+    assert!(tops.is_sorted_by(|above, below| above < below), "{tops:?}");
 }

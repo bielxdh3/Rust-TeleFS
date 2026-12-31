@@ -32,7 +32,7 @@ use telefs_core::upgrade::{
     only_copy_elsewhere, upgrade_volume,
 };
 use telefs_core::volume::{
-    ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
+    ImportOptions, RemoteViewFile, SentPack, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{
@@ -215,6 +215,7 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
 /// its retry. What leaves the rows is added to `omitted`.
 fn group_packs(
     files: Vec<CoreUploadFileProgress>,
+    summed: &[SentPack],
     omitted: &mut UploadTotals,
     now_ms: i64,
     since_ms: Option<i64>,
@@ -263,6 +264,20 @@ fn group_packs(
             omitted.add_since(&upload_file_info(file), now_ms, since_ms);
         }
     }
+    for of in summed {
+        let (_, pack, recent) = packs.entry(of.pack).or_insert_with(|| {
+            let pack = UploadPack {
+                pack: of.pack,
+                ..UploadPack::default()
+            };
+            (of.first, pack, false)
+        });
+        pack.files += of.files;
+        pack.bytes += of.bytes;
+        pack.sent_files += of.files;
+        pack.sent_bytes += of.bytes;
+        *recent |= now_ms.saturating_sub(of.last_finished_ms) <= RECENT_FINISHED_MS;
+    }
     // a copy stays whole on screen while any of it is unsent or just sent
     let shown: BTreeSet<u64> = packs
         .values()
@@ -275,6 +290,23 @@ fn group_packs(
         let at = file.finished_at_ms.filter(|_| part_of_shown);
         let at = at.unwrap_or(now_ms);
         omitted.add_since(&upload_file_info(file), at, since_ms);
+    }
+    for of in summed {
+        let (files, bytes) = if shown.contains(&of.first) {
+            (of.files, of.bytes)
+        } else if since_ms.is_some() {
+            (of.since_files, of.since_bytes)
+        } else {
+            (0, 0)
+        };
+        omitted.merge(&UploadTotals {
+            files: of.files,
+            finished_files: files,
+            finished_bytes: bytes,
+            total_bytes: bytes,
+            sent_bytes: bytes,
+            ..UploadTotals::default()
+        });
     }
     let mut last = BTreeMap::<u64, u64>::new();
     for (id, (first, _, _)) in &packs {
@@ -5156,10 +5188,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let from_ms = lock(&self.transfers)
                 .get(&id)
                 .map_or(day_start_ms, |&since| since.min(day_start_ms));
-            let (stats, (core_files, _), confirmed_today) = off_runtime(move || {
+            // what transfer_since answers if the drive still has unsent files
+            let kept_since = lock(&self.transfers)
+                .get(&id)
+                .map_or(sampled_at_ms.saturating_sub(RECENT_FINISHED_MS), |&at| at);
+            let grouping = volume.bundle_limit() > 0;
+            let (stats, (core_files, sent), confirmed_today) = off_runtime(move || {
                 Ok((
                     reader.stats()?,
-                    reader.upload_progress(from_ms)?,
+                    if grouping {
+                        reader.upload_progress_grouped(from_ms, BUNDLE_MAX_FILE, kept_since)?
+                    } else {
+                        (reader.upload_progress(from_ms)?.0, Vec::new())
+                    },
                     reader.confirmed_since(day_start_ms)?,
                 ))
             })
@@ -5199,8 +5240,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 sampled_at_ms,
             );
             let mut omitted = UploadTotals::default();
-            let (core_files, packs) = if volume.bundle_limit() > 0 {
-                group_packs(core_files, &mut omitted, sampled_at_ms, since)
+            let (core_files, packs) = if grouping {
+                group_packs(core_files, &sent, &mut omitted, sampled_at_ms, since)
             } else {
                 (core_files, Vec::new())
             };

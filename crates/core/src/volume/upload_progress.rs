@@ -46,6 +46,20 @@ pub struct UploadFileProgress {
     pub pack: Option<(u64, u64)>,
 }
 
+/// Sent small files of one package, summed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentPack {
+    pub pack: u64,
+    /// First package of its copy.
+    pub first: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub last_finished_ms: i64,
+    /// Those confirmed since the caller's `since_ms`.
+    pub since_files: u64,
+    pub since_bytes: u64,
+}
+
 fn count_confirmed(c: &rusqlite::Connection, since_ms: i64) -> Result<u64> {
     let count = c.query_row(
         "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
@@ -53,6 +67,38 @@ fn count_confirmed(c: &rusqlite::Connection, since_ms: i64) -> Result<u64> {
         |row| row.get::<_, i64>(0),
     )?;
     Ok(count as u64)
+}
+
+fn sent_packs(
+    c: &rusqlite::Connection,
+    day_start_ms: i64,
+    small_max: i64,
+    since_ms: i64,
+) -> Result<Vec<SentPack>> {
+    let mut statement = c.prepare(
+        "SELECT pack, pack_first, COUNT(*), SUM(size), MAX(at),
+                SUM(at >= ?3), SUM(CASE WHEN at >= ?3 THEN size ELSE 0 END)
+         FROM (SELECT j.pack, j.pack_first, n.size,
+                      COALESCE(j.remote_confirmed_at, j.updated_at) AS at
+               FROM upload_jobs j JOIN nodes n ON n.id = j.node
+               WHERE n.deleted = 0 AND n.kind = 1 AND j.state = 'remote_confirmed'
+                 AND j.updated_at >= ?1 AND j.pack IS NOT NULL AND j.pack_first IS NOT NULL
+                 AND n.size <= ?2)
+         GROUP BY pack, pack_first",
+    )?;
+    let rows = statement.query_map((day_start_ms, small_max, since_ms), |row| {
+        let number = |column| row.get::<_, i64>(column).map(|value| value as u64);
+        Ok(SentPack {
+            pack: number(0)?,
+            first: number(1)?,
+            files: number(2)?,
+            bytes: number(3)?,
+            last_finished_ms: row.get(4)?,
+            since_files: number(5)?,
+            since_bytes: number(6)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 impl<S: RemoteStorage> Volume<S> {
@@ -83,7 +129,20 @@ impl<S: RemoteStorage> Volume<S> {
     /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
-        self.progress_of(day_start_ms, None)
+        let (files, confirmed_today, _) = self.progress_of(day_start_ms, None, None)?;
+        Ok((files, confirmed_today))
+    }
+
+    /// [`Self::upload_progress`] with the sent files of up to `small_max` bytes that belong to a
+    /// package summed per package instead of listed.
+    pub fn upload_progress_grouped(
+        &self,
+        day_start_ms: i64,
+        small_max: u64,
+        since_ms: i64,
+    ) -> Result<(Vec<UploadFileProgress>, Vec<SentPack>)> {
+        let (files, _, sent) = self.progress_of(day_start_ms, None, Some((small_max, since_ms)))?;
+        Ok((files, sent))
     }
 
     /// How many jobs were confirmed since `since_ms`.
@@ -95,7 +154,8 @@ impl<S: RemoteStorage> Volume<S> {
         &self,
         day_start_ms: i64,
         only_pack: Option<u64>,
-    ) -> Result<(Vec<UploadFileProgress>, u64)> {
+        summed: Option<(u64, i64)>,
+    ) -> Result<(Vec<UploadFileProgress>, u64, Vec<SentPack>)> {
         let (_, _, part_size) = self.part_geometry();
         // A write gives the file a new publication while parts sent under the old one are still
         // on the wire: those count too, or a copy in progress shows nothing at all.
@@ -107,7 +167,14 @@ impl<S: RemoteStorage> Volume<S> {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let (mut files, confirmed_today) = self.inner.db.report(|c| {
+        // no size is below -1: nothing is left out when nothing is summed
+        let summed_max = summed.map_or(-1, |(max, _)| max.min(i64::MAX as u64) as i64);
+        let (mut files, confirmed_today, sent) = self.inner.db.report(|c| {
+            // `report` reads one snapshot: a file is never both listed and summed
+            let sent = match summed {
+                Some((_, since_ms)) => sent_packs(c, day_start_ms, summed_max, since_ms)?,
+                None => Vec::new(),
+            };
             let confirmed_today = count_confirmed(c, day_start_ms)?;
             let mut statement = c.prepare(
                 &"WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent, last_error) AS (
@@ -116,6 +183,8 @@ impl<S: RemoteStorage> Volume<S> {
                      WHERE n.deleted = 0 AND n.kind = 1
                        AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
                        AND (?2 IS NULL OR j.pack = ?2)
+                       AND NOT (j.state = 'remote_confirmed' AND j.pack IS NOT NULL
+                                AND j.pack_first IS NOT NULL AND n.size <= ?3)
                  ), paths(node, parent, path) AS (
                      SELECT node, parent, name FROM jobs
                      UNION ALL
@@ -158,7 +227,7 @@ impl<S: RemoteStorage> Volume<S> {
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node"
                     .replace("ON_THE_WIRE", &on_the_wire),
             )?;
-            let rows = statement.query_map((day_start_ms, only_pack.map(|pack| pack as i64)), |row| {
+            let rows = statement.query_map((day_start_ms, only_pack.map(|pack| pack as i64), summed_max), |row| {
                 Ok((
                     row.get::<_, i64>(0)? as u64,
                     row.get::<_, String>(1)?,
@@ -241,13 +310,13 @@ impl<S: RemoteStorage> Volume<S> {
                     pack,
                 });
             }
-            Ok((files, confirmed_today))
+            Ok((files, confirmed_today, sent))
         })?;
         // the journal holds a part whole from the start: take off what is still to go
         for file in files.iter_mut().filter(|file| file.in_flight_parts > 0) {
             file.bytes_sent = file.bytes_sent.saturating_sub(self.unsent_bytes(file.node));
         }
-        Ok((files, confirmed_today))
+        Ok((files, confirmed_today, sent))
     }
 
     /// Delete a queued or active upload only if the selected node and publication still match.
@@ -472,7 +541,7 @@ impl<S: RemoteStorage> Volume<S> {
         day_start_ms: i64,
         pack: u64,
     ) -> Result<Vec<UploadFileProgress>> {
-        Ok(self.progress_of(day_start_ms, Some(pack))?.0)
+        Ok(self.progress_of(day_start_ms, Some(pack), None)?.0)
     }
 
     /// Pause active upload jobs for every mounted file in this volume.
