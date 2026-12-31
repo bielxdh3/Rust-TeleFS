@@ -11569,3 +11569,62 @@ async fn telefs_data_is_not_a_folder_to_watch() {
         .await;
     assert!(refused.is_err());
 }
+
+/// Regression: the periodic backup of a mounted drive kept the key envelope read at mount, so
+/// after a password change it went on publishing the one the old password opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_periodic_backup_carries_the_key_of_the_changed_password() {
+    let mut timings = fast();
+    timings.snapshot_every = Duration::from_millis(200);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "secret", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetEncryption {
+            drive: drive.id.clone(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::ChangePassword {
+            drive: drive.id.clone(),
+            old: Secret::new("password1"),
+            new: Secret::new("password2"),
+        },
+    )
+    .await;
+
+    // two backups: the first may have started before the change
+    let mut events = fx.agent.subscribe();
+    let two_backups = async {
+        let mut seen = 0;
+        while seen < 2 {
+            if let Ok(Event::BackupPublished { .. }) = events.recv().await {
+                seen += 1;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), two_backups)
+        .await
+        .expect("the periodic backup runs");
+
+    let record = load_drives(&fx.paths.drives_file()).unwrap()[0].clone();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        },
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let store = SnapshotStore::new(storage, None);
+    let (_, head) = store.latest().await.unwrap().unwrap();
+    let key_file = fx.paths.drive_dir(&drive.id).join("key.bin");
+    assert_eq!(head.key_envelope, Some(std::fs::read(key_file).unwrap()));
+    fx.agent.shutdown().await;
+}
