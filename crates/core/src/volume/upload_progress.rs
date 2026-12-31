@@ -169,13 +169,11 @@ impl<S: RemoteStorage> Volume<S> {
         // no size is below -1: nothing is left out when nothing is summed
         let summed_max = summed.map_or(-1, |(max, _)| max.min(i64::MAX as u64) as i64);
         let (mut files, confirmed_today, sent) = self.inner.db.report(|c| {
-            // one snapshot: a file confirmed in between is neither listed nor summed twice
-            let c = c.unchecked_transaction()?;
+            // `report` reads one snapshot: a file is never both listed and summed
             let sent = match summed {
-                Some((_, since_ms)) => sent_packs(&c, day_start_ms, summed_max, since_ms)?,
+                Some((_, since_ms)) => sent_packs(c, day_start_ms, summed_max, since_ms)?,
                 None => Vec::new(),
             };
-            let c = &*c;
             let confirmed_today = count_confirmed(c, day_start_ms)?;
             let mut statement = c.prepare(
                 &"WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent, last_error) AS (
