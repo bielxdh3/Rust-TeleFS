@@ -9,6 +9,7 @@ use super::*;
 use crate::cache::RamBudgetReservation;
 use crate::queue::JobState;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncReadExt;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -28,6 +29,8 @@ const COPY_BATCH_LIMIT: u64 = 1 << 20;
 /// How long a message the remote confirmed is not asked about again. Kept short: one removed
 /// meanwhile from outside this program would still be referenced by the next copy.
 const COPY_CHECK_VALID: Duration = Duration::from_secs(30);
+/// Uploads waiting for a copy check that do not count as upload jobs, at most.
+pub(super) const MAX_COPY_WAITERS: usize = 64;
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
@@ -83,13 +86,28 @@ pub(super) struct CopyChecks {
     asked: Option<tokio::time::Instant>,
     /// Messages the remote confirmed, and when.
     confirmed: HashMap<String, tokio::time::Instant>,
+    /// Messages it did not confirm, for those that were waiting for that answer.
+    refused: HashMap<String, (StorageError, tokio::time::Instant)>,
 }
 
-/// What keeps other workers from gathering small files.
-type Gathering<'a> = (
-    tokio::sync::MutexGuard<'a, ()>,
-    Option<OwnedSemaphorePermit>,
-);
+/// The messages waiting to be asked about, and how many uploads wait for an answer.
+#[derive(Default)]
+pub(super) struct CopyQueue {
+    wanted: Mutex<HashSet<String>>,
+    pub(super) waiting: AtomicUsize,
+}
+
+/// Counts an upload as waiting for a copy check for as long as it lives.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Files identical to published parts, and the folder channel they go to.
+type Copies = (Option<String>, Vec<(Member, reuse::SourcePart)>);
 
 /// What a worker found to do once it holds the bundle lock.
 enum Gathered<'a> {
@@ -340,6 +358,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Some(Ok(gathered)) => gathered?,
         };
+        let (gathered, copies) = gathered;
         match gathered {
             Gathered::Nothing => {}
             Gathered::Alone(id) => alone.push(id),
@@ -352,6 +371,43 @@ impl<S: RemoteStorage> Volume<S> {
             } => {
                 self.send_bundle(namespace, members, data, token, &mut claims, &mut reports)
                     .await?;
+            }
+        }
+        // after the send: new files do not wait for the answer about the copies
+        if let Some((namespace, copies)) = copies {
+            let committed = tokio::select! {
+                biased;
+                () = token.cancelled() => None,
+                committed = tokio::time::timeout(
+                    ATTEMPT_BUDGET,
+                    self.commit_copies(
+                        namespace.as_deref(),
+                        copies,
+                        &mut claims,
+                        &mut reports,
+                        &mut alone,
+                    ),
+                ) => Some(committed),
+            };
+            match committed {
+                None => {
+                    reports.extend(claims.open.iter().map(|&node| UploadReport {
+                        node,
+                        outcome: UploadOutcome::Cancelled,
+                    }));
+                    return Ok(reports);
+                }
+                Some(Err(_)) => {
+                    for id in claims.open.clone() {
+                        if !alone.contains(&id) {
+                            let late =
+                                StorageError::transient("copy check exceeded its time budget");
+                            reports.push(self.finish_attempt(id, Err(late.into()))?);
+                            claims.end(id);
+                        }
+                    }
+                }
+                Some(Ok(committed)) => committed?,
             }
         }
         for id in alone {
@@ -385,7 +441,7 @@ impl<S: RemoteStorage> Volume<S> {
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
         alone: &mut Vec<NodeId>,
-    ) -> Result<Gathered<'_>> {
+    ) -> Result<(Gathered<'_>, Option<Copies>)> {
         // the slot comes first: a failed send takes the lock while it still holds its own
         let slot = self
             .inner
@@ -422,7 +478,7 @@ impl<S: RemoteStorage> Volume<S> {
         if let Err(e) = self.settle_bundles().await {
             reports.push(self.finish_attempt(first, Err(e))?);
             claims.end(first);
-            return Ok(Gathered::Nothing);
+            return Ok((Gathered::Nothing, None));
         }
         if settling.elapsed() > Duration::from_secs(5) {
             tracing::info!(
@@ -442,7 +498,7 @@ impl<S: RemoteStorage> Volume<S> {
                 node: first,
                 outcome: UploadOutcome::Confirmed,
             });
-            return Ok(Gathered::Nothing);
+            return Ok((Gathered::Nothing, None));
         }
         let largest = self
             .inner
@@ -459,7 +515,7 @@ impl<S: RemoteStorage> Volume<S> {
                     node: first,
                     outcome: self.drop_job(first)?,
                 });
-                return Ok(Gathered::Nothing);
+                return Ok((Gathered::Nothing, None));
             }
             Err(e) => return Err(e),
         };
@@ -504,7 +560,7 @@ impl<S: RemoteStorage> Volume<S> {
                 match budget.try_reserve_bundle(size) {
                     Some(charge) if size <= largest => charged.push(charge),
                     // no room to copy it: the ordinary path streams it
-                    _ if id == first => return Ok(Gathered::Alone(id)),
+                    _ if id == first => return Ok((Gathered::Alone(id), None)),
                     _ => {
                         self.inner.queue.requeue(id)?;
                         claims.end(id);
@@ -519,7 +575,7 @@ impl<S: RemoteStorage> Volume<S> {
                     data.clear();
                     lock(&self.inner.not_copies).insert(id);
                     if id == first {
-                        return Ok(Gathered::Alone(id));
+                        return Ok((Gathered::Alone(id), None));
                     }
                     self.inner.queue.requeue(id)?;
                     claims.end(id);
@@ -543,7 +599,7 @@ impl<S: RemoteStorage> Volume<S> {
                     claims.end(id);
                     reports.push(UploadReport { node: id, outcome });
                 }
-                Ok(Prepared::Alone) if id == first => return Ok(Gathered::Alone(id)),
+                Ok(Prepared::Alone) if id == first => return Ok((Gathered::Alone(id), None)),
                 Ok(Prepared::Alone) => {
                     self.inner.queue.requeue(id)?;
                     claims.end(id);
@@ -574,28 +630,28 @@ impl<S: RemoteStorage> Volume<S> {
         );
         // a document slot is only for bytes to send: copies waiting for the remote take none
         let slot = (members.len() >= 2).then_some(slot);
-        let gathering = (_bundling, turn);
-        self.commit_copies(
-            namespace.as_deref(),
-            copies,
-            gathering,
-            claims,
-            reports,
-            alone,
-        )
-        .await?;
-        Ok(match members.as_slice() {
+        // neither lock is held while the files are sent or the remote is asked about copies
+        drop((_bundling, turn));
+        let gathered = match members.as_slice() {
             [] => Gathered::Nothing,
             // a lone file goes the ordinary way
-            [member] => Gathered::Alone(member.node),
+            [member] if copies.is_empty() => Gathered::Alone(member.node),
+            // not behind the copies' check: it is claimed again, by itself
+            [member] => {
+                self.inner.queue.requeue(member.node)?;
+                claims.end(member.node);
+                Gathered::Nothing
+            }
             _ => Gathered::Send {
-                namespace,
+                namespace: namespace.clone(),
                 members,
                 data,
                 _charged: charged,
                 _slot: slot,
             },
-        })
+        };
+        let copies = (!copies.is_empty()).then_some((namespace, copies));
+        Ok((gathered, copies))
     }
 
     /// Reference the published parts that `copies` are identical to, asking the remote about
@@ -604,7 +660,6 @@ impl<S: RemoteStorage> Volume<S> {
         &self,
         namespace: Option<&str>,
         copies: Vec<(Member, reuse::SourcePart)>,
-        gathering: Gathering<'_>,
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
         alone: &mut Vec<NodeId>,
@@ -646,8 +701,6 @@ impl<S: RemoteStorage> Volume<S> {
                 refs.len() - 1
             });
         }
-        // the remote can make the question wait for minutes: other files are gathered meanwhile
-        drop(gathering);
         let answers = self.check_copies(&refs).await;
         for (member, remote) in held {
             match &answers[asked[&remote.0]] {
@@ -688,46 +741,76 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Whether the messages of `refs` are still there. One question is on the way at a time, so
-    /// a flood wait holds one request and not one per worker, and what was answered meanwhile
-    /// or a moment ago is not asked again.
-    async fn check_copies(&self, refs: &[RemoteRef]) -> Vec<std::result::Result<(), StorageError>> {
+    /// a flood wait holds one request and not one per worker. It carries everything that is
+    /// waiting by then, and what was confirmed a moment ago is not asked again.
+    pub(super) async fn check_copies(
+        &self,
+        refs: &[RemoteRef],
+    ) -> Vec<std::result::Result<(), StorageError>> {
         if refs.is_empty() {
             return Vec::new();
         }
+        let queue = &self.inner.copy_queue;
+        queue.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&queue.waiting);
+        let since = tokio::time::Instant::now();
+        lock(&queue.wanted).extend(refs.iter().map(|r| r.0.clone()));
         let mut checks = self.inner.copy_checks.lock().await;
         checks
             .confirmed
             .retain(|_, at| at.elapsed() < COPY_CHECK_VALID);
-        let unknown: Vec<RemoteRef> = refs
-            .iter()
-            .filter(|r| !checks.confirmed.contains_key(&r.0))
-            .cloned()
-            .collect();
-        let mut answers = Vec::new().into_iter();
-        if !unknown.is_empty() {
+        checks
+            .refused
+            .retain(|_, (_, at)| at.elapsed() < COPY_CHECK_VALID);
+        // answered meanwhile: a refusal only counts for those already waiting for it
+        let answered = |checks: &CopyChecks, r: &RemoteRef| {
+            checks.confirmed.contains_key(&r.0)
+                || checks.refused.get(&r.0).is_some_and(|(_, at)| *at >= since)
+        };
+        if !refs.iter().all(|r| answered(&checks, r)) {
             // Explorer writes one file after another, so copies arrive one by one: spacing the
             // questions lets those that came meanwhile share the next one.
             if let Some(last) = checks.asked {
                 tokio::time::sleep_until(last + COPY_CHECK_SPACING).await;
             }
             checks.asked = Some(tokio::time::Instant::now());
-            answers = self.inner.storage.check_parts(&unknown).await.into_iter();
+            let asked: Vec<RemoteRef> = {
+                let mut wanted = lock(&queue.wanted);
+                wanted.retain(|r| !checks.confirmed.contains_key(r));
+                wanted.extend(
+                    refs.iter()
+                        .filter(|r| !answered(&checks, r))
+                        .map(|r| r.0.clone()),
+                );
+                wanted.iter().cloned().map(RemoteRef).collect()
+            };
+            let mut answers = self.inner.storage.check_parts(&asked).await.into_iter();
+            let now = tokio::time::Instant::now();
+            // taken off only now: a question given up half way is asked by the next one
+            let mut wanted = lock(&queue.wanted);
+            for r in asked {
+                wanted.remove(&r.0);
+                match answers.next() {
+                    Some(Ok(())) => {
+                        checks.refused.remove(&r.0);
+                        checks.confirmed.insert(r.0, now);
+                    }
+                    Some(Err(error)) => {
+                        checks.refused.insert(r.0, (error, now));
+                    }
+                    None => {}
+                }
+            }
         }
         refs.iter()
             .map(|r| {
                 if checks.confirmed.contains_key(&r.0) {
                     return Ok(());
                 }
-                let answer = answers.next().unwrap_or_else(|| {
-                    Err(StorageError::transient(
-                        "the remote did not answer about a part",
-                    ))
-                });
-                if answer.is_ok() {
-                    let now = tokio::time::Instant::now();
-                    checks.confirmed.insert(r.0.clone(), now);
-                }
-                answer
+                Err(checks.refused.get(&r.0).map_or_else(
+                    || StorageError::transient("the remote did not answer about a part"),
+                    |(error, _)| error.clone(),
+                ))
             })
             .collect()
     }
