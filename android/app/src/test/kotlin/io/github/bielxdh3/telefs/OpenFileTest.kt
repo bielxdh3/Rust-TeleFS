@@ -3,6 +3,8 @@ package io.github.bielxdh3.telefs
 import android.content.Intent
 import org.robolectric.RuntimeEnvironment
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -29,6 +31,23 @@ class OpenFileTest {
         assertTrue(model.viewing)
         model.share()
         assertFalse(model.viewing)
+    }
+
+    /** Every kind the gallery lists that Android itself decodes, on a phone with no app for it. */
+    @Test
+    fun withoutAnotherAppThePhonesOwnPhotoVideoAndAudioKindsOpenHere() {
+        val unopened = listOf("heic", "heif", "bmp", "m4v", "mov", "aac", "opus").filterNot { kind ->
+            val model = AppModel(scope = CoroutineScope(Dispatchers.Unconfined), io = Dispatchers.Unconfined, copies = Dispatchers.Unconfined)
+            model.qrScanned()
+            model.openDrive(model.state.drives.first().id)
+            model.hasDefaultApp = { false }
+            val copy = File(RuntimeEnvironment.getApplication().cacheDir, "IMG.${kind.uppercase()}")
+            model.onShare = { file -> model.sharing(file) { copy } }
+            model.openFile(model.state.entries.first { !it.isFolder }.id)
+            model.openWith()
+            model.state.viewer == copy
+        }
+        assertEquals(emptyList<String>(), unopened)
     }
 
     @Test
