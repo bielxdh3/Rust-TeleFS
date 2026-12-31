@@ -195,7 +195,10 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             PrefRow(prefs, MainActivity.VERIFY_UPLOADS, true, R.string.verify_uploads) {
                 model.setVerifyUploads(prefs.getBoolean(MainActivity.VERIFY_UPLOADS, true))
             }
-            Advanced { ReadCache(prefs, model) }
+            Advanced {
+                ReadCache(prefs, model)
+                PrefRow(prefs, MainActivity.COMPRESS_OFFLINE, false, R.string.compress_offline)
+            }
         }
         // Nothing can be sent to a drive that only reads.
         if (!state.demo && !state.readOnly) {

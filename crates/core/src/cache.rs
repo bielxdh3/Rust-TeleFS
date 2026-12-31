@@ -34,6 +34,11 @@ pub trait SparseFiles: Send + Sync + std::fmt::Debug {
     fn punch_hole(&self, file: &File, off: u64, len: u64) -> std::io::Result<bool>;
     /// Disk space the file really occupies (diagnostics and tests).
     fn allocated_size(&self, file: &File) -> std::io::Result<Option<u64>>;
+    /// Turn the file system's own transparent compression on or off: the file reads and writes
+    /// as before. Does nothing where there is none.
+    fn set_compressed(&self, _file: &File, _on: bool) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The portable fallback: nothing is marked and nothing is released.
@@ -764,6 +769,17 @@ impl Cache {
             rc + self.wrote_read_cache.load(Relaxed),
             st + self.wrote_staging.load(Relaxed),
         ))
+    }
+
+    /// Transparent compression of the node's cache file. Best effort: on a disk without it, or
+    /// with no file there, the copy stays as it is.
+    pub fn set_compressed(&self, node: NodeId, on: bool) {
+        let done = self
+            .open_file(node, false)
+            .and_then(|f| self.sparse.set_compressed(&f, on));
+        if let Err(e) = done {
+            tracing::debug!("compression of {node}: {e}");
+        }
     }
 
     fn file_name(&self, node: NodeId) -> String {

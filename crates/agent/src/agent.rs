@@ -6597,7 +6597,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let (_, volume) = self.volume_of(&drive).await?;
                 let short_bytes = volume.set_keep_offline(&path, keep).map_err(core_err)?;
                 let paths = volume.keep_offline_paths().map_err(core_err)?;
-                Ok(ResponseBody::KeepOffline { paths, short_bytes })
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes,
+                    compress: volume.compress_offline().map_err(core_err)?,
+                })
             }
             SetWatchFolder { drive, folder } => {
                 self.need_drive(&drive)?;
@@ -6620,6 +6624,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::KeepOffline {
                     paths,
                     short_bytes: 0,
+                    compress: volume.compress_offline().map_err(core_err)?,
+                })
+            }
+            SetOfflineCompression { drive, on } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                volume.choose_compress_offline(on).map_err(core_err)?;
+                // rewriting the copies already here can outlast a request
+                let vol = volume.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = vol.apply_compress_offline() {
+                        tracing::warn!("compressing offline copies: {e}");
+                    }
+                });
+                Ok(ResponseBody::KeepOffline {
+                    paths: volume.keep_offline_paths().map_err(core_err)?,
+                    short_bytes: 0,
+                    compress: on,
                 })
             }
             GetCacheOptions { drive } => {

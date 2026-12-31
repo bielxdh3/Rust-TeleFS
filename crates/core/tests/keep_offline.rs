@@ -294,3 +294,61 @@ async fn a_full_disk_holds_back_every_marked_file_without_downloading() {
     fx.vol.fetch_offline().await.unwrap();
     assert_eq!(fx.vol.stats().unwrap().cache.clean_bytes, 6000);
 }
+
+/// Records what was asked of the platform; the files stay plain.
+#[derive(Debug, Default)]
+struct Compression(std::sync::Mutex<Vec<bool>>);
+
+impl telefs_core::cache::SparseFiles for Compression {
+    fn mark_sparse(&self, _f: &std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn punch_hole(&self, _f: &std::fs::File, _off: u64, _len: u64) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    fn allocated_size(&self, _f: &std::fs::File) -> std::io::Result<Option<u64>> {
+        Ok(None)
+    }
+    fn set_compressed(&self, _f: &std::fs::File, on: bool) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(on);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn compression_touches_only_marked_files_and_follows_the_switch() {
+    let asked = Arc::new(Compression::default());
+    let mut cfg = config(PART, 1 << 20);
+    cfg.sparse = Some(asked.clone());
+    let mut fx = Fx::with_config(cfg);
+    let data = vec![5u8; 2048];
+    uploaded(&fx, "/pinned.bin", &data).await;
+    uploaded(&fx, "/other.bin", &data).await;
+    fx.reopen_with_cold_cache();
+    let taken = || std::mem::take(&mut *asked.0.lock().unwrap());
+    fx.vol.set_keep_offline("/pinned.bin", true).unwrap();
+
+    // off by default
+    assert!(!fx.vol.compress_offline().unwrap());
+    fx.vol.fetch_offline().await.unwrap();
+    read_all(&fx, "/other.bin", 2048).await.unwrap();
+    assert_eq!(taken(), Vec::<bool>::new());
+
+    // on: the copy already here, at once; and the choice survives a restart
+    fx.vol.set_compress_offline(true).unwrap();
+    assert_eq!(taken(), vec![true]);
+    fx.reopen();
+    assert!(fx.vol.compress_offline().unwrap());
+
+    // a copy downloaded later is compressed too
+    fx.vol.set_keep_offline("/other.bin", true).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+    assert_eq!(taken(), vec![true, true]);
+
+    // off midway: plain again, and every copy still opens without the remote
+    fx.vol.set_compress_offline(false).unwrap();
+    assert_eq!(taken(), vec![false, false]);
+    fx.storage.fail_always(Op::Get, Fault::Permanent);
+    assert_eq!(read_all(&fx, "/pinned.bin", 2048).await.unwrap(), data);
+    assert_eq!(read_all(&fx, "/other.bin", 2048).await.unwrap(), data);
+}

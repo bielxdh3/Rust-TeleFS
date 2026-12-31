@@ -452,6 +452,7 @@ pub enum Action {
     SubmitWatchFolder,
     StopWatchFolder,
     /// The switch: keep the file or folder downloaded, or stop doing so.
+    SetCompressOffline(bool),
     SetKeepOffline {
         path: String,
         keep: bool,
@@ -848,6 +849,8 @@ pub struct Model {
     pub trash: BTreeMap<DriveId, Vec<TrashItem>>,
     /// Paths kept offline, as last answered by the agent.
     pub keep_offline: BTreeMap<DriveId, Vec<String>>,
+    /// Drives whose offline copies are stored compressed.
+    pub compress_offline: std::collections::BTreeSet<DriveId>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
     pub available_chats_error: Option<String>,
@@ -1057,6 +1060,7 @@ impl Model {
             unverified: BTreeMap::new(),
             trash: BTreeMap::new(),
             keep_offline: BTreeMap::new(),
+            compress_offline: Default::default(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
             available_chats_error: None,
@@ -2322,6 +2326,24 @@ impl Model {
                     );
                 }
             }
+            Action::SetCompressOffline(on) => {
+                if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    // the switch moves now; the answer confirms it
+                    if on {
+                        self.compress_offline.insert(drive.clone());
+                    } else {
+                        self.compress_offline.remove(&drive);
+                    }
+                    self.request(
+                        RequestBody::SetOfflineCompression {
+                            drive: drive.clone(),
+                            on,
+                        },
+                        Pending::KeepOffline(drive, None),
+                    );
+                }
+            }
             Action::AskEmptyTrash => {
                 if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
                     *confirm_empty = true;
@@ -3518,7 +3540,16 @@ impl Model {
                 Err(e) => self.fail(&id, &e),
             },
             (Pending::KeepOffline(id, sent), r) => match r {
-                Ok(ResponseBody::KeepOffline { paths, short_bytes }) => {
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes,
+                    compress,
+                }) => {
+                    if compress {
+                        self.compress_offline.insert(id.clone());
+                    } else {
+                        self.compress_offline.remove(&id);
+                    }
                     if short_bytes > 0 {
                         self.toast(
                             ToastKind::Error,
