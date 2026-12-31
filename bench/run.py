@@ -143,6 +143,22 @@ def constants(probe, cut, first):
     return switch
 
 
+def one_cut(root):
+    """The held rate gets its own burst guard: at the floor the pool cut sets none."""
+    sub(root, LANES, '    last_decrease: Option<Instant>,\n',
+        '    last_decrease: Option<Instant>,\n    last_pace_cut: Option<Instant>,\n')
+    sub(root, LANES, 'last_decrease: None,\n', 'last_decrease: None,\n                last_pace_cut: None,\n')
+    sub(root, LANES, '''            let repeated = state
+                .last_decrease
+''', '''            let repeated = state
+                .last_pace_cut
+''')
+    sub(root, LANES, '''            if let Some(rate) = measured.filter(|_| !repeated) {
+''', '''            if let Some(rate) = measured.filter(|_| !repeated) {
+                state.last_pace_cut = Some(now);
+''')
+
+
 def test(root, label, jobs):
     shutil.copy('bench/upload_bench.rs', pathlib.Path(root, TEST)) if label != 'v1.0.1' else None
     env = dict(os.environ, TELEFS_BENCH='1', TELEFS_BENCH_LABEL=label, TELEFS_BENCH_JOBS=str(jobs))
@@ -155,10 +171,9 @@ def test(root, label, jobs):
 scratch = sys.argv[1]
 failed = []
 for label, switch, jobs in [
-    ('probe10', constants(1.10, 0.8, 0.7), 8),
+    ('head', None, 8),
     ('cut90', constants(1.03, 0.9, 0.9), 8),
-    ('probe10c90', constants(1.10, 0.9, 0.9), 8),
-    ('probe20c90', constants(1.20, 0.9, 0.9), 8),
+    ('onecut', one_cut, 8),
 ]:
     subprocess.run(['git', 'checkout', '-q', '--', 'crates'], check=True)
     hedging('.')
@@ -166,4 +181,10 @@ for label, switch, jobs in [
         switch('.')
     test('.', label, jobs)
 
+old = os.path.join(scratch, 'v101')
+subprocess.run(['git', 'worktree', 'add', '-q', old, 'v1.0.1'], check=True)
+subprocess.run(['git', 'checkout', '-q', '--', 'crates'], check=True)
+shutil.copy('bench/upload_bench.rs', pathlib.Path(old, TEST))
+v101(old)
+test(old, 'v1.0.1', 2)
 sys.exit(f'failed: {failed}' if failed else 0)
