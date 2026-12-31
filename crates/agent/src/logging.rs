@@ -1,6 +1,6 @@
 //! Logging to a rotating file with secrets removed before anything is written.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -128,7 +128,42 @@ fn tail_uncleared(dir: &Path, max: usize, cleared: &[(String, String)]) -> Vec<S
         if newest_first.len() >= max {
             break;
         }
-        let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+        // a file that cannot be read is left out
+        let _ = tail_file(&file.path(), max, cleared, &mut newest_first);
+    }
+    newest_first.reverse();
+    newest_first
+}
+
+/// Smallest piece of a log file read at a time.
+const TAIL_BLOCK: u64 = 64 << 10;
+
+/// Adds the uncleared lines of `path` to `newest_first`, reading from its end only as far back as
+/// `max` asks.
+fn tail_file(
+    path: &Path,
+    max: usize,
+    cleared: &[(String, String)],
+    newest_first: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let mut start = file.metadata()?.len();
+    let mut pending = Vec::new();
+    while start > 0 && newest_first.len() < max {
+        // at least as much as is held over, so it is not copied again and again
+        let size = TAIL_BLOCK.max(pending.len() as u64).min(start);
+        start -= size;
+        let mut block = vec![0; size as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut block)?;
+        block.append(&mut pending);
+        let cut = if start == 0 {
+            0
+        } else {
+            first_whole_record(&block, !cleared.is_empty())
+        };
+        let text = std::str::from_utf8(&block[cut..])
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         newest_first.extend(
             telefs_ipc::protocol::uncleared(text.lines(), cleared)
                 .into_iter()
@@ -136,9 +171,24 @@ fn tail_uncleared(dir: &Path, max: usize, cleared: &[(String, String)]) -> Vec<S
                 .take(max - newest_first.len())
                 .map(redact),
         );
+        block.truncate(cut);
+        pending = block;
     }
-    newest_first.reverse();
-    newest_first
+    Ok(())
+}
+
+/// Where the first line that can be judged on its own starts: a whole line, and with a time when
+/// cleared ranges matter, as a line without one goes with the one before.
+fn first_whole_record(block: &[u8], stamped: bool) -> usize {
+    let mut at = 0;
+    for (i, line) in block.split_inclusive(|&b| b == b'\n').enumerate() {
+        let text = String::from_utf8_lossy(line);
+        if i > 0 && (!stamped || telefs_ipc::protocol::line_stamp(&text).is_some()) {
+            return at;
+        }
+        at += line.len();
+    }
+    block.len()
 }
 
 #[cfg(test)]
@@ -188,6 +238,41 @@ mod tests {
             !s.contains("SECRETSECRET") && !s.contains("551199999"),
             "{s}"
         );
+    }
+
+    fn stamped(i: u32) -> String {
+        format!("2026-12-31T10:00:00.{i:06}Z INFO line {i}")
+    }
+
+    /// Each poll read whole log files: a day of them is megabytes, seven days after a clear.
+    #[test]
+    fn only_the_end_of_the_log_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        // not text: reading this far back would give nothing at all
+        let mut text = vec![0xff, b'\r', b'\n'];
+        for i in 0..20_000 {
+            text.extend(format!("{}\r\n", stamped(i)).into_bytes());
+        }
+        std::fs::write(d.path().join("agent.log.2026-12-31"), text).unwrap();
+        assert_eq!(tail(d.path(), 2), vec![stamped(19_998), stamped(19_999)]);
+    }
+
+    /// Reading backwards in blocks must give what reading the whole file gave.
+    #[test]
+    fn a_tail_across_blocks_hides_the_cleared_ranges() {
+        let d = tempfile::tempdir().unwrap();
+        let mut text = String::from("before any time\n");
+        for i in 0..6_000 {
+            text.push_str(&format!("{}\n  continued {i} ü\n", stamped(i)));
+        }
+        std::fs::write(d.path().join("agent.log.2026-12-31"), &text).unwrap();
+        let from = stamped(100)[..27].to_owned();
+        let to = stamped(5_990)[..27].to_owned();
+        let cleared = [(from, to)];
+        let whole = telefs_ipc::protocol::uncleared(text.lines(), &cleared);
+        let expected = &whole[whole.len() - 150..];
+        assert_eq!(tail_uncleared(d.path(), 150, &cleared), expected);
+        assert_eq!(tail_uncleared(d.path(), 100_000, &cleared), whole);
     }
 
     #[test]
