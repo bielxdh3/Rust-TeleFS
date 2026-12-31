@@ -3214,6 +3214,64 @@ fn load_logs(r: &mut Rig, lines: &[&str]) {
     );
 }
 
+/// Ask for the log and answer with what the agent would read from `dir`.
+fn load_from_files(r: &mut Rig, dir: &std::path::Path) {
+    r.mark();
+    r.act(Action::LoadLogs);
+    let request = r
+        .sent()
+        .into_iter()
+        .find(|b| matches!(b, RequestBody::Diagnostics { .. }))
+        .expect("the log is asked for");
+    let lines = telefs_agent::logging::diagnostics(dir, &request);
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs { lines }),
+    );
+}
+
+#[test]
+fn clearing_keeps_every_line_that_was_never_on_screen() {
+    let line = |day: &str, n: usize| {
+        format!(
+            "{day}T10:{:02}:{:02}.000000Z  INFO line {n}",
+            n / 60,
+            n % 60
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let write = |day: &str, lines: &[String]| {
+        let text = lines.join("\n") + "\n";
+        std::fs::write(dir.path().join(format!("agent.log.{day}")), text).unwrap();
+    };
+    let mut yesterday: Vec<String> = (0..100).map(|n| line("2026-12-30", n)).collect();
+    yesterday.insert(51, "  a line without a time".into());
+    let mut today: Vec<String> = (0..250).map(|n| line("2026-12-31", n)).collect();
+    write("2026-12-30", &yesterday);
+    write("2026-12-31", &today);
+
+    let mut r = Rig::logged_in(vec![]);
+    load_from_files(&mut r, dir.path());
+    assert_eq!(r.m().logs, today[50..]);
+    r.act(Action::ClearLogs);
+    load_from_files(&mut r, dir.path());
+    let unseen = [&yesterday[..], &today[..50]].concat();
+    assert_eq!(r.m().logs, unseen);
+
+    // a new line, then the next day's file
+    today.push(line("2026-12-31", 250));
+    write("2026-12-31", &today);
+    let tomorrow = [line("2027-01-01", 0)];
+    write("2027-01-01", &tomorrow);
+    load_from_files(&mut r, dir.path());
+    let fresh = [&unseen[..], &today[250..], &tomorrow[..]].concat();
+    assert_eq!(r.m().logs, fresh);
+
+    r.act(Action::ClearLogs);
+    load_from_files(&mut r, dir.path());
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+}
+
 #[test]
 fn clearing_removes_only_what_was_shown() {
     let shown = "2000-01-01T00:00:00.000000Z  INFO shown";

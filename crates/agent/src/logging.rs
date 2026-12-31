@@ -100,6 +100,16 @@ pub fn init(dir: &Path) -> std::io::Result<tracing_appender::non_blocking::Worke
     Ok(guard)
 }
 
+/// The agent's answer to `Diagnostics`.
+pub fn diagnostics(dir: &Path, request: &telefs_ipc::protocol::RequestBody) -> Vec<String> {
+    match request {
+        telefs_ipc::protocol::RequestBody::Diagnostics { max_lines, .. } => {
+            tail(dir, *max_lines as usize)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The last `max` lines of the newest log file (already redacted when written).
 pub fn tail(dir: &Path, max: usize) -> Vec<String> {
     let newest = std::fs::read_dir(dir).ok().and_then(|d| {

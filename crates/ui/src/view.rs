@@ -5408,6 +5408,57 @@ mod tests {
         assert!(!polls(&mut harness, 20), "scrolled up: the lines stay put");
     }
 
+    /// The log page with 300 lines, and whether the model asks for the log `after` seconds on.
+    fn log_page() -> Harness<'static, TestUi> {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.logs = (0..300).map(|line| format!("line {line}")).collect();
+        harness_for(state, vec2(1_280.0, 1_400.0))
+    }
+
+    fn asks_for_the_log(harness: &mut Harness<'static, TestUi>, after: u64) -> bool {
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(after);
+        let model = &mut harness.state_mut().model;
+        model.handle(crate::backend::Incoming::Connected);
+        model.take_requests();
+        model.tick(later, 1_800_000_000);
+        model.take_requests().iter().any(|(_, body)| {
+            matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. })
+        })
+    }
+
+    #[test]
+    fn a_click_on_a_log_line_selects_nothing_and_holds_nothing() {
+        let mut harness = log_page();
+        harness.get_by_label("line 299").click();
+        harness.run_steps(5);
+        assert!(asks_for_the_log(&mut harness, 10));
+    }
+
+    #[test]
+    fn a_log_cleared_while_scrolled_up_follows_the_new_lines() {
+        let mut harness = log_page();
+        let log = harness
+            .get_by_role_and_label(egui::accesskit::Role::Group, "Agent log lines")
+            .rect();
+        harness.hover_at(log.center());
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 600.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(10);
+        harness.get_by_label("Clear logs").click();
+        harness.run_steps(5);
+        for count in [1, 300] {
+            harness.state_mut().model.logs = (0..count).map(|n| format!("new {n}")).collect();
+            harness.run_steps(5);
+        }
+        assert!(asks_for_the_log(&mut harness, 10));
+    }
+
     fn sample_drive(id: &str, state: DriveState) -> DriveInfo {
         DriveInfo {
             id: id.into(),

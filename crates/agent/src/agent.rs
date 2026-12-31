@@ -6641,8 +6641,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 chat_id,
             } => self.set_folder_channel(&drive, &folder, chat_id).await,
             ListFolderChannels { drive } => self.list_folder_channels(&drive).await,
-            Diagnostics { max_lines } => Ok(ResponseBody::Logs {
-                lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
+            body @ Diagnostics { .. } => Ok(ResponseBody::Logs {
+                lines: logging::diagnostics(&self.paths.logs_dir(), &body),
             }),
             Subscribe => Ok(ResponseBody::Subscribed), // answered by the server loop itself
             Shutdown => {
