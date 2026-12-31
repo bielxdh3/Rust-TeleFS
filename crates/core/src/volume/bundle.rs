@@ -337,7 +337,7 @@ impl<S: RemoteStorage> Volume<S> {
             () = token.cancelled() => None,
             gathered = tokio::time::timeout(
                 ATTEMPT_BUDGET,
-                self.gather_bundle(first, turn, &mut claims, &mut reports, &mut alone),
+                self.gather_bundle(first, turn, &mut claims, &mut reports),
             ) => Some(gathered),
         };
         let gathered = match gathered {
@@ -440,7 +440,6 @@ impl<S: RemoteStorage> Volume<S> {
         turn: Option<OwnedSemaphorePermit>,
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
-        alone: &mut Vec<NodeId>,
     ) -> Result<(Gathered<'_>, Option<Copies>)> {
         // the slot comes first: a failed send takes the lock while it still holds its own
         let slot = self
