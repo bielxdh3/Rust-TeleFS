@@ -2326,7 +2326,24 @@ impl Model {
                     );
                 }
             }
-            Action::SetCompressOffline(_) => {}
+            Action::SetCompressOffline(on) => {
+                if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    // the switch moves now; the answer confirms it
+                    if on {
+                        self.compress_offline.insert(drive.clone());
+                    } else {
+                        self.compress_offline.remove(&drive);
+                    }
+                    self.request(
+                        RequestBody::SetOfflineCompression {
+                            drive: drive.clone(),
+                            on,
+                        },
+                        Pending::KeepOffline(drive, None),
+                    );
+                }
+            }
             Action::AskEmptyTrash => {
                 if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
                     *confirm_empty = true;
@@ -3524,8 +3541,15 @@ impl Model {
             },
             (Pending::KeepOffline(id, sent), r) => match r {
                 Ok(ResponseBody::KeepOffline {
-                    paths, short_bytes, ..
+                    paths,
+                    short_bytes,
+                    compress,
                 }) => {
+                    if compress {
+                        self.compress_offline.insert(id.clone());
+                    } else {
+                        self.compress_offline.remove(&id);
+                    }
                     if short_bytes > 0 {
                         self.toast(
                             ToastKind::Error,

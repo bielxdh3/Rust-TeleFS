@@ -3035,6 +3035,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 actions.push(Action::SetKeepOffline { path: kept.clone(), keep: false });
                             }
                         }
+                        advanced(ui, |ui| {
+                            let mut on = model.compress_offline.contains(drive.as_str());
+                            if widgets::toggle(ui, &mut on, "Compress offline copies", None).changed() {
+                                actions.push(Action::SetCompressOffline(on));
+                            }
+                        });
                     }
                     Dialog::Trash { drive, confirm_empty, .. } => {
                         let entries = model.trash.get(drive.as_str());

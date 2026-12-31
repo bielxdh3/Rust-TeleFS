@@ -771,6 +771,17 @@ impl Cache {
         ))
     }
 
+    /// Transparent compression of the node's cache file. Best effort: on a disk without it, or
+    /// with no file there, the copy stays as it is.
+    pub fn set_compressed(&self, node: NodeId, on: bool) {
+        let done = self
+            .open_file(node, false)
+            .and_then(|f| self.sparse.set_compressed(&f, on));
+        if let Err(e) = done {
+            tracing::debug!("compression of {node}: {e}");
+        }
+    }
+
     fn file_name(&self, node: NodeId) -> String {
         format!("{node:016x}.dat")
     }

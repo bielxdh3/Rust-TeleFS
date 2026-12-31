@@ -346,6 +346,7 @@ class MainActivity : ComponentActivity() {
         const val THUMBNAILS = "thumbnails"
         const val TRASH_FOLDER = "trash_folder"
         const val VERIFY_UPLOADS = "verify_uploads"
+        const val COMPRESS_OFFLINE = "compress_offline"
         const val CACHE_GB = "cache_gb"
 
         /** [base] in the language picked in Settings; empty follows the phone. */

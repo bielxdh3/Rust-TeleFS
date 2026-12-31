@@ -6629,16 +6629,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             SetOfflineCompression { drive, on } => {
                 let (_, volume) = self.volume_of(&drive).await?;
-                // compressing the copies already here reads and rewrites them
+                volume.choose_compress_offline(on).map_err(core_err)?;
+                // rewriting the copies already here can outlast a request
                 let vol = volume.clone();
-                tokio::task::spawn_blocking(move || vol.set_compress_offline(on))
-                    .await
-                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
-                    .map_err(core_err)?;
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = vol.apply_compress_offline() {
+                        tracing::warn!("compressing offline copies: {e}");
+                    }
+                });
                 Ok(ResponseBody::KeepOffline {
                     paths: volume.keep_offline_paths().map_err(core_err)?,
                     short_bytes: 0,
-                    compress: volume.compress_offline().map_err(core_err)?,
+                    compress: on,
                 })
             }
             GetCacheOptions { drive } => {
