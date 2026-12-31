@@ -710,14 +710,14 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
 }
 
 /// The hint the person wrote for this drive's password, where the password is asked.
-fn saved_hint(ui: &mut Ui, drives: &[telefs_ipc::protocol::DriveInfo], id: &str) {
+fn saved_hint(ui: &mut egui::Ui, drives: &[telefs_ipc::protocol::DriveInfo], id: &str) {
     if let Some(hint) = (drives.iter().find(|d| d.id == id)).and_then(|d| d.password_hint.as_ref())
     {
         widgets::small_muted(ui, tf!("Password hint: {}", hint));
     }
 }
 
-fn hint_field(ui: &mut Ui, value: &mut String) {
+fn hint_field(ui: &mut egui::Ui, value: &mut String) {
     widgets::field(
         ui,
         "Password hint (optional)",
