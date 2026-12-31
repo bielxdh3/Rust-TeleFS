@@ -234,3 +234,22 @@ fn blocks_are_bound_to_their_position_and_integrity_protected() {
     }
     assert!(c.open(META, &sealed[..10]).is_err());
 }
+
+#[test]
+fn a_hint_never_holds_or_gives_away_the_password() {
+    let password = "Hunter2!";
+    for bad in [
+        "Hunter2!",
+        "it is hunter2, ok?",
+        "H U N T E R 2",
+        "2retnuh backwards",
+        "hunter",
+    ] {
+        assert!(!hint_is_safe(password, bad), "{bad}");
+    }
+    assert!(!hint_is_safe("!!??!!", "type !!??!! twice"));
+    assert!(!hint_is_safe(password, &"x".repeat(MAX_HINT_CHARS + 1)));
+    for good in ["", "the dog's name", "usual one, plus the year", "hu"] {
+        assert!(hint_is_safe(password, good), "{good}");
+    }
+}

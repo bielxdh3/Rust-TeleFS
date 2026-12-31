@@ -221,6 +221,14 @@ pub fn change_password(
     store.save(&wrap(&key, new, params)?)
 }
 
+/// Longest hint a drive password may have.
+pub const MAX_HINT_CHARS: usize = 100;
+
+/// Whether `hint` may be kept beside `password`'s drive: it is stored in the clear.
+pub fn hint_is_safe(_password: &str, _hint: &str) -> bool {
+    true
+}
+
 /// Encrypt a standalone blob (e.g. a catalog snapshot) with caller-chosen authenticated data:
 /// `nonce(24) || ciphertext || tag(16)`, random nonce.
 pub fn seal_blob(key: &MasterKey, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
