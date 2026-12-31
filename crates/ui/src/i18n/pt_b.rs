@@ -354,6 +354,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Cancel", "Cancelar"),
     ("Working…", "Trabalhando…"),
     ("Dismiss notification", "Dispensar o aviso"),
+    ("Dismiss", "Dispensar"),
     ("{} pending", "{} pendentes"),
     (
         "{} pending · {} dirty cache data",
