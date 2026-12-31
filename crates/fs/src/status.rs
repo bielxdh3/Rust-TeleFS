@@ -114,6 +114,8 @@ pub fn is_fault(kind: ErrorKind) -> bool {
 pub fn status_of_for_create(kind: ErrorKind) -> NtStatus {
     match kind {
         ErrorKind::NotFound => OBJECT_PATH_NOT_FOUND,
+        // refused after "Cancel all": the copy ends instead of going on with the next file
+        ErrorKind::Cancelled => REQUEST_ABORTED,
         other => status_of(other),
     }
 }

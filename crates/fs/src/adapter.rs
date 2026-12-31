@@ -366,6 +366,9 @@ unsafe extern "C" fn create<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
+        if let Err(e) = sh.vol.admit_arrival() {
+            return st_for_create(&e);
+        }
         if translate::want(options) == translate::Want::Dir {
             match sh.vol.mkdir(&path) {
                 Ok(n) => match sh.vol.open_dir(&path) {
@@ -490,6 +493,9 @@ unsafe extern "C" fn overwrite<S: RemoteStorage>(
         }
         if let Err(s) = deny_readonly_file(sh, c) {
             return s;
+        }
+        if let Err(e) = sh.vol.admit_arrival() {
+            return st_for_create(&e);
         }
         let r = sh
             .rt
