@@ -1823,7 +1823,10 @@ mod tests {
         let rate = (sent.load(Ordering::Relaxed) - bytes) / 120;
         jobs.abort_all();
 
-        assert!(floods <= 3, "{floods} flood waits in the second two minutes");
+        assert!(
+            floods <= 3,
+            "{floods} flood waits in the second two minutes"
+        );
         assert!(rate >= TOLERATED * 6 / 10, "{rate} bytes per second");
         assert!(Transport::upload_stats(&*fake).total_connections >= 4);
     }
