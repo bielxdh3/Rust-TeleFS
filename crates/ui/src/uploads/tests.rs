@@ -3243,6 +3243,87 @@ fn a_package_bar_says_what_its_text_says() {
     assert_eq!(bars, [Some(40.0), Some(5.0)]);
 }
 
+/// [`packed_state`] while Windows still has a file open: more files and packages may come.
+fn growing_state() -> UploadsState {
+    let reply = {
+        let state = packed_state();
+        let mut reply = drive("d1", Vec::new());
+        reply.packs = state.packs["d1"].clone();
+        reply.stats.staged = 1;
+        reply
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    state
+}
+
+#[test]
+fn no_package_total_while_windows_is_still_copying() {
+    set_lang(Lang::EnUs);
+    let harness = uploads_harness_with(growing_state());
+    harness.get_by_label("2 packages so far · Windows is still copying");
+    harness.get_by_label("Package 1");
+    harness.get_by_label("Package 2");
+    // a full package is final; the last one is still filling up
+    harness.get_by_label("400 of 1000 files sent");
+    harness.get_by_label("0 files sent, 1000 waiting so far");
+    assert!(harness.query_by_label("Package 2 of 2").is_none());
+    assert_eq!(
+        harness.query_all_by_role(Role::ProgressIndicator).count(),
+        1,
+        "no bar for a total that still grows"
+    );
+
+    set_lang(Lang::PtBr);
+    let harness = uploads_harness_with(growing_state());
+    harness.get_by_label("2 pacotes até agora · o Windows ainda está copiando");
+    harness.get_by_label("0 arquivos enviados, 1000 na fila até agora");
+    set_lang(Lang::EnUs);
+}
+
+/// The upload catching up with Windows starts the agent's numbering over.
+#[test]
+fn packages_are_numbered_in_the_order_listed() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    for pack in state.packs.get_mut("d1").unwrap() {
+        (pack.number, pack.of) = (1, 1);
+    }
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("Package 1 of 2");
+    harness.get_by_label("Package 2 of 2");
+}
+
+#[test]
+fn an_open_package_goes_to_the_one_before_and_after() {
+    for (lang, previous, next) in [
+        (Lang::EnUs, "Previous package", "Next package"),
+        (Lang::PtBr, "Pacote anterior", "Próximo pacote"),
+    ] {
+        set_lang(lang);
+        for (open, button, target) in [(1, next, 2), (2, previous, 1)] {
+            let mut state = packed_state();
+            state.open_pack = Some(OpenPack {
+                drive: "d1".into(),
+                pack: open,
+                ..OpenPack::default()
+            });
+            let (mut harness, actions) = acting_harness(state);
+            harness.get_by_role_and_label(Role::Button, button).click();
+            harness.run();
+            assert_eq!(
+                *actions.borrow(),
+                [Action::OpenPack {
+                    drive: "d1".into(),
+                    pack: target,
+                    offset: 0,
+                }]
+            );
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
 #[test]
 fn an_open_package_has_no_percentage_of_its_own() {
     set_lang(Lang::EnUs);

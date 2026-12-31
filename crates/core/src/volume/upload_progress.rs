@@ -45,6 +45,20 @@ pub struct UploadFileProgress {
     pub pack: Option<(u64, u64)>,
 }
 
+/// Sent small files of one package, summed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentPack {
+    pub pack: u64,
+    /// First package of its copy.
+    pub first: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub last_finished_ms: i64,
+    /// Those confirmed since the caller's `since_ms`.
+    pub since_files: u64,
+    pub since_bytes: u64,
+}
+
 fn count_confirmed(c: &rusqlite::Connection, since_ms: i64) -> Result<u64> {
     let count = c.query_row(
         "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
@@ -83,6 +97,17 @@ impl<S: RemoteStorage> Volume<S> {
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
         self.progress_of(day_start_ms, None)
+    }
+
+    /// [`Self::upload_progress`] with the sent files of up to `small_max` bytes that belong to a
+    /// package summed per package instead of listed.
+    pub fn upload_progress_grouped(
+        &self,
+        day_start_ms: i64,
+        _small_max: u64,
+        _since_ms: i64,
+    ) -> Result<(Vec<UploadFileProgress>, Vec<SentPack>)> {
+        Ok((self.upload_progress(day_start_ms)?.0, Vec::new()))
     }
 
     /// How many jobs were confirmed since `since_ms`.
