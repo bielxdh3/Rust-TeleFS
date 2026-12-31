@@ -135,6 +135,14 @@ def v101(root):
 ''', '')
 
 
+def constants(probe, cut, first):
+    def switch(root):
+        sub(root, LANES, 'const PACE_PROBE: f64 = 1.03;', f'const PACE_PROBE: f64 = {probe};')
+        sub(root, LANES, 'const PACE_CUT: f64 = 0.8;', f'const PACE_CUT: f64 = {cut};')
+        sub(root, LANES, 'const FIRST_PACE: f64 = 0.7;', f'const FIRST_PACE: f64 = {first};')
+    return switch
+
+
 def test(root, label, jobs):
     shutil.copy('bench/upload_bench.rs', pathlib.Path(root, TEST)) if label != 'v1.0.1' else None
     env = dict(os.environ, TELEFS_BENCH='1', TELEFS_BENCH_LABEL=label, TELEFS_BENCH_JOBS=str(jobs))
@@ -147,12 +155,10 @@ def test(root, label, jobs):
 scratch = sys.argv[1]
 failed = []
 for label, switch, jobs in [
-    ('head', None, 8),
-    ('sampling', sampling, 8),
-    ('hedge', hedge_rule, 8),
-    ('jobs2', None, 2),
-    ('nobytes', no_byte_budget, 8),
-    ('nopacing', no_pacing, 8),
+    ('probe10', constants(1.10, 0.8, 0.7), 8),
+    ('cut90', constants(1.03, 0.9, 0.9), 8),
+    ('probe10c90', constants(1.10, 0.9, 0.9), 8),
+    ('probe20c90', constants(1.20, 0.9, 0.9), 8),
 ]:
     subprocess.run(['git', 'checkout', '-q', '--', 'crates'], check=True)
     hedging('.')
@@ -160,10 +166,4 @@ for label, switch, jobs in [
         switch('.')
     test('.', label, jobs)
 
-old = os.path.join(scratch, 'v101')
-subprocess.run(['git', 'worktree', 'add', '-q', old, 'v1.0.1'], check=True)
-subprocess.run(['git', 'checkout', '-q', '--', 'crates'], check=True)
-shutil.copy('bench/upload_bench.rs', pathlib.Path(old, TEST))
-v101(old)
-test(old, 'v1.0.1', 2)
 sys.exit(f'failed: {failed}' if failed else 0)
