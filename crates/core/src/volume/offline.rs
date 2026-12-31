@@ -200,9 +200,16 @@ impl<S: RemoteStorage> Volume<S> {
             match self.fetch_file(id, version, size).await {
                 Ok(()) => {
                     lock(&self.inner.offline_retry).remove(&id);
-                    if self.compress_offline()? {
-                        self.inner.cache.set_compressed(id, true);
-                    }
+                    // rewrites the whole file, so not on the async thread
+                    let vol = self.clone();
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        if vol.compress_offline()? {
+                            vol.inner.cache.set_compressed(id, true);
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|_| CoreError::Cancelled)??;
                 }
                 Err(e @ CoreError::NoSpace) => {
                     *lock(&self.inner.offline_full) = Some(Full {
