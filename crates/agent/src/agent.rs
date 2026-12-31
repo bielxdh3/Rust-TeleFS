@@ -3518,7 +3518,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             key: run.key.clone(),
             // read by the backup itself, which can report a failure
             key_envelope: None,
-            hint_file: PathBuf::new(),
+            hint_file: self.paths.drive_dir(&id).join(HINT_FILE),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
             cursor_file: self.paths.drive_dir(&id).join(BACKUP_CURSOR),
