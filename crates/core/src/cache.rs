@@ -34,6 +34,11 @@ pub trait SparseFiles: Send + Sync + std::fmt::Debug {
     fn punch_hole(&self, file: &File, off: u64, len: u64) -> std::io::Result<bool>;
     /// Disk space the file really occupies (diagnostics and tests).
     fn allocated_size(&self, file: &File) -> std::io::Result<Option<u64>>;
+    /// Turn the file system's own transparent compression on or off: the file reads and writes
+    /// as before. Does nothing where there is none.
+    fn set_compressed(&self, _file: &File, _on: bool) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The portable fallback: nothing is marked and nothing is released.

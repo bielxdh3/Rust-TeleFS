@@ -3335,6 +3335,7 @@ fn keep_offline_keeps_the_typed_path_until_it_is_accepted() {
         Ok(ResponseBody::KeepOffline {
             paths: vec![],
             short_bytes: 0,
+            compress: false,
         }),
     );
     let typed = |r: &Rig| match &r.m().dialog {
@@ -3365,6 +3366,7 @@ fn keep_offline_keeps_the_typed_path_until_it_is_accepted() {
         Ok(ResponseBody::KeepOffline {
             paths: vec!["/Trpi".into()],
             short_bytes: 0,
+            compress: false,
         }),
     );
     assert_eq!(typed(&r), "");
@@ -3706,4 +3708,29 @@ fn the_open_log_updates_by_itself() {
         "{:?}",
         r.sent()
     );
+}
+
+#[test]
+fn compressing_offline_copies_is_a_switch_that_applies_at_once() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowKeepOffline("d1".into()));
+    let answer = |compress| {
+        Ok(ResponseBody::KeepOffline {
+            paths: vec![],
+            short_bytes: 0,
+            compress,
+        })
+    };
+    r.reply(
+        |b| matches!(b, RequestBody::ListKeepOffline { .. }),
+        answer(false),
+    );
+    assert!(!r.m().compress_offline.contains("d1"));
+    r.mark();
+    r.act(Action::SetCompressOffline(true));
+    r.reply(
+        |b| matches!(b, RequestBody::SetOfflineCompression { on: true, .. }),
+        answer(true),
+    );
+    assert!(r.m().compress_offline.contains("d1"));
 }

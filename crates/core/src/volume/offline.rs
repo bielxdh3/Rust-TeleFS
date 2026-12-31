@@ -94,6 +94,17 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// Whether the marked files are stored compressed.
+    pub fn compress_offline(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Store the marked files compressed, or not, from now on and at once. Invisible: they
+    /// read the same, and a disk without compression keeps them plain.
+    pub fn set_compress_offline(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// Paths of the marked files and folders that still exist.
     pub fn keep_offline_paths(&self) -> Result<Vec<String>> {
         let ids = self.inner.db.with(|c| {

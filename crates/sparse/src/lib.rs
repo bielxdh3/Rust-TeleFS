@@ -213,6 +213,30 @@ mod tests {
         assert_eq!(f.metadata().unwrap().len(), 64 << 20);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_compression_saves_space_and_the_file_reads_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        let data = vec![7u8; 4 << 20];
+        std::fs::write(&path, &data).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let files = PlatformFiles;
+        files.set_compressed(&f, true).unwrap();
+        f.sync_all().unwrap();
+        let used = files.allocated_size(&f).unwrap().unwrap();
+        assert!(used < 2 << 20, "still {used} bytes on disk");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        files.set_compressed(&f, false).unwrap();
+        f.sync_all().unwrap();
+        assert!(files.allocated_size(&f).unwrap().unwrap() >= 4 << 20);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
     /// Android keeps staged and cached blocks in these files: released ones must stop using disk.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]

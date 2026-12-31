@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs
 import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 
 /** The files the person chose to keep on the phone, to open without a connection. */
 interface KeptFiles {
@@ -27,13 +28,21 @@ object NoKeptFiles : KeptFiles {
 }
 
 /** Copies in [dir], private to the app and left out of backups. [hold] takes the drive open now. */
-class KeptStore(private val dir: File, private val hold: () -> HeldDrive) : KeptFiles {
+class KeptStore(
+    private val dir: File,
+    private val compress: () -> Boolean = { false },
+    private val hold: () -> HeldDrive,
+) : KeptFiles {
     /** Named after the size and time of the change, so an edited file is not taken for the old copy. */
     fun copy(drive: String, id: Int, size: Long, changedMs: Long) = File(File(dir, drive), "$id-$size-$changedMs")
 
     private fun copy(drive: String, file: Entry) = copy(drive, file.id, file.size, file.changedMs)
 
     override fun has(drive: String, file: Entry) = copy(drive, file).isFile
+
+    /** The bytes of a kept copy, null when there is none. */
+    fun open(drive: String, id: Int, size: Long, changedMs: Long): InputStream? =
+        copy(drive, id, size, changedMs).takeIf { it.isFile }?.inputStream()
 
     override suspend fun keep(drive: String, file: Entry) {
         val done = copy(drive, file)
