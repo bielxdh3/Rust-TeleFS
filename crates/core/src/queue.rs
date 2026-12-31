@@ -125,19 +125,32 @@ fn set_state(c: &Connection, node: NodeId, state: JobState) -> Result<()> {
 }
 
 /// Runs once per uploaded file, so it must find the next due job without reading the queue.
+/// Packaged files go first (the highest `send_rank`), then the others, largest first. The two are
+/// looked up apart so that the size limits seek in the index instead of walking past jobs.
 const CLAIM_NEXT: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
-                   AND j.paused = 0 AND j.next_attempt_at <= ?1
-                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
-                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     WHERE node = COALESCE(
+         (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+              AND j.send_rank = 9223372036854775807 AND j.paused = 0 AND j.next_attempt_at <= ?1
+              AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1),
+         (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+              AND j.send_rank <= MIN(?2, 9223372036854775806) AND j.paused = 0
+              AND j.next_attempt_at <= ?1
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1))
      RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
 /// [`CLAIM_NEXT`] for a worker that leaves files of `?3` bytes or less to another one.
 const CLAIM_ABOVE: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
-                   AND j.paused = 0 AND j.next_attempt_at <= ?1
-                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
-                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) > ?3
-                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     WHERE node = COALESCE(
+         (SELECT j.node FROM upload_jobs j WHERE ?3 < 1048576 AND j.state = 'queued'
+              AND j.blocked = 0 AND j.send_rank = 9223372036854775807 AND j.paused = 0
+              AND j.next_attempt_at <= ?1
+              AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
+              AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) > ?3
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1),
+         (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+              AND j.send_rank <= MIN(?2, 9223372036854775806) AND j.send_rank > ?3
+              AND j.paused = 0 AND j.next_attempt_at <= ?1
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1))
      RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
 
 impl Queue {
