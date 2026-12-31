@@ -3692,7 +3692,7 @@ mod tests {
             };
             let id = "drive-1".to_string();
             let mut harness = harness_for(state, vec2(1_080.0, 900.0));
-            harness.get_by_label_contains(title);
+            assert!(harness.query_all_by_label_contains(title).next().is_some());
             harness.get_by_label_contains("/photos/new.bin");
             harness.get_by_label(button).click();
             harness.run_steps(3);
