@@ -153,6 +153,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Clipboard text is not valid Unicode",
         "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
     ),
+    (
+        "cleared is too large",
+        "o hist\u{00f3}rico de limpeza \u{00e9} grande demais",
+    ),
     ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
     (
