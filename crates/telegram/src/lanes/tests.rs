@@ -973,3 +973,24 @@ async fn a_flood_wait_keeps_the_prior_failure_and_stops_the_hedge() {
     drop(result);
     assert_eq!(dropped.lock().unwrap().len(), 2);
 }
+
+/// The chunks of one flood reach the controller together. At the floor no connection can be
+/// dropped, and the held rate must still be lowered once for them, not once for each.
+#[test]
+fn a_burst_of_flood_waits_at_the_floor_lowers_the_held_rate_once() {
+    let now = Instant::now();
+    let bytes = 512 * 1024;
+    // the time one chunk takes at the rate held after `floods` flood waits at the same instant
+    let spacing = |floods: usize| {
+        let controller = UploadController::default();
+        controller.state.lock().unwrap().last_throughput = Some(8_000_000.0);
+        assert_eq!(controller.connections(), INITIAL_UPLOAD_CONNECTIONS);
+        for _ in 0..floods {
+            controller.flooded_at(now);
+        }
+        assert_eq!(controller.pace(bytes, now), Duration::ZERO);
+        controller.pace(bytes, now)
+    };
+
+    assert_eq!(spacing(8), spacing(1));
+}
