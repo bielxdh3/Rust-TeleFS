@@ -367,6 +367,23 @@ fn rename_replace_and_case_only() {
 }
 
 #[test]
+fn a_write_blocked_drive_refuses_a_delete_instead_of_reporting_success() {
+    let mut fx = fx!(mount(1 << 20));
+    let (file, dir) = (fx.p("kept.txt"), fx.p("kept-dir"));
+    fs::write(&file, b"kept").unwrap();
+    fs::create_dir(&dir).unwrap();
+    fx.send("block");
+    fx.wait_line("BLOCKED", 10);
+
+    // ERROR_WRITE_PROTECT: what Explorer shows as a write-protected drive
+    assert_eq!(fs::remove_file(&file).unwrap_err().raw_os_error(), Some(19));
+    assert_eq!(fs::remove_dir(&dir).unwrap_err().raw_os_error(), Some(19));
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+    assert!(dir.is_dir());
+    assert!(fx.finish().0);
+}
+
+#[test]
 fn delete_files_and_directories() {
     let fx = fx!(mount(1 << 20));
     fs::create_dir_all(fx.p("dir").join("sub")).unwrap();
