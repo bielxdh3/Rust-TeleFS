@@ -87,6 +87,102 @@ pub struct UploadWindow {
     pub unlisted: Vec<UnlistedFiles>,
 }
 
+/// The jobs of the upload list (?1 day start, ?2 one package), without the sent files of up to ?3
+/// bytes that are summed per package. `listed` is false for what is only summed: of the files that
+/// show no progress and of the sent ones, all but the newest ?5, and every waiting file of up to
+/// ?4 bytes that the window shows inside a package or not at all.
+const PICKED: &str = "picked AS (
+    SELECT *, class IS NULL OR (NOT grouped AND ROW_NUMBER() OVER (
+               PARTITION BY class, grouped ORDER BY updated_at DESC, node) <= ?5) AS listed
+    FROM (
+        SELECT *, IFNULL(size <= ?4 AND (class = 'queued' OR (class = 'paused' AND pack IS NOT NULL
+                                   AND pack_first IS NOT NULL)), 0) AS grouped
+        FROM (
+            SELECT n.id AS node, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at,
+                   j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent,
+                   j.last_error, j.pack, j.pack_first,
+                   CASE WHEN j.state = 'remote_confirmed' THEN 'confirmed'
+                        WHEN j.state IN ('staged', 'queued') AND j.node NOT IN (BUSY)
+                             AND NOT EXISTS (SELECT 1 FROM parts p WHERE p.node = j.node
+                                 AND p.version = n.version + 1 AND p.state = 'staged')
+                             AND NOT EXISTS (SELECT 1 FROM upload_attempts a WHERE a.node = j.node
+                                 AND a.version = n.version + 1 AND a.dispatched = 1)
+                        THEN CASE WHEN j.paused = 1 THEN 'paused' ELSE 'queued' END
+                   END AS class
+            FROM upload_jobs j JOIN nodes n ON n.id = j.node
+            WHERE n.deleted = 0 AND n.kind = 1
+              AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
+              AND (?2 IS NULL OR j.pack = ?2)
+              AND NOT (j.state = 'remote_confirmed' AND j.pack IS NOT NULL
+                       AND j.pack_first IS NOT NULL AND n.size <= ?3)
+        )
+    )
+)";
+
+/// What the window shows of the upload list, see [`Volume::upload_progress_window`].
+#[derive(Clone, Copy)]
+struct Shown {
+    small_max: i64,
+    since_ms: i64,
+    recent_ms: i64,
+    rows: i64,
+}
+
+/// Sums what `picked` does not list.
+fn unlisted_files(
+    c: &rusqlite::Connection,
+    picked: &str,
+    scope: (i64, Option<i64>, i64),
+    shown: Shown,
+    part_size: u64,
+) -> Result<Vec<UnlistedFiles>> {
+    let mut statement = c.prepare(&format!(
+        "WITH {picked}
+         SELECT class, CASE WHEN grouped THEN pack END, CASE WHEN grouped THEN pack_first END,
+                COUNT(*), SUM(size), SUM((size + ?6 - 1) / ?6), SUM(attempts > 0),
+                SUM(at >= ?7), SUM(CASE WHEN at >= ?7 THEN size ELSE 0 END),
+                SUM(at >= ?8), SUM(CASE WHEN at >= ?8 THEN size ELSE 0 END)
+         FROM (SELECT *, COALESCE(remote_confirmed_at, updated_at) AS at FROM picked
+               WHERE NOT listed)
+         GROUP BY 1, 2, 3"
+    ))?;
+    let (day_start_ms, only_pack, summed_max) = scope;
+    let params = (
+        day_start_ms,
+        only_pack,
+        summed_max,
+        shown.small_max,
+        shown.rows,
+        part_size as i64,
+        shown.since_ms,
+        shown.recent_ms,
+    );
+    let rows = statement.query_map(params, |row| {
+        let number = |column| row.get::<_, i64>(column).map(|value| value as u64);
+        let pack = row
+            .get::<_, Option<i64>>(1)?
+            .zip(row.get::<_, Option<i64>>(2)?)
+            .map(|(pack, first)| (pack as u64, first as u64));
+        Ok(UnlistedFiles {
+            pack,
+            state: match row.get::<_, String>(0)?.as_str() {
+                "queued" => UploadFileState::Queued,
+                "paused" => UploadFileState::Paused,
+                _ => UploadFileState::Confirmed,
+            },
+            files: number(3)?,
+            bytes: number(4)?,
+            parts: number(5)?,
+            retrying: number(6)?,
+            since_files: number(7)?,
+            since_bytes: number(8)?,
+            recent_files: number(9)?,
+            recent_bytes: number(10)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 fn count_confirmed(c: &rusqlite::Connection, since_ms: i64) -> Result<u64> {
     let count = c.query_row(
         "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
@@ -156,8 +252,8 @@ impl<S: RemoteStorage> Volume<S> {
     /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
-        let (files, confirmed_today, _) = self.progress_of(day_start_ms, None, None)?;
-        Ok((files, confirmed_today))
+        let (window, confirmed_today) = self.progress_of(day_start_ms, None, None, None)?;
+        Ok((window.files, confirmed_today))
     }
 
     /// [`Self::upload_progress`] with the sent files of up to `small_max` bytes that belong to a
@@ -168,8 +264,9 @@ impl<S: RemoteStorage> Volume<S> {
         small_max: u64,
         since_ms: i64,
     ) -> Result<(Vec<UploadFileProgress>, Vec<SentPack>)> {
-        let (files, _, sent) = self.progress_of(day_start_ms, None, Some((small_max, since_ms)))?;
-        Ok((files, sent))
+        let summed = Some((small_max, since_ms));
+        let (window, _) = self.progress_of(day_start_ms, None, summed, None)?;
+        Ok((window.files, window.sent))
     }
 
     /// The upload list of a window that shows at most `rows` queued, paused and sent files each,
@@ -179,16 +276,17 @@ impl<S: RemoteStorage> Volume<S> {
         day_start_ms: i64,
         small_max: Option<u64>,
         since_ms: i64,
-        _recent_ms: i64,
-        _rows: usize,
+        recent_ms: i64,
+        rows: usize,
     ) -> Result<UploadWindow> {
         let summed = small_max.map(|max| (max, since_ms));
-        let (files, _, sent) = self.progress_of(day_start_ms, None, summed)?;
-        Ok(UploadWindow {
-            files,
-            sent,
-            unlisted: Vec::new(),
-        })
+        let shown = Shown {
+            small_max: small_max.map_or(-1, |max| max.min(i64::MAX as u64) as i64),
+            since_ms,
+            recent_ms,
+            rows: i64::try_from(rows).unwrap_or(i64::MAX),
+        };
+        Ok(self.progress_of(day_start_ms, None, summed, Some(shown))?.0)
     }
 
     /// How many jobs were confirmed since `since_ms`.
@@ -201,7 +299,8 @@ impl<S: RemoteStorage> Volume<S> {
         day_start_ms: i64,
         only_pack: Option<u64>,
         summed: Option<(u64, i64)>,
-    ) -> Result<(Vec<UploadFileProgress>, u64, Vec<SentPack>)> {
+        shown: Option<Shown>,
+    ) -> Result<(UploadWindow, u64)> {
         let (_, _, part_size) = self.part_geometry();
         // A write gives the file a new publication while parts sent under the old one are still
         // on the wire: those count too, or a copy in progress shows nothing at all.
@@ -215,23 +314,41 @@ impl<S: RemoteStorage> Volume<S> {
             .join(",");
         // no size is below -1: nothing is left out when nothing is summed
         let summed_max = summed.map_or(-1, |(max, _)| max.min(i64::MAX as u64) as i64);
-        let (mut files, confirmed_today, sent) = self.inner.db.report(|c| {
+        // a file the volume is still working on is always a row
+        // one lock at a time
+        let mut busy: Vec<String> = lock(&self.inner.pinned_parts)
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        busy.extend(
+            lock(&self.inner.finishing_parts)
+                .keys()
+                .map(ToString::to_string),
+        );
+        let busy = busy.join(",");
+        let picked = PICKED.replace("BUSY", &busy);
+        let scope = (day_start_ms, only_pack.map(|pack| pack as i64), summed_max);
+        let all = Shown {
+            small_max: -1,
+            since_ms: 0,
+            recent_ms: 0,
+            rows: i64::MAX,
+        };
+        let (mut window, confirmed_today) = self.inner.db.report(|c| {
             // `report` reads one snapshot: a file is never both listed and summed
             let sent = match summed {
                 Some((_, since_ms)) => sent_packs(c, day_start_ms, summed_max, since_ms)?,
                 None => Vec::new(),
             };
             let confirmed_today = count_confirmed(c, day_start_ms)?;
+            let unlisted = match shown {
+                Some(shown) => unlisted_files(c, &picked, scope, shown, part_size)?,
+                None => Vec::new(),
+            };
+            let shown = shown.unwrap_or(all);
             let mut statement = c.prepare(
-                &"WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent, last_error) AS (
-                     SELECT n.id, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent, j.last_error
-                     FROM upload_jobs j JOIN nodes n ON n.id = j.node
-                     WHERE n.deleted = 0 AND n.kind = 1
-                       AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
-                       AND (?2 IS NULL OR j.pack = ?2)
-                       AND NOT (j.state = 'remote_confirmed' AND j.pack IS NOT NULL
-                                AND j.pack_first IS NOT NULL AND n.size <= ?3)
-                 ), paths(node, parent, path) AS (
+                &"WITH RECURSIVE PICKED, jobs AS (SELECT * FROM picked WHERE listed),
+                 paths(node, parent, path) AS (
                      SELECT node, parent, name FROM jobs
                      UNION ALL
                      SELECT paths.node, n.parent, n.name || '/' || paths.path
@@ -271,9 +388,11 @@ impl<S: RemoteStorage> Volume<S> {
                         (SELECT pack_first FROM upload_jobs u WHERE u.node = j.node)
                  FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node"
+                    .replace("PICKED", &picked)
                     .replace("ON_THE_WIRE", &on_the_wire),
             )?;
-            let rows = statement.query_map((day_start_ms, only_pack.map(|pack| pack as i64), summed_max), |row| {
+            let params = (scope.0, scope.1, scope.2, shown.small_max, shown.rows);
+            let rows = statement.query_map(params, |row| {
                 Ok((
                     row.get::<_, i64>(0)? as u64,
                     row.get::<_, String>(1)?,
@@ -356,13 +475,22 @@ impl<S: RemoteStorage> Volume<S> {
                     pack,
                 });
             }
-            Ok((files, confirmed_today, sent))
+            let window = UploadWindow {
+                files,
+                sent,
+                unlisted,
+            };
+            Ok((window, confirmed_today))
         })?;
         // the journal holds a part whole from the start: take off what is still to go
-        for file in files.iter_mut().filter(|file| file.in_flight_parts > 0) {
+        for file in window
+            .files
+            .iter_mut()
+            .filter(|file| file.in_flight_parts > 0)
+        {
             file.bytes_sent = file.bytes_sent.saturating_sub(self.unsent_bytes(file.node));
         }
-        Ok((files, confirmed_today, sent))
+        Ok((window, confirmed_today))
     }
 
     /// Delete a queued or active upload only if the selected node and publication still match.
@@ -587,7 +715,10 @@ impl<S: RemoteStorage> Volume<S> {
         day_start_ms: i64,
         pack: u64,
     ) -> Result<Vec<UploadFileProgress>> {
-        Ok(self.progress_of(day_start_ms, Some(pack), None)?.0)
+        Ok(self
+            .progress_of(day_start_ms, Some(pack), None, None)?
+            .0
+            .files)
     }
 
     /// Pause active upload jobs for every mounted file in this volume.
