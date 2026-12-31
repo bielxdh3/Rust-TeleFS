@@ -792,6 +792,8 @@ pub struct Model {
     last_upload_refresh: Instant,
     last_logs_refresh: Instant,
     pub logs_held: bool,
+    /// Cleared: the panel stays empty until "Refresh" or until the page is opened again.
+    logs_emptied: bool,
     last_routes_refresh: Instant,
     zoom_save_at: Option<Instant>,
     log_copy_until: Option<Instant>,
@@ -986,6 +988,7 @@ impl Model {
             last_upload_refresh: now,
             last_logs_refresh: now,
             logs_held: false,
+            logs_emptied: false,
             last_routes_refresh: now,
             zoom_save_at: None,
             log_copy_until: None,
@@ -1376,6 +1379,9 @@ impl Model {
         match action {
             Action::Navigate(p) => {
                 self.page = p;
+                if p == Page::About {
+                    self.logs_emptied = false;
+                }
                 if p == Page::Uploads {
                     self.uploads.drive_filter = None;
                     self.uploads.ensure_selection();
@@ -2372,6 +2378,7 @@ impl Model {
                 }
             }
             Action::LoadLogs => {
+                self.logs_emptied = false;
                 if self.busy.insert(Busy::Logs) {
                     self.request(
                         RequestBody::Diagnostics {
@@ -2414,6 +2421,7 @@ impl Model {
                     ranges.remove(0);
                 }
                 self.logs.clear();
+                self.logs_emptied = true;
                 self.save_prefs();
             }
             Action::CheckForUpdates => {
@@ -2574,6 +2582,10 @@ impl Model {
     }
 
     fn show_logs(&mut self, lines: Vec<String>) {
+        // the automatic update goes on, but shows nothing until the user asks
+        if self.logs_emptied {
+            return;
+        }
         // a reply asked for before a clear still has what was cleared
         self.logs = uncleared(lines.iter().map(String::as_str), &self.prefs.logs_cleared)
             .into_iter()

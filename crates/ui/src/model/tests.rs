@@ -3299,3 +3299,65 @@ fn the_open_log_updates_by_itself() {
         r.sent()
     );
 }
+
+/// Owner decision: after "Clear logs" the panel stays empty until the user asks again.
+#[test]
+fn a_cleared_log_stays_empty_until_the_user_asks() {
+    let older = "2000-01-01T00:00:00.000000Z  INFO never shown";
+    let shown = "2000-01-01T00:00:01.000000Z  INFO shown";
+    let asked = |r: &mut Rig| {
+        r.sent()
+            .iter()
+            .any(|b| matches!(b, RequestBody::Diagnostics { .. }))
+    };
+    let answer = |r: &mut Rig| {
+        r.reply(
+            |b| matches!(b, RequestBody::Diagnostics { .. }),
+            Ok(ResponseBody::Logs {
+                lines: vec![older.into(), shown.into()],
+            }),
+        );
+    };
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::Navigate(Page::About));
+    load_logs(&mut r, &[shown]);
+
+    // the automatic update was already on its way at the click
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    r.act(Action::ClearLogs);
+    answer(&mut r);
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // nor do the next ones fill it
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    answer(&mut r);
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // "Refresh": the line never shown is there, and the log updates by itself again
+    r.act(Action::LoadLogs);
+    answer(&mut r);
+    assert_eq!(r.m().logs, vec![older.to_string()]);
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    answer(&mut r);
+
+    // opening the page again does the same
+    r.act(Action::ClearLogs);
+    r.act(Action::Navigate(Page::Drives));
+    r.act(Action::Navigate(Page::About));
+    r.mark();
+    r.advance(10.0);
+    let fresh = "2000-01-01T00:00:02.000000Z  INFO fresh";
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: vec![fresh.into()],
+        }),
+    );
+    assert_eq!(r.m().logs, vec![fresh.to_string()]);
+}
