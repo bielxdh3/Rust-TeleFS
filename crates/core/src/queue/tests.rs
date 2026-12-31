@@ -481,7 +481,11 @@ fn a_copy_made_after_everything_was_sent_counts_its_packages_from_one() {
     let f = fx(Duration::ZERO, 3);
     let first = f.queued("a", 10);
     f.db.tx(|c| {
-        c.execute("UPDATE upload_jobs SET state = 'remote_confirmed'", [])?;
+        // sent an hour ago
+        c.execute(
+            "UPDATE upload_jobs SET state = 'remote_confirmed', updated_at = updated_at - 3600000",
+            [],
+        )?;
         Ok(())
     })
     .unwrap();
