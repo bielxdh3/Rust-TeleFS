@@ -1837,6 +1837,42 @@ mod tests {
         assert!(Transport::upload_stats(&*fake).total_connections >= 4);
     }
 
+    /// Holding a rate must not cost more than running into the waits would: a held rate far
+    /// under the tolerated one wastes more than the flood waits it avoids.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_rate_stays_close_to_the_tolerated_one() {
+        const CHUNK: usize = 512 * 1024;
+        const TOLERATED: u64 = 4_000_000;
+        let fake = std::sync::Arc::new(FakeTransport::new());
+        fake.set_latency(Duration::from_millis(200));
+        fake.set_connection_cap(8, 3_000_000);
+        fake.set_upload_rate_limit(TOLERATED, 32 << 20, 10);
+        let sent = std::sync::Arc::new(AtomicU64::new(0));
+        let mut jobs = tokio::task::JoinSet::new();
+        for job in 0..32u32 {
+            let (fake, sent) = (fake.clone(), sent.clone());
+            jobs.spawn(async move {
+                for n in 0..125 {
+                    let part = n * 32 + job;
+                    let data = vec![7; CHUNK];
+                    while Transport::save_file_part(&*fake, 1, part, 4000, true, data.clone())
+                        .await
+                        .is_err()
+                    {
+                        let left = Transport::upload_stats(&*fake).flood_wait_remaining;
+                        tokio::time::sleep(left.max(Duration::from_millis(100))).await;
+                    }
+                    sent.fetch_add(CHUNK as u64, Ordering::Relaxed);
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        let rate = sent.load(Ordering::Relaxed) / 400;
+        jobs.abort_all();
+
+        assert!(rate >= TOLERATED * 85 / 100, "{rate} bytes per second");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_timeout_halves_the_window_without_reporting_a_flood() {
         let fake = FakeTransport::new();
