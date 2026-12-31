@@ -166,8 +166,8 @@ const UPLOAD_PARALLELISM: usize = 32;
 const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
 
 /// Leave out the packages and rows that do not fit one frame, adding the rows to `omitted` (a
-/// packaged file is there already). Finished packages are the first left out. The window drops an
-/// active row it is not sent, so the queued ones, which show no progress, are the first left out.
+/// packaged file is there already). Finished packages and finished rows are the first left out,
+/// then the queued ones, which show no progress.
 fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
     fn size(item: &impl serde::Serialize) -> usize {
         serde_json::to_vec(item).map_or(0, |json| json.len() + 1)
@@ -193,8 +193,8 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
         drive.packs.truncate(keep);
         drive.packs.sort_by_key(|pack| pack.pack);
         drive.files.sort_by_key(|file| match file.state {
-            UploadFileState::Queued => 2,
-            UploadFileState::Confirmed | UploadFileState::Cancelled => 1,
+            UploadFileState::Queued => 1,
+            UploadFileState::Confirmed | UploadFileState::Cancelled => 2,
             _ => 0,
         });
         let fits = drive.files.iter().take_while(|file| {

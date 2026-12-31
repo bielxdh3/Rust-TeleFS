@@ -481,11 +481,37 @@ fn a_copy_made_after_everything_was_sent_counts_its_packages_from_one() {
     let f = fx(Duration::ZERO, 3);
     let first = f.queued("a", 10);
     f.db.tx(|c| {
-        c.execute("UPDATE upload_jobs SET state = 'remote_confirmed'", [])?;
+        // sent an hour ago
+        c.execute(
+            "UPDATE upload_jobs SET state = 'remote_confirmed', updated_at = updated_at - 3600000",
+            [],
+        )?;
         Ok(())
     })
     .unwrap();
     let second = f.queued("b", 10);
     assert_eq!(pack_of(&f, first), (Some(1), Some(1)));
     assert_eq!(pack_of(&f, second), (Some(2), Some(2)));
+}
+
+/// Regression: uploads that caught up with a copy still going restarted its package numbering.
+#[test]
+fn a_queue_drained_in_the_middle_of_a_copy_keeps_its_package_numbering() {
+    let f = fx(Duration::ZERO, 3);
+    f.queued("a", 10);
+    f.q.claim_next().unwrap();
+    f.db.tx(|c| {
+        c.execute(
+            "UPDATE upload_jobs SET state = 'remote_confirmed', updated_at = ?1",
+            [telefs_now_ms()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let next = f.queued("b", 10);
+    assert_eq!(pack_of(&f, next), (Some(1), Some(1)));
+}
+
+fn telefs_now_ms() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64
 }
