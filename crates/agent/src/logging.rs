@@ -190,6 +190,41 @@ mod tests {
         );
     }
 
+    fn stamped(i: u32) -> String {
+        format!("2026-12-31T10:00:00.{i:06}Z INFO line {i}")
+    }
+
+    /// Each poll read whole log files: a day of them is megabytes, seven days after a clear.
+    #[test]
+    fn only_the_end_of_the_log_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        // not text: reading this far back would give nothing at all
+        let mut text = vec![0xff, b'\r', b'\n'];
+        for i in 0..20_000 {
+            text.extend(format!("{}\r\n", stamped(i)).into_bytes());
+        }
+        std::fs::write(d.path().join("agent.log.2026-12-31"), text).unwrap();
+        assert_eq!(tail(d.path(), 2), vec![stamped(19_998), stamped(19_999)]);
+    }
+
+    /// Reading backwards in blocks must give what reading the whole file gave.
+    #[test]
+    fn a_tail_across_blocks_hides_the_cleared_ranges() {
+        let d = tempfile::tempdir().unwrap();
+        let mut text = String::from("before any time\n");
+        for i in 0..6_000 {
+            text.push_str(&format!("{}\n  continued {i} ü\n", stamped(i)));
+        }
+        std::fs::write(d.path().join("agent.log.2026-12-31"), &text).unwrap();
+        let from = stamped(100)[..27].to_owned();
+        let to = stamped(5_990)[..27].to_owned();
+        let cleared = [(from, to)];
+        let whole = telefs_ipc::protocol::uncleared(text.lines(), &cleared);
+        let expected = &whole[whole.len() - 150..];
+        assert_eq!(tail_uncleared(d.path(), 150, &cleared), expected);
+        assert_eq!(tail_uncleared(d.path(), 100_000, &cleared), whole);
+    }
+
     #[test]
     fn tail_reads_the_newest_file() {
         let d = tempfile::tempdir().unwrap();

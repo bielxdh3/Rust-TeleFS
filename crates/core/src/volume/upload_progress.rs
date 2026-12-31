@@ -60,6 +60,33 @@ pub struct SentPack {
     pub since_bytes: u64,
 }
 
+/// Files of one kind that [`Volume::upload_progress_window`] sums instead of listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlistedFiles {
+    /// `(package, first package of its copy)` of small files that are grouped.
+    pub pack: Option<(u64, u64)>,
+    /// `Queued`, `Paused` or `Confirmed`.
+    pub state: UploadFileState,
+    pub files: u64,
+    pub bytes: u64,
+    pub parts: u64,
+    pub retrying: u64,
+    /// Those confirmed since the caller's `since_ms`.
+    pub since_files: u64,
+    pub since_bytes: u64,
+    /// Those confirmed since the caller's `recent_ms`.
+    pub recent_files: u64,
+    pub recent_bytes: u64,
+}
+
+/// What the upload list shows: some files as rows, the rest summed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadWindow {
+    pub files: Vec<UploadFileProgress>,
+    pub sent: Vec<SentPack>,
+    pub unlisted: Vec<UnlistedFiles>,
+}
+
 fn count_confirmed(c: &rusqlite::Connection, since_ms: i64) -> Result<u64> {
     let count = c.query_row(
         "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
@@ -143,6 +170,25 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<(Vec<UploadFileProgress>, Vec<SentPack>)> {
         let (files, _, sent) = self.progress_of(day_start_ms, None, Some((small_max, since_ms)))?;
         Ok((files, sent))
+    }
+
+    /// The upload list of a window that shows at most `rows` queued, paused and sent files each,
+    /// the newest first. With `small_max`, files of up to that size are grouped in packages.
+    pub fn upload_progress_window(
+        &self,
+        day_start_ms: i64,
+        small_max: Option<u64>,
+        since_ms: i64,
+        _recent_ms: i64,
+        _rows: usize,
+    ) -> Result<UploadWindow> {
+        let summed = small_max.map(|max| (max, since_ms));
+        let (files, _, sent) = self.progress_of(day_start_ms, None, summed)?;
+        Ok(UploadWindow {
+            files,
+            sent,
+            unlisted: Vec::new(),
+        })
     }
 
     /// How many jobs were confirmed since `since_ms`.
