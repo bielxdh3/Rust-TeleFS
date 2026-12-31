@@ -48,6 +48,18 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 - **Seguro:** o compilador do Rust elimina boa parte dos erros de memória. O código que usa `unsafe` fica restrito ao mínimo necessário.
 - **Responsivo:** operações de rede não rodam na thread da interface, para o Explorador de Arquivos não travar.
 
+## Por que o TeleFS
+
+| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Xerife TeleDisco](https://github.com/XerifeTech-code/xerife-teledisco) |
+|---|---|---|---|
+| Download do instalador | **cerca de 13 MB** | cerca de 138 MB | cerca de 139 MB |
+| Feito com | Rust, interface nativa | JavaScript, Electron, rclone | JavaScript, Electron, rclone |
+| Criptografia opcional | XChaCha20-Poly1305: arquivo adulterado é detectado | AES-256-CTR: o conteúdo não é autenticado | AES-256-CTR: o conteúdo não é autenticado |
+| Idioma da interface | Português e inglês | Inglês | Português |
+| Sistemas | Windows | Windows; macOS e Linux compilando o código | Windows |
+
+Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada.
+
 ## Como funciona
 
 ```text
@@ -70,12 +82,12 @@ Telegram (canal privado)
 | Item | Detalhe |
 |---|---|
 | Sistema | Windows 10 ou 11, 64 bits |
-| Driver | [WinFsp](https://winfsp.dev/) instalado |
+| Driver | [WinFsp](https://winfsp.dev/); o instalador já instala, o ZIP portátil precisa dele instalado |
 | Conta | Uma conta do Telegram |
-| Chave da API | `api_id` e `api_hash` próprios, criados em [my.telegram.org](https://my.telegram.org) (*API development tools*) |
+| Chave da API | Já vem no instalador oficial. Quem compila o código usa a própria, de [my.telegram.org](https://my.telegram.org) |
 
 > [!NOTE]
-> Cada pessoa usa a própria chave da API e a própria conta. Não use chaves de aplicativos oficiais do Telegram: isso vai contra os termos do serviço e pode levar ao bloqueio da conta.
+> Cada pessoa entra com a própria conta. Quem compila o código não deve usar chaves de aplicativos oficiais do Telegram: isso vai contra os termos do serviço e pode levar ao bloqueio da conta.
 
 ## Velocidade medida
 

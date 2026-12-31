@@ -48,6 +48,18 @@ It is an independent rewrite, written entirely in Rust, including the native int
 - **Safe:** the Rust compiler eliminates many memory errors. Code that uses `unsafe` is kept to the minimum necessary.
 - **Responsive:** network operations do not run on the interface thread, so File Explorer does not freeze.
 
+## Why TeleFS
+
+| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Xerife TeleDisco](https://github.com/XerifeTech-code/xerife-teledisco) |
+|---|---|---|---|
+| Installer download | **about 13 MB** | about 138 MB | about 139 MB |
+| Built with | Rust, native interface | JavaScript, Electron, rclone | JavaScript, Electron, rclone |
+| Optional encryption | XChaCha20-Poly1305: a tampered file is detected | AES-256-CTR: file contents are not authenticated | AES-256-CTR: file contents are not authenticated |
+| Interface language | English and Portuguese | English | Portuguese |
+| Systems | Windows | Windows; macOS and Linux built from source | Windows |
+
+Based on the public pages and source code of each project on 31 December 2026. Speed was not compared.
+
 ## How it works
 
 ```text
@@ -70,12 +82,12 @@ Telegram (private channel)
 | Item | Details |
 |---|---|
 | System | Windows 10 or 11, 64-bit |
-| Driver | [WinFsp](https://winfsp.dev/) installed |
+| Driver | [WinFsp](https://winfsp.dev/); the installer sets it up, the portable ZIP needs it installed |
 | Account | A Telegram account |
-| API key | Your own `api_id` and `api_hash`, created at [my.telegram.org](https://my.telegram.org) (*API development tools*) |
+| API key | Included in the official installer. Building from source needs your own, from [my.telegram.org](https://my.telegram.org) |
 
 > [!NOTE]
-> Each person uses their own API key and their own account. Do not use keys from official Telegram apps: this goes against the terms of service and may lead to the account being blocked.
+> Each person signs in with their own account. If you build from source, do not use keys from official Telegram apps: this goes against the terms of service and may lead to the account being blocked.
 
 ## Measured speed
 
