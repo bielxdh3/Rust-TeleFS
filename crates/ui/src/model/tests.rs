@@ -2355,7 +2355,8 @@ fn diagnostics_fetch_and_copy_the_log() {
     assert_eq!(
         r.sent(),
         vec![RequestBody::Diagnostics {
-            max_lines: LOG_LINES
+            max_lines: LOG_LINES,
+            cleared: Vec::new(),
         }]
     );
     r.reply(

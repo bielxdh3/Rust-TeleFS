@@ -103,27 +103,42 @@ pub fn init(dir: &Path) -> std::io::Result<tracing_appender::non_blocking::Worke
 /// The agent's answer to `Diagnostics`.
 pub fn diagnostics(dir: &Path, request: &telefs_ipc::protocol::RequestBody) -> Vec<String> {
     match request {
-        telefs_ipc::protocol::RequestBody::Diagnostics { max_lines, .. } => {
-            tail(dir, *max_lines as usize)
+        telefs_ipc::protocol::RequestBody::Diagnostics { max_lines, cleared } => {
+            tail_uncleared(dir, *max_lines as usize, cleared)
         }
         _ => Vec::new(),
     }
 }
 
-/// The last `max` lines of the newest log file (already redacted when written).
+/// The last `max` lines of the log files (already redacted when written).
 pub fn tail(dir: &Path, max: usize) -> Vec<String> {
-    let newest = std::fs::read_dir(dir).ok().and_then(|d| {
-        d.flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("agent.log"))
-            .max_by_key(|e| e.file_name())
-    });
-    let Some(f) = newest else { return Vec::new() };
-    let text = std::fs::read_to_string(f.path()).unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(max)..]
-        .iter()
-        .map(|l| redact(l))
-        .collect()
+    tail_uncleared(dir, max, &[])
+}
+
+/// [`tail`] without the `cleared` time ranges: newest file first, then older ones until `max`.
+fn tail_uncleared(dir: &Path, max: usize, cleared: &[(String, String)]) -> Vec<String> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flat_map(|d| d.flatten())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("agent.log"))
+        .collect();
+    files.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+    let mut newest_first = Vec::new();
+    for file in files {
+        if newest_first.len() >= max {
+            break;
+        }
+        let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+        newest_first.extend(
+            telefs_ipc::protocol::uncleared(text.lines(), cleared)
+                .into_iter()
+                .rev()
+                .take(max - newest_first.len())
+                .map(redact),
+        );
+    }
+    newest_first.reverse();
+    newest_first
 }
 
 #[cfg(test)]
