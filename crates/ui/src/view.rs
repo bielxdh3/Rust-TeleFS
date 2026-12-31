@@ -816,7 +816,7 @@ fn lost_files_banners(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action
                             }
                             let more = drive.lost.total - drive.lost.paths.len() as u64;
                             if more > 0 {
-                                widgets::small_muted(ui, &tf!("and {} more", more));
+                                widgets::small_muted(ui, tf!("and {} more", more));
                             }
                         });
                     if widgets::button(ui, widgets::Kind::Ghost, None, "Dismiss", true).clicked() {
