@@ -16,6 +16,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
+use telefs_core::crypto::hint_is_safe;
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
@@ -301,6 +302,8 @@ pub enum Dialog {
         drive: DriveId,
         password: SecretText,
         confirm: SecretText,
+        /// Optional; a secret until it is checked, as it may hold the password by mistake.
+        hint: SecretText,
         understood: bool,
         error: Option<String>,
     },
@@ -312,6 +315,7 @@ pub enum Dialog {
         old: SecretText,
         new: SecretText,
         confirm: SecretText,
+        hint: SecretText,
         error: Option<String>,
     },
     Restore {
@@ -2106,6 +2110,7 @@ impl Model {
                         drive: id,
                         password: SecretText::default(),
                         confirm: SecretText::default(),
+                        hint: SecretText::default(),
                         understood: false,
                         error: None,
                     });
@@ -2116,12 +2121,17 @@ impl Model {
                     drive,
                     password,
                     confirm,
+                    hint,
                     understood,
                     error,
                 }) = &mut self.dialog
                 {
                     if let Err(e) = forms::check_new_password(&password.0, &confirm.0) {
                         *error = Some(e);
+                        return;
+                    }
+                    if !hint_is_safe(&password.0, hint.0.trim()) {
+                        *error = Some(tr(HINT_REVEALS).into_owned());
                         return;
                     }
                     if !*understood {
@@ -2134,12 +2144,14 @@ impl Model {
                     *error = None;
                     confirm.clear();
                     let (id, password) = (drive.clone(), password.take());
+                    let hint = chosen_hint(hint);
                     self.drive_request(
                         &id,
                         RequestBody::SetEncryption {
                             drive: id.clone(),
                             enabled: true,
                             password,
+                            hint,
                         },
                         Pending::SetEncryption(id.clone(), true),
                     );
@@ -2170,6 +2182,7 @@ impl Model {
                             drive: id.clone(),
                             enabled: false,
                             password: Secret::new(""),
+                            hint: None,
                         },
                         Pending::SetEncryption(id.clone(), false),
                     );
@@ -2182,6 +2195,7 @@ impl Model {
                         old: SecretText::default(),
                         new: SecretText::default(),
                         confirm: SecretText::default(),
+                        hint: SecretText::default(),
                         error: None,
                     });
                 }
@@ -2192,6 +2206,7 @@ impl Model {
                     old,
                     new,
                     confirm,
+                    hint,
                     error,
                 }) = &mut self.dialog
                 {
@@ -2203,8 +2218,14 @@ impl Model {
                         *error = Some(e);
                         return;
                     }
+                    let typed = hint.0.trim();
+                    if !hint_is_safe(&new.0, typed) || !hint_is_safe(&old.0, typed) {
+                        *error = Some(tr(HINT_REVEALS).into_owned());
+                        return;
+                    }
                     *error = None;
                     confirm.clear();
+                    let hint = chosen_hint(hint);
                     let (id, old, new) = (drive.clone(), old.take(), new.take());
                     self.drive_request(
                         &id,
@@ -2212,6 +2233,7 @@ impl Model {
                             drive: id.clone(),
                             old,
                             new,
+                            hint,
                         },
                         Pending::ChangePassword(id.clone()),
                     );
@@ -4106,6 +4128,14 @@ impl Model {
         self.card_errors.insert(id.to_owned(), msg);
         self.toast(ToastKind::Error, text);
     }
+}
+
+const HINT_REVEALS: &str = "The hint cannot contain the password.";
+
+fn chosen_hint(typed: &mut SecretText) -> Option<Secret> {
+    let text = typed.0.trim().to_owned();
+    typed.clear();
+    (!text.is_empty()).then(|| Secret::new(text))
 }
 
 /// `Locked` means a wrong password: say it plainly. Other errors keep the agent's words.

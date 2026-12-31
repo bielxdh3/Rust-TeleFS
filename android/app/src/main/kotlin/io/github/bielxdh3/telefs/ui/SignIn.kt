@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -411,6 +412,10 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
         }, R.string.drive_password_label, state.error, KeyboardType.Password, unlock,
         transformation = PasswordVisualTransformation(),
     )
+    val hint by produceState<String?>(null, state.drive?.id) { value = state.drive?.let { model.drivePasswordHint(it.id) } }
+    hint?.let {
+        Text(stringResource(R.string.password_hint, it), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     AboveKeyboard { MainButton(stringResource(R.string.unlock), unlock) }
 }
 

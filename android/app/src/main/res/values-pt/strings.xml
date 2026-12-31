@@ -298,6 +298,8 @@
     <string name="password_current">Senha atual</string>
     <string name="password_new">Senha nova (6 ou mais)</string>
     <string name="password_again">Repita</string>
+    <string name="password_hint_label">Dica de senha (opcional)</string>
+    <string name="password_hint_reveals">A dica não pode conter a senha.</string>
     <string name="password_lost">Senha esquecida não tem recuperação.</string>
     <string name="password_add_warning">O que já está no drive continua sem criptografia. Senha esquecida não tem recuperação.</string>
     <string name="password_done">Senha salva.</string>

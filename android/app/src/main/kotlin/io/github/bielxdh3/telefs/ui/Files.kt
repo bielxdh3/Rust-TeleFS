@@ -182,7 +182,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
             stringResource(R.string.drive_create_password),
             stringResource(R.string.password_lost),
             false,
-            { _, password -> model.createDrive(password = password) },
+            { _, password, hint -> model.createDrive(password = password, hint = hint) },
         ) { locking = false }
     }
     var naming by rememberSaveable { mutableStateOf(false) }

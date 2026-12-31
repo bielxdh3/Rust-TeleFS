@@ -3660,6 +3660,7 @@ async fn a_remembered_encrypted_drive_auto_mounts_after_a_restart() {
             drive: d.id,
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -4242,6 +4243,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
             drive: d.id.clone(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await
@@ -4280,6 +4282,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
             drive: d.id.clone(),
             old: Secret::new("password1"),
             new: Secret::new("password2"),
+            hint: None,
         },
     )
     .await;
@@ -4327,7 +4330,8 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         a3.handle(RequestBody::SetEncryption {
             drive: d.id.clone(),
             enabled: false,
-            password: Secret::default()
+            password: Secret::default(),
+            hint: None,
         })
         .await
         .unwrap_err()
@@ -4353,6 +4357,7 @@ async fn disabling_encryption_cannot_race_an_unlock() {
             drive: d.id.clone(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -4375,6 +4380,7 @@ async fn disabling_encryption_cannot_race_an_unlock() {
             drive: d.id.clone(),
             enabled: false,
             password: Secret::default(),
+            hint: None,
         },
     )
     .await;
@@ -4403,6 +4409,7 @@ async fn a_new_pc_unlocks_the_existing_master_key_before_restoring() {
             drive: drive.id.clone(),
             enabled: true,
             password: Secret::new("same-password"),
+            hint: None,
         },
     )
     .await;
@@ -4444,6 +4451,7 @@ async fn a_new_pc_unlocks_the_existing_master_key_before_restoring() {
             drive: adopted.id.clone(),
             enabled: true,
             password: Secret::new("same-password"),
+            hint: None,
         },
     )
     .await;
@@ -4552,6 +4560,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
         routing: forged_routes,
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     let text = format!("telefs:1 head {}", serde_json::to_string(&head).unwrap());
     let head_message = transport.send_text(primary, &text).await.unwrap();
@@ -5501,6 +5510,7 @@ async fn encryption_toggles_on_a_mounted_drive_which_comes_back_by_itself() {
                 drive: d.id.clone(),
                 enabled,
                 password: Secret::new(if enabled { "password" } else { "" }),
+                hint: None,
             },
         )
         .await
@@ -5963,6 +5973,7 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
         } else {
             Secret::default()
         },
+        hint: None,
     };
     // nothing was written yet: switching back and forth is fine
     ok(&fx.agent, set(true)).await;
@@ -6013,6 +6024,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
             drive: d.id.clone(),
             enabled: true,
             password: Secret::new("password"),
+            hint: None,
         },
     )
     .await;
@@ -6053,6 +6065,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
                 drive: d.id,
                 enabled: false,
                 password: Secret::default(),
+                hint: None,
             })
             .await
             .unwrap_err()
@@ -7325,6 +7338,7 @@ async fn logout_does_not_wait_for_an_encryption_key_lookup() {
                 drive,
                 enabled: true,
                 password: Secret::new("password1"),
+                hint: None,
             })
             .await
     });
@@ -9750,6 +9764,7 @@ async fn a_remembered_drive_password_opens_the_drive_after_a_restart_until_forgo
             drive: id.into(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -9875,6 +9890,7 @@ async fn a_password_that_cannot_be_deleted_keeps_being_remembered() {
             drive: id.into(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -10526,6 +10542,7 @@ async fn an_emptied_drive_can_turn_encryption_off() {
         drive: drive.id.clone(),
         enabled,
         password: Secret::new(password),
+        hint: None,
     };
     ok(&fx.agent, set(true, "password")).await;
     mount(&fx.agent, &drive.id).await;
@@ -11568,4 +11585,55 @@ async fn telefs_data_is_not_a_folder_to_watch() {
         })
         .await;
     assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn a_password_hint_is_shown_on_a_new_pc_and_never_holds_the_password() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "secret", "X:").await;
+    let set = |hint: &str| RequestBody::SetEncryption {
+        drive: drive.id.clone(),
+        enabled: true,
+        password: Secret::new("same-password"),
+        hint: Some(Secret::new(hint)),
+    };
+    let refused = owner.agent.handle(set("it is same-password")).await;
+    assert!(
+        matches!(&refused, Err(e) if e.code == ErrorCode::BadRequest),
+        "{refused:?}"
+    );
+    ok(&owner.agent, set("the usual one")).await;
+    mount(&owner.agent, &drive.id).await;
+    let local = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local, "/secret.txt", b"hinted").await;
+    settled(&owner.agent, &drive.id).await;
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, _mounter) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "secret".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&adopted, ResponseBody::Drive(d) if d.password_hint.as_deref() == Some("the usual one")),
+        "{adopted:?}"
+    );
+    agent.shutdown().await;
 }

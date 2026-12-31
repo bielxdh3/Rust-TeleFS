@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use telefs_core::cache::RamBudget;
 use telefs_core::crypto::{
-    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
+    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, hint_is_safe,
+    unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
@@ -783,6 +784,31 @@ fn unreadable(file: &Path, e: &std::io::Error) -> String {
     format!("cannot read {}: {e}; try again", file.display())
 }
 
+const HINT_FILE: &str = "hint.txt";
+const HINT_REVEALS: &str = "The hint cannot contain the password.";
+
+/// What is kept of the drive's password hint: `None` when this PC never chose one, so the
+/// backup's stays; empty when it was taken away.
+fn saved_hint(drive_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(drive_dir.join(HINT_FILE)).ok()
+}
+
+fn keep_hint(drive_dir: &Path, hint: &str) -> Result<(), ErrorBody> {
+    std::fs::create_dir_all(drive_dir)
+        .and_then(|()| std::fs::write(drive_dir.join(HINT_FILE), hint))
+        .map_err(|e| err(ErrorCode::Internal, format!("cannot save the hint: {e}")))
+}
+
+/// The hint of a request, trimmed, once none of `passwords` is found in it.
+fn checked_hint(hint: Option<&Secret>, passwords: &[&Secret]) -> Result<String, ErrorBody> {
+    let hint = hint.map_or("", |h| h.expose()).trim();
+    if passwords.iter().all(|p| hint_is_safe(p.expose(), hint)) {
+        Ok(hint.to_owned())
+    } else {
+        Err(err(ErrorCode::BadRequest, HINT_REVEALS))
+    }
+}
+
 /// The drive's key envelope, which every backup carries; `None` for a drive without a password.
 fn key_envelope(drive_dir: &Path) -> Result<Option<Vec<u8>>, ErrorBody> {
     let file = drive_dir.join("key.bin");
@@ -921,6 +947,7 @@ struct SnapCtx<T: Transport> {
     sync_send_gate: SyncSendGate,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
+    hint_file: PathBuf,
     tmp: PathBuf,
     ledger: PathBuf,
     cursor_file: PathBuf,
@@ -1033,6 +1060,7 @@ impl<T: Transport> Clone for SnapCtx<T> {
             sync_send_gate: self.sync_send_gate.clone(),
             key: self.key.clone(),
             key_envelope: self.key_envelope.clone(),
+            hint_file: self.hint_file.clone(),
             tmp: self.tmp.clone(),
             ledger: self.ledger.clone(),
             cursor_file: self.cursor_file.clone(),
@@ -1337,6 +1365,7 @@ impl<T: Transport> SnapCtx<T> {
         let _one = self.lock.lock().await;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
             .with_key_envelope(self.key_envelope.clone())
+            .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
         self.preserve_if_stale(latest).await
@@ -1565,6 +1594,7 @@ impl<T: Transport> SnapCtx<T> {
         let _one = self.lock.lock().await;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
             .with_key_envelope(self.key_envelope.clone())
+            .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
         if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
@@ -3488,6 +3518,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             key: run.key.clone(),
             // read by the backup itself, which can report a failure
             key_envelope: None,
+            hint_file: self.paths.drive_dir(&id).join(HINT_FILE),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
             cursor_file: self.paths.drive_dir(&id).join(BACKUP_CURSOR),
@@ -3730,6 +3761,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let sync_setting_damaged = saved_sync_setting(&sync_file(&self.paths.drive_dir(&rec.id)))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData);
+        let d_id = rec.id.clone();
         DriveInfo {
             id: rec.id,
             name: rec.name,
@@ -3743,6 +3775,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             last_error,
             partly_unmounted: run.partly_unmounted(),
             sync_setting_damaged,
+            password_hint: saved_hint(&self.paths.drive_dir(&d_id)).filter(|h| !h.is_empty()),
         }
     }
 
@@ -4095,6 +4128,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             sync_send_gate: sync_send_gate.clone(),
             key: run.key.clone(),
             key_envelope,
+            hint_file: self.paths.drive_dir(&rec.id).join(HINT_FILE),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&rec.id),
             cursor_file: self.paths.drive_dir(&rec.id).join(BACKUP_CURSOR),
@@ -5196,6 +5230,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lock(&self.reserved_channels).remove(&channel.id);
         }
         self.resize_buffers().await;
+        if !fresh_channel {
+            let storage = TelegramStorage::new(
+                self.transport.clone(),
+                channel,
+                StorageConfig::default(),
+                CancellationToken::new(),
+            );
+            let latest = SnapshotStore::new(storage, None).latest().await;
+            // only a convenience: what fails here does not undo the drive
+            if let Ok(Some((_, head))) = latest
+                && let Some(hint) = head.password_hint
+                && let Err(e) = keep_hint(&self.paths.drive_dir(&rec.id), &hint)
+            {
+                tracing::warn!("{}", e.message);
+            }
+        }
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))
@@ -5898,6 +5948,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     run = relocked;
                     let latest = latest.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
                     if let Some((_, head)) = latest.filter(|(_, head)| head.encrypted) {
+                        if let Some(hint) = &head.password_hint {
+                            keep_hint(&self.paths.drive_dir(id), hint)?;
+                        }
                         let blob = head.key_envelope.ok_or_else(|| {
                             err(
                                 ErrorCode::Conflict,
@@ -6927,21 +6980,42 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 drive,
                 enabled,
                 password,
+                hint,
             } => {
-                self.change_encryption(&drive, enabled, &password, false)
-                    .await
+                // refused before anything is unmounted or changed
+                let chosen = checked_hint(hint.as_ref(), &[&password])?;
+                let answer = self
+                    .change_encryption(&drive, enabled, &password, false)
+                    .await?;
+                if !enabled || chosen.is_empty() {
+                    return Ok(answer);
+                }
+                let d = self.need_drive(&drive)?;
+                keep_hint(&self.paths.drive_dir(&drive), &chosen)?;
+                self.emit_drive(&d).await;
+                Ok(ResponseBody::Drive(self.info(&d).await))
             }
             RemoveEncryptedFiles { drive } => {
                 self.change_encryption(&drive, false, &Secret::default(), true)
                     .await
             }
-            ChangePassword { drive, old, new } => {
+            ChangePassword {
+                drive,
+                old,
+                new,
+                hint,
+            } => {
                 let d = self.need_drive(&drive)?;
-                let _run = d.run.lock().await;
+                // the old one too: a backup may still carry the key it opens
+                let chosen = checked_hint(hint.as_ref(), &[&new, &old])?;
+                let run = d.run.lock().await;
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
                 change_password(&ks, old.expose(), new.expose(), self.timings.kdf)
                     .map_err(core_err)?;
                 self.remember_password(&d, &new);
+                keep_hint(&self.paths.drive_dir(&drive), &chosen)?;
+                drop(run);
+                self.emit_drive(&d).await;
                 Ok(ResponseBody::Ack)
             }
             SetRememberPassword { drive, remember } => {

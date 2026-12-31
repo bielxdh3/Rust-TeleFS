@@ -252,6 +252,12 @@ internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
         secured += "changed to $password"
     }
 
+    override fun passwordHint(id: String, cancel: Cancellation): String? = null
+
+    override fun setPasswordHint(id: String, password: String, hint: String, keys: DriveKeyStore, cancel: Cancellation) {
+        secured += "hint $hint"
+    }
+
     override fun openEncrypted(id: String, password: String, keys: DriveKeyStore, cancel: Cancellation): RemoteDrive {
         if (password != "segredo") throw BridgeException.Failed("bad_password", null)
         passwords += password

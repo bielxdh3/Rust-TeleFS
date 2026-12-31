@@ -854,6 +854,15 @@ trait DriveRegistryOps: Send + Sync {
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
     fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation)
     -> Result<drives::DriveRecord>;
+    fn password_hint(&self, id: &str, cancel: &runtime::Cancellation) -> Result<Option<String>>;
+    fn set_password_hint(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        hint: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()>;
     fn open(
         &self,
         id: &str,
@@ -917,6 +926,23 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
     ) -> Result<()> {
         Ok(drives::Registry::change_password(
             self, id, store, old, new, cancel,
+        )?)
+    }
+
+    fn password_hint(&self, id: &str, cancel: &runtime::Cancellation) -> Result<Option<String>> {
+        Ok(drives::Registry::password_hint(self, id, cancel)?)
+    }
+
+    fn set_password_hint(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        password: &str,
+        hint: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()> {
+        Ok(drives::Registry::set_password_hint(
+            self, id, store, password, hint, cancel,
         )?)
     }
 
@@ -1012,6 +1038,29 @@ impl DriveRegistry {
             store: key_store,
         };
         self.0.enable_encryption(&id, &store, &password, &cancel.0)
+    }
+
+    /// See `Registry::password_hint`.
+    pub fn password_hint(&self, id: String, cancel: Arc<Cancellation>) -> Result<Option<String>> {
+        self.0.password_hint(&id, &cancel.0)
+    }
+
+    /// See `Registry::set_password_hint`.
+    pub fn set_password_hint(
+        &self,
+        id: String,
+        password: String,
+        hint: String,
+        key_store: Arc<dyn DriveKeyStore>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        let password = Zeroizing::new(password);
+        let store = DriveKeyStoreAdapter {
+            drive_id: id.clone(),
+            store: key_store,
+        };
+        self.0
+            .set_password_hint(&id, &store, &password, &hint, &cancel.0)
     }
 
     /// See `Registry::change_password`.

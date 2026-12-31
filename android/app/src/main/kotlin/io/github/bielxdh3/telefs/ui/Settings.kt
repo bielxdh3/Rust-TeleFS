@@ -134,7 +134,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                     label,
                     stringResource(if (encrypted) R.string.password_lost else R.string.password_add_warning),
                     encrypted,
-                    { old, new -> if (encrypted) model.changeDrivePassword(old, new) else model.encryptDrive(new) },
+                    { old, new, hint -> if (encrypted) model.changeDrivePassword(old, new, hint) else model.encryptDrive(new, hint) },
                 ) { choosing = false }
             }
             Text(
