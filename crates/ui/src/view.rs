@@ -6783,6 +6783,35 @@ mod tests {
         );
     }
 
+    /// Owner, 27/12: the recycle bin folder is in the drive by default, or only in the app.
+    #[test]
+    fn showing_the_recycle_bin_folder_is_a_switch_that_starts_on() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        let english = "Show the recycle bin folder in the drive";
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, english)
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(4);
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::SetTrashFolder(false))
+        );
+
+        harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        harness.run_steps(4);
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Switch,
+            "Mostrar a pasta da lixeira no drive",
+        );
+    }
+
     #[test]
     fn checking_uploads_is_a_switch_that_starts_on_and_says_what_it_costs() {
         let mut state = logged_in_ui();

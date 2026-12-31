@@ -534,6 +534,7 @@ pub enum Action {
     SetWriteBufferMb(u16),
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
+    SetTrashFolder(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -2641,6 +2642,7 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
+            Action::SetTrashFolder(_) => {}
             Action::SetVerifyUploads(b) => {
                 self.verify_uploads = b;
                 self.effects.push(Effect::SaveVerifyUploads(b));

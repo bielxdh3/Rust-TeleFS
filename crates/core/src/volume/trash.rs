@@ -24,6 +24,24 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.default_trash_days(days)
     }
 
+    /// Stub.
+    pub fn set_trash_hidden_file(&self, _path: std::path::PathBuf) {}
+
+    /// Stub.
+    pub fn drive_stat(&self, path: &str) -> Result<Node> {
+        self.stat(path)
+    }
+
+    /// Stub.
+    pub fn drive_list_handle(&self, h: Handle) -> Result<Vec<Node>> {
+        self.list_handle(h)
+    }
+
+    /// Stub.
+    pub fn drive_lookup_handle(&self, h: Handle, name: &str) -> Result<Node> {
+        self.lookup_handle(h, name)
+    }
+
     pub fn trash(&self) -> Result<Vec<TrashEntry>> {
         Ok(self
             .inner

@@ -219,3 +219,31 @@ async fn the_trash_made_next_to_a_file_stays_the_trash_once_the_file_is_gone() {
     assert_eq!(fx.vol.trash().unwrap().len(), 1);
     assert_eq!(fx.vol.expire_trash(now_ms() + 31 * DAY_MS).unwrap(), 1);
 }
+
+#[tokio::test]
+async fn the_trash_folder_can_be_kept_out_of_the_drive() {
+    let fx = fx().await;
+    let data = tempfile::tempdir().unwrap();
+    let hide = data.path().join("hide-trash-folder");
+    fx.vol.set_trash_hidden_file(hide.clone());
+    fx.vol.delete("/docs/a.txt").unwrap();
+    let root = fx.vol.open_dir("/").unwrap();
+    let listed = || {
+        let children = fx.vol.drive_list_handle(root).unwrap();
+        children.iter().any(|n| n.name == ".Trash")
+    };
+    assert!(listed(), "shown by default");
+
+    std::fs::write(&hide, []).unwrap();
+    assert!(!listed());
+    assert!(fx.vol.drive_lookup_handle(root, ".trash").is_err());
+    assert!(fx.vol.drive_stat("\\.TRASH").is_err());
+    assert!(fx.vol.drive_stat("/.Trash/docs/a.txt").is_err());
+    assert!(fx.vol.drive_stat("/docs").is_ok());
+    // the app's recycle bin does not change
+    assert_eq!(fx.vol.trash().unwrap().len(), 1);
+
+    std::fs::remove_file(&hide).unwrap();
+    assert!(listed(), "shown again at once");
+    assert!(fx.vol.drive_stat("/.Trash/docs/a.txt").is_ok());
+}
