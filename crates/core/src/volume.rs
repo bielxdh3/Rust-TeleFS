@@ -2231,17 +2231,7 @@ impl<S: RemoteStorage> Volume<S> {
         workers: usize,
         token: &CancellationToken,
     ) -> Result<Vec<UploadReport>> {
-        // A file this large fills the chunk window of a whole part: only a few go at once. A
-        // smaller one takes as many chunk slots as it has chunks, so many go side by side.
-        let per_part = self.inner.storage.upload_chunks_per_part();
-        let window_filling = if per_part > 1 {
-            self.inner
-                .storage
-                .upload_chunk_size()
-                .saturating_mul(per_part as u64 - 1)
-        } else {
-            u64::MAX
-        };
+        let window_filling = self.window_filling();
         let mut set = JoinSet::new();
         let mut large = 0;
         // Only one worker gathers small files: more would each claim one and wait for the lock.
@@ -2253,7 +2243,11 @@ impl<S: RemoteStorage> Volume<S> {
             let waiting = self.inner.copy_queue.waiting.load(Ordering::SeqCst);
             let jobs = workers.max(1) + waiting.min(bundle::MAX_COPY_WAITERS);
             while set.len() < jobs && !token.is_cancelled() {
-                let max_size = if large < LARGE_UPLOAD_JOBS {
+                // nor does a large one waiting for its check keep other large files back
+                // shortcut: originals refused all at once are then sent side by side, held
+                // only by the upload slots; re-queue them if that shows up as flood waits.
+                let checking = self.inner.copy_queue.large.load(Ordering::SeqCst);
+                let max_size = if large.saturating_sub(checking) < LARGE_UPLOAD_JOBS {
                     u64::MAX
                 } else {
                     window_filling
@@ -2306,8 +2300,22 @@ impl<S: RemoteStorage> Volume<S> {
                     all.extend(reports?);
                 }
                 _ = gathering.acquire(), if gathering.available_permits() == 0 => {}
+                () = self.inner.copy_queue.started.notified() => {}
                 () = tokio::time::sleep(QUEUE_POLL) => {}
             }
+        }
+    }
+
+    /// A file larger than this fills the chunk window of a whole part: only a few go at once.
+    /// A smaller one takes as many chunk slots as it has chunks, so many go side by side.
+    fn window_filling(&self) -> u64 {
+        match self.inner.storage.upload_chunks_per_part() {
+            0 | 1 => u64::MAX,
+            per_part => self
+                .inner
+                .storage
+                .upload_chunk_size()
+                .saturating_mul(per_part as u64 - 1),
         }
     }
 
@@ -2776,7 +2784,10 @@ impl<S: RemoteStorage> Volume<S> {
             } else {
                 None
             };
+            let checking = (reused.is_some() && node.size > self.window_filling())
+                .then(|| bundle::Waiting::on(&self.inner.copy_queue.large));
             let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
+            drop(checking);
             let (remote, h, place) = if let Some(source) = reused {
                 (source.remote, source.hashes, source.place)
             } else {
