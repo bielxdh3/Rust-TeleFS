@@ -489,3 +489,15 @@ fn a_copy_made_after_everything_was_sent_counts_its_packages_from_one() {
     assert_eq!(pack_of(&f, first), (Some(1), Some(1)));
     assert_eq!(pack_of(&f, second), (Some(2), Some(2)));
 }
+
+#[test]
+fn packaged_files_are_sent_first_then_the_others_largest_first() {
+    let f = fx(Duration::ZERO, 3);
+    let two = f.queued("two", 2 << 20);
+    let small = f.queued("small", 10);
+    let five = f.queued("five", 5 << 20);
+    let edge = f.queued("edge", 1 << 20);
+    let three = f.queued("three", 3 << 20);
+    let order: Vec<u64> = std::iter::from_fn(|| f.q.claim_next().unwrap()).collect();
+    assert_eq!(order, [small, edge, five, three, two]);
+}
