@@ -576,6 +576,7 @@ pub enum Effect {
     SaveSettings(UiPrefs),
     SaveGroupSmallFiles(bool),
     SaveVerifyUploads(bool),
+    SaveTrashFolder(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -816,6 +817,8 @@ pub struct Model {
     pub group_small_files: bool,
     /// Read every upload back before reporting it done.
     pub verify_uploads: bool,
+    /// The recycle bin is also a folder in the drive.
+    pub trash_folder: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -1034,6 +1037,7 @@ impl Model {
         Self {
             group_small_files: false,
             verify_uploads: true,
+            trash_folder: true,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -2642,7 +2646,10 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
-            Action::SetTrashFolder(_) => {}
+            Action::SetTrashFolder(b) => {
+                self.trash_folder = b;
+                self.effects.push(Effect::SaveTrashFolder(b));
+            }
             Action::SetVerifyUploads(b) => {
                 self.verify_uploads = b;
                 self.effects.push(Effect::SaveVerifyUploads(b));

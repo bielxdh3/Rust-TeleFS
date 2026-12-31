@@ -332,7 +332,7 @@ unsafe extern "C" fn get_security_by_name<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
-        let node = match sh.vol.stat(&pwstr(name)) {
+        let node = match sh.vol.drive_stat(&pwstr(name)) {
             Ok(n) => n,
             Err(e) => return st(&e),
         };
@@ -427,7 +427,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
-        let node = match sh.vol.stat(&path) {
+        let node = match sh.vol.drive_stat(&path) {
             Ok(n) => n,
             Err(e) => return st(&e),
         };
@@ -834,8 +834,11 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
                 .vol
                 .node_id(c.handle)
                 .and_then(|id| sh.vol.stat_id(id))
-                .and_then(|d| sh.vol.list_handle(c.handle).map(|children| (d, children)))
-            {
+                .and_then(|d| {
+                    sh.vol
+                        .drive_list_handle(c.handle)
+                        .map(|children| (d, children))
+                }) {
                 Ok((dir, children)) => {
                     if let Some(parent_id) = dir.parent {
                         match sh.vol.stat_id(parent_id) {
@@ -883,7 +886,7 @@ unsafe extern "C" fn get_dir_info_by_name<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let node = match sh.vol.lookup_handle(c.handle, &pwstr(name)) {
+        let node = match sh.vol.drive_lookup_handle(c.handle, &pwstr(name)) {
             Ok(n) => n,
             Err(e) => return st(&e),
         };

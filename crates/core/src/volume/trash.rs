@@ -1,6 +1,8 @@
 //! Recycle bin.
 
 use super::*;
+use crate::catalog::TRASH_DIR;
+use crate::path::name_key;
 
 /// One file in the trash. `path` is where it was, relative to the drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,21 +26,60 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.default_trash_days(days)
     }
 
-    /// Stub.
-    pub fn set_trash_hidden_file(&self, _path: std::path::PathBuf) {}
+    /// While `path` exists the trash folder is not in the drive, only in [`Volume::trash`].
+    pub fn set_trash_hidden_file(&self, path: std::path::PathBuf) {
+        let _ = self.inner.trash_hidden_file.set(path);
+    }
 
-    /// Stub.
+    /// Whether the root's child `name` is a trash folder being kept out of the drive.
+    fn hidden_from_drive(&self, name: &str) -> Result<bool> {
+        // the name first: Windows asks about every path, and only these need the disk
+        if !name_key(name).starts_with(&name_key(TRASH_DIR))
+            || !self
+                .inner
+                .trash_hidden_file
+                .get()
+                .is_some_and(|p| p.is_file())
+        {
+            return Ok(false);
+        }
+        match self.inner.catalog.lookup(ROOT_ID, name) {
+            Ok(node) => self.inner.catalog.is_trash_root(node.id),
+            Err(CoreError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Volume::stat`] as the mounted drive sees it.
     pub fn drive_stat(&self, path: &str) -> Result<Node> {
+        if let Some(first) = path.split(['/', '\\']).find(|c| !c.is_empty())
+            && self.hidden_from_drive(first)?
+        {
+            return Err(CoreError::NotFound);
+        }
         self.stat(path)
     }
 
-    /// Stub.
+    /// [`Volume::list_handle`] as the mounted drive sees it.
     pub fn drive_list_handle(&self, h: Handle) -> Result<Vec<Node>> {
-        self.list_handle(h)
+        let mut children = self.list_handle(h)?;
+        if self.node_id(h)? == ROOT_ID {
+            let mut hidden = Vec::new();
+            for child in &children {
+                if self.hidden_from_drive(&child.name)? {
+                    hidden.push(child.id);
+                }
+            }
+            children.retain(|child| !hidden.contains(&child.id));
+        }
+        Ok(children)
     }
 
-    /// Stub.
+    /// [`Volume::lookup_handle`] as the mounted drive sees it.
     pub fn drive_lookup_handle(&self, h: Handle, name: &str) -> Result<Node> {
+        if self.node_id(h)? == ROOT_ID && self.hidden_from_drive(name)? {
+            return Err(CoreError::NotFound);
+        }
         self.lookup_handle(h, name)
     }
 

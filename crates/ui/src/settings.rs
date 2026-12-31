@@ -205,14 +205,18 @@ impl PrefsFile {
         )
     }
 
-    /// Stub.
+    /// Whether the recycle bin is also a folder in the drive (on unless switched off).
     pub fn trash_folder(&self) -> bool {
-        true
+        !self
+            .marker(telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE)
+            .is_file()
     }
 
-    /// Stub.
-    pub fn set_trash_folder(&self, _on: bool) -> std::io::Result<()> {
-        Ok(())
+    pub fn set_trash_folder(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE),
+            !on,
+        )
     }
 
     fn group_small_files_file(&self) -> PathBuf {

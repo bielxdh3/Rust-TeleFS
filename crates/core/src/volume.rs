@@ -526,6 +526,8 @@ struct Inner<S> {
     verify_uploads: AtomicBool,
     /// See [`Volume::set_upload_check_off_file`].
     check_off_file: OnceLock<std::path::PathBuf>,
+    /// See [`Volume::set_trash_hidden_file`].
+    trash_hidden_file: OnceLock<std::path::PathBuf>,
     /// Files deleted since the agent last asked, for one summary log line.
     deleted_files: AtomicU64,
     /// Microseconds spent deleting those files, and cleanups that had something to flush.
@@ -990,6 +992,7 @@ impl<S: RemoteStorage> Volume<S> {
                 active_upload_parts: AtomicU64::new(0),
                 verify_uploads: AtomicBool::new(false),
                 check_off_file: OnceLock::new(),
+                trash_hidden_file: OnceLock::new(),
                 deleted_files: AtomicU64::new(0),
                 delete_micros: AtomicU64::new(0),
                 cleanup_flushes: AtomicU64::new(0),

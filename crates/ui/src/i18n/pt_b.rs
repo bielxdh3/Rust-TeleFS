@@ -985,6 +985,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Escolha uma pasta fora dos drives do TeleFS.",
     ),
     (
+        "Show the recycle bin folder in the drive",
+        "Mostrar a pasta da lixeira no drive",
+    ),
+    (
         "That folder is on a hard disk (HD): opening files is slower.",
         "Essa pasta está em um HD: abrir arquivos fica mais lento.",
     ),
