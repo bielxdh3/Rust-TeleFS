@@ -268,6 +268,13 @@ mod app {
                     return 3;
                 }
             };
+            // Windows ends higher levels first (programs default to 0x280): the window gets to
+            // ask the user to wait while this process still holds the files in memory.
+            #[cfg(windows)]
+            // SAFETY: changes only this process's own place in the shutdown order.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x100, 0);
+            }
             let stop = agent.shutdown_requested();
             let startup_agent = agent.clone();
             let startup_root = root.clone();

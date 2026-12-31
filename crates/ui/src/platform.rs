@@ -496,8 +496,87 @@ impl Drop for DesktopInstance {
 
 /// Make `window` refuse a shutdown or sign-out, giving Windows `reason`; `None` allows it.
 #[cfg(windows)]
-pub fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Option<&str>) {
-    let _ = (window, reason);
+fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Option<&str>) {
+    use windows_sys::Win32::System::Shutdown::{
+        ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy,
+    };
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+
+    // SAFETY: the window belongs to this thread; the text is NUL-terminated and copied by Windows.
+    unsafe {
+        // Setting the same subclass again only replaces its data: whether to refuse.
+        SetWindowSubclass(
+            window,
+            Some(refuse_shutdown),
+            1,
+            usize::from(reason.is_some()),
+        );
+        match reason {
+            Some(reason) => {
+                let text: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
+                ShutdownBlockReasonDestroy(window);
+                ShutdownBlockReasonCreate(window, text.as_ptr());
+            }
+            None => {
+                ShutdownBlockReasonDestroy(window);
+            }
+        }
+    }
+}
+
+/// Set when Windows asked to end the session and was refused: the window is shown.
+#[cfg(windows)]
+static SHUTDOWN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe extern "system" fn refuse_shutdown(
+    window: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _id: usize,
+    refuse: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_QUERYENDSESSION;
+
+    if message == WM_QUERYENDSESSION && refuse != 0 {
+        SHUTDOWN_REFUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        return 0;
+    }
+    // SAFETY: the arguments are the ones Windows handed this procedure.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+/// This process's desktop window, found by its title.
+#[cfg(windows)]
+fn own_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+
+    let title: Vec<u16> = "TeleFS".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut window = std::ptr::null_mut();
+    loop {
+        // SAFETY: the title is NUL-terminated; a null parent searches the top-level windows.
+        window = unsafe {
+            FindWindowExW(
+                std::ptr::null_mut(),
+                window,
+                std::ptr::null(),
+                title.as_ptr(),
+            )
+        };
+        if window.is_null() {
+            return None;
+        }
+        let mut process = 0;
+        // SAFETY: the output pointer is valid for the call.
+        unsafe { GetWindowThreadProcessId(window, &mut process) };
+        // SAFETY: no arguments.
+        if process == unsafe { GetCurrentProcessId() } {
+            return Some(window);
+        }
+    }
 }
 
 pub struct PlatformRuntime {
@@ -568,7 +647,12 @@ impl PlatformRuntime {
     pub fn tray_commands(&self) -> Vec<TrayCommand> {
         #[cfg(windows)]
         {
-            self.tray.drain()
+            let mut commands = self.tray.drain();
+            // show the files that are holding the shutdown
+            if SHUTDOWN_REFUSED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                commands.push(TrayCommand::Show);
+            }
+            commands
         }
         #[cfg(not(windows))]
         {
@@ -586,6 +670,18 @@ impl PlatformRuntime {
             let _ = entries;
             Ok(())
         }
+    }
+
+    /// Ask Windows to wait at shutdown or sign-out, giving it `reason`; `None` stops asking.
+    pub fn sync_shutdown_block(&self, reason: Option<&str>) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let window = own_window().ok_or("the TeleFS window was not found")?;
+            set_shutdown_block(window, reason);
+        }
+        #[cfg(not(windows))]
+        let _ = reason;
+        Ok(())
     }
 
     /// Carry out a window/Windows effect. A fresh environment is returned for a check request.

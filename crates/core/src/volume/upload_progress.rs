@@ -585,16 +585,24 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(changed)
     }
 
-    /// `(files only in RAM, of which wait for the user)`: what stopping now would lose.
     /// Paths of the files a restart lost because they were only in RAM.
     pub fn lost_files(&self) -> Result<Vec<String>> {
-        Ok(Vec::new())
+        self.inner.db.with(|c| {
+            let mut rows = c.prepare("SELECT path FROM lost_files ORDER BY path")?;
+            Ok(rows
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     pub fn dismiss_lost_files(&self) -> Result<()> {
-        Ok(())
+        self.inner.db.tx_durable(|c| {
+            c.execute("DELETE FROM lost_files", [])?;
+            Ok(())
+        })
     }
 
+    /// `(files only in RAM, of which wait for the user)`: what stopping now would lose.
     pub fn ram_only_uploads(&self) -> Result<(u64, u64)> {
         self.inner.queue.ram_only()
     }

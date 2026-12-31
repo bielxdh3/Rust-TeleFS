@@ -2196,6 +2196,23 @@ async fn off_runtime<R: Send + 'static>(
         .map_err(core_err)
 }
 
+/// Names sent per drive, so that a drive list still fits one frame.
+const LOST_PATHS: usize = 500;
+
+fn lost_files<T: Transport>(volume: &Vol<T>) -> LostFiles {
+    match volume.lost_files() {
+        Ok(mut paths) => {
+            let total = paths.len() as u64;
+            paths.truncate(LOST_PATHS);
+            LostFiles { paths, total }
+        }
+        Err(e) => {
+            tracing::warn!("could not read the list of lost files: {e}");
+            LostFiles::default()
+        }
+    }
+}
+
 fn transfer_info(s: &VolumeStats) -> TransferInfo {
     TransferInfo {
         staged: s.queue.staged,
@@ -2223,7 +2240,7 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         staged_remote_bytes: s.storage.staged_remote_bytes,
         local_write_read_cache_bytes: s.storage.local_write_read_cache_bytes,
         local_write_staging_bytes: s.storage.local_write_staging_bytes,
-        ram_only_files: 0,
+        ram_only_files: s.ram_only_files,
     }
 }
 
@@ -3705,6 +3722,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(())
     }
 
+    async fn dismiss_lost_files(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        if let Some(volume) = d.run.lock().await.volume.clone() {
+            volume.dismiss_lost_files().map_err(core_err)?;
+        }
+        self.emit_drive(&d).await;
+        Ok(ResponseBody::Ack)
+    }
+
     fn emit(&self, e: Event) {
         let _ = self.events.send(e);
     }
@@ -3754,7 +3780,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             mounted_at: run.mount_point(),
             last_error,
             partly_unmounted: run.partly_unmounted(),
-            lost: Default::default(),
+            lost: run.volume.as_ref().map(lost_files).unwrap_or_default(),
             sync_setting_damaged,
         }
     }
@@ -6555,7 +6581,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
             }
             PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
-            DismissLostFiles { .. } => Ok(ResponseBody::Ack),
+            DismissLostFiles { drive } => self.dismiss_lost_files(&drive).await,
             ResumeAllUploads { drive } => self.resume_all_uploads(drive).await,
             ResumeUploadPack { drive, pack } => self.resume_upload_pack(drive, pack).await,
             CancelAllUploads { drive } => self.cancel_all_uploads(drive).await,

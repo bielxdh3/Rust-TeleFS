@@ -1278,4 +1278,19 @@ pub static PT_B: &[(&str, &str)] = &[
         "Uploads are still running from memory; change this after they finish.",
         "Ainda há envios saindo da memória; mude isto depois que terminarem.",
     ),
+    (
+        "{} files are only in memory. Wait for TeleFS to upload them.",
+        "{} arquivos estão só na memória. Espere o TeleFS enviá-los.",
+    ),
+    (
+        "{} files are only in memory and are lost if the PC shuts down. Wait for the upload to finish.",
+        "{} arquivos estão só na memória e serão perdidos se o PC desligar. Espere o envio terminar.",
+    ),
+    ("Copy these files again", "Copie estes arquivos novamente"),
+    (
+        "{}: {} files were only in memory when TeleFS stopped.",
+        "{}: {} arquivos estavam só na memória quando o TeleFS parou.",
+    ),
+    ("and {} more", "e mais {}"),
+    ("ask Windows to wait", "pedir ao Windows para esperar"),
 ];

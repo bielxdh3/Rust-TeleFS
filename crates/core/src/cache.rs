@@ -1537,6 +1537,27 @@ impl Cache {
                         "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND version = 0 AND size > 0",
                         [node],
                     )?;
+                    // named for the user: a new file with bytes, or an edit of a sent one
+                    let mut path = String::new();
+                    let mut at = node;
+                    while let Some((parent, name)) = c
+                        .query_row(
+                            "SELECT parent, name FROM nodes
+                             WHERE id = ?1 AND parent IS NOT NULL AND (?2 > 0 OR size > 0 OR ?1 <> ?3)",
+                            (at, version, node),
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    {
+                        path = format!("/{name}{path}");
+                        at = parent;
+                    }
+                    if !path.is_empty() {
+                        c.execute(
+                            "INSERT OR REPLACE INTO lost_files(node, path) VALUES (?1, ?2)",
+                            (node, path),
+                        )?;
+                    }
                     let size: i64 = c.query_row(
                         "SELECT COALESCE(SUM(len), 0) FROM parts
                          WHERE node = ?1 AND version = ?2 AND state = 'live'",
