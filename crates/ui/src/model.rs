@@ -628,6 +628,8 @@ enum Pending {
     ListTrash(DriveId),
     /// With the text of the path field when this request adds a mark.
     KeepOffline(DriveId, Option<String>),
+    /// The position the compression switch was moved to.
+    CompressOffline(DriveId, bool),
     /// True when the request changes what is watched.
     WatchFolder(DriveId, bool),
     RestoreTrash(DriveId, u64),
@@ -2357,17 +2359,13 @@ impl Model {
                 if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
                     let drive = drive.clone();
                     // the switch moves now; the answer confirms it
-                    if on {
-                        self.compress_offline.insert(drive.clone());
-                    } else {
-                        self.compress_offline.remove(&drive);
-                    }
+                    self.show_compress_offline(&drive, on);
                     self.request(
                         RequestBody::SetOfflineCompression {
                             drive: drive.clone(),
                             on,
                         },
-                        Pending::KeepOffline(drive, None),
+                        Pending::CompressOffline(drive, on),
                     );
                 }
             }
@@ -2951,6 +2949,14 @@ impl Model {
         if failed > known.failed && self.prefs.notify_upload_failures {
             self.effects
                 .push(Effect::NotifyUploadFailed(failed - known.failed));
+        }
+    }
+
+    fn show_compress_offline(&mut self, drive: &DriveId, on: bool) {
+        if on {
+            self.compress_offline.insert(drive.clone());
+        } else {
+            self.compress_offline.remove(drive);
         }
     }
 
@@ -3576,11 +3582,7 @@ impl Model {
                     short_bytes,
                     compress,
                 }) => {
-                    if compress {
-                        self.compress_offline.insert(id.clone());
-                    } else {
-                        self.compress_offline.remove(&id);
-                    }
+                    self.show_compress_offline(&id, compress);
                     if short_bytes > 0 {
                         self.toast(
                             ToastKind::Error,
@@ -3601,6 +3603,19 @@ impl Model {
                 }
                 Ok(_) => {}
                 Err(e) => self.fail(&id, &e),
+            },
+            (Pending::CompressOffline(id, on), r) => match r {
+                Ok(ResponseBody::KeepOffline {
+                    paths, compress, ..
+                }) => {
+                    self.show_compress_offline(&id, compress);
+                    self.keep_offline.insert(id, paths);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.show_compress_offline(&id, !on);
+                    self.fail(&id, &e);
+                }
             },
             (Pending::ListTrash(id), r) => {
                 self.busy.remove(&Busy::Trash(id.clone()));
