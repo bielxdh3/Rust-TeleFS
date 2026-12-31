@@ -37,3 +37,5 @@ egui_kittest = { version = "=0.38.0" }
 # The same winit as eframe's, for the Windows event-loop option the real-window test needs.
 winit = { version = "=0.30.13", default-features = false }
 tempfile.workspace = true
+# The log tests drive the agent's own Diagnostics reply.
+telefs-agent = { path = "../agent", version = "1.2.0" }

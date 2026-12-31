@@ -5204,7 +5204,10 @@ async fn ipc_end_to_end_with_events_and_a_shutdown_request() {
         other => panic!("{other:?}"),
     }
     let ResponseBody::Logs { .. } = client
-        .call(RequestBody::Diagnostics { max_lines: 10 })
+        .call(RequestBody::Diagnostics {
+            max_lines: 10,
+            cleared: Vec::new(),
+        })
         .await
         .unwrap()
     else {

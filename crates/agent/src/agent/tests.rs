@@ -1435,6 +1435,57 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
     assert_eq!(all.retrying, half);
 }
 
+/// Regression: waiting rows were left out of a full frame before finished ones.
+#[test]
+fn a_full_frame_drops_finished_rows_before_waiting_ones() {
+    let row = |node: u64, state| UploadFileProgress {
+        node,
+        publication_id: [1; 16],
+        path: "p".repeat(1_000),
+        name: "n".into(),
+        size: 100,
+        part_size_bytes: 25,
+        total_parts: 4,
+        confirmed_parts: 0,
+        in_flight_parts: 0,
+        started_at_ms: None,
+        finished_at_ms: None,
+        bytes_sent: 0,
+        state,
+        retries: 0,
+        error: None,
+    };
+    let frame = (telefs_ipc::frame::MAX_FRAME / 1_000) as u64;
+    let waiting = frame / 2;
+    let files = (0..frame)
+        .map(|node| row(node, UploadFileState::Confirmed))
+        .chain((frame..frame + waiting).map(|node| row(node, UploadFileState::Queued)))
+        .collect();
+    let mut drives = [DriveUploadProgress {
+        drive: "d1".into(),
+        stats: Default::default(),
+        files,
+        sample: UploadThroughputSample {
+            sampled_at_ms: 0,
+            bytes_per_sec: 0,
+        },
+        confirmed_today: 0,
+        telegram_wait_secs: 0,
+        omitted: Default::default(),
+        transfer_since_ms: None,
+        packs: Vec::new(),
+    }];
+
+    fit_one_frame(&mut drives, 0);
+
+    let kept = drives[0]
+        .files
+        .iter()
+        .filter(|file| file.state == UploadFileState::Queued)
+        .count() as u64;
+    assert_eq!(kept, waiting);
+}
+
 #[test]
 fn package_totals_count_against_the_frame() {
     let count = (telefs_ipc::frame::MAX_FRAME / 100) as u64;
