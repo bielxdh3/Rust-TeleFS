@@ -516,6 +516,10 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
             ))?;
         }
     }
+    // Files a restart lost because they were only in RAM, until the user dismisses the list.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS lost_files(node INTEGER PRIMARY KEY, path TEXT NOT NULL)",
+    )?;
     tx.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_job AFTER INSERT ON upload_jobs BEGIN
              UPDATE upload_jobs SET blocked = EXISTS(

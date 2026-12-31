@@ -95,10 +95,21 @@ pub(super) struct CopyChecks {
 pub(super) struct CopyQueue {
     wanted: Mutex<HashSet<String>>,
     pub(super) waiting: AtomicUsize,
+    /// Upload jobs among them whose file is too large to share the chunk window.
+    pub(super) large: AtomicUsize,
+    /// Wakes the upload pass: a job that starts waiting leaves its place to another.
+    pub(super) started: tokio::sync::Notify,
 }
 
 /// Counts an upload as waiting for a copy check for as long as it lives.
-struct Waiting<'a>(&'a AtomicUsize);
+pub(super) struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    pub(super) fn on(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -750,8 +761,8 @@ impl<S: RemoteStorage> Volume<S> {
             return Vec::new();
         }
         let queue = &self.inner.copy_queue;
-        queue.waiting.fetch_add(1, Ordering::SeqCst);
-        let _waiting = Waiting(&queue.waiting);
+        let _waiting = Waiting::on(&queue.waiting);
+        queue.started.notify_one();
         let since = tokio::time::Instant::now();
         lock(&queue.wanted).extend(refs.iter().map(|r| r.0.clone()));
         let mut checks = self.inner.copy_checks.lock().await;
