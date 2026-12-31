@@ -452,3 +452,113 @@ async fn a_lone_new_file_gathered_with_copies_does_not_wait_for_their_check() {
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
     assert_all_read(&fx, "/d", 3).await;
 }
+
+/// A file of its own content, too large to be grouped or to share the chunk window.
+fn large(i: u32) -> Vec<u8> {
+    let mut data = vec![3; 8 << 10];
+    data[..4].copy_from_slice(&i.to_le_bytes());
+    data
+}
+
+async fn put_data(fx: &Fx, path: &str, data: &[u8]) {
+    let h = fx.put_file(path, data).await;
+    fx.vol.close(h).unwrap();
+}
+
+/// `count` large files already uploaded. The production chunk window of 8 requests per part,
+/// with chunks scaled down, so only a few large files go at once.
+async fn uploaded_large(count: u32) -> Fx {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.storage.set_upload_chunks(8, 1 << 10);
+    fx.vol.set_bundle_limit(4 << 10);
+    for i in 0..count {
+        put_data(&fx, &format!("/big{i}"), &large(i)).await;
+    }
+    fx.upload_all().await;
+    fx
+}
+
+/// Large repeated files are asked about together, not two at a time.
+#[tokio::test(start_paused = true)]
+async fn many_large_copies_cost_only_a_few_questions() {
+    let fx = uploaded_large(500).await;
+    let (puts, asked) = (fx.storage.calls(Op::Put), fx.storage.check_requests());
+    for i in 0..500 {
+        put_data(&fx, &format!("/copy{i}"), &large(i)).await;
+    }
+    let reports = fx.vol.run_uploads(8).await.unwrap();
+
+    assert_eq!(reports.len(), 500);
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_eq!(fx.storage.calls(Op::Put), puts, "nothing is sent again");
+    let asked = fx.storage.check_requests() - asked;
+    assert!(asked <= 25, "{asked} requests to check 500 copies");
+}
+
+/// Large copies waiting for their check leave the large upload places to new files.
+#[tokio::test]
+async fn a_new_large_file_is_sent_while_large_copies_wait_for_their_check() {
+    let fx = uploaded_large(4).await;
+    for i in 0..4 {
+        put_data(&fx, &format!("/copy{i}"), &large(i)).await;
+    }
+    let asked = fx.storage.check_requests();
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(8).await.map(drop) });
+    while fx.storage.check_requests() == asked {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // every copy taken is waiting before the new file arrives
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let puts = fx.storage.calls(Op::Put);
+    put_data(&fx, "/new", &large(1000)).await;
+    let sent = sent_after(&fx, puts).await;
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+
+    assert!(sent, "the new file is sent while the checks wait");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
+
+/// A part a writer pushed out early waits for its check without an upload slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_part_waiting_for_its_check_holds_no_upload_slot() {
+    let mut cfg = config(MIB, 64 * MIB);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(8 * MIB);
+    cfg.block_size = 256 << 10;
+    cfg.max_remote_concurrency = 1;
+    let fx = Fx::with_config(cfg);
+    let data = vec![7; 3 * MIB as usize];
+    put_data(&fx, "/orig", &data).await;
+    fx.upload_all().await;
+
+    let asked = fx.storage.check_requests();
+    fx.storage.close_check_gate();
+    let copy = fx.vol.create("/copy").unwrap();
+    for i in 0..3 {
+        let chunk = &data[..MIB as usize];
+        fx.vol.write(copy, i * MIB, chunk).await.unwrap();
+        fx.vol.start_ready_parts(copy, i * MIB, MIB).await.unwrap();
+    }
+    let waiting = tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.storage.check_requests() == asked {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(waiting.is_ok(), "no writer part asked about its copy");
+
+    let puts = fx.storage.calls(Op::Put);
+    put_data(&fx, "/new", &content(1)).await;
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(2).await.map(drop) });
+    let sent = sent_after(&fx, puts).await;
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+    fx.vol.close(copy).unwrap();
+    fx.upload_all().await;
+
+    assert!(sent, "the new file is sent while the writer part waits");
+}
