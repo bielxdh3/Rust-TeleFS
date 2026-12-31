@@ -2223,6 +2223,7 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         staged_remote_bytes: s.storage.staged_remote_bytes,
         local_write_read_cache_bytes: s.storage.local_write_read_cache_bytes,
         local_write_staging_bytes: s.storage.local_write_staging_bytes,
+        ram_only_files: 0,
     }
 }
 
@@ -3753,6 +3754,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             mounted_at: run.mount_point(),
             last_error,
             partly_unmounted: run.partly_unmounted(),
+            lost: Default::default(),
             sync_setting_damaged,
         }
     }
@@ -6553,6 +6555,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
             }
             PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
+            DismissLostFiles { .. } => Ok(ResponseBody::Ack),
             ResumeAllUploads { drive } => self.resume_all_uploads(drive).await,
             ResumeUploadPack { drive, pack } => self.resume_upload_pack(drive, pack).await,
             CancelAllUploads { drive } => self.cancel_all_uploads(drive).await,

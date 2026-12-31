@@ -3597,6 +3597,59 @@ mod tests {
     }
 
     #[test]
+    fn stopping_says_how_many_files_are_only_in_memory() {
+        for (lang, words) in [
+            (Lang::EnUs, "3 files are only in memory"),
+            (Lang::PtBr, "3 arquivos estão só na memória"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.transfers.insert(
+                "drive-1".into(),
+                telefs_ipc::protocol::TransferInfo {
+                    queued: 3,
+                    ram_only_files: 3,
+                    ..Default::default()
+                },
+            );
+            state.model.dialog = Some(Dialog::StopAgent {
+                pending_files: 3,
+                pending_bytes: 512,
+            });
+            let harness = harness_for(state, vec2(1_080.0, 900.0));
+            harness.get_by_label_contains(words);
+        }
+    }
+
+    #[test]
+    fn lost_files_are_named_on_screen_until_dismissed() {
+        for (lang, title, button) in [
+            (Lang::EnUs, "Copy these files again", "Dismiss"),
+            (Lang::PtBr, "Copie estes arquivos novamente", "Dispensar"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("drive-1", DriveState::Mounted)];
+            state.model.drives[0].lost = telefs_ipc::protocol::LostFiles {
+                paths: vec!["/photos/new.bin".into()],
+                total: 3,
+            };
+            let id = "drive-1".to_string();
+            let mut harness = harness_for(state, vec2(1_080.0, 900.0));
+            harness.get_by_label_contains(title);
+            harness.get_by_label_contains("/photos/new.bin");
+            harness.get_by_label(button).click();
+            harness.run_steps(3);
+            assert!(
+                harness
+                    .state()
+                    .actions
+                    .contains(&Action::DismissLostFiles(id))
+            );
+        }
+    }
+
+    #[test]
     fn no_language_bar_sits_above_the_app() {
         let mut state = logged_in_ui();
         state.model.connection = Connection::Offline {
@@ -4192,6 +4245,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: false,
         });
         state.model.available_chats = vec![
@@ -4891,6 +4945,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: true,
         });
         let mut harness = Harness::builder()
@@ -4948,6 +5003,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: false,
         });
         let mut harness = Harness::builder()
@@ -5486,6 +5542,7 @@ mod tests {
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
             partly_unmounted: false,
+            lost: Default::default(),
             sync_setting_damaged: false,
         }
     }

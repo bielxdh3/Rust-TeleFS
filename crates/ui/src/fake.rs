@@ -79,6 +79,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
         partly_unmounted: false,
+        lost: Default::default(),
         sync_setting_damaged: false,
     }
 }
@@ -293,6 +294,7 @@ impl FakeAgent {
                     mounted_at: None,
                     last_error: None,
                     partly_unmounted: false,
+                    lost: Default::default(),
                     sync_setting_damaged: false,
                 };
                 s.drives.push(d.clone());

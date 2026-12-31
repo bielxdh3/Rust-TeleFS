@@ -421,6 +421,10 @@ pub enum RequestBody {
         drive: Option<DriveId>,
     },
     /// Resume all paused uploads on one drive, or across all mounted drives.
+    /// The user has seen the list of lost files.
+    DismissLostFiles {
+        drive: DriveId,
+    },
     ResumeAllUploads {
         drive: Option<DriveId>,
     },
@@ -757,7 +761,9 @@ impl RequestBody {
             | PauseAllUploads { drive }
             | ResumeAllUploads { drive }
             | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
-            UploadPackFiles { drive, .. } | ResumeUploadPack { drive, .. } => d(drive),
+            UploadPackFiles { drive, .. }
+            | ResumeUploadPack { drive, .. }
+            | DismissLostFiles { drive } => d(drive),
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;
@@ -974,6 +980,17 @@ pub struct DriveInfo {
     /// Turning sync off removes the file.
     #[serde(default)]
     pub sync_setting_damaged: bool,
+    /// Files a restart lost because they were only in memory, until the user dismisses them.
+    #[serde(default)]
+    pub lost: LostFiles,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LostFiles {
+    /// The first of them; `total` counts them all.
+    pub paths: Vec<String>,
+    pub total: u64,
 }
 
 /// Login state. The QR url carries a login token: it is a `Secret`.
@@ -1042,6 +1059,9 @@ pub struct TransferInfo {
     /// Cumulative bytes TeleFS wrote locally for the upload queue (same caveat).
     #[serde(default)]
     pub local_write_staging_bytes: u64,
+    /// Unpublished files whose bytes exist only in RAM: stopping the agent loses them.
+    #[serde(default)]
+    pub ram_only_files: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1757,6 +1777,7 @@ mod wire_tests {
             last_error: None,
             partly_unmounted: false,
             sync_setting_damaged: false,
+            lost: Default::default(),
         }
     }
 

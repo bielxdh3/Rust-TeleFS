@@ -586,6 +586,15 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// `(files only in RAM, of which wait for the user)`: what stopping now would lose.
+    /// Paths of the files a restart lost because they were only in RAM.
+    pub fn lost_files(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub fn dismiss_lost_files(&self) -> Result<()> {
+        Ok(())
+    }
+
     pub fn ram_only_uploads(&self) -> Result<(u64, u64)> {
         self.inner.queue.ram_only()
     }

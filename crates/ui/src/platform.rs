@@ -494,6 +494,12 @@ impl Drop for DesktopInstance {
     }
 }
 
+/// Make `window` refuse a shutdown or sign-out, giving Windows `reason`; `None` allows it.
+#[cfg(windows)]
+fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Option<&str>) {
+    let _ = (window, reason);
+}
+
 pub struct PlatformRuntime {
     prefs_file: Option<PrefsFile>,
     ctx: Context,
@@ -1200,5 +1206,46 @@ mod tray_support {
             let event = click(MouseButton::Middle, MouseButtonState::Up);
             assert_eq!(window_command_for_tray_event(&event), None);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shutdown_block_tests {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageW, WM_QUERYENDSESSION, WS_OVERLAPPED,
+    };
+
+    #[test]
+    fn a_shutdown_is_refused_only_while_files_are_only_in_memory() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a predefined class, NUL-terminated; the window is destroyed below.
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!window.is_null());
+        // SAFETY: a live window of this thread, so the call runs its procedure here.
+        let allows = || unsafe { SendMessageW(window, WM_QUERYENDSESSION, 0, 0) } != 0;
+        super::set_shutdown_block(window, Some("3 files are only in memory"));
+        assert!(
+            !allows(),
+            "files only in memory: Windows must be told to wait"
+        );
+        super::set_shutdown_block(window, None);
+        assert!(allows(), "nothing left in memory: the shutdown goes on");
+        // SAFETY: the window made above.
+        unsafe { DestroyWindow(window) };
     }
 }

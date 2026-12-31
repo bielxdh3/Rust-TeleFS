@@ -10898,3 +10898,17 @@ async fn the_periodic_backup_carries_the_key_of_the_changed_password() {
     assert_eq!(head.key_envelope, Some(std::fs::read(key_file).unwrap()));
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_transfers_count_the_files_that_are_only_in_memory() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "RAM count", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[1; 4096]).await;
+    let counted = transfers_of(ok(&fx.agent, RequestBody::Transfers { drive: None }).await);
+    assert_eq!(counted.ram_only_files, 1);
+    release_uploads(&fx.transport);
+    fx.agent.shutdown().await;
+}

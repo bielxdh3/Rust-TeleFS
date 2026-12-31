@@ -867,3 +867,36 @@ async fn a_sequential_read_of_a_file_bigger_than_the_cache_downloads_each_byte_o
         data.len()
     );
 }
+
+/// A restart rolls back what was only in RAM: the files are named until the user dismisses them.
+#[tokio::test]
+async fn a_restart_names_the_files_that_were_only_in_memory_until_dismissed() {
+    let mut fx = Fx::new(1 << 20, 32 << 20);
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 << 20);
+    fx.reopen();
+    fx.vol.mkdir("/photos").unwrap();
+    for path in ["/kept.bin", "/edited.bin"] {
+        let handle = fx.put_file(path, b"sent").await;
+        fx.vol.close(handle).unwrap();
+    }
+    fx.upload_all().await;
+    for path in ["/photos/new.bin", "/edited.bin"] {
+        let handle = fx
+            .vol
+            .open_file(path)
+            .or_else(|_| fx.vol.create(path))
+            .unwrap();
+        fx.vol.write(handle, 0, b"only in memory").await.unwrap();
+        fx.vol.close(handle).unwrap();
+    }
+
+    fx.reopen();
+    let lost = ["/edited.bin", "/photos/new.bin"];
+    assert_eq!(fx.vol.lost_files().unwrap(), lost);
+    fx.reopen();
+    assert_eq!(fx.vol.lost_files().unwrap(), lost, "shown until dismissed");
+    fx.vol.dismiss_lost_files().unwrap();
+    fx.reopen();
+    assert!(fx.vol.lost_files().unwrap().is_empty());
+}

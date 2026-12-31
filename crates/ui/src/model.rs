@@ -371,6 +371,7 @@ pub enum Action {
         publication_id: [u8; 16],
         paused: bool,
     },
+    DismissLostFiles(DriveId),
     ResumeAllUploads {
         drive: Option<DriveId>,
     },
@@ -1110,6 +1111,11 @@ impl Model {
         t
     }
 
+    /// What Windows shows when a shutdown or sign-out would lose files.
+    pub fn shutdown_block_reason(&self) -> Option<String> {
+        None
+    }
+
     /// Files not yet confirmed in Telegram, over every drive.
     pub fn pending_files(&self) -> u64 {
         let t = self.total_transfers();
@@ -1530,6 +1536,7 @@ impl Model {
                     Pending::ResumeUploads,
                 );
             }
+            Action::DismissLostFiles(_) => {}
             Action::ResumeAllUploads { drive } => {
                 let shown = |id: &DriveId| drive.as_ref().is_none_or(|selected| selected == id);
                 let has_paused =
