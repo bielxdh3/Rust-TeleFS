@@ -775,6 +775,9 @@ struct ControllerState {
     no_growth_until: Option<Instant>,
     /// When the pool was last cut.
     last_decrease: Option<Instant>,
+    /// When a flood wait last lowered the held rate. Apart from `last_decrease`, which is not set
+    /// when the pool has nothing to drop.
+    last_pace_cut: Option<Instant>,
     /// Last independent timeout episode that cut the request window.
     last_stall_backoff: Option<Instant>,
 }
@@ -823,6 +826,7 @@ impl Default for UploadController {
                 cap_batch: None,
                 no_growth_until: None,
                 last_decrease: None,
+                last_pace_cut: None,
                 last_stall_backoff: None,
             }),
             lowest: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS),
@@ -1005,13 +1009,14 @@ impl UploadController {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let repeated = state
-                .last_decrease
+                .last_pace_cut
                 .is_some_and(|last| now.saturating_duration_since(last) < ONE_BURST);
             let measured = match &state.pace {
                 Some(pace) => Some(pace.rate * PACE_CUT),
                 None => state.last_throughput.map(|rate| rate * FIRST_PACE),
             };
             if let Some(rate) = measured.filter(|_| !repeated) {
+                state.last_pace_cut = Some(now);
                 state.pace = Some(Pace {
                     rate: rate.max(PACE_FLOOR),
                     next: now,
