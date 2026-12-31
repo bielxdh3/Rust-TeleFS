@@ -455,6 +455,7 @@ struct Inner<S> {
     damaged_documents: Mutex<HashSet<String>>,
     /// What the remote said about the messages of copies; held while it is asked.
     copy_checks: tokio::sync::Mutex<bundle::CopyChecks>,
+    copy_queue: bundle::CopyQueue,
     /// Files the gatherer found to be new content while grouping was off.
     not_copies: Mutex<HashSet<NodeId>>,
     /// Maximum part writers this backend's chunk window can feed at once.
@@ -832,6 +833,7 @@ impl<S: RemoteStorage> Volume<S> {
                 sync_lock: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
                 copy_checks: Default::default(),
+                copy_queue: Default::default(),
                 not_copies: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
@@ -2245,7 +2247,10 @@ impl<S: RemoteStorage> Volume<S> {
         let gathering = Arc::new(Semaphore::new(1));
         let mut all = Vec::new();
         loop {
-            while set.len() < workers.max(1) && !token.is_cancelled() {
+            // one waiting for a copy check sends nothing: it does not take a job's place
+            let waiting = self.inner.copy_queue.waiting.load(Ordering::SeqCst);
+            let jobs = workers.max(1) + waiting.min(bundle::MAX_COPY_WAITERS);
+            while set.len() < jobs && !token.is_cancelled() {
                 let max_size = if large < LARGE_UPLOAD_JOBS {
                     u64::MAX
                 } else {

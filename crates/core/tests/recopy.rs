@@ -306,3 +306,149 @@ async fn a_message_removed_elsewhere_is_noticed_a_minute_later() {
     fx.upload_all().await;
     assert_all_read(&fx, "/d", 6).await;
 }
+
+/// Files of one document each: a lone file goes up on its own.
+async fn uploaded_apart(count: u32) -> Fx {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.vol.set_bundle_limit(MIB);
+    fx.vol.mkdir("/d").unwrap();
+    for i in 0..count {
+        put(&fx, "/d", i).await;
+        fx.upload_all().await;
+    }
+    fx
+}
+
+/// Copies that arrive while a question is held back share the next one.
+#[tokio::test]
+async fn copies_gathered_during_a_held_check_share_the_next_request() {
+    let fx = uploaded_apart(5).await;
+    delete_all(&fx, "/d", 5);
+    put(&fx, "/d", 0).await;
+    let asked = fx.storage.check_requests();
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(8).await.map(drop) });
+    while fx.storage.check_requests() == asked {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for i in 1..5 {
+        put(&fx, "/d", i).await;
+        // long enough for a worker to take it by itself
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+
+    let asked = fx.storage.check_requests() - asked;
+    assert_eq!(asked, 2, "requests for 5 copies");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 5).await;
+}
+
+/// Waits for a part to be sent while the check gate stays closed.
+async fn sent_after(fx: &Fx, puts: u64) -> bool {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fx.storage.calls(Op::Put) == puts {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Every upload job waiting for a check must not leave new files queued with nothing in flight.
+#[tokio::test]
+async fn copy_checks_waiting_in_every_job_do_not_stop_new_files() {
+    let fx = uploaded(6).await;
+    delete_all(&fx, "/d", 6);
+    for i in 0..3 {
+        put(&fx, "/d", i).await;
+    }
+    let asked = fx.storage.check_requests();
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(2).await.map(drop) });
+    while fx.storage.check_requests() == asked {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for i in 3..6 {
+        put(&fx, "/d", i).await;
+    }
+    // the second job takes these and waits too
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let puts = fx.storage.calls(Op::Put);
+    for i in 100..103 {
+        put(&fx, "/d", i).await;
+    }
+    let sent = sent_after(&fx, puts).await;
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+
+    assert!(sent, "new files are sent while every job waits for a check");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 6).await;
+}
+
+/// New files gathered together with copies are sent without waiting for the copies' check.
+#[tokio::test]
+async fn new_files_gathered_with_copies_do_not_wait_for_their_check() {
+    let fx = uploaded_by(3, 1).await;
+    delete_all(&fx, "/d", 3);
+    for i in [0, 1, 2, 100, 101, 102] {
+        put(&fx, "/d", i).await;
+    }
+    let puts = fx.storage.calls(Op::Put);
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await.map(drop) });
+    let sent = sent_after(&fx, puts).await;
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+
+    assert!(sent, "the new files are sent while the check waits");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 3).await;
+}
+
+/// A copy too large to share a document is confirmed like the small ones: not once each.
+#[tokio::test]
+async fn large_copies_do_not_ask_about_a_confirmed_message_again() {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.vol.set_bundle_limit(MIB);
+    let data = vec![5; MIB as usize + 1];
+    let h = fx.put_file("/big", &data).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    let (puts, asked) = (fx.storage.calls(Op::Put), fx.storage.check_requests());
+
+    for i in 0..4 {
+        let h = fx.put_file(&format!("/copy{i}"), &data).await;
+        fx.vol.close(h).unwrap();
+        fx.upload_all().await;
+    }
+
+    assert_eq!(fx.storage.calls(Op::Put), puts, "nothing is sent again");
+    assert_eq!(fx.storage.check_requests() - asked, 1);
+}
+
+/// One new file gathered with copies is not held behind their check either.
+#[tokio::test]
+async fn a_lone_new_file_gathered_with_copies_does_not_wait_for_their_check() {
+    let fx = uploaded_by(3, 1).await;
+    delete_all(&fx, "/d", 3);
+    for i in [0, 1, 2, 100] {
+        put(&fx, "/d", i).await;
+    }
+    let puts = fx.storage.calls(Op::Put);
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await.map(drop) });
+    let sent = sent_after(&fx, puts).await;
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+
+    assert!(sent, "the new file is sent while the check waits");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 3).await;
+}
