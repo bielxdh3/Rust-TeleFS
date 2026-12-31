@@ -2828,6 +2828,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         }
         _ => false,
     };
+    let in_memory = model.total_transfers().ram_only_files;
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3113,7 +3114,6 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     }
                     Dialog::StopAgent { pending_files, pending_bytes } => {
                         widgets::muted(ui, "Stop the background agent? The desktop window will close after the request completes.");
-                        let in_memory = model.total_transfers().ram_only_files;
                         if *pending_files > 0 || in_memory > 0 {
                             ui.add_space(theme::space::S);
                             let body = if in_memory > 0 {
