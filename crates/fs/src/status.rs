@@ -140,6 +140,15 @@ mod tests {
         assert_eq!(status_of_open_file(ErrorKind::NoSpace), DISK_FULL);
     }
 
+    /// A create refused after "Cancel all" must end the copy, like a cancelled write.
+    #[test]
+    fn a_refused_create_aborts_the_request() {
+        assert_eq!(
+            status_of_for_create(ErrorKind::Cancelled),
+            0xC000_0240u32 as i32
+        );
+    }
+
     #[test]
     fn well_known_mappings() {
         assert_eq!(status_of(ErrorKind::NotFound), 0xC000_0034u32 as i32);

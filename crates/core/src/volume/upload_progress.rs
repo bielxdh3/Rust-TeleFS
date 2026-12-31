@@ -409,6 +409,11 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(cancelled.len() as u64)
     }
 
+    /// Asked by the mounted drive before Windows creates or overwrites something.
+    pub fn admit_arrival(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Resume every paused file of package `pack`.
     pub fn resume_upload_pack(&self, pack: u64) -> Result<u64> {
         self.require_writable()?;
