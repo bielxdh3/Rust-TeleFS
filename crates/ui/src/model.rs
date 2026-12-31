@@ -1669,7 +1669,7 @@ impl Model {
             }
             Action::DismissLostFiles(drive) => {
                 if let Some(d) = self.drives.iter_mut().find(|d| d.id == drive) {
-                    d.lost = Default::default();
+                    *d.lost = Default::default();
                 }
                 self.request(
                     RequestBody::DismissLostFiles { drive },
