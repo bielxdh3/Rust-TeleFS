@@ -2233,7 +2233,7 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<Vec<UploadReport>> {
         let window_filling = self.window_filling();
         let mut set = JoinSet::new();
-        let mut large = 0;
+        let mut large = 0_usize;
         // Only one worker gathers small files: more would each claim one and wait for the lock.
         // It frees the permit before it sends, so the next document is gathered meanwhile.
         let gathering = Arc::new(Semaphore::new(1));
