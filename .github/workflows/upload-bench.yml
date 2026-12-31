@@ -1,0 +1,24 @@
+name: upload-bench
+
+on:
+  push:
+    branches: ["rust/12-sonnet-upbench"]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: python bench/run.py "${{ runner.temp }}"
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
