@@ -1216,7 +1216,6 @@ impl Model {
             && self.page == Page::About
             && self.connection == Connection::Online
             && !self.logs_held
-            && !self.logs_emptied
             && now.saturating_duration_since(self.last_logs_refresh) >= LOGS_EVERY
             && self.busy.insert(Busy::LogsPoll)
         {
@@ -2583,7 +2582,7 @@ impl Model {
     }
 
     fn show_logs(&mut self, lines: Vec<String>) {
-        // a reply already on its way when the log was cleared
+        // the automatic update goes on, but shows nothing until the user asks
         if self.logs_emptied {
             return;
         }

@@ -3330,11 +3330,12 @@ fn a_cleared_log_stays_empty_until_the_user_asks() {
     answer(&mut r);
     assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
 
-    // and no other one is asked for
+    // nor do the next ones fill it
     r.mark();
     r.advance(10.0);
-    assert!(!asked(&mut r), "{:?}", r.sent());
-    assert!(r.m().logs.is_empty());
+    assert!(asked(&mut r));
+    answer(&mut r);
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
 
     // "Refresh": the line never shown is there, and the log updates by itself again
     r.act(Action::LoadLogs);
@@ -3351,5 +3352,12 @@ fn a_cleared_log_stays_empty_until_the_user_asks() {
     r.act(Action::Navigate(Page::About));
     r.mark();
     r.advance(10.0);
-    assert!(asked(&mut r));
+    let fresh = "2000-01-01T00:00:02.000000Z  INFO fresh";
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: vec![fresh.into()],
+        }),
+    );
+    assert_eq!(r.m().logs, vec![fresh.to_string()]);
 }
