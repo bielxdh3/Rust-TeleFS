@@ -842,17 +842,23 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
 #[derive(Default)]
 struct IdleClock {
     since: Option<tokio::time::Instant>,
+    calls: u64,
 }
 
 impl IdleClock {
-    /// `calls` is the number of chunk uploads started so far.
+    /// `calls` is the number of chunk uploads started so far. An attempt stays in flight only
+    /// for the fake latency, so one can start and end between two samples; the count still shows it.
     fn sample(
         &mut self,
         pending: bool,
         in_flight: u64,
-        _calls: u64,
+        calls: u64,
         now: tokio::time::Instant,
     ) -> Duration {
+        if calls != self.calls {
+            self.calls = calls;
+            self.since = None;
+        }
         if pending && in_flight == 0 {
             now - *self.since.get_or_insert(now)
         } else {
