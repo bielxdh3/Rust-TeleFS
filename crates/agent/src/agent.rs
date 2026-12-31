@@ -946,7 +946,8 @@ struct SnapCtx<T: Transport> {
     storage: TelegramStorage<T>,
     sync_send_gate: SyncSendGate,
     key: Option<MasterKey>,
-    key_envelope: Option<Vec<u8>>,
+    /// Read at each publication: a password change rewrites the key file under a mounted drive.
+    drive_dir: PathBuf,
     hint_file: PathBuf,
     tmp: PathBuf,
     ledger: PathBuf,
@@ -1059,7 +1060,7 @@ impl<T: Transport> Clone for SnapCtx<T> {
             storage: self.storage.clone(),
             sync_send_gate: self.sync_send_gate.clone(),
             key: self.key.clone(),
-            key_envelope: self.key_envelope.clone(),
+            drive_dir: self.drive_dir.clone(),
             hint_file: self.hint_file.clone(),
             tmp: self.tmp.clone(),
             ledger: self.ledger.clone(),
@@ -1364,7 +1365,6 @@ impl<T: Transport> SnapCtx<T> {
     async fn check_remote(&self) -> Result<Option<ConflictNotice>, String> {
         let _one = self.lock.lock().await;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
-            .with_key_envelope(self.key_envelope.clone())
             .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
@@ -1592,8 +1592,9 @@ impl<T: Transport> SnapCtx<T> {
     /// only once the publication has retired the oldest snapshot.
     async fn publish(&self) -> Result<SnapshotPublish, String> {
         let _one = self.lock.lock().await;
+        let envelope = key_envelope(&self.drive_dir).map_err(|e| e.message)?;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
-            .with_key_envelope(self.key_envelope.clone())
+            .with_key_envelope(envelope)
             .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
@@ -3516,8 +3517,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage: run.storage.clone()?,
             sync_send_gate: run.sync_send_gate.clone()?,
             key: run.key.clone(),
-            // read by the backup itself, which can report a failure
-            key_envelope: None,
+            drive_dir: self.paths.drive_dir(&id),
             hint_file: self.paths.drive_dir(&id).join(HINT_FILE),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
@@ -3958,7 +3958,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let file = sync_file(&drive_dir);
         let saved = saved_sync_setting(&file)
             .map_err(|e| err(ErrorCode::Internal, unreadable(&file, &e)))?;
-        let key_envelope = key_envelope(&drive_dir)?;
+        key_envelope(&drive_dir)?;
         let sync_send_gate = SyncSendGate::new(saved.is_some_and(|(on, _)| on));
         let storage = TelegramStorage::new(
             self.transport.clone(),
@@ -4127,7 +4127,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage: storage.clone(),
             sync_send_gate: sync_send_gate.clone(),
             key: run.key.clone(),
-            key_envelope,
+            drive_dir: self.paths.drive_dir(&rec.id),
             hint_file: self.paths.drive_dir(&rec.id).join(HINT_FILE),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&rec.id),
@@ -6019,10 +6019,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let _lifecycle = d.lifecycle.lock().await;
         let run = d.run.lock().await;
         self.ensure_available()?;
-        let mut ctx = self
+        let ctx = self
             .snap_ctx(&d, &run)
             .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
-        ctx.key_envelope = key_envelope(&self.paths.drive_dir(id))?;
         // taken before `run` is released, so no stop can slip in between
         let _publishing = d.publishing.lock().await;
         drop(run);
