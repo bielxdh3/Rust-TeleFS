@@ -1170,6 +1170,21 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Sent: {} files · {}", "Enviado: {} arquivos · {}"),
     ("All packages", "Todos os pacotes"),
+    ("Previous package", "Pacote anterior"),
+    ("Next package", "Próximo pacote"),
+    ("Package {}", "Pacote {}"),
+    (
+        "1 package so far · Windows is still copying",
+        "1 pacote até agora · o Windows ainda está copiando",
+    ),
+    (
+        "{} packages so far · Windows is still copying",
+        "{} pacotes até agora · o Windows ainda está copiando",
+    ),
+    (
+        "{} files sent, {} waiting so far",
+        "{} arquivos enviados, {} na fila até agora",
+    ),
     ("Previous", "Anterior"),
     ("Cancel all uploads?", "Cancelar todos os envios?"),
     ("Cancel all uploads", "Cancelar todos os envios"),
