@@ -3429,3 +3429,45 @@ fn a_large_file_stays_in_the_totals_until_the_whole_transfer_ends() {
     assert_eq!(totals.finished_files, 1);
     assert_eq!(totals.finished_bytes, 5 << 20);
 }
+
+/// Old finished files used to sit on top, with the one being sent at the bottom.
+#[test]
+fn the_list_shows_what_is_being_sent_then_waiting_then_finished_largest_first() {
+    set_lang(Lang::EnUs);
+    let sized = |node, name, state, confirmed, size| {
+        let mut file = parts(node, name, state, 4, confirmed, 0);
+        file.size = size;
+        file.finished_at_ms = (state == UploadFileState::Confirmed).then_some(119_000);
+        file
+    };
+    let mut state = UploadsState::default();
+    state.update(
+        vec![drive(
+            "d1",
+            vec![
+                sized(1, "old-small", UploadFileState::Confirmed, 4, 5_000),
+                sized(2, "waiting-small", UploadFileState::Queued, 0, 10),
+                sized(3, "sending", UploadFileState::Sending, 1, 100),
+                sized(4, "waiting-large", UploadFileState::Queued, 0, 900),
+                sized(5, "old-large", UploadFileState::Confirmed, 4, 9_000),
+            ],
+        )],
+        120_000,
+    );
+    let harness = uploads_harness_with(state);
+    let top = |name| {
+        harness
+            .get_by_role_and_label(Role::Button, name)
+            .rect()
+            .top()
+    };
+    let tops = [
+        "sending",
+        "waiting-large",
+        "waiting-small",
+        "old-large",
+        "old-small",
+    ]
+    .map(top);
+    assert!(tops.is_sorted_by(|above, below| above < below), "{tops:?}");
+}
