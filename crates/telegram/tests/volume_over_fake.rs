@@ -1210,3 +1210,55 @@ async fn a_refused_file_part_does_not_fail_the_write() {
     }
     volume.close(handle).unwrap();
 }
+
+/// Holding a rate must not cost more than running into the waits would: a held rate far under
+/// the tolerated one wastes more than the flood waits it avoids.
+#[tokio::test(start_paused = true)]
+async fn a_held_rate_stays_close_to_the_tolerated_one() {
+    const PART: u64 = 32 << 20;
+    const PARTS: u64 = 48;
+    const TOLERATED: u64 = 4_000_000;
+
+    let transport = Arc::new(FakeTransport::new());
+    let channel = transport
+        .seed_channel("vol", "telefs-volume:1:rate")
+        .channel;
+    transport.set_latency(Duration::from_millis(200));
+    transport.set_connection_cap(8, 3_000_000);
+    transport.set_upload_rate_limit(TOLERATED, 32 << 20, 10);
+    for n in (100..20_000).step_by(150) {
+        transport.stall_upload_call(n, Duration::from_secs(6));
+    }
+    let storage = Arc::new(TelegramStorage::new(
+        transport.clone(),
+        channel,
+        StorageConfig {
+            upload_parallelism: 32,
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    ));
+
+    let started = tokio::time::Instant::now();
+    let mut jobs = tokio::task::JoinSet::new();
+    for job in 0..8 {
+        let storage = storage.clone();
+        jobs.spawn(async move {
+            for _ in (job..PARTS).step_by(8) {
+                let id = UploadId::new_random().unwrap();
+                let reader = ZeroReader { remaining: PART };
+                storage.put_part_with_id(id, PART, reader).await.unwrap();
+            }
+        });
+    }
+    while let Some(job) = jobs.join_next().await {
+        job.unwrap();
+    }
+
+    let rate = (PART * PARTS) as f64 / started.elapsed().as_secs_f64();
+    assert!(
+        rate >= TOLERATED as f64 * 0.85,
+        "{rate:.0} bytes per second, {} flood waits",
+        transport.upload_stats().flood_waits
+    );
+}
