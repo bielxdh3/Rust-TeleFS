@@ -364,6 +364,16 @@ struct RecentRun {
 /// How many downloaded runs are kept in memory (each is at most `MAX_RUN_BLOCKS` blocks).
 const RECENT_RUNS: usize = 4;
 
+/// How long nothing new has to be asked of the drive for a copy to count as over.
+const COPY_QUIET: Duration = Duration::from_secs(10);
+
+/// Times are tokio's, so tests can move them.
+#[derive(Default)]
+struct Arrivals {
+    last: Option<tokio::time::Instant>,
+    refuse_until: Option<tokio::time::Instant>,
+}
+
 struct OpenHandle {
     node: NodeId,
     /// Changed content it has not flushed.
@@ -428,6 +438,8 @@ struct Inner<S> {
     bundle_wait_ms: AtomicU64,
     /// Longest a bundle goes on reading more files before what it has is sent.
     bundle_gather_ms: AtomicU64,
+    /// What Windows is copying in right now, for "Cancel all".
+    arrivals: Mutex<Arrivals>,
     /// Woken when a file is paused: a bundle on its way holding it is stopped.
     paused: tokio::sync::Notify,
     /// One bundle is gathered or settled at a time.
@@ -719,8 +731,10 @@ impl<S: RemoteStorage> Volume<S> {
         db.tx(|c| {
             let now = now_ms();
             c.execute(
-                "INSERT OR IGNORE INTO upload_jobs(node, state, updated_at, upload_id)
-                 SELECT node, 'staged', ?1, randomblob(16) FROM cache_entries WHERE dirty = 1",
+                "INSERT OR IGNORE INTO upload_jobs(node, state, updated_at, upload_id, paused)
+                 SELECT node, 'staged', ?1, randomblob(16),
+                     COALESCE((SELECT value FROM meta WHERE key = 'uploads_paused'), 0)
+                 FROM cache_entries WHERE dirty = 1",
                 [now],
             )?;
             c.execute(
@@ -810,6 +824,7 @@ impl<S: RemoteStorage> Volume<S> {
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
                 bundle_gather_ms: AtomicU64::new(5000),
+                arrivals: Mutex::default(),
                 paused: tokio::sync::Notify::new(),
                 bundling: tokio::sync::Mutex::default(),
                 bundle_slots: Semaphore::new(max_upload_parts),

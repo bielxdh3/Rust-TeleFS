@@ -2,10 +2,11 @@
 
 use super::{Volume, lock};
 use crate::cache::Cache;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::queue::JobState;
 use crate::storage::{RemoteStorage, UploadId};
 use rusqlite::OptionalExtension;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadFileState {
@@ -343,13 +344,22 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Cancel everything not sent yet, in one transaction however many files there are. A file
-    /// never sent leaves the drive; an edited one goes back to what was sent.
+    /// never sent leaves the drive; an edited one goes back to what was sent. A copy still
+    /// arriving is refused from here on (see [`Self::admit_arrival`]), and a pause of all ends.
     pub fn cancel_all_uploads(&self) -> Result<u64> {
-        const UNSENT: &str = "SELECT n.version FROM upload_jobs j JOIN nodes n ON n.id = j.node
-             WHERE j.node = ?1 AND n.deleted = 0 AND n.kind = 1
-               AND j.state IN ('staged', 'queued', 'uploading', 'failed')";
+        // a file just created has no job until its first byte
+        const UNSENT: &str = "SELECT n.version FROM nodes n LEFT JOIN upload_jobs j ON j.node = n.id
+             WHERE n.id = ?1 AND n.deleted = 0 AND n.kind = 1
+               AND (j.state IN ('staged', 'queued', 'uploading', 'failed') OR (j.node IS NULL AND ?2 AND n.version = 0))";
         self.require_writable()?;
-        let ids: Vec<u64> = self.inner.db.with(|c| {
+        // before looking, so nothing new slips in between
+        self.refuse_arriving_copy();
+        let creating: HashSet<u64> = lock(&self.inner.handles)
+            .values()
+            .filter(|open| open.creating)
+            .map(|open| open.node)
+            .collect();
+        let mut ids: Vec<u64> = self.inner.db.with(|c| {
             let mut statement = c.prepare("SELECT node FROM upload_jobs ORDER BY node")?;
             let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
             Ok(rows
@@ -358,6 +368,9 @@ impl<S: RemoteStorage> Volume<S> {
                 .map(|node| node as u64)
                 .collect())
         })?;
+        ids.extend(&creating);
+        ids.sort_unstable();
+        ids.dedup();
         // nothing else holds two node guards, so taking them all cannot deadlock
         let guards: Vec<_> = ids.iter().map(|&id| self.guard(id)).collect();
         let mut states: Vec<_> = guards.iter().map(|guard| lock(guard)).collect();
@@ -369,7 +382,7 @@ impl<S: RemoteStorage> Volume<S> {
                 // confirmed meanwhile: it was sent, and stays
                 let version: Option<i64> = c
                     .prepare_cached(UNSENT)?
-                    .query_row([id as i64], |row| row.get(0))
+                    .query_row((id as i64, creating.contains(&id)), |row| row.get(0))
                     .optional()?;
                 let Some(version) = version else {
                     continue;
@@ -394,6 +407,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 cancelled.push(at);
             }
+            c.execute("DELETE FROM meta WHERE key = 'uploads_paused'", [])?;
             Ok(cancelled)
         })?;
         // only now is the data gone for good: a rollback brings the rows back and needs it
@@ -407,6 +421,37 @@ impl<S: RemoteStorage> Volume<S> {
         }
         discarded?;
         Ok(cancelled.len() as u64)
+    }
+
+    /// Asked by the mounted drive before Windows creates or overwrites something.
+    /// While a cancelled copy goes on asking, it is refused: the refusal ends it in Explorer.
+    /// Only the mounted drive asks here; imports of the app are not held back.
+    pub fn admit_arrival(&self) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        let mut arrivals = lock(&self.inner.arrivals);
+        if arrivals.refuse_until.is_some_and(|until| now < until) {
+            arrivals.refuse_until = Some(now + super::COPY_QUIET);
+            return Err(CoreError::Cancelled);
+        }
+        arrivals.last = Some(now);
+        Ok(())
+    }
+
+    /// Refuse what comes next if a copy is under way: something new was just asked for, or a
+    /// file is still being written.
+    fn refuse_arriving_copy(&self) {
+        let writing = lock(&self.inner.handles)
+            .values()
+            .any(|open| open.creating || open.wrote);
+        let now = tokio::time::Instant::now();
+        let mut arrivals = lock(&self.inner.arrivals);
+        let recent = arrivals
+            .last
+            .is_some_and(|last| now < last + super::COPY_QUIET);
+        if recent || writing {
+            arrivals.refuse_until = Some(now + super::COPY_QUIET);
+            tracing::info!("cancel all: refusing what the running copy still sends");
+        }
     }
 
     /// Resume every paused file of package `pack`.
