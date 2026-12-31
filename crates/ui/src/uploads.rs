@@ -12,6 +12,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, Frame, Label, Layout, Margin, Painter, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Theme, Ui, WidgetInfo, vec2,
 };
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
     DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UPLOAD_PACK_PAGE,
@@ -495,6 +496,15 @@ fn is_active(state: UploadFileState) -> bool {
 /// The agent cancels a part up to this size on pause and finishes a larger one.
 const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
 
+/// The list shows what is being sent, then what waits (or needs the person), then what is over.
+fn list_rank(file: &UploadFileProgress) -> u8 {
+    match effective_state(file) {
+        UploadFileState::Sending | UploadFileState::Pausing => 0,
+        UploadFileState::Confirmed | UploadFileState::Cancelled => 2,
+        _ => 1,
+    }
+}
+
 fn state_order(state: UploadFileState) -> u8 {
     match state {
         UploadFileState::Sending | UploadFileState::Pausing => 0,
@@ -950,7 +960,7 @@ fn page(
         ui.add_space(theme::space::M);
     }
 
-    let visible_files: Vec<_> = state
+    let mut visible_files: Vec<_> = state
         .files
         .iter()
         .filter(|((drive, _), _)| {
@@ -960,6 +970,8 @@ fn page(
                 .is_none_or(|selected| selected == drive)
         })
         .collect();
+    // a stable sort of the map's order: rows of one rank and size never trade places
+    visible_files.sort_by_key(|(_, file)| (list_rank(file), Reverse(file.size)));
     if write_mode == WriteMode::SaveSsd
         && visible_files.iter().any(|(_, file)| {
             matches!(
