@@ -34,6 +34,10 @@ impl SparseFiles for PlatformFiles {
     fn allocated_size(&self, f: &File) -> io::Result<Option<u64>> {
         imp::allocated_size(f)
     }
+
+    fn set_compressed(&self, f: &File, on: bool) -> io::Result<()> {
+        imp::set_compressed(f, on)
+    }
 }
 
 #[cfg(windows)]
@@ -46,8 +50,32 @@ mod imp {
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
-        FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
+        FILE_ZERO_DATA_INFORMATION, FSCTL_SET_COMPRESSION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
     };
+
+    /// NTFS compression: offsets and contents stay as they are for every reader and writer.
+    pub fn set_compressed(f: &File, on: bool) -> io::Result<()> {
+        // COMPRESSION_FORMAT_DEFAULT or COMPRESSION_FORMAT_NONE
+        let format = u16::from(on);
+        let mut returned = 0u32;
+        // SAFETY: `format` outlives the call and its size is passed exactly.
+        let ok = unsafe {
+            DeviceIoControl(
+                f.as_raw_handle(),
+                FSCTL_SET_COMPRESSION,
+                (&raw const format).cast(),
+                size_of::<u16>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     pub fn mark_sparse(f: &File) -> io::Result<()> {
         let mut returned = 0u32;
@@ -134,6 +162,10 @@ mod imp {
         Ok(())
     }
 
+    pub fn set_compressed(_f: &File, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+
     pub fn punch_hole(f: &File, off: u64, len: u64) -> io::Result<bool> {
         off.checked_add(len)
             .filter(|e| *e <= i64::MAX as u64)
@@ -174,6 +206,10 @@ mod imp {
         Ok(())
     }
 
+    pub fn set_compressed(_f: &File, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+
     pub fn punch_hole(_f: &File, _off: u64, _len: u64) -> io::Result<bool> {
         Ok(false)
     }
@@ -211,6 +247,30 @@ mod tests {
             assert!(files.allocated_size(&f).unwrap().unwrap() < 1 << 20);
         }
         assert_eq!(f.metadata().unwrap().len(), 64 << 20);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_compression_saves_space_and_the_file_reads_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c");
+        let data = vec![7u8; 4 << 20];
+        std::fs::write(&path, &data).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let files = PlatformFiles;
+        files.set_compressed(&f, true).unwrap();
+        f.sync_all().unwrap();
+        let used = files.allocated_size(&f).unwrap().unwrap();
+        assert!(used < 2 << 20, "still {used} bytes on disk");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        files.set_compressed(&f, false).unwrap();
+        f.sync_all().unwrap();
+        assert!(files.allocated_size(&f).unwrap().unwrap() >= 4 << 20);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 
     /// Android keeps staged and cached blocks in these files: released ones must stop using disk.

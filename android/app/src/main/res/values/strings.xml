@@ -171,6 +171,7 @@
     <string name="verify_uploads">Check after sending</string>
     <string name="read_cache">Cache for opening files (on disk)</string>
     <string name="clear_cache">Clear cache</string>
+    <string name="compress_offline">Compress offline copies</string>
     <string name="advanced">Advanced</string>
     <string name="hide_name">Hide file names on the lock screen</string>
     <string name="new_folder">New folder</string>

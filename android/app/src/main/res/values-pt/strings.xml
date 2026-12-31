@@ -171,6 +171,7 @@
     <string name="verify_uploads">Conferir após o envio</string>
     <string name="read_cache">Cache para abrir arquivos (no disco)</string>
     <string name="clear_cache">Limpar cache</string>
+    <string name="compress_offline">Comprimir cópias offline</string>
     <string name="advanced">Avançado</string>
     <string name="hide_name">Ocultar nomes de arquivos na tela de bloqueio</string>
     <string name="new_folder">Nova pasta</string>

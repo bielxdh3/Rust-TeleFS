@@ -94,6 +94,54 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// Whether the marked files are stored compressed.
+    pub fn compress_offline(&self) -> Result<bool> {
+        self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE((SELECT value FROM meta WHERE key = 'compress_offline'), 0) = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// Store the marked files compressed, or not, from now on and at once. Invisible: they
+    /// read the same, and a disk without compression keeps them plain.
+    pub fn set_compress_offline(&self, on: bool) -> Result<()> {
+        self.choose_compress_offline(on)?;
+        self.apply_compress_offline()
+    }
+
+    /// Only record the choice; [`Volume::apply_compress_offline`] does the files.
+    pub fn choose_compress_offline(&self, on: bool) -> Result<()> {
+        self.inner.db.with(|c| {
+            c.execute(
+                "INSERT INTO meta(key, value) VALUES ('compress_offline', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [i64::from(on)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Bring the marked files already here to the current choice, which is read again for
+    /// each one: a switch flipped meanwhile wins.
+    pub fn apply_compress_offline(&self) -> Result<()> {
+        let ids = self.inner.db.with(|c| {
+            Ok(c.prepare(
+                "SELECT id FROM nodes
+                 WHERE kind = 1 AND size > 0 AND id IN (SELECT id FROM pinned_nodes)",
+            )?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for id in ids {
+            let on = self.compress_offline()?;
+            self.inner.cache.set_compressed(id as NodeId, on);
+        }
+        Ok(())
+    }
+
     /// Paths of the marked files and folders that still exist.
     pub fn keep_offline_paths(&self) -> Result<Vec<String>> {
         let ids = self.inner.db.with(|c| {
@@ -152,6 +200,9 @@ impl<S: RemoteStorage> Volume<S> {
             match self.fetch_file(id, version, size).await {
                 Ok(()) => {
                     lock(&self.inner.offline_retry).remove(&id);
+                    if self.compress_offline()? {
+                        self.inner.cache.set_compressed(id, true);
+                    }
                 }
                 Err(e @ CoreError::NoSpace) => {
                     *lock(&self.inner.offline_full) = Some(Full {

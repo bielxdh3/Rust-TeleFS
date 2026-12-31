@@ -35,6 +35,7 @@ struct State {
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     kept: std::collections::BTreeSet<(DriveId, String)>,
+    compressed: std::collections::BTreeSet<DriveId>,
     watched: BTreeMap<DriveId, WatchFolder>,
     passwords: BTreeMap<DriveId, String>,
     transfers: BTreeMap<DriveId, TransferInfo>,
@@ -119,6 +120,7 @@ impl FakeAgent {
             imported_chats: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
             kept: Default::default(),
+            compressed: Default::default(),
             watched: BTreeMap::new(),
             passwords: BTreeMap::new(),
             transfers: BTreeMap::new(),
@@ -508,6 +510,15 @@ impl FakeAgent {
                 Self::find(&mut s, &drive)?;
                 Ok(kept(&s, &drive))
             }
+            SetOfflineCompression { drive, on } => {
+                Self::find(&mut s, &drive)?;
+                if on {
+                    s.compressed.insert(drive.clone());
+                } else {
+                    s.compressed.remove(&drive);
+                }
+                Ok(kept(&s, &drive))
+            }
             ClearCache { drive } => {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::CacheCleared { freed_bytes: 0 })
@@ -819,6 +830,7 @@ impl Handler for FakeAgent {
 
 fn kept(s: &State, drive: &str) -> ResponseBody {
     ResponseBody::KeepOffline {
+        compress: s.compressed.contains(drive),
         paths: s
             .kept
             .iter()

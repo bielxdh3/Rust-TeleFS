@@ -456,6 +456,7 @@ pub enum Action {
     SubmitWatchFolder,
     StopWatchFolder,
     /// The switch: keep the file or folder downloaded, or stop doing so.
+    SetCompressOffline(bool),
     SetKeepOffline {
         path: String,
         keep: bool,
@@ -538,6 +539,7 @@ pub enum Action {
     SetWriteBufferMb(u16),
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
+    SetTrashFolder(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -579,6 +581,7 @@ pub enum Effect {
     SaveSettings(UiPrefs),
     SaveGroupSmallFiles(bool),
     SaveVerifyUploads(bool),
+    SaveTrashFolder(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -819,6 +822,8 @@ pub struct Model {
     pub group_small_files: bool,
     /// Read every upload back before reporting it done.
     pub verify_uploads: bool,
+    /// The recycle bin is also a folder in the drive.
+    pub trash_folder: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -852,6 +857,8 @@ pub struct Model {
     pub trash: BTreeMap<DriveId, Vec<TrashItem>>,
     /// Paths kept offline, as last answered by the agent.
     pub keep_offline: BTreeMap<DriveId, Vec<String>>,
+    /// Drives whose offline copies are stored compressed.
+    pub compress_offline: std::collections::BTreeSet<DriveId>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
     pub available_chats_error: Option<String>,
@@ -1037,6 +1044,7 @@ impl Model {
         Self {
             group_small_files: false,
             verify_uploads: true,
+            trash_folder: true,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -1061,6 +1069,7 @@ impl Model {
             unverified: BTreeMap::new(),
             trash: BTreeMap::new(),
             keep_offline: BTreeMap::new(),
+            compress_offline: Default::default(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
             available_chats_error: None,
@@ -2344,6 +2353,24 @@ impl Model {
                     );
                 }
             }
+            Action::SetCompressOffline(on) => {
+                if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    // the switch moves now; the answer confirms it
+                    if on {
+                        self.compress_offline.insert(drive.clone());
+                    } else {
+                        self.compress_offline.remove(&drive);
+                    }
+                    self.request(
+                        RequestBody::SetOfflineCompression {
+                            drive: drive.clone(),
+                            on,
+                        },
+                        Pending::KeepOffline(drive, None),
+                    );
+                }
+            }
             Action::AskEmptyTrash => {
                 if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
                     *confirm_empty = true;
@@ -2662,6 +2689,10 @@ impl Model {
             Action::SetCloseToTray(b) => {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
+            }
+            Action::SetTrashFolder(b) => {
+                self.trash_folder = b;
+                self.effects.push(Effect::SaveTrashFolder(b));
             }
             Action::SetVerifyUploads(b) => {
                 self.verify_uploads = b;
@@ -3540,7 +3571,16 @@ impl Model {
                 Err(e) => self.fail(&id, &e),
             },
             (Pending::KeepOffline(id, sent), r) => match r {
-                Ok(ResponseBody::KeepOffline { paths, short_bytes }) => {
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes,
+                    compress,
+                }) => {
+                    if compress {
+                        self.compress_offline.insert(id.clone());
+                    } else {
+                        self.compress_offline.remove(&id);
+                    }
                     if short_bytes > 0 {
                         self.toast(
                             ToastKind::Error,

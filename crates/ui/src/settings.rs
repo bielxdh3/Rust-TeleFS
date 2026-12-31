@@ -205,6 +205,20 @@ impl PrefsFile {
         )
     }
 
+    /// Whether the recycle bin is also a folder in the drive (on unless switched off).
+    pub fn trash_folder(&self) -> bool {
+        !self
+            .marker(telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE)
+            .is_file()
+    }
+
+    pub fn set_trash_folder(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE),
+            !on,
+        )
+    }
+
     fn group_small_files_file(&self) -> PathBuf {
         self.marker(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
     }
@@ -579,6 +593,11 @@ mod tests {
     fn grouping_small_files_is_off_until_chosen_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.trash_folder(), "shown by default");
+        file.set_trash_folder(false).unwrap();
+        assert!(!PrefsFile::new(file.path()).trash_folder());
+        file.set_trash_folder(true).unwrap();
+        assert!(file.trash_folder());
         assert!(!file.group_small_files());
         file.set_group_small_files(false).unwrap();
 

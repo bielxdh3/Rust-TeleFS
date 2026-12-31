@@ -477,6 +477,11 @@ pub enum RequestBody {
     ListKeepOffline {
         drive: DriveId,
     },
+    /// Store the drive's offline copies compressed on disk, or not.
+    SetOfflineCompression {
+        drive: DriveId,
+        on: bool,
+    },
     /// Watch a folder of this PC into a drive, or (`None`) stop.
     SetWatchFolder {
         drive: DriveId,
@@ -682,6 +687,7 @@ impl RequestBody {
             | GetCacheOptions { drive }
             | ClearCache { drive }
             | ListKeepOffline { drive }
+            | SetOfflineCompression { drive, .. }
             | GetWatchFolder { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
@@ -1429,6 +1435,7 @@ pub enum ResponseBody {
     KeepOffline {
         paths: Vec<String>,
         short_bytes: u64,
+        compress: bool,
     },
     WatchFolder {
         folder: Option<WatchFolder>,

@@ -171,6 +171,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Freed {}", "Liberado {}"),
     ("Keep offline", "Manter offline"),
+    ("Compress offline copies", "Comprimir cópias offline"),
     ("File or folder on the drive", "Arquivo ou pasta no drive"),
     (
         "Not enough room on the cache disk: {} more needed.",
@@ -990,6 +991,10 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "Choose a folder outside the TeleFS drives.",
         "Escolha uma pasta fora dos drives do TeleFS.",
+    ),
+    (
+        "Show the recycle bin folder in the drive",
+        "Mostrar a pasta da lixeira no drive",
     ),
     (
         "That folder is on a hard disk (HD): opening files is slower.",

@@ -4102,6 +4102,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume.default_trash_days(30).map_err(core_err)?;
         let skip = telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE;
         volume.set_upload_check_off_file(self.paths.root().join(skip));
+        let hide = telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE;
+        volume.set_trash_hidden_file(self.paths.root().join(hide));
         volume.set_verify_uploads(true);
         // RAM staging would otherwise cap it lower
         volume.set_part_size(u64::from(UPLOAD_PART_SIZE_MB) << 20);
@@ -6650,7 +6652,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let (_, volume) = self.volume_of(&drive).await?;
                 let short_bytes = volume.set_keep_offline(&path, keep).map_err(core_err)?;
                 let paths = volume.keep_offline_paths().map_err(core_err)?;
-                Ok(ResponseBody::KeepOffline { paths, short_bytes })
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes,
+                    compress: volume.compress_offline().map_err(core_err)?,
+                })
             }
             SetWatchFolder { drive, folder } => {
                 self.need_drive(&drive)?;
@@ -6673,6 +6679,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::KeepOffline {
                     paths,
                     short_bytes: 0,
+                    compress: volume.compress_offline().map_err(core_err)?,
+                })
+            }
+            SetOfflineCompression { drive, on } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                volume.choose_compress_offline(on).map_err(core_err)?;
+                // rewriting the copies already here can outlast a request
+                let vol = volume.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = vol.apply_compress_offline() {
+                        tracing::warn!("compressing offline copies: {e}");
+                    }
+                });
+                Ok(ResponseBody::KeepOffline {
+                    paths: volume.keep_offline_paths().map_err(core_err)?,
+                    short_bytes: 0,
+                    compress: on,
                 })
             }
             GetCacheOptions { drive } => {

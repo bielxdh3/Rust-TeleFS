@@ -550,6 +550,10 @@ impl PlatformRuntime {
             .is_none_or(PrefsFile::verify_uploads)
     }
 
+    pub fn trash_folder(&self) -> bool {
+        self.prefs_file.as_ref().is_none_or(PrefsFile::trash_folder)
+    }
+
     pub fn environment(&self) -> Environment {
         detect_environment()
     }
@@ -625,6 +629,15 @@ impl PlatformRuntime {
                     crate::i18n::tr("The per-user settings directory is unavailable").into_owned()
                 })?
                 .set_verify_uploads(on)
+                .map(|()| None)
+                .map_err(|e| e.to_string()),
+            Effect::SaveTrashFolder(on) => self
+                .prefs_file
+                .as_ref()
+                .ok_or_else(|| {
+                    crate::i18n::tr("The per-user settings directory is unavailable").into_owned()
+                })?
+                .set_trash_folder(on)
                 .map(|()| None)
                 .map_err(|e| e.to_string()),
             Effect::SaveGroupSmallFiles(on) => self

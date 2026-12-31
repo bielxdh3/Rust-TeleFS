@@ -261,10 +261,10 @@ class BridgeRepository(
         val drive = openId
         if (kept != null && drive != null) {
             val node = drive().stat(id.toULong())
-            val copy = kept.copy(drive, id, node.size.toLong(), node.mtimeMs)
-            if (copy.isFile) {
+            val copy = kept.open(drive, id, node.size.toLong(), node.mtimeMs)
+            if (copy != null) {
                 // In chunks too, so that the download's progress, pause and cancel work on a kept copy.
-                copy.inputStream().use { input ->
+                copy.use { input ->
                     val out = FileOutputStream(dest.fileDescriptor)
                     val buffer = ByteArray(CHUNK)
                     var done = 0L
