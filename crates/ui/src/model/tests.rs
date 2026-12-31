@@ -3734,3 +3734,23 @@ fn compressing_offline_copies_is_a_switch_that_applies_at_once() {
     );
     assert!(r.m().compress_offline.contains("d1"));
 }
+
+#[test]
+fn a_refused_compression_switch_goes_back() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowKeepOffline("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::ListKeepOffline { .. }),
+        Ok(ResponseBody::KeepOffline {
+            paths: vec![],
+            short_bytes: 0,
+            compress: false,
+        }),
+    );
+    r.act(Action::SetCompressOffline(true));
+    r.reply(
+        |b| matches!(b, RequestBody::SetOfflineCompression { .. }),
+        Err(ReplyError::Transport("request timed out".into())),
+    );
+    assert!(!r.m().compress_offline.contains("d1"));
+}

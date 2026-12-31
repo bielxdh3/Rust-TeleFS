@@ -297,7 +297,10 @@ async fn a_full_disk_holds_back_every_marked_file_without_downloading() {
 
 /// Records what was asked of the platform; the files stay plain.
 #[derive(Debug, Default)]
-struct Compression(std::sync::Mutex<Vec<bool>>);
+struct Compression(
+    std::sync::Mutex<Vec<bool>>,
+    std::sync::Mutex<Vec<std::thread::ThreadId>>,
+);
 
 impl telefs_core::cache::SparseFiles for Compression {
     fn mark_sparse(&self, _f: &std::fs::File) -> std::io::Result<()> {
@@ -311,6 +314,7 @@ impl telefs_core::cache::SparseFiles for Compression {
     }
     fn set_compressed(&self, _f: &std::fs::File, on: bool) -> std::io::Result<()> {
         self.0.lock().unwrap().push(on);
+        self.1.lock().unwrap().push(std::thread::current().id());
         Ok(())
     }
 }
@@ -351,4 +355,22 @@ async fn compression_touches_only_marked_files_and_follows_the_switch() {
     fx.storage.fail_always(Op::Get, Fault::Permanent);
     assert_eq!(read_all(&fx, "/pinned.bin", 2048).await.unwrap(), data);
     assert_eq!(read_all(&fx, "/other.bin", 2048).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_downloaded_copy_is_compressed_off_the_async_thread() {
+    let asked = Arc::new(Compression::default());
+    let mut cfg = config(PART, 1 << 20);
+    cfg.sparse = Some(asked.clone());
+    let mut fx = Fx::with_config(cfg);
+    uploaded(&fx, "/a.bin", &vec![5u8; 2048]).await;
+    fx.reopen_with_cold_cache();
+    fx.vol.set_compress_offline(true).unwrap();
+    fx.vol.set_keep_offline("/a.bin", true).unwrap();
+    fx.vol.fetch_offline().await.unwrap();
+
+    // this runtime has a single thread: compressing on it would stall every other task
+    let threads = asked.1.lock().unwrap().clone();
+    assert_eq!(threads.len(), 1);
+    assert_ne!(threads[0], std::thread::current().id());
 }
