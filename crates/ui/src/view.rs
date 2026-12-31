@@ -5422,9 +5422,10 @@ mod tests {
         model.handle(crate::backend::Incoming::Connected);
         model.take_requests();
         model.tick(later, 1_800_000_000);
-        model.take_requests().iter().any(|(_, body)| {
-            matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. })
-        })
+        model
+            .take_requests()
+            .iter()
+            .any(|(_, body)| matches!(body, telefs_ipc::protocol::RequestBody::Diagnostics { .. }))
     }
 
     #[test]
