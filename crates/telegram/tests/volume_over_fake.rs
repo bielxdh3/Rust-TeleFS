@@ -838,6 +838,51 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
     );
 }
 
+/// How long pending data has had no chunk upload, as seen by a periodic sampler.
+#[derive(Default)]
+struct IdleClock {
+    since: Option<tokio::time::Instant>,
+    calls: u64,
+}
+
+impl IdleClock {
+    /// `calls` is the number of chunk uploads started so far. An attempt stays in flight only
+    /// for the fake latency, so one can start and end between two samples; the count still shows it.
+    fn sample(
+        &mut self,
+        pending: bool,
+        in_flight: u64,
+        calls: u64,
+        now: tokio::time::Instant,
+    ) -> Duration {
+        if calls != self.calls {
+            self.calls = calls;
+            self.since = None;
+        }
+        if pending && in_flight == 0 {
+            now - *self.since.get_or_insert(now)
+        } else {
+            self.since = None;
+            Duration::ZERO
+        }
+    }
+}
+
+#[test]
+fn an_upload_attempt_between_two_samples_ends_the_idle_stretch() {
+    let mut clock = IdleClock::default();
+    let start = tokio::time::Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    assert_eq!(clock.sample(true, 0, 1, at(0)), Duration::ZERO);
+    // A second attempt started and finished before the sampler looked again.
+    assert_eq!(clock.sample(true, 0, 2, at(800)), Duration::ZERO);
+    // With no further attempt the silence still adds up.
+    assert_eq!(
+        clock.sample(true, 0, 2, at(2400)),
+        Duration::from_millis(1600)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mass_reset_recovers_without_stranding_pending_parts() {
     const CHUNK: usize = 512 * 1024;
@@ -887,22 +932,21 @@ async fn a_mass_reset_recovers_without_stranding_pending_parts() {
     };
     tokio::pin!(process);
     let report = tokio::time::timeout(Duration::from_secs(8), async {
-        let mut idle_since = None;
+        let mut idle_clock = IdleClock::default();
         loop {
             tokio::select! {
                 result = &mut process => break result,
                 () = tokio::time::sleep(Duration::from_millis(10)) => {
-                    let pending = vol.stats().unwrap().queue.pending_bytes > 0;
-                    if pending && t.in_flight("save_file_part") == 0 {
-                        let since = idle_since.get_or_insert_with(tokio::time::Instant::now);
-                        assert!(
-                            since.elapsed() <= Duration::from_millis(1500),
-                            "pending data had no in-flight Telegram requests for {:?}",
-                            since.elapsed()
-                        );
-                    } else {
-                        idle_since = None;
-                    }
+                    let idle = idle_clock.sample(
+                        vol.stats().unwrap().queue.pending_bytes > 0,
+                        t.in_flight("save_file_part"),
+                        t.calls("save_file_part"),
+                        tokio::time::Instant::now(),
+                    );
+                    assert!(
+                        idle <= Duration::from_millis(1500),
+                        "pending data had no in-flight Telegram requests for {idle:?}"
+                    );
                 }
             }
         }
