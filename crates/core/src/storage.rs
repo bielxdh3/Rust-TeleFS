@@ -535,11 +535,15 @@ impl MemoryStorage {
 
 impl RemoteStorage for MemoryStorage {
     fn upload_chunks_per_part(&self) -> usize {
-        self.inner().upload_chunks.map_or(1, |(per_part, _)| per_part)
+        self.inner()
+            .upload_chunks
+            .map_or(1, |(per_part, _)| per_part)
     }
 
     fn upload_chunk_size(&self) -> u64 {
-        self.inner().upload_chunks.map_or(u64::MAX, |(_, size)| size)
+        self.inner()
+            .upload_chunks
+            .map_or(u64::MAX, |(_, size)| size)
     }
 
     fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
