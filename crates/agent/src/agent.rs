@@ -2306,8 +2306,8 @@ async fn off_runtime<R: Send + 'static>(
 /// Names sent per drive, so that a drive list still fits one frame.
 const LOST_PATHS: usize = 500;
 
-fn lost_files<T: Transport>(volume: &Vol<T>) -> LostFiles {
-    match volume.lost_files() {
+fn lost_files<T: Transport>(volume: &Vol<T>) -> Box<LostFiles> {
+    Box::new(match volume.lost_files() {
         Ok(mut paths) => {
             let total = paths.len() as u64;
             paths.truncate(LOST_PATHS);
@@ -2317,7 +2317,7 @@ fn lost_files<T: Transport>(volume: &Vol<T>) -> LostFiles {
             tracing::warn!("could not read the list of lost files: {e}");
             LostFiles::default()
         }
-    }
+    })
 }
 
 fn transfer_info(s: &VolumeStats) -> TransferInfo {

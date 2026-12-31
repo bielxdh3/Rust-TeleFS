@@ -1106,7 +1106,7 @@ pub struct DriveInfo {
     pub password_hint: Option<String>,
     /// Files a restart lost because they were only in memory, until the user dismisses them.
     #[serde(default)]
-    pub lost: LostFiles,
+    pub lost: Box<LostFiles>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
