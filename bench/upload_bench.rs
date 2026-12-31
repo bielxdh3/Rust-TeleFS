@@ -144,6 +144,7 @@ async fn upload_throughput() {
     // long enough for several flood waits
     for net in [
         net("tight", false, Some(4_000_000)),
+        net("tight2", false, Some(2_000_000)),
         net("both", true, Some(4_000_000)),
     ] {
         run("iso", 1, 1536, false, net).await;
