@@ -196,6 +196,8 @@ pub struct VolumeStats {
     pub queue: QueueStats,
     pub cache: CacheStats,
     pub storage: StorageDiagnostics,
+    /// Unpublished files whose bytes exist only in RAM.
+    pub ram_only_files: u64,
 }
 
 /// Holds a drain's claim on a job until the attempt returns. Dropped with the drain (a caller's
@@ -3466,6 +3468,7 @@ impl<S: RemoteStorage> Volume<S> {
             },
             queue,
             cache,
+            ram_only_files: self.inner.queue.ram_only()?.0,
         })
     }
 

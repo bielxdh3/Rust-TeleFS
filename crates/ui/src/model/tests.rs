@@ -58,6 +58,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
         partly_unmounted: false,
+        lost: Default::default(),
         sync_setting_damaged: false,
     }
 }
@@ -3360,4 +3361,32 @@ fn a_cleared_log_stays_empty_until_the_user_asks() {
         }),
     );
     assert_eq!(r.m().logs, vec![fresh.to_string()]);
+}
+
+#[test]
+fn windows_is_told_how_many_files_are_only_in_memory() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    let mut count = |ram_only_files| {
+        r.event(Event::Transfers(DriveTransfers {
+            drive: "d1".into(),
+            stats: TransferInfo {
+                ram_only_files,
+                ..TransferInfo::default()
+            },
+        }));
+        r.m().shutdown_block_reason()
+    };
+    assert!(count(3).unwrap().contains('3'));
+    assert_eq!(count(0), None);
+}
+
+#[test]
+fn dismissing_the_lost_files_tells_the_agent() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.mark();
+    r.act(Action::DismissLostFiles("d1".into()));
+    assert!(
+        r.sent()
+            .contains(&RequestBody::DismissLostFiles { drive: "d1".into() })
+    );
 }

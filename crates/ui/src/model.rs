@@ -371,6 +371,7 @@ pub enum Action {
         publication_id: [u8; 16],
         paused: bool,
     },
+    DismissLostFiles(DriveId),
     ResumeAllUploads {
         drive: Option<DriveId>,
     },
@@ -540,6 +541,7 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Status,
+    DismissLostFiles,
     ListDrives,
     Transfers,
     UploadProgress,
@@ -1106,8 +1108,21 @@ impl Model {
             t.cache_used += s.cache_used;
             t.cache_limit = t.cache_limit.saturating_add(s.cache_limit);
             t.cache_dirty_bytes += s.cache_dirty_bytes;
+            t.ram_only_files += s.ram_only_files;
         }
         t
+    }
+
+    /// What Windows shows when a shutdown or sign-out would lose files.
+    pub fn shutdown_block_reason(&self) -> Option<String> {
+        // an agent that is gone holds nothing any more
+        let files = self.total_transfers().ram_only_files;
+        (matches!(self.connection, Connection::Online) && files > 0).then(|| {
+            tf!(
+                "{} files are only in memory. Wait for TeleFS to upload them.",
+                files
+            )
+        })
     }
 
     /// Files not yet confirmed in Telegram, over every drive.
@@ -1528,6 +1543,15 @@ impl Model {
                 self.request(
                     RequestBody::ResumeUploadPack { drive, pack },
                     Pending::ResumeUploads,
+                );
+            }
+            Action::DismissLostFiles(drive) => {
+                if let Some(d) = self.drives.iter_mut().find(|d| d.id == drive) {
+                    d.lost = Default::default();
+                }
+                self.request(
+                    RequestBody::DismissLostFiles { drive },
+                    Pending::DismissLostFiles,
                 );
             }
             Action::ResumeAllUploads { drive } => {
