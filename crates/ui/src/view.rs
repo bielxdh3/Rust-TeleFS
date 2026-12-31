@@ -4030,10 +4030,10 @@ mod tests {
             let mut state = logged_in_ui();
             state.model.prefs.lang = Some(lang);
             state.model.drives = vec![sample_drive("drive-1", DriveState::Mounted)];
-            state.model.drives[0].lost = Box::new(telefs_ipc::protocol::LostFiles {
+            *state.model.drives[0].lost = telefs_ipc::protocol::LostFiles {
                 paths: vec!["/photos/new.bin".into()],
                 total: 3,
-            });
+            };
             let id = "drive-1".to_string();
             let mut harness = harness_for(state, vec2(1_080.0, 900.0));
             assert!(harness.query_all_by_label_contains(title).next().is_some());
