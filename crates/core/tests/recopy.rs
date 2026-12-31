@@ -431,3 +431,24 @@ async fn large_copies_do_not_ask_about_a_confirmed_message_again() {
     assert_eq!(fx.storage.calls(Op::Put), puts, "nothing is sent again");
     assert_eq!(fx.storage.check_requests() - asked, 1);
 }
+
+/// One new file gathered with copies is not held behind their check either.
+#[tokio::test]
+async fn a_lone_new_file_gathered_with_copies_does_not_wait_for_their_check() {
+    let fx = uploaded_by(3, 1).await;
+    delete_all(&fx, "/d", 3);
+    for i in [0, 1, 2, 100] {
+        put(&fx, "/d", i).await;
+    }
+    let puts = fx.storage.calls(Op::Put);
+    fx.storage.close_check_gate();
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await.map(drop) });
+    let sent = sent_after(&fx, puts).await;
+    fx.storage.open_check_gate();
+    uploading.await.unwrap().unwrap();
+
+    assert!(sent, "the new file is sent while the check waits");
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_all_read(&fx, "/d", 3).await;
+}
