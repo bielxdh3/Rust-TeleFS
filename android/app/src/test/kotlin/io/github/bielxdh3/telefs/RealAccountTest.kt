@@ -254,7 +254,7 @@ internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
 
     override fun passwordHint(id: String, cancel: Cancellation): String? = null
 
-    override fun setPasswordHint(id: String, keys: DriveKeyStore, password: String, hint: String, cancel: Cancellation) {
+    override fun setPasswordHint(id: String, password: String, hint: String, keys: DriveKeyStore, cancel: Cancellation) {
         secured += "hint $hint"
     }
 

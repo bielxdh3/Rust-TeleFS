@@ -1040,6 +1040,29 @@ impl DriveRegistry {
         self.0.enable_encryption(&id, &store, &password, &cancel.0)
     }
 
+    /// See `Registry::password_hint`.
+    pub fn password_hint(&self, id: String, cancel: Arc<Cancellation>) -> Result<Option<String>> {
+        self.0.password_hint(&id, &cancel.0)
+    }
+
+    /// See `Registry::set_password_hint`.
+    pub fn set_password_hint(
+        &self,
+        id: String,
+        password: String,
+        hint: String,
+        key_store: Arc<dyn DriveKeyStore>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        let password = Zeroizing::new(password);
+        let store = DriveKeyStoreAdapter {
+            drive_id: id.clone(),
+            store: key_store,
+        };
+        self.0
+            .set_password_hint(&id, &store, &password, &hint, &cancel.0)
+    }
+
     /// See `Registry::change_password`.
     pub fn change_password(
         &self,
