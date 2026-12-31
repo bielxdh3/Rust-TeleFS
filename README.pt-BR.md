@@ -52,6 +52,7 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 
 | | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Xerife TeleDisco](https://github.com/XerifeTech-code/xerife-teledisco) |
 |---|---|---|---|
+| Poupa o SSD (TBW) ao enviar | **Sim, por padrão e sem perder rapidez:** a cópia vai para a RAM (buffer de 1 GB). Até o Telegram confirmar, deixe o PC ligado | Envio direto, sem disco, mas a cópia é mais lenta; a cópia rápida usa cache em disco | Envio direto, sem disco, mas a cópia é mais lenta; a cópia rápida usa cache em disco |
 | Download do instalador | **cerca de 13 MB** | cerca de 138 MB | cerca de 139 MB |
 | Feito com | Rust, interface nativa | JavaScript, Electron, rclone | JavaScript, Electron, rclone |
 | Criptografia opcional | XChaCha20-Poly1305: arquivo adulterado é detectado | AES-256-CTR: o conteúdo não é autenticado | AES-256-CTR: o conteúdo não é autenticado |
