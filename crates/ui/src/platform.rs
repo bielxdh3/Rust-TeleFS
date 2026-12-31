@@ -496,7 +496,7 @@ impl Drop for DesktopInstance {
 
 /// Make `window` refuse a shutdown or sign-out, giving Windows `reason`; `None` allows it.
 #[cfg(windows)]
-fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Option<&str>) {
+pub fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Option<&str>) {
     let _ = (window, reason);
 }
 
