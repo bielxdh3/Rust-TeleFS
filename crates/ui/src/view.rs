@@ -2604,6 +2604,15 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::M);
 
     widgets::card(ui, |ui| {
+        let mut folder = model.trash_folder;
+        let label = "Show the recycle bin folder in the drive";
+        if widgets::toggle(ui, &mut folder, label, None).changed() {
+            actions.push(Action::SetTrashFolder(folder));
+        }
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
         advanced(ui, |ui| {
             if model.prefs.write_mode == telefs_ipc::protocol::WriteMode::SaveSsd {
                 let mut buffer_limit_mb = model.prefs.write_buffer_mb;
@@ -3770,6 +3779,7 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::SaveSettings(_)
         | crate::model::Effect::SaveGroupSmallFiles(_)
         | crate::model::Effect::SaveVerifyUploads(_)
+        | crate::model::Effect::SaveTrashFolder(_)
         | crate::model::Effect::NotifyUploadFailed(_) => "save window settings",
         crate::model::Effect::StartAgent => "start the background agent",
         crate::model::Effect::Reconnect => "reconnect to the agent",
@@ -6786,6 +6796,35 @@ mod tests {
                 )
                 .count(),
             1
+        );
+    }
+
+    /// Owner, 27/12: the recycle bin folder is in the drive by default, or only in the app.
+    #[test]
+    fn showing_the_recycle_bin_folder_is_a_switch_that_starts_on() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        let english = "Show the recycle bin folder in the drive";
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, english)
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(4);
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::SetTrashFolder(false))
+        );
+
+        harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        harness.run_steps(4);
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Switch,
+            "Mostrar a pasta da lixeira no drive",
         );
     }
 

@@ -179,6 +179,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
             model.on_hard_disk = telefs_ui::platform::on_hard_disk;
             model.group_small_files = platform.group_small_files();
             model.verify_uploads = platform.verify_uploads();
+            model.trash_folder = platform.trash_folder();
             model.set_window_visible(!background);
             Ok(Box::new(DesktopApp::new(
                 model,

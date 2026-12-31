@@ -230,6 +230,10 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn is_trash_root(&self, id: NodeId) -> Result<bool> {
+        self.db.with(|c| Ok(trash_roots(c)?.contains(&id)))
+    }
+
     pub fn default_trash_days(&self, value: u32) -> Result<()> {
         self.db.with(|c| {
             c.execute(

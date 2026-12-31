@@ -18,6 +18,9 @@ pub const SKIP_UPLOAD_CHECK_FILE: &str = "skip-upload-check";
 /// into one upload: the window writes it, the agent looks for it at every mount.
 pub const GROUP_SMALL_FILES_FILE: &str = "group-small-files";
 
+/// Present when the person keeps the recycle bin only in the app, not as a folder in the drive.
+pub const HIDE_TRASH_FOLDER_FILE: &str = "hide-trash-folder";
+
 pub fn resolve_from(
     env_data_dir: Option<PathBuf>,
     exe_dir: Option<PathBuf>,

@@ -4069,6 +4069,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume.default_trash_days(30).map_err(core_err)?;
         let skip = telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE;
         volume.set_upload_check_off_file(self.paths.root().join(skip));
+        let hide = telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE;
+        volume.set_trash_hidden_file(self.paths.root().join(hide));
         volume.set_verify_uploads(true);
         // RAM staging would otherwise cap it lower
         volume.set_part_size(u64::from(UPLOAD_PART_SIZE_MB) << 20);
