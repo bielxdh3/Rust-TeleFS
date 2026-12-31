@@ -110,6 +110,14 @@ enum FakeUploadResult {
     PoolChanged { old: usize, new: usize },
 }
 
+struct RateLimit {
+    per_sec: f64,
+    burst: f64,
+    tokens: f64,
+    at: std::time::Instant,
+    wait_secs: u32,
+}
+
 struct FakeUploadChunk {
     lane: usize,
     file_id: i64,
@@ -140,6 +148,7 @@ pub struct FakeTransport {
     chunk_permit_wait_count: AtomicU64,
     chunk_permit_wait_max_ns: AtomicU64,
     flood_waits: AtomicU64,
+    rate_limit: Mutex<Option<RateLimit>>,
 }
 
 /// Counts one call of `op` as in flight until it is dropped.
@@ -201,6 +210,7 @@ impl FakeTransport {
             chunk_permit_wait_count: AtomicU64::new(0),
             chunk_permit_wait_max_ns: AtomicU64::new(0),
             flood_waits: AtomicU64::new(0),
+            rate_limit: Mutex::default(),
         }
     }
 
@@ -325,6 +335,35 @@ impl FakeTransport {
     }
 
     /// Model one bandwidth cap shared by every upload connection.
+    /// Answer FLOOD_PREMIUM_WAIT once chunks arrive faster than `per_sec` for longer than
+    /// `burst` bytes allow, as Telegram does.
+    pub fn set_upload_rate_limit(&self, per_sec: u64, burst: u64, wait_secs: u32) {
+        *self.rate_limit.lock().unwrap() = Some(RateLimit {
+            per_sec: per_sec as f64,
+            burst: burst as f64,
+            tokens: burst as f64,
+            at: crate::lanes::now(),
+            wait_secs,
+        });
+    }
+
+    fn check_rate(&self, bytes: usize) -> TgResult<()> {
+        let mut limit = self.rate_limit.lock().unwrap();
+        let Some(limit) = limit.as_mut() else {
+            return Ok(());
+        };
+        let now = crate::lanes::now();
+        let refill = now.saturating_duration_since(limit.at).as_secs_f64() * limit.per_sec;
+        limit.tokens = (limit.tokens + refill).min(limit.burst);
+        limit.at = now;
+        if limit.tokens < bytes as f64 {
+            let wait = Some(limit.wait_secs);
+            return Err(TgError::rpc(420, "FLOOD_PREMIUM_WAIT", wait));
+        }
+        limit.tokens -= bytes as f64;
+        Ok(())
+    }
+
     pub fn set_shared_upload_cap(&self, total_bytes_per_sec: u64) {
         self.g().shared_link_bytes_per_sec = Some(total_bytes_per_sec.max(1));
     }
@@ -835,6 +874,8 @@ impl FakeTransport {
             .await;
         }
 
+        self.check_rate(bytes.len())?;
+
         let mut g = self.g();
         let already_saved = g
             .parts
@@ -1224,6 +1265,8 @@ impl Transport for FakeTransport {
         }
 
         loop {
+            let pace = self.upload_control.pace(byte_count, crate::lanes::now());
+            tokio::time::sleep(pace).await;
             if let Some(wait) = self.lane_board.pause_error(crate::lanes::now()) {
                 return Err(wait);
             }
@@ -1290,7 +1333,11 @@ impl Transport for FakeTransport {
                     let fixed = self.g().fixed_upload_connections;
                     if crate::lanes::cuts_pool(&error, false)
                         && (!fixed || flood_wait.is_some())
-                        && let Some((old, new)) = self.upload_control.failed_at(now)
+                        && let Some((old, new)) = if flood_wait.is_some() {
+                            self.upload_control.flooded_at(now)
+                        } else {
+                            self.upload_control.failed_at(now)
+                        }
                     {
                         self.lane_board.set_connections(new);
                         crate::lanes::log_connection_change(old, new, "fake upload failure");
@@ -1744,6 +1791,50 @@ mod tests {
         assert_eq!(stats.total_connections, 4);
         assert_eq!(stats.flood_waits, 1);
         assert_eq!(stats.flood_wait_remaining, Duration::from_secs(30));
+    }
+
+    /// Telegram tolerates a rate below what the link carries: it has to be found and held, not
+    /// run into again after every wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_settles_below_the_rate_telegram_tolerates() {
+        const CHUNK: usize = 512 * 1024;
+        const TOLERATED: u64 = 4 << 20;
+        let fake = std::sync::Arc::new(FakeTransport::new());
+        fake.set_shared_upload_cap(16 << 20);
+        fake.set_upload_rate_limit(TOLERATED, 16 << 20, 10);
+        let sent = std::sync::Arc::new(AtomicU64::new(0));
+        let mut jobs = tokio::task::JoinSet::new();
+        for job in 0..32u32 {
+            let (fake, sent) = (fake.clone(), sent.clone());
+            jobs.spawn(async move {
+                for n in 0..125 {
+                    let part = n * 32 + job;
+                    let data = vec![7; CHUNK];
+                    while Transport::save_file_part(&*fake, 1, part, 4000, true, data.clone())
+                        .await
+                        .is_err()
+                    {
+                        let left = Transport::upload_stats(&*fake).flood_wait_remaining;
+                        tokio::time::sleep(left.max(Duration::from_millis(100))).await;
+                    }
+                    sent.fetch_add(CHUNK as u64, Ordering::Relaxed);
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let floods = Transport::upload_stats(&*fake).flood_waits;
+        let bytes = sent.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let floods = Transport::upload_stats(&*fake).flood_waits - floods;
+        let rate = (sent.load(Ordering::Relaxed) - bytes) / 120;
+        jobs.abort_all();
+
+        assert!(
+            floods <= 3,
+            "{floods} flood waits in the second two minutes"
+        );
+        assert!(rate >= TOLERATED * 6 / 10, "{rate} bytes per second");
+        assert!(Transport::upload_stats(&*fake).total_connections >= 4);
     }
 
     #[tokio::test(start_paused = true)]
