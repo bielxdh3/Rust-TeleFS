@@ -35,7 +35,7 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 | **Login** | Entrada por QR Code ou por número de telefone, com suporte a verificação em duas etapas. |
 | **Unidade no Explorador** | Letra de unidade configurável, montada automaticamente, com as operações de arquivo comuns. |
 | **Canal privado** | Os dados ficam em um canal privado que você escolhe ou cria. Nada é público. |
-| **Arquivos grandes** | Arquivos maiores são divididos em partes, respeitando o limite do Telegram. Vão em pedaços de 32 MB: se a conexão cair ou você pausar, só o pedaço em andamento é enviado de novo. |
+| **Arquivos grandes** | Arquivos maiores são divididos em partes, respeitando o limite do Telegram. Vão em pedaços de 32 MB: se a conexão cair ou você pausar, só o pedaço em andamento é enviado de novo (no modo que grava no SSD, vale também se o app fechar). |
 | **Cache local** | Pasta e tamanho máximo configuráveis, para acesso mais rápido. |
 | **Criptografia opcional** | Conteúdo cifrado e autenticado antes do envio, com a chave protegida pelo Windows. |
 | **Sincronização** | Traz para a unidade apenas as conversas escolhidas e mantém o catálogo igual entre computadores. |
