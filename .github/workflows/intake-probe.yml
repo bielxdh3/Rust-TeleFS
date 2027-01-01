@@ -35,3 +35,11 @@ jobs:
           grep -v '//NEW' crates/core/tests/zz_intake_probe.rs > ../v101/crates/core/tests/zz_intake_probe.rs
           cd ../v101
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --release -p telefs-core --test zz_intake_probe -- --nocapture
+      - name: New tests (dedup)
+        if: always()
+        shell: bash
+        run: cargo test --release -p telefs-core --test pending_copy
+      - name: New tests (publication pacing)
+        if: always()
+        shell: bash
+        run: cargo test --release -p telefs-telegram publication
