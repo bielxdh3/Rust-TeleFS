@@ -56,10 +56,7 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 | Download do instalador | **cerca de 13 MB** | cerca de 138 MB | cerca de 35 MB |
 | Feito com | Rust, interface nativa | JavaScript, Electron, rclone | Rust e Tauri (interface web) |
 | Criptografia opcional | XChaCha20-Poly1305: arquivo adulterado é detectado | AES-256-CTR: o conteúdo não é autenticado | XChaCha20-Poly1305 (beta, sem auditoria) |
-| Idioma da interface | Português e inglês | Inglês | **24 idiomas** |
-| Sistemas | Windows | Windows; macOS e Linux compilando o código | **Windows, macOS, Linux, Android, Google TV** |
 | Unidade no Explorador de Arquivos | **Sim** | Sim | Não (janela própria; WebDAV opcional) |
-| Pré-visualização, player e links de compartilhamento | Não | Não verificado | **Sim** |
 | Chave de API do Telegram | Dispensada no instalador oficial | Você cria e informa | Você cria e informa |
 
 Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada.
