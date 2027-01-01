@@ -82,7 +82,7 @@ class ZipReviewTest {
             add(1, "σ", folder = true)
             add(2, "ς.zip")
         }
-        AppModel(repository = named).apply {
+        AppModel(repository = named, newCancellation = ::QuietCancellation).apply {
             qrScanned()
             openDrive(1)
             makeZip(setOf(1))
@@ -111,7 +111,7 @@ class ZipReviewTest {
     @Test
     fun aFolderWithTheLongestNameCanStillBeZipped() {
         val named = ZipDrive().apply { add(1, "n".repeat(255), folder = true) }
-        AppModel(repository = named).apply {
+        AppModel(repository = named, newCancellation = ::QuietCancellation).apply {
             qrScanned()
             openDrive(1)
             makeZip(setOf(1))
@@ -275,7 +275,7 @@ class ZipReviewTest {
     @Test
     fun signingOutWhileZippingLeavesNoZip() {
         val named = ZipDrive().apply { add(1, "a.txt") }
-        val model = AppModel(repository = named).apply {
+        val model = AppModel(repository = named, newCancellation = ::QuietCancellation).apply {
             qrScanned()
             openDrive(1)
         }

@@ -46,7 +46,8 @@ private fun writeZip(file: File, parts: Map<String, ByteArray>): File {
 
 internal fun p(text: String, pPr: String = "") = "<w:p><w:pPr>$pPr</w:pPr><w:r><w:t>$text</w:t></w:r></w:p>"
 
-private fun numbered(text: String, num: Int, level: Int = 0) =
+// Not "numbered": the app has one of that name for files, which Kotlin would pick for two arguments.
+private fun listItem(text: String, num: Int, level: Int = 0) =
     p(text, """<w:numPr><w:ilvl w:val="$level"/><w:numId w:val="$num"/></w:numPr>""")
 
 @RunWith(RobolectricTestRunner::class)
@@ -104,8 +105,8 @@ class DocxTest {
     @Test
     fun listsAreNumberedAsWordNumbersThem() {
         val blocks = read(
-            numbered("a", 1) + numbered("b", 1, 1) + numbered("c", 1, 1) + numbered("d", 1) +
-                numbered("e", 1, 1) + numbered("dot", 2) + numbered("again", 3),
+            listItem("a", 1) + listItem("b", 1, 1) + listItem("c", 1, 1) + listItem("d", 1) +
+                listItem("e", 1, 1) + listItem("dot", 2) + listItem("again", 3),
             numbering = """<w:abstractNum w:abstractNumId="0">
                 <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
                 <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%1.%2)"/></w:lvl>
@@ -246,7 +247,7 @@ class DocxTest {
     @Test
     fun legalNumberingShowsEveryLevelInDigits() {
         val blocks = read(
-            numbered("a", 1) + numbered("b", 1, 1),
+            listItem("a", 1) + listItem("b", 1, 1),
             numbering = list(level(0, "upperRoman", "%1.") + level(1, "decimal", "%1.%2", "<w:isLgl/>")),
         )
         assertEquals(listOf("I.", "1.1"), paragraphs(blocks).map { it.marker })
@@ -255,7 +256,7 @@ class DocxTest {
     @Test
     fun aLevelThatNeverRestartsGoesOnCounting() {
         val blocks = read(
-            numbered("a", 1) + numbered("b", 1, 1) + numbered("c", 1) + numbered("d", 1, 1),
+            listItem("a", 1) + listItem("b", 1, 1) + listItem("c", 1) + listItem("d", 1, 1),
             numbering = list(level(0, "decimal", "%1.") + level(1, "decimal", "%2)", """<w:lvlRestart w:val="0"/>""")),
         )
         assertEquals(listOf("1.", "1)", "2.", "2)"), paragraphs(blocks).map { it.marker })
@@ -265,7 +266,7 @@ class DocxTest {
     @Test
     fun aListOfAListStyleKeepsItsNumbers() {
         val blocks = read(
-            numbered("a", 1) + numbered("b", 1),
+            listItem("a", 1) + listItem("b", 1),
             numbering = """<w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="Mine"/></w:abstractNum>
                 <w:abstractNum w:abstractNumId="1"><w:styleLink w:val="Mine"/>${level(0, "decimal", "%1.")}</w:abstractNum>
                 <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
