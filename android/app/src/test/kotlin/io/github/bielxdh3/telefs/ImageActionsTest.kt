@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
 import android.webkit.MimeTypeMap
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasAnyAncestor
@@ -24,6 +25,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -47,6 +49,9 @@ class ImageActionsTest {
     @Before
     fun types() {
         shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("jpg", "image/jpeg")
+        // The provider keeps its folders between tests; a new one forgets the last test's.
+        val info = app.packageManager.resolveContentProvider("${app.packageName}.share", PackageManager.GET_META_DATA)!!
+        Robolectric.buildContentProvider(ShareProvider::class.java).create(info)
     }
 
     private fun copy() = File(folder.apply { mkdirs() }, "photo.jpg").apply { writeText("pixels") }
