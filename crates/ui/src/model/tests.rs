@@ -4062,12 +4062,13 @@ fn a_speed_limit_that_cannot_be_saved_is_said_in_the_persons_language() {
 // --- speed limits -------------------------------------------------------------------------------
 
 fn limits(upload_on: bool, upload: u64) -> telefs_ipc::speed::SpeedSettings {
-    let mut limits = telefs_ipc::speed::SpeedSettings::default();
-    limits.upload = telefs_ipc::speed::SpeedLimit {
-        on: upload_on,
-        bytes_per_sec: upload,
-    };
-    limits
+    telefs_ipc::speed::SpeedSettings {
+        upload: telefs_ipc::speed::SpeedLimit {
+            on: upload_on,
+            bytes_per_sec: upload,
+        },
+        ..Default::default()
+    }
 }
 
 /// Connected, with the agent's answer about its limits still to come.
