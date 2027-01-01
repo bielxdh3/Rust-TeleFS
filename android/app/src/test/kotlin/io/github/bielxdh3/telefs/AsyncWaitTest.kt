@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import java.io.File
 import java.nio.file.Files
+import java.time.LocalDate
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -190,6 +191,70 @@ class AsyncWaitTest {
 
         assertNull(shared)
         assertFalse(copy.exists())
+    }
+
+    /** A copy that exists once it is asked for, then is no longer wanted before anyone could look at it. */
+    private fun assertAbandonedCopyIsDropped(ask: () -> Unit, abandon: () -> Unit) {
+        val copy = File(Files.createTempDirectory("share").toFile(), "a").apply { writeText("x") }
+        var handed: File? = null
+        model.onShareReady = { handed = it }
+        model.onShare = { model.sharing(it) { copy } }
+        signIn()
+        model.openFile(4)
+
+        ask()
+        abandon()
+        answer()
+
+        assertNull(handed)
+        assertFalse(copy.exists())
+    }
+
+    @Test
+    fun aCopyMadeForSharingIsDroppedOnSignOut() = assertAbandonedCopyIsDropped(model::share, model::signOut)
+
+    @Test
+    fun aCopyMadeForTheViewerIsDroppedWhenTheDriveIsLeft() =
+        assertAbandonedCopyIsDropped(model::openWith, model::switchDrive)
+
+    @Test
+    fun aCopyMadeForTheClipboardIsDroppedWhenTheDriveIsLeft() =
+        assertAbandonedCopyIsDropped(model::copyImage, model::switchDrive)
+
+    @Test
+    fun aCopyMadeForSharingIsDroppedWhenAnotherFileIsAskedFor() = assertAbandonedCopyIsDropped(model::share) {
+        model.onShare = { model.sharing(it) { throw java.io.IOException("only the first copy matters") } }
+        model.openFile(5)
+        model.share()
+    }
+
+    @Test
+    fun aCopyStillWaitingWhenThePlayerMovesOnIsDropped() {
+        val songs = object : Repository by repository {
+            override val entries = listOf("a.mp3", "b.mp3", "c.mp3").mapIndexed { index, name ->
+                Entry(index + 1, name, null, false, 10, LocalDate.of(2026, 12, 1), false)
+            }
+        }
+        val model = AppModel(songs, executor, scope = CoroutineScope(main), io = io, copies = copies)
+        val made = mutableMapOf<String, File>()
+        model.onShare = { file ->
+            val copy = File(Files.createTempDirectory("share").toFile(), file.name).apply { writeText("x") }
+            made[file.name] = copy
+            model.sharing(file) { copy }
+        }
+        model.qrScanned()
+        model.openDrive(1)
+        answer()
+        model.openFile(1)
+        model.openWith()
+        answer()
+
+        model.playNext()
+        model.playNext()
+        answer()
+
+        assertEquals(made["c.mp3"], model.state.viewer)
+        assertFalse(made.getValue("b.mp3").exists())
     }
 
     @Test
