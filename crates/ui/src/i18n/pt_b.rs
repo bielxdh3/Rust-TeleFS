@@ -1800,6 +1800,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "The drive is not mounted. Mount it, then try again.",
         "O drive não está montado. Monte o drive e tente de novo.",
     ),
+    ("Mount the drive", "Montar o drive"),
+    ("Unlock the drive", "Desbloquear o drive"),
     ("the drive has no password", "o drive não tem senha"),
     (
         "this drive's password was removed and cannot be set again",

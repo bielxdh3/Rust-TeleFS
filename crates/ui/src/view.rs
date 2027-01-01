@@ -3130,6 +3130,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
             .any(|d| d.id == *drive && has_password(d)),
         _ => false,
     };
+    // the state of the drive whose password is being removed: it may have been unmounted since
+    let removing = match &model.dialog {
+        Some(Dialog::RemovePassword { drive, .. }) => (model.drives.iter())
+            .find(|d| d.id == *drive)
+            .map(|d| d.state),
+        _ => None,
+    };
     let in_memory = model.total_transfers().ram_only_files;
     let recoverable = match &model.dialog {
         Some(Dialog::Unlock { drive, .. } | Dialog::EnableEncryption { drive, .. }) => {
@@ -3449,13 +3456,23 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
-                    Dialog::RemovePassword { password, error, .. } => {
+                    Dialog::RemovePassword { drive, password, error } => {
                         widgets::muted(ui, "Whoever can read the drive's channel will be able to read all its files, old and new. Nothing is uploaded again.");
                         ui.add_space(theme::space::S);
                         widgets::muted(ui, PASSWORD_GONE_FOR_GOOD);
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "Current password", &mut password.0, "Current password", true, 256);
                         if let Some(error) = error { error_message(ui, error); }
+                        let mount = match removing {
+                            Some(DriveState::Stopped) => Some(("Mount the drive", Action::Mount(drive.clone()))),
+                            Some(DriveState::Locked) => Some(("Unlock the drive", Action::AskUnlock(drive.clone()))),
+                            _ => None,
+                        };
+                        if let Some((label, action)) = mount
+                            && widgets::button(ui, widgets::Kind::Secondary, None, label, !busy).clicked()
+                        {
+                            actions.push(action);
+                        }
                         dialog_buttons(ui, actions, Action::SubmitRemovePassword, "Yes, remove the password", busy, true);
                     }
                     Dialog::Recovery { info, password, ask_both, error, .. } => {

@@ -2077,11 +2077,19 @@ impl Model {
                 }
             }
             Action::SubmitAddDrive => self.submit_add_drive(),
-            Action::Mount(id) => self.drive_request(
-                &id,
-                RequestBody::Mount { drive: id.clone() },
-                Pending::Mount(id.clone()),
-            ),
+            Action::Mount(id) => {
+                // offered by the removal's dialog: what it complained of is being fixed
+                if let Some(Dialog::RemovePassword { drive, error, .. }) = &mut self.dialog
+                    && *drive == id
+                {
+                    *error = None;
+                }
+                self.drive_request(
+                    &id,
+                    RequestBody::Mount { drive: id.clone() },
+                    Pending::Mount(id.clone()),
+                );
+            }
             Action::Unmount(id) => self.drive_request(
                 &id,
                 RequestBody::Unmount { drive: id.clone() },

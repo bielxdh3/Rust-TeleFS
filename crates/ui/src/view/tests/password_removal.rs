@@ -183,3 +183,44 @@ fn removing_is_offered_only_while_the_drive_is_mounted() {
     harness.get_by_role_and_label(Role::Button, "Change password");
     assert_eq!(harness.query_all_by_label("Remove password").count(), 0);
 }
+
+#[test]
+fn a_removal_dialog_on_an_unmounted_drive_offers_to_mount_it() {
+    for (lang, drive_state, label, action) in [
+        (
+            Lang::EnUs,
+            DriveState::Stopped,
+            "Mount the drive",
+            Action::Mount("v".into()),
+        ),
+        (
+            Lang::PtBr,
+            DriveState::Stopped,
+            "Montar o drive",
+            Action::Mount("v".into()),
+        ),
+        (
+            Lang::EnUs,
+            DriveState::Locked,
+            "Unlock the drive",
+            Action::AskUnlock("v".into()),
+        ),
+    ] {
+        let mut state = logged_in_ui();
+        state.model.drives.push(DriveInfo {
+            state: drive_state,
+            mounted_at: None,
+            ..vault(false)
+        });
+        state.model.prefs.lang = Some(lang);
+        state.model.dialog = Some(Dialog::RemovePassword {
+            drive: "v".into(),
+            password: Default::default(),
+            error: None,
+        });
+        let mut harness = harness_for(state, vec2(1_080.0, 760.0));
+        harness.get_by_role_and_label(Role::Button, label).click();
+        harness.run_steps(2);
+        assert!(harness.state().actions.contains(&action), "{label}");
+    }
+}
