@@ -12126,3 +12126,94 @@ async fn a_ram_buffer_drive_stops_under_a_newer_list_and_keeps_its_unsent_file()
     assert!(fx.transport.message_ids(channel.id).len() > messages.len());
     fx.agent.shutdown().await;
 }
+
+/// A drive with its catalog on disk, to be mounted again: nothing has read its file list then.
+async fn unmounted_drive(fx: &Fx, synced: bool) -> DriveInfo {
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    if synced {
+        let mut events = fx.agent.subscribe();
+        let request = RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        };
+        ok(&fx.agent, request).await;
+        loop {
+            if let Ok(Event::Sync(status)) = events.recv().await
+                && status.on
+                && status.remote_check_succeeded
+            {
+                break;
+            }
+        }
+    }
+    let request = RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    ok(&fx.agent, request).await;
+    fx.mounter.mounted.lock().unwrap().clear();
+    drive
+}
+
+#[tokio::test]
+async fn a_drive_with_nothing_to_send_does_not_ask_for_the_file_list() {
+    let fx = fixture(fast(), true).await;
+    let drive = unmounted_drive(&fx, false).await;
+    let reads = fx.transport.calls("pinned_messages");
+
+    mount(&fx.agent, &drive.id).await;
+    // many upload passes
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(fx.transport.calls("pinned_messages"), reads);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_flood_wait_on_the_first_read_of_the_file_list_is_waited_out() {
+    for synced in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = unmounted_drive(&fx, synced).await;
+        let flood = TgError::rpc(420, "FLOOD_WAIT", Some(2));
+        fx.transport.fail_next("pinned_messages", 1, flood);
+        let reads = fx.transport.calls("pinned_messages");
+
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        // a change for the log, and a file to send
+        volume.mkdir("/new").unwrap();
+        write_file(&volume, "/a.txt", b"waits").await;
+        eventually("the file list to be asked for", || async {
+            fx.transport.calls("pinned_messages") > reads
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(fx.transport.calls("pinned_messages"), reads + 1, "{synced}");
+        let queue = volume.stats().unwrap().queue;
+        assert_eq!((queue.queued, queue.retries), (1, 0), "{synced}");
+        settled(&fx.agent, &drive.id).await;
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_queued_file_goes_once_the_file_list_can_be_read() {
+    let fx = fixture(fast(), true).await;
+    let drive = unmounted_drive(&fx, false).await;
+    let offline = TgError::Io("offline".into());
+    fx.transport.fail_next("pinned_messages", 6, offline);
+    let reads = fx.transport.calls("pinned_messages");
+
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"waits").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // each failed read waits longer than the one before
+    assert!(fx.transport.calls("pinned_messages") - reads <= 5);
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(fx.transport.calls("pinned_messages"), reads + 7);
+    assert_eq!(volume.stats().unwrap().queue.retries, 0);
+    fx.agent.shutdown().await;
+}

@@ -1135,15 +1135,36 @@ impl<T: Transport> SnapCtx<T> {
         })
     }
 
-    /// Whether this drive may send: not while its file list is a newer TeleFS's. Looked at
-    /// here before the first time; the remote check looks again from then on.
-    async fn may_send(&self) -> bool {
-        if self.storage.newer_list().is_none() {
-            let store = SnapshotStore::new(self.storage.clone(), None);
-            tokio::select! {
-                () = self.cancel.cancelled() => {}
-                _ = store.latest() => {}
-            }
+    /// Whether this drive may send: not while its file list is a newer TeleFS's. Until a read
+    /// has said, an upload that is due asks first. A read that failed is not repeated at once:
+    /// not before the wait Telegram asked for, else after a delay that grows up to `cap`.
+    /// `retry`: the reads that failed, and when the next one may be made.
+    async fn may_send(
+        &self,
+        retry: &mut (u32, Option<Instant>),
+        tick: Duration,
+        cap: Duration,
+    ) -> bool {
+        if let Some(newer) = self.storage.newer_list() {
+            return !newer;
+        }
+        let due =
+            matches!(self.volume.next_upload_due(), Ok(Some(at)) if at <= snapshots::now_ms());
+        let early = retry.1.is_some_and(|at| Instant::now() < at);
+        if !due || early || self.storage.looks_held() {
+            return false;
+        }
+        let store = SnapshotStore::new(self.storage.clone(), None);
+        let read = tokio::select! {
+            () = self.cancel.cancelled() => return false,
+            read = store.latest() => read,
+        };
+        if let Err(SnapshotError::Transport(error)) = read
+            && !self.storage.hold_looks(&error)
+        {
+            retry.0 = retry.0.saturating_add(1);
+            let delay = tick.saturating_mul(1 << (retry.0 - 1).min(16));
+            retry.1 = Some(Instant::now() + delay.min(cap));
         }
         self.storage.newer_list() == Some(false)
     }
@@ -1151,7 +1172,7 @@ impl<T: Transport> SnapCtx<T> {
     /// Apply what the other PCs posted and post what changed here.
     async fn sync(&self) -> Result<SyncPassState, String> {
         // a pass that says nothing: nothing is asked, applied, posted or deleted after it
-        if self.storage.newer_list() == Some(true) {
+        if self.storage.newer_list() == Some(true) || self.storage.looks_held() {
             return Ok(SyncPassState::Interrupted);
         }
         let generation = self.sync_send_gate.generation();
@@ -1168,7 +1189,12 @@ impl<T: Transport> SnapCtx<T> {
             &self.cancel,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if let SyncError::Log(SnapshotError::Transport(error)) = &e {
+                self.storage.hold_looks(error);
+            }
+            e.to_string()
+        })?;
         Ok(match result {
             Some(_) if generation == self.sync_send_gate.generation() => SyncPassState::Completed,
             None if !enabled_at_start
@@ -4391,6 +4417,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let sender = snap.clone();
         let work = tokio::spawn(async move {
             let mut said_newer = false;
+            let mut retry = (0, None);
             let mut last: Option<TransferInfo> = None;
             let mut last_purge = Instant::now();
             if let Err(e) = vol.expire_read_cache() {
@@ -4402,7 +4429,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     () = tokio::time::sleep(tick) => {}
                 }
                 // held files stay queued, and their attempts are not spent
-                if sender.may_send().await
+                if sender.may_send(&mut retry, tick, remote_check_every).await
                     && let Err(e) = vol.run_uploads_cancellable(UPLOAD_JOBS, &c).await
                 {
                     tracing::warn!("uploads on {id_s}: {e}");
@@ -4616,6 +4643,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         biased;
                         () = cancel.cancelled() => return,
                         () = tokio::time::sleep(remote_check_every) => {}
+                    }
+                    if snap.storage.looks_held() {
+                        continue;
                     }
                     match snap.check_remote().await {
                         Ok(Some(conflict)) => {

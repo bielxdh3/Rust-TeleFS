@@ -2,10 +2,12 @@
 //! them until this build reads the list again. What is there is still read.
 
 use super::TelegramStorage;
+use crate::error::{Action, TgError, classify};
 use crate::snapshot::NEWER_DRIVE;
 use crate::transport::Transport;
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use telefs_core::error::StorageError;
 
 const UNKNOWN: u8 = 0;
@@ -29,6 +31,24 @@ impl<T: Transport> TelegramStorage<T> {
     pub(crate) fn set_newer_list(&self, newer: bool) {
         let seen = if newer { NEWER } else { READABLE };
         self.inner.newer_list.store(seen, Ordering::SeqCst);
+    }
+
+    /// Whether a wait Telegram asked for still runs: the loops that look at the channel on
+    /// their own ask nothing until it is over.
+    pub fn looks_held(&self) -> bool {
+        let from = *(self.inner.looks_from.lock()).unwrap_or_else(PoisonError::into_inner);
+        from.is_some_and(|from| Instant::now() < from)
+    }
+
+    /// Keeps the wait `error` asks for, for [`TelegramStorage::looks_held`]; `false`: it asks
+    /// for none.
+    pub fn hold_looks(&self, error: &TgError) -> bool {
+        let Action::Flood(seconds) = classify(error) else {
+            return false;
+        };
+        let from = Instant::now() + Duration::from_secs(seconds.into());
+        *(self.inner.looks_from.lock()).unwrap_or_else(PoisonError::into_inner) = Some(from);
+        true
     }
 
     pub(super) fn check_newer(&self) -> Result<(), StorageError> {

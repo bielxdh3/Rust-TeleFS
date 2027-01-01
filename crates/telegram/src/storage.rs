@@ -154,6 +154,8 @@ struct Inner<T> {
     held: AtomicBool,
     /// See [`TelegramStorage::newer_list`].
     newer_list: AtomicU8,
+    /// See [`TelegramStorage::looks_held`].
+    looks_from: Mutex<Option<std::time::Instant>>,
     docs: Mutex<HashMap<(MessageSource, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
@@ -845,6 +847,7 @@ impl<T: Transport> TelegramStorage<T> {
                 premium: AtomicBool::new(false),
                 held: AtomicBool::new(false),
                 newer_list: AtomicU8::default(),
+                looks_from: Mutex::default(),
                 docs: Mutex::default(),
                 routes: Mutex::new(Routing {
                     folders: HashMap::new(),
