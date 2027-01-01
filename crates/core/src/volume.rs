@@ -1096,7 +1096,8 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.write_blocked.store(blocked, Ordering::SeqCst);
     }
 
-    pub(crate) fn require_writable(&self) -> Result<()> {
+    /// `Err(ReadOnly)` while changes are refused ([`Volume::set_write_blocked`]).
+    pub fn require_writable(&self) -> Result<()> {
         if self.inner.write_blocked.load(Ordering::SeqCst) {
             return Err(CoreError::ReadOnly);
         }
@@ -2588,7 +2589,17 @@ impl<S: RemoteStorage> Volume<S> {
                 "upload attempt exceeded its time budget without progress",
             ))),
         };
-        self.finish_attempt(node, result)
+        match result {
+            // A stopping drive cuts its own waits: that is not a failed try of the job.
+            Err(CoreError::Storage(e)) if e.transient && token.is_cancelled() => {
+                self.inner.queue.requeue(node)?;
+                Ok(UploadReport {
+                    node,
+                    outcome: UploadOutcome::Cancelled,
+                })
+            }
+            result => self.finish_attempt(node, result),
+        }
     }
 
     /// Record how the attempt of a claimed job ended.

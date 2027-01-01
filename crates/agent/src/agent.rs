@@ -30,6 +30,7 @@ use telefs_core::crypto::{
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
+use telefs_core::storage::RemoteStorage;
 use telefs_core::upgrade::{
     BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING, changed_by_older_release, not_upgraded,
     only_copy_elsewhere, upgrade_volume,
@@ -2292,6 +2293,9 @@ async fn keep_uploading<T: Transport>(volume: Vol<T>, token: CancellationToken) 
         }
     }
 }
+
+/// How long a stop lets Telegram's answer arrive before it cuts the drive's flood waits.
+const FLOOD_GRACE: Duration = Duration::from_secs(5);
 
 const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.";
 /// What [`UNSAVED_EDITS`] turns into once the uploader of the refused stop has sent everything.
@@ -4995,6 +4999,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         ]
     }
 
+    /// Waits for `step` until `deadline`. Past `grace` it first calls `cut`, which ends the
+    /// Telegram flood wait that `step` may be sitting out.
+    async fn past_flood_waits<F: Future + Unpin>(
+        mut step: F,
+        grace: Instant,
+        deadline: Instant,
+        cut: &impl Fn(),
+    ) -> Option<F::Output> {
+        let soft = grace
+            .min(deadline)
+            .saturating_duration_since(Instant::now());
+        if let Ok(done) = tokio::time::timeout(soft, &mut step).await {
+            return Some(done);
+        }
+        cut();
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::timeout(left, step).await.ok()
+    }
+
     /// Stop background work, unmount, try a short upload pass, then save any remaining RAM writes
     /// to the cache file before dropping the volume. If that local save fails, the volume stays in
     /// the agent and the caller receives an error instead of a successful unmount.
@@ -5015,11 +5038,47 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Some(stop) = run.remote.take() {
             stop.cancel();
         }
+        // A flood wait (up to an hour) keeps a publication from ending. After a short grace, if the
+        // wait would outlast this attempt, the drive's storage is cancelled: a publication Telegram
+        // accepted is found by its marker, any other stays journaled and is sent after the next
+        // mount.
+        let grace = Instant::now() + (budget / 2).min(FLOOD_GRACE);
+        let storage_cancel = run.storage_cancel.clone();
+        let storage = run.storage.clone();
+        let ram_volume = run.volume.clone().filter(|_| run.ram_buffer);
+        let provisional = run.provisional.is_some();
+        let cut = || {
+            let Some(cancel) = storage_cancel.as_ref().filter(|_| !provisional) else {
+                return;
+            };
+            // Only a flood wait is cut. A transfer that is merely slow is still waited for, and
+            // a refused stop leaves the drive sending.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wait = storage.as_ref().and_then(|s| s.wait_remaining());
+            if wait.is_none_or(|wait| wait <= left) {
+                return;
+            }
+            // A cancelled storage sends nothing again, so never while an edit exists only in RAM.
+            // Writes are refused first: none may arrive after the look.
+            if let Some(vol) = &ram_volume {
+                vol.set_write_blocked(true);
+                if !matches!(vol.ram_only_uploads(), Ok((0, _))) {
+                    vol.set_write_blocked(false);
+                    return;
+                }
+            }
+            cancel.cancel();
+        };
+        let cut_off = || {
+            storage_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
         // before anything is torn down: a refused stop leaves the drive as it was
-        let left = deadline.saturating_duration_since(Instant::now());
-        if tokio::time::timeout(left, d.publishing.lock())
+        let publishing = std::pin::pin!(d.publishing.lock());
+        if Self::past_flood_waits(publishing, grace, deadline, &cut)
             .await
-            .is_err()
+            .is_none()
         {
             tracing::warn!("a snapshot is still being saved; still in progress");
             return Stop::InProgress;
@@ -5033,14 +5092,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let mut tasks = std::mem::take(&mut run.tasks).into_iter();
         while let Some(mut t) = tasks.next() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if tokio::time::timeout(left, &mut t).await.is_err() {
+            if Self::past_flood_waits(&mut t, grace, deadline, &cut)
+                .await
+                .is_none()
+            {
                 tracing::warn!("a background task did not stop in time; still in progress");
                 run.tasks.push(t);
                 run.tasks.extend(tasks);
                 // Those tasks were told to end, and the drive stays up with edits that only an
                 // upload can save.
                 if run.ram_buffer
+                    && !cut_off()
                     && run.provisional.is_none()
                     && run
                         .drain
@@ -5055,13 +5117,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Stop::InProgress;
             }
         }
-        if let Some(gate) = &run.sync_send_gate
-            && !gate
-                .wait_idle(deadline.saturating_duration_since(Instant::now()))
-                .await
-        {
-            tracing::warn!("a sync channel send is still active; still in progress");
-            return Stop::InProgress;
+        if let Some(gate) = &run.sync_send_gate {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let idle = std::pin::pin!(gate.wait_idle(left));
+            if Self::past_flood_waits(idle, grace, deadline, &cut).await != Some(true) {
+                tracing::warn!("a sync channel send is still active; still in progress");
+                return Stop::InProgress;
+            }
         }
         let mut drained = true;
         let pending = match run.mount.take() {
@@ -5100,7 +5162,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             vol.set_bundle_wait(Duration::ZERO);
             // A drive whose login was never confirmed may hold nothing but queued data that is
             // already on disk: it stops like a disk-backed one, without sending anything.
-            let on_disk_only = run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
+            // A cut storage means the RAM held nothing to send.
+            let on_disk_only =
+                cut_off() || run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
             if run.ram_buffer && !on_disk_only {
                 // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
                 // stop waits for the uploads within its budget and otherwise is refused. A drain still
@@ -5156,7 +5220,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 run.last_error = None;
             } else {
                 // nothing is sent for a login that was never confirmed: the queue is on disk
-                if run.provisional.is_none() {
+                if run.provisional.is_none() && !cut_off() {
                     let upload_budget = deadline
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(500));

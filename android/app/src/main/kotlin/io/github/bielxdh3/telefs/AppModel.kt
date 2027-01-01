@@ -557,7 +557,7 @@ class AppModel(
         val there = backups.folders.filter { it.drive == drive }
         // Picked again to give access back: nothing to add, but it can be read now.
         if (there.any { it.tree == tree }) return backUp()
-        val free = freeName(name, there.map { it.name.lowercase() }.toSet())
+        val free = freeName(name, there.map { nameKey(it.name) }.toSet())
         backups.folders = backups.folders + BackupFolder(drive, tree, free)
         showBackups()
         backUp()
@@ -1902,7 +1902,7 @@ class AppModel(
     /** [wanted] in the open folder, numbered if the name is taken there. */
     private fun nameIn(parent: Int?, wanted: String, but: Int? = null) = freeName(
         wanted.trim(),
-        state.entries.filter { it.parent == parent && it.id != but }.map { it.name.lowercase() }.toSet(),
+        state.entries.filter { it.parent == parent && it.id != but }.map { nameKey(it.name) }.toSet(),
     )
 
     private fun valid(name: String) = name.isNotBlank() && '/' !in name
@@ -2139,9 +2139,9 @@ class AppModel(
         set(state.copy(selected = emptySet()))
         if (state.readOnly || chosen.isEmpty()) return
         // Named together, so that two of them of one name do not clash.
-        val taken = state.entries.filter { it.parent == parent }.map { it.name.lowercase() }.toMutableSet()
+        val taken = state.entries.filter { it.parent == parent }.map { nameKey(it.name) }.toMutableSet()
         val names = chosen.associate { entry ->
-            entry.id to freeName(entry.name, taken).also { taken += it.lowercase() }
+            entry.id to freeName(entry.name, taken).also { taken += nameKey(it) }
         }
         if (login != null) return edit { for ((id, name) in names) move(id, parent, name) }
         set(state.copy(entries = state.entries.map { e -> names[e.id]?.let { e.copy(parent = parent, name = it) } ?: e }))
@@ -2257,8 +2257,8 @@ class AppModel(
             if (folder != null && state.entries.none { it.id == folder }) return@launch
             resumePaused()
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
-            val there = state.entries.filter { it.parent == folder && !it.isFolder }.map { it.name.lowercase() }.toSet()
-            val clashes = files.map { it.name }.filter { it.lowercase() in there }
+            val there = state.entries.filter { it.parent == folder && !it.isFolder }.map { nameKey(it.name) }.toSet()
+            val clashes = files.map { it.name }.filter { nameKey(it) in there }
             if (clashes.isEmpty()) return@launch sendPicked(files, folder, mine, Duplicate.KeepBoth)
             answer = { choice ->
                 // Signed out or on another drive while the question was open.
@@ -2300,8 +2300,8 @@ class AppModel(
             if (session0 !== mine) return@send
             if (!back) return@send setCatalogError(true)
             val inside = state.entries.filter { it.parent == folder }
-            val taken = inside.map { it.name.lowercase() }.toMutableSet()
-            val old = inside.filterNot { it.isFolder }.associateBy { it.name.lowercase() }.toMutableMap()
+            val taken = inside.map { nameKey(it.name) }.toMutableSet()
+            val old = inside.filterNot { it.isFolder }.associateBy { nameKey(it.name) }.toMutableMap()
             val copied = attempt {
                 // Asked once: the whole batch goes where it was picked for.
                 val into = repository.destination()
@@ -2313,12 +2313,12 @@ class AppModel(
                     try {
                         val content = file.content ?: continue
                         // Removed once: a second file of that name in the batch is numbered.
-                        val replaced = old.remove(file.name.lowercase())
+                        val replaced = old.remove(nameKey(file.name))
                         if (replaced != null && choice == Duplicate.Skip) continue
                         val replacing = replaced?.id?.takeIf { choice == Duplicate.Replace }
                         // The old file stays until the new one is whole on the drive, so the new one is numbered.
                         val name = freeName(file.name, taken)
-                        taken += name.lowercase()
+                        taken += nameKey(name)
                         // Copied whole while that leaves as much room again, so the original can go at once.
                         val descriptor = file.descriptor
                         if (descriptor != null && drive != null && file.size > room() / 2) {
@@ -2328,7 +2328,7 @@ class AppModel(
                             content().use { into.add(folder, name, it) }
                             if (replacing != null) {
                                 swap(held, replacing, folder, name)
-                                taken -= name.lowercase()
+                                taken -= nameKey(name)
                             }
                         }
                     } catch (cancelled: CancellationException) {
@@ -2365,12 +2365,12 @@ class AppModel(
     ) {
         // Only the open drive's files are known here.
         val shown = if (onOpenDrive(drive)) state.entries.filter { it.parent == folder } else emptyList()
-        val taken = shown.map { it.name.lowercase() }.toMutableSet()
+        val taken = shown.map { nameKey(it.name) }.toMutableSet()
         fake.uploads().filter { folderOf(it.id.toInt()) == folder && driveOf(it.id.toInt()) == drive }
-            .forEach { taken += it.name.lowercase() }
+            .forEach { taken += nameKey(it.name) }
         for ((wanted, size) in files) {
             val name = freeName(wanted, taken)
-            taken += name.lowercase()
+            taken += nameKey(name)
             fake.add(name, size, drive, folder)
         }
         queue({ true }) { onUploadAction(true) }
