@@ -4847,6 +4847,7 @@ dependencies = [
  "qrcodegen",
  "serde",
  "serde_json",
+ "telefs-agent",
  "telefs-core",
  "telefs-ipc",
  "tempfile",

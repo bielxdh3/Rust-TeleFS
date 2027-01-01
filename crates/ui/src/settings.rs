@@ -77,8 +77,8 @@ pub struct UiPrefs {
     /// RAM buffer for `SaveSsd` of each drive without its own value; at most the PC's memory.
     pub write_buffer_mb: u16,
     /// Part size for uploads started after the next drive mount.
-    /// "Clear logs" was pressed at this time (as the log writes it): older lines are not shown.
-    pub logs_cleared_at: Option<String>,
+    /// Time ranges of the log (as it writes times) that "Clear logs" removed from the screen.
+    pub logs_cleared: Vec<(String, String)>,
     /// Show a Windows notification when an upload fails.
     pub notify_upload_failures: bool,
 }
@@ -101,7 +101,7 @@ impl Default for UiPrefs {
                 telefs_ipc::write_buffer::machine_cap_mb(),
                 1,
             ),
-            logs_cleared_at: None,
+            logs_cleared: Vec::new(),
             notify_upload_failures: true,
         }
     }
@@ -382,7 +382,7 @@ mod tests {
             first_drive_created: true,
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
-            logs_cleared_at: None,
+            logs_cleared: Vec::new(),
             notify_upload_failures: false,
         };
         f.save(&p).unwrap();

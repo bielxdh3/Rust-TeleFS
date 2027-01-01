@@ -153,13 +153,16 @@ fn logged(e: &CoreError, status: NTSTATUS) -> NTSTATUS {
     status
 }
 
+const DELETE: u32 = 0x0001_0000;
+
+/// Access that changes a file's bytes. DELETE is not in it: as on NTFS, a read-only file opens
+/// for delete and rename, which is how Explorer deletes it without asking for an administrator.
 fn requests_write_access(access: u32) -> bool {
     const FILE_WRITE_DATA: u32 = 0x0000_0002;
     const FILE_APPEND_DATA: u32 = 0x0000_0004;
-    const DELETE: u32 = 0x0001_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const GENERIC_ALL: u32 = 0x1000_0000;
-    access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | GENERIC_WRITE | GENERIC_ALL) != 0
+    access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0
 }
 
 /// SAFETY (all four): WinFsp passes the pointers it received from us / the kernel and keeps
@@ -366,6 +369,9 @@ unsafe extern "C" fn create<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
+        if let Err(e) = sh.vol.admit_arrival() {
+            return st_for_create(&e);
+        }
         if translate::want(options) == translate::Want::Dir {
             match sh.vol.mkdir(&path) {
                 Ok(n) => match sh.vol.open_dir(&path) {
@@ -454,7 +460,9 @@ unsafe extern "C" fn open<S: RemoteStorage>(
         if want == translate::Want::Dir {
             return w::STATUS_NOT_A_DIRECTORY;
         }
-        if node.readonly && requests_write_access(access) {
+        // a remote view is read-only because the app keeps it so: it cannot be deleted either
+        let protected_delete = access & DELETE != 0 && sh.vol.is_remote_view(&node).unwrap_or(true);
+        if node.readonly && (requests_write_access(access) || protected_delete) {
             return w::STATUS_ACCESS_DENIED;
         }
         match open_with_node(
@@ -490,6 +498,9 @@ unsafe extern "C" fn overwrite<S: RemoteStorage>(
         }
         if let Err(s) = deny_readonly_file(sh, c) {
             return s;
+        }
+        if let Err(e) = sh.vol.admit_arrival() {
+            return st_for_create(&e);
         }
         let r = sh
             .rt

@@ -35,8 +35,9 @@ use telefs_core::upgrade::{
     only_copy_elsewhere, upgrade_volume,
 };
 use telefs_core::volume::{
-    ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
-    UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
+    ImportOptions, RemoteViewFile, SentPack, UnlistedFiles,
+    UploadFileProgress as CoreUploadFileProgress, UploadFileState as CoreUploadFileState,
+    UploadWindow, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{
     catalog_identity, delete_encrypted_files, encrypted_files, has_stored_data,
@@ -170,9 +171,12 @@ const UPLOAD_PARALLELISM: usize = 32;
 /// the totals and the envelope.
 const PROGRESS_ROWS_BYTES: usize = telefs_ipc::frame::MAX_FRAME - (64 << 10);
 
+/// Rows of one kind read for a reply: a row takes over 200 bytes, so no more of them fit.
+const ROWS_LISTED: usize = PROGRESS_ROWS_BYTES / 200;
+
 /// Leave out the packages and rows that do not fit one frame, adding the rows to `omitted` (a
-/// packaged file is there already). Finished packages are the first left out. The window drops an
-/// active row it is not sent, so the queued ones, which show no progress, are the first left out.
+/// packaged file is there already). Finished packages and finished rows are the first left out,
+/// then the queued ones, which show no progress.
 fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
     fn size(item: &impl serde::Serialize) -> usize {
         serde_json::to_vec(item).map_or(0, |json| json.len() + 1)
@@ -198,8 +202,8 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
         drive.packs.truncate(keep);
         drive.packs.sort_by_key(|pack| pack.pack);
         drive.files.sort_by_key(|file| match file.state {
-            UploadFileState::Queued => 2,
-            UploadFileState::Confirmed | UploadFileState::Cancelled => 1,
+            UploadFileState::Queued => 1,
+            UploadFileState::Confirmed | UploadFileState::Cancelled => 2,
             _ => 0,
         });
         let fits = drive.files.iter().take_while(|file| {
@@ -215,11 +219,89 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
     }
 }
 
+/// The rows, packages and sums of one drive's reply.
+fn drive_rows(
+    window: UploadWindow,
+    grouping: bool,
+    now_ms: i64,
+    since_ms: Option<i64>,
+) -> (Vec<UploadFileProgress>, Vec<UploadPack>, UploadTotals) {
+    use CoreUploadFileState as State;
+    let mut omitted = UploadTotals::default();
+    let (files, mut packs) = if grouping {
+        group_listed_packs(
+            window.files,
+            &window.sent,
+            &window.unlisted,
+            &mut omitted,
+            now_ms,
+            since_ms,
+        )
+    } else {
+        (window.files, Vec::new())
+    };
+    for of in window.unlisted {
+        let mut totals = UploadTotals {
+            files: of.files,
+            ..UploadTotals::default()
+        };
+        if of.state == State::Confirmed {
+            let (files, bytes) = match since_ms {
+                Some(_) => (of.since_files, of.since_bytes),
+                None => (of.recent_files, of.recent_bytes),
+            };
+            totals.finished_files = files;
+            totals.finished_bytes = bytes;
+            totals.total_bytes = bytes;
+            totals.sent_bytes = bytes;
+        } else {
+            totals.active = of.files;
+            totals.total_bytes = of.bytes;
+            if of.state == State::Queued {
+                totals.queued_parts = of.parts;
+                totals.retrying = of.retrying;
+            }
+        }
+        omitted.merge(&totals);
+        let Some((id, _)) = of.pack else {
+            continue;
+        };
+        // group_listed_packs made it: an unsent file keeps its whole copy on screen
+        let Some(pack) = packs.iter_mut().find(|pack| pack.pack == id) else {
+            continue;
+        };
+        pack.files += of.files;
+        pack.bytes += of.bytes;
+        match of.state {
+            State::Queued => pack.sending += of.files,
+            _ => pack.paused += of.files,
+        }
+    }
+    (
+        files.into_iter().map(upload_file_info).collect(),
+        packs,
+        omitted,
+    )
+}
+
+#[cfg(test)]
+fn group_packs(
+    files: Vec<CoreUploadFileProgress>,
+    summed: &[SentPack],
+    omitted: &mut UploadTotals,
+    now_ms: i64,
+    since_ms: Option<i64>,
+) -> (Vec<CoreUploadFileProgress>, Vec<UploadPack>) {
+    group_listed_packs(files, summed, &[], omitted, now_ms, since_ms)
+}
+
 /// Takes the small files of a drive that groups them out of the rows: a packaged one is summed
 /// into its package, one still being copied is only counted. A failed one keeps its row too, for
 /// its retry. What leaves the rows is added to `omitted`.
-fn group_packs(
+fn group_listed_packs(
     files: Vec<CoreUploadFileProgress>,
+    summed: &[SentPack],
+    unlisted: &[UnlistedFiles],
     omitted: &mut UploadTotals,
     now_ms: i64,
     since_ms: Option<i64>,
@@ -268,6 +350,33 @@ fn group_packs(
             omitted.add_since(&upload_file_info(file), now_ms, since_ms);
         }
     }
+    for of in summed {
+        let (_, pack, recent) = packs.entry(of.pack).or_insert_with(|| {
+            let pack = UploadPack {
+                pack: of.pack,
+                ..UploadPack::default()
+            };
+            (of.first, pack, false)
+        });
+        pack.files += of.files;
+        pack.bytes += of.bytes;
+        pack.sent_files += of.files;
+        pack.sent_bytes += of.bytes;
+        *recent |= now_ms.saturating_sub(of.last_finished_ms) <= RECENT_FINISHED_MS;
+    }
+    for of in unlisted {
+        let Some((id, first)) = of.pack else {
+            continue;
+        };
+        let (_, _, recent) = packs.entry(id).or_insert_with(|| {
+            let pack = UploadPack {
+                pack: id,
+                ..UploadPack::default()
+            };
+            (first, pack, false)
+        });
+        *recent = true;
+    }
     // a copy stays whole on screen while any of it is unsent or just sent
     let shown: BTreeSet<u64> = packs
         .values()
@@ -280,6 +389,23 @@ fn group_packs(
         let at = file.finished_at_ms.filter(|_| part_of_shown);
         let at = at.unwrap_or(now_ms);
         omitted.add_since(&upload_file_info(file), at, since_ms);
+    }
+    for of in summed {
+        let (files, bytes) = if shown.contains(&of.first) {
+            (of.files, of.bytes)
+        } else if since_ms.is_some() {
+            (of.since_files, of.since_bytes)
+        } else {
+            (0, 0)
+        };
+        omitted.merge(&UploadTotals {
+            files: of.files,
+            finished_files: files,
+            finished_bytes: bytes,
+            total_bytes: bytes,
+            sent_bytes: bytes,
+            ..UploadTotals::default()
+        });
     }
     let mut last = BTreeMap::<u64, u64>::new();
     for (id, (first, _, _)) in &packs {
@@ -321,6 +447,14 @@ fn has_unsent(files: &[CoreUploadFileProgress]) -> bool {
             State::Queued | State::Sending | State::Pausing | State::Paused
         )
     })
+}
+
+fn window_has_unsent(window: &UploadWindow) -> bool {
+    has_unsent(&window.files)
+        || window
+            .unlisted
+            .iter()
+            .any(|of| of.state != CoreUploadFileState::Confirmed)
 }
 
 /// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
@@ -2169,6 +2303,23 @@ async fn off_runtime<R: Send + 'static>(
         .map_err(core_err)
 }
 
+/// Names sent per drive, so that a drive list still fits one frame.
+const LOST_PATHS: usize = 500;
+
+fn lost_files<T: Transport>(volume: &Vol<T>) -> Box<LostFiles> {
+    Box::new(match volume.lost_files() {
+        Ok(mut paths) => {
+            let total = paths.len() as u64;
+            paths.truncate(LOST_PATHS);
+            LostFiles { paths, total }
+        }
+        Err(e) => {
+            tracing::warn!("could not read the list of lost files: {e}");
+            LostFiles::default()
+        }
+    })
+}
+
 fn transfer_info(s: &VolumeStats) -> TransferInfo {
     TransferInfo {
         staged: s.queue.staged,
@@ -2196,6 +2347,7 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         staged_remote_bytes: s.storage.staged_remote_bytes,
         local_write_read_cache_bytes: s.storage.local_write_read_cache_bytes,
         local_write_staging_bytes: s.storage.local_write_staging_bytes,
+        ram_only_files: s.ram_only_files,
     }
 }
 
@@ -2493,19 +2645,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     cleanup_flushes += flushes;
                     let report = volume.clone();
                     // only unfinished parts are counted here: leave the confirmed files out
-                    let progress =
-                        tokio::task::spawn_blocking(move || report.upload_progress(i64::MAX));
-                    if let Ok(Ok((files, _))) = progress.await {
+                    let progress = tokio::task::spawn_blocking(move || {
+                        report.upload_progress_window(i64::MAX, None, 0, 0, 0)
+                    });
+                    if let Ok(Ok(window)) = progress.await {
                         let now_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
                         transfer_since(
                             &mut lock(&agent.transfers),
                             &id,
-                            has_unsent(&files),
+                            window_has_unsent(&window),
                             now_ms,
                         );
-                        queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
+                        let waiting: u64 = window
+                            .unlisted
+                            .iter()
+                            .filter(|of| of.state == CoreUploadFileState::Queued)
+                            .map(|of| of.parts)
+                            .sum();
+                        let files = window.files;
+                        queued_parts = queued_parts
+                            .saturating_add(queued_upload_parts(&files))
+                            .saturating_add(waiting);
                         in_flight_parts = in_flight_parts.saturating_add(
                             files
                                 .iter()
@@ -3724,6 +3886,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(())
     }
 
+    async fn dismiss_lost_files(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        if let Some(volume) = d.run.lock().await.volume.clone() {
+            volume.dismiss_lost_files().map_err(core_err)?;
+        }
+        self.emit_drive(&d).await;
+        Ok(ResponseBody::Ack)
+    }
+
     fn emit(&self, e: Event) {
         let _ = self.events.send(e);
     }
@@ -3774,6 +3945,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             mounted_at: run.mount_point(),
             last_error,
             partly_unmounted: run.partly_unmounted(),
+            lost: run.volume.as_ref().map(lost_files).unwrap_or_default(),
             sync_setting_damaged,
             password_hint: saved_hint(&self.paths.drive_dir(&d_id)).filter(|h| !h.is_empty()),
         }
@@ -5441,17 +5613,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let from_ms = lock(&self.transfers)
                 .get(&id)
                 .map_or(day_start_ms, |&since| since.min(day_start_ms));
-            let (stats, (core_files, _), confirmed_today) = off_runtime(move || {
+            // what transfer_since answers if the drive still has unsent files
+            let kept_since = lock(&self.transfers)
+                .get(&id)
+                .map_or(sampled_at_ms.saturating_sub(RECENT_FINISHED_MS), |&at| at);
+            let grouping = volume.bundle_limit() > 0;
+            let (stats, window, confirmed_today) = off_runtime(move || {
                 Ok((
                     reader.stats()?,
-                    reader.upload_progress(from_ms)?,
+                    reader.upload_progress_window(
+                        from_ms,
+                        grouping.then_some(BUNDLE_MAX_FILE),
+                        kept_since,
+                        sampled_at_ms.saturating_sub(RECENT_FINISHED_MS),
+                        ROWS_LISTED,
+                    )?,
                     reader.confirmed_since(day_start_ms)?,
                 ))
             })
             .await?;
             // the journal counts a part whole when it is sent: only a fallback for the rate
             let current_bytes = volume.uploaded_bytes().unwrap_or_else(|| {
-                core_files
+                window
+                    .files
                     .iter()
                     .filter(|file| file.state != CoreUploadFileState::Confirmed)
                     .fold(stats.queue.confirmed_bytes, |total, file| {
@@ -5480,16 +5664,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let since = transfer_since(
                 &mut lock(&self.transfers),
                 &id,
-                has_unsent(&core_files),
+                window_has_unsent(&window),
                 sampled_at_ms,
             );
-            let mut omitted = UploadTotals::default();
-            let (core_files, packs) = if volume.bundle_limit() > 0 {
-                group_packs(core_files, &mut omitted, sampled_at_ms, since)
-            } else {
-                (core_files, Vec::new())
-            };
-            let mut files: Vec<_> = core_files.into_iter().map(upload_file_info).collect();
+            let (mut files, packs, omitted) = drive_rows(window, grouping, sampled_at_ms, since);
             for ((cached_drive, node), file) in lock(&self.cancelled_uploads).iter() {
                 if cached_drive == &id && !files.iter().any(|active| active.node == *node) {
                     files.push(file.clone());
@@ -6811,6 +6989,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
             }
             PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
+            DismissLostFiles { drive } => self.dismiss_lost_files(&drive).await,
             ResumeAllUploads { drive } => self.resume_all_uploads(drive).await,
             ResumeUploadPack { drive, pack } => self.resume_upload_pack(drive, pack).await,
             CancelAllUploads { drive } => self.cancel_all_uploads(drive).await,
@@ -7080,8 +7259,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 chat_id,
             } => self.set_folder_channel(&drive, &folder, chat_id).await,
             ListFolderChannels { drive } => self.list_folder_channels(&drive).await,
-            Diagnostics { max_lines } => Ok(ResponseBody::Logs {
-                lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
+            body @ Diagnostics { .. } => Ok(ResponseBody::Logs {
+                lines: logging::diagnostics(&self.paths.logs_dir(), &body),
             }),
             Subscribe => Ok(ResponseBody::Subscribed), // answered by the server loop itself
             Shutdown => {

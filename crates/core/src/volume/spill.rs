@@ -877,23 +877,7 @@ impl<S: RemoteStorage> Volume<S> {
         )?;
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
-        let permit_started = Instant::now();
-        let Some(_permit) = upload_permits(
-            &self.inner.upload_slots,
-            &self.inner.upload_bytes,
-            remote_len,
-            &node_cancel,
-        )
-        .await?
-        else {
-            return Ok(Spilled::Superseded);
-        };
-        self.inner
-            .write_buffer_stats
-            .add_permit_wait(permit_started.elapsed());
-        if node_cancel.is_cancelled() {
-            return Ok(Spilled::Superseded);
-        }
+        let _permit;
         // held until the part is recorded, so the file shows "pausing" until it is confirmed
         let _finishing;
         // an earlier try under this identity may already have been accepted by the remote
@@ -940,6 +924,25 @@ impl<S: RemoteStorage> Volume<S> {
         let (remote, h, place) = if let Some(source) = reused {
             (source.remote, source.hashes, source.place)
         } else {
+            // only now: a part waiting for its copy check holds no upload slot
+            let permit_started = Instant::now();
+            let Some(permit) = upload_permits(
+                &self.inner.upload_slots,
+                &self.inner.upload_bytes,
+                remote_len,
+                &node_cancel,
+            )
+            .await?
+            else {
+                return Ok(Spilled::Superseded);
+            };
+            self.inner
+                .write_buffer_stats
+                .add_permit_wait(permit_started.elapsed());
+            if node_cancel.is_cancelled() {
+                return Ok(Spilled::Superseded);
+            }
+            _permit = permit;
             let (paused_now, finishing) = self.pause_gate(id, len);
             _finishing = finishing;
             if self.inner.queue.is_paused(id)? {

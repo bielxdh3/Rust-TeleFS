@@ -114,6 +114,8 @@ pub fn is_fault(kind: ErrorKind) -> bool {
 pub fn status_of_for_create(kind: ErrorKind) -> NtStatus {
     match kind {
         ErrorKind::NotFound => OBJECT_PATH_NOT_FOUND,
+        // refused after "Cancel all": the copy ends instead of going on with the next file
+        ErrorKind::Cancelled => REQUEST_ABORTED,
         other => status_of(other),
     }
 }
@@ -138,6 +140,15 @@ mod tests {
             0xC000_0240u32 as i32
         );
         assert_eq!(status_of_open_file(ErrorKind::NoSpace), DISK_FULL);
+    }
+
+    /// A create refused after "Cancel all" must end the copy, like a cancelled write.
+    #[test]
+    fn a_refused_create_aborts_the_request() {
+        assert_eq!(
+            status_of_for_create(ErrorKind::Cancelled),
+            0xC000_0240u32 as i32
+        );
     }
 
     #[test]

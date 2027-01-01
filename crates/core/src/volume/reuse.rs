@@ -114,12 +114,16 @@ impl<S: RemoteStorage> Volume<S> {
             .forward_part(namespace, &source.remote, source.hashes.read, upload_id)
             .await
         {
-            Ok(None) => match self.inner.storage.check_part(&source.remote).await {
-                Ok(()) => Ok((Some(source), true)),
-                Err(error) => {
+            Ok(None) => match self
+                .check_copies(std::slice::from_ref(&source.remote))
+                .await
+                .pop()
+            {
+                Some(Err(error)) => {
                     tracing::warn!("could not confirm a published part, uploading it: {error}");
                     Ok((None, false))
                 }
+                _ => Ok((Some(source), true)),
             },
             // its own message: the original may go. The seal travels with the bytes.
             Ok(Some(remote)) => {
