@@ -38,6 +38,8 @@ pub const TOAST_ERROR: Duration = Duration::from_secs(7);
 pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// How often Telegram is checked for an answer while no proxy is on.
+pub const TELEGRAM_CHECK_EVERY: Duration = Duration::from_secs(60);
 const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// The open log asks again this often.
 const LOGS_EVERY: Duration = Duration::from_secs(2);
@@ -559,6 +561,12 @@ pub enum Action {
     /// First-run screen done: remember it, and start with Windows unless the person opted out.
     FinishSetup,
     SetWriteMode(WriteMode),
+    /// Keep this proxy and use it at once.
+    SetProxy(telefs_ipc::proxy::ProxyForm),
+    TestProxy(telefs_ipc::proxy::ProxyForm),
+    /// Show the proxy settings, wherever the person is.
+    OpenProxy,
+    CloseProxy,
     SetWriteBufferMb(u16),
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
@@ -620,6 +628,10 @@ pub enum Effect {
 enum Pending {
     Status,
     DismissLostFiles,
+    GetProxy,
+    SetProxy,
+    TestProxy,
+    CheckTelegram,
     ListDrives,
     Transfers,
     UploadProgress,
@@ -827,6 +839,15 @@ fn date_start(text: &str, lang: Lang) -> Option<i64> {
 pub struct Model {
     /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
+    /// The saved proxy; `None` until the agent says, and with an agent that has none.
+    pub proxy: Option<telefs_ipc::proxy::ProxyInfo>,
+    proxy_asked: bool,
+    pub proxy_test: Option<telefs_ipc::proxy::ProxyCheck>,
+    /// The proxy card is shown in place of a screen before sign-in.
+    pub proxy_panel: bool,
+    /// There is internet, Telegram does not answer and no proxy is on.
+    pub telegram_unreachable: bool,
+    telegram_checked: Option<Instant>,
     /// Read every upload back before reporting it done.
     pub verify_uploads: bool,
     /// The recycle bin is also a folder in the drive.
@@ -1056,6 +1077,12 @@ impl Model {
             group_small_files: false,
             verify_uploads: true,
             trash_folder: true,
+            proxy: None,
+            proxy_asked: false,
+            proxy_test: None,
+            proxy_panel: false,
+            telegram_unreachable: false,
+            telegram_checked: None,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -1161,6 +1188,31 @@ impl Model {
                     LoginMethod::Phone => Screen::Login(LoginStep::Phone),
                 },
             },
+        }
+    }
+
+    pub fn testing_proxy(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::TestProxy))
+    }
+
+    /// Ask now and then, while someone is looking and no proxy is on.
+    fn check_telegram(&mut self) {
+        let due = self
+            .telegram_checked
+            .is_none_or(|at| self.now.saturating_duration_since(at) >= TELEGRAM_CHECK_EVERY);
+        if due
+            && self.window_visible
+            && self.connection == Connection::Online
+            && self.proxy.as_ref().is_some_and(|proxy| !proxy.enabled)
+            && !self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::CheckTelegram))
+        {
+            self.telegram_checked = Some(self.now);
+            self.request(RequestBody::CheckTelegram, Pending::CheckTelegram);
         }
     }
 
@@ -1317,6 +1369,7 @@ impl Model {
         self.now = now;
         self.unix_now = unix_now;
         self.toasts.retain(|t| t.until > now);
+        self.check_telegram();
         if self.log_copy_until.is_some_and(|until| until <= now) {
             self.log_copy_until = None;
         }
@@ -1409,6 +1462,12 @@ impl Model {
                 self.busy.retain(Busy::keep_after_disconnect);
                 self.agent_start_tried = false;
                 self.login.qr_started = false;
+                // another agent may answer now, older or newer
+                self.proxy = None;
+                self.proxy_asked = false;
+                self.proxy_test = None;
+                self.telegram_unreachable = false;
+                self.telegram_checked = None;
                 self.last_refresh = self.now;
                 self.request(RequestBody::Status, Pending::Status);
                 self.request(RequestBody::ListDrives, Pending::ListDrives);
@@ -2799,6 +2858,25 @@ impl Model {
                     self.effects.push(Effect::EnableAutostartByDefault);
                 }
             }
+            Action::SetProxy(proxy) => {
+                self.proxy_test = None;
+                self.request(RequestBody::SetProxy { proxy }, Pending::SetProxy);
+            }
+            Action::TestProxy(proxy) => {
+                if !self.testing_proxy() {
+                    self.proxy_test = None;
+                    self.request(RequestBody::TestProxy { proxy }, Pending::TestProxy);
+                }
+            }
+            Action::OpenProxy => {
+                if self.logged_in() {
+                    self.visit(Page::Settings);
+                    self.show_page(Page::Settings);
+                } else {
+                    self.proxy_panel = true;
+                }
+            }
+            Action::CloseProxy => self.proxy_panel = false,
             Action::SetWriteMode(mode) => {
                 self.set_write_settings(mode, self.prefs.write_buffer_mb);
             }
@@ -3490,6 +3568,49 @@ impl Model {
             (Pending::Status, Ok(ResponseBody::Status(s))) => {
                 self.set_auth(s.auth.clone());
                 self.agent = Some(s);
+                if !self.proxy_asked {
+                    self.proxy_asked = true;
+                    self.request(RequestBody::GetProxy, Pending::GetProxy);
+                }
+            }
+            // an older agent refuses the request, and then there is nothing to show
+            (Pending::GetProxy, r) => {
+                if let Ok(ResponseBody::Proxy { proxy }) = r {
+                    if proxy.enabled {
+                        self.telegram_unreachable = false;
+                    }
+                    self.proxy = Some(proxy);
+                    self.check_telegram();
+                }
+            }
+            (Pending::SetProxy, r) => {
+                match r {
+                    Ok(_) => {
+                        self.telegram_unreachable = false;
+                        // give the new connections a moment before asking again
+                        self.telegram_checked = Some(self.now);
+                        self.toast(ToastKind::Success, "Proxy settings saved.".to_owned());
+                        // a sign-in code asked for over the old connection is of no use
+                        if self.screen() == Screen::Login(LoginStep::Qr) {
+                            self.login.error = None;
+                            self.start_qr();
+                        }
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                }
+                self.request(RequestBody::GetProxy, Pending::GetProxy);
+            }
+            (Pending::TestProxy, r) => match r {
+                Ok(ResponseBody::ProxyChecked { result }) => self.proxy_test = Some(result),
+                Ok(_) => {}
+                Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+            },
+            (Pending::CheckTelegram, r) => {
+                // one asked before the proxy was switched on no longer counts
+                if let Ok(ResponseBody::TelegramReach { unreachable }) = r {
+                    self.telegram_unreachable =
+                        unreachable && self.proxy.as_ref().is_some_and(|proxy| !proxy.enabled);
+                }
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
                 self.drives = drives.into_iter().map(as_shown).collect();

@@ -410,6 +410,7 @@ mod tests {
             ("startup.rs", include_str!("startup.rs")),
             ("worker.rs", include_str!("worker.rs")),
             ("uploads.rs", include_str!("uploads.rs")),
+            ("proxy.rs", include_str!("proxy.rs")),
         ];
         let mut missing = Vec::new();
         let mut visible = Vec::new();

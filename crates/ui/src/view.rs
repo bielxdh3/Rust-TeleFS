@@ -97,7 +97,7 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
         Screen::Welcome => render_welcome(ui, model, &mut actions),
         Screen::Connecting => render_connection(ui, model, &mut actions, false),
         Screen::Offline => render_connection(ui, model, &mut actions, true),
-        Screen::Loading => render_loading(ui),
+        Screen::Loading => render_loading(ui, model, &mut actions),
         Screen::Login(step) => render_login(ui, model, cache, step, &mut actions),
         Screen::Main => {
             // not behind a dialog: it belongs to the screen it was opened on
@@ -439,12 +439,22 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
     });
 }
 
-fn render_loading(ui: &mut egui::Ui) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.32).max(32.0));
-        ui.add(egui::Spinner::new());
-        ui.add_space(theme::space::M);
-        widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+fn render_loading(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    // a saved login waits here while Telegram cannot be reached: the proxy is set from here
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.32).max(32.0));
+            ui.add(egui::Spinner::new());
+            ui.add_space(theme::space::M);
+            widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+            ui.add_space(theme::space::L);
+            ui.scope(|ui| {
+                ui.set_max_width(640.0);
+                if !crate::proxy::panel(ui, model, actions) {
+                    crate::proxy::link(ui, model, actions);
+                }
+            });
+        });
     });
 }
 
@@ -464,6 +474,13 @@ fn render_login(
 
         ui.scope(|ui| {
             ui.set_max_width(640.0);
+            if model.proxy_panel && model.proxy.is_some() {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    crate::proxy::panel(ui, model, actions);
+                });
+                return;
+            }
+            crate::proxy::recommend(ui, model, actions);
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     let qr_selected = model.login.method == LoginMethod::Qr;
@@ -483,6 +500,8 @@ fn render_login(
                     LoginStep::Password { hint } => render_password_step(ui, model, hint, actions),
                 }
             });
+            ui.add_space(theme::space::M);
+            crate::proxy::link(ui, model, actions);
         });
     });
 }
@@ -825,6 +844,10 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                 restore_outcome_banner(ui);
             }
             lost_files_banners(ui, model, actions);
+            if model.telegram_unreachable && model.page != Page::Settings {
+                ui.add_space(theme::space::S);
+                crate::proxy::recommend(ui, model, actions);
+            }
             ui.add_space(theme::space::S);
             let content_height = ui.available_height();
             ui.horizontal(|ui| {
@@ -2454,6 +2477,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::XS);
     ui.add_space(theme::space::L);
 
+    if model.telegram_unreachable {
+        crate::proxy::recommend(ui, model, actions);
+        crate::proxy::card(ui, model, actions);
+    }
+
     if let Some(error) = &model.update_error {
         widgets::card(ui, |ui| error_message(ui, error));
         ui.add_space(theme::space::M);
@@ -2636,6 +2664,10 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.add_space(theme::space::S);
     });
     ui.add_space(theme::space::M);
+
+    if !model.telegram_unreachable {
+        crate::proxy::card(ui, model, actions);
+    }
 
     widgets::card(ui, |ui| {
         widgets::title(ui, "How file copies are saved", 18.0);
