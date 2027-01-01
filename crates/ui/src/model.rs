@@ -1030,7 +1030,7 @@ pub(crate) fn localized_message(message: &str) -> String {
             count
         );
     }
-    if let Some(name) = message.strip_prefix(DIRECT_LEFT) {
+    if let Some(name) = message.strip_prefix(telefs_ipc::protocol::DIRECT_LEFT) {
         return tf!(
             "{} was not written from start to end, so it is sent in the background instead of directly.",
             name
