@@ -234,17 +234,18 @@ fun entryStream(archive: Archive, item: ArchivedItem): InputStream {
                 count = part.size
             } else {
                 while (count == 0 && !inflater.finished()) {
-                    if (inflater.needsInput()) {
-                        val part = if (taken < item.packed) packed(CHUNK) else ByteArray(0)
-                        if (part.isEmpty()) throw ZipRefused(Refusal.Damaged)
-                        inflater.setInput(part)
-                    }
                     count = try {
                         inflater.inflate(into, off, len)
                     } catch (_: DataFormatException) {
                         throw ZipRefused(Refusal.Damaged)
                     }
                     if (inflater.needsDictionary()) throw ZipRefused(Refusal.Damaged)
+                    // Only after an inflate that gave nothing: zlib can have taken all its input and still hold output.
+                    if (count == 0 && !inflater.finished() && inflater.needsInput()) {
+                        val part = if (taken < item.packed) packed(CHUNK) else ByteArray(0)
+                        if (part.isEmpty()) throw ZipRefused(Refusal.Damaged)
+                        inflater.setInput(part)
+                    }
                 }
             }
             if (count > 0) {

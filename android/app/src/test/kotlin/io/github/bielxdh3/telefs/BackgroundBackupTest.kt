@@ -29,7 +29,7 @@ private class SignedIn(private val state: LoginState) : Login(NoHandle) {
 }
 
 /** The real one cannot be made under Robolectric: its cleaner is refused from SDK 33. */
-private class QuietCancellation : Cancellation(NoHandle) {
+internal class QuietCancellation : Cancellation(NoHandle) {
     override fun cancel() = Unit
     override fun close() = Unit
 }

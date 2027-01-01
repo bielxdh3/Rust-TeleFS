@@ -23,6 +23,7 @@ import io.github.bielxdh3.telefs.Tab
 import io.github.bielxdh3.telefs.p
 import io.github.bielxdh3.telefs.writeDocx
 import java.io.File
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -39,7 +40,9 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DocxScreenTest {
     @get:Rule
-    val rule = createAndroidComposeRule<ComponentActivity>()
+    // The document is read on another thread. Effects are queued for the test's own, as the screen's
+    // thread does on a phone; by default they go on, and measure, on the reader's.
+    val rule = createAndroidComposeRule<ComponentActivity>(StandardTestDispatcher())
 
     private val model = AppModel()
     private val handedOut = mutableListOf<File>()
