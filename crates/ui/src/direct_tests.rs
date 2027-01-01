@@ -93,7 +93,9 @@ fn copying(mut ui: Ui, copies: u64) -> Ui {
 fn window(state: Ui) -> Harness<'static, Ui> {
     let mut harness = Harness::builder()
         .with_size(vec2(1_280.0, 1_400.0))
-        .with_context_setup(|ctx| crate::fonts::install(ctx))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
         .build_ui_state(
             |ui, state: &mut Ui| {
                 for action in render(ui, &mut state.model, &mut state.cache) {
