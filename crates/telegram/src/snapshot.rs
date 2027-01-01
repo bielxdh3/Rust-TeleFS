@@ -267,6 +267,10 @@ struct Posted {
     /// The master key sealed for recovery without the password: `telefs_core::crypto::recovery`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<Vec<u8>>,
+    /// The master key itself: the drive's password was removed. Anyone who can post in the
+    /// channel can write this, so a device checks it before believing it: [`crate::open_key`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_key: Option<Vec<u8>>,
 }
 
 /// A head message, and the recovery envelope it carries.
@@ -288,6 +292,9 @@ pub struct SnapshotStore<T> {
     key_envelope: Option<Vec<u8>>,
     password_hint: Option<String>,
     recovery: Option<Vec<u8>>,
+    password_removed: bool,
+    /// The `open_key` of the newest head read.
+    seen_open_key: std::sync::Mutex<Option<Vec<u8>>>,
     sync_position: Option<i64>,
     trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
@@ -305,6 +312,8 @@ impl<T: Transport> SnapshotStore<T> {
             key_envelope: None,
             password_hint: None,
             recovery: None,
+            password_removed: false,
+            seen_open_key: Default::default(),
             sync_position: None,
             trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
@@ -333,6 +342,29 @@ impl<T: Transport> SnapshotStore<T> {
     pub fn with_recovery(mut self, recovery: Option<Vec<u8>>) -> Self {
         self.recovery = recovery;
         self
+    }
+
+    /// Publish this store's key in the clear: the drive's password was removed. A head that
+    /// already carries that key keeps it either way.
+    pub fn with_password_removed(mut self, password_removed: bool) -> Self {
+        self.password_removed = password_removed;
+        self
+    }
+
+    /// The key the newest head this store last read carries in the clear. Not to be used before
+    /// [`crate::open_key::believes`] says so.
+    pub fn open_key_seen(&self) -> Option<MasterKey> {
+        let seen = self.seen_open_key.lock();
+        MasterKey::from_clear(seen.unwrap_or_else(|e| e.into_inner()).as_deref()?)
+    }
+
+    /// Whether the list `head` points at is sealed with this store's key.
+    pub async fn list_opens(&self, head: &Head) -> Result<bool, SnapshotError> {
+        match self.fetch(&head.snapshot).await {
+            Ok((_, _, encrypted)) => Ok(encrypted),
+            Err(SnapshotError::Decrypt | SnapshotError::PlaintextNotAllowed) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn with_sync_position(mut self, sync_position: Option<i64>) -> Self {
@@ -392,7 +424,10 @@ impl<T: Transport> SnapshotStore<T> {
             Some(v) if v > HEAD_VERSION => Err(self.refused(v)),
             _ => {
                 self.storage.set_newer_list(false);
-                Ok(Self::heads_in(pinned)?.into_iter().next())
+                let newest = Self::heads_in(pinned)?.into_iter().next();
+                let open_key = newest.as_ref().and_then(|(_, p)| p.open_key.clone());
+                *self.seen_open_key.lock().unwrap_or_else(|e| e.into_inner()) = open_key;
+                Ok(newest)
             }
         }
     }
@@ -484,9 +519,18 @@ impl<T: Transport> SnapshotStore<T> {
             let _ = self.storage.delete_message(msg.id).await;
             return Err(SnapshotError::HeadChanged);
         }
+        // Only ever the key the list is sealed with. What belonged to the password goes with it.
+        let carried = current.as_ref().and_then(|(_, p)| p.open_key.as_ref());
+        let open_key = (self.key.as_ref().map(MasterKey::to_clear))
+            .filter(|key| self.password_removed || carried == Some(key));
         let recovery = (self.recovery.clone())
             .or_else(|| current.as_ref()?.1.recovery.clone())
-            .filter(|envelope| self.key.is_some() && !envelope.is_empty());
+            .filter(|envelope| self.key.is_some() && !envelope.is_empty() && open_key.is_none());
+        // A device that never had the password keeps the envelope, which 1.2 and 2.0 open with.
+        let key_envelope = self.key_envelope.clone().or_else(|| {
+            open_key.as_ref()?;
+            current.as_ref()?.1.head.key_envelope.clone()
+        });
         let head = Head {
             v: HEAD_VERSION,
             seq: current.as_ref().map_or(1, |(_, p)| p.head.seq + 1),
@@ -508,12 +552,16 @@ impl<T: Transport> SnapshotStore<T> {
             prev_routing: current
                 .as_ref()
                 .map_or_else(RemoteRouting::default, |(_, p)| p.head.routing.clone()),
-            key_envelope: self.key_envelope.clone(),
+            key_envelope,
             password_hint: (self.password_hint.clone())
                 .or_else(|| current.as_ref()?.1.head.password_hint.clone())
-                .filter(|hint| self.key.is_some() && !hint.is_empty()),
+                .filter(|hint| self.key.is_some() && !hint.is_empty() && open_key.is_none()),
         };
-        let posted = Posted { head, recovery };
+        let posted = Posted {
+            head,
+            recovery,
+            open_key,
+        };
         let text = format!(
             "{HEAD_PREFIX}{}",
             serde_json::to_string(&posted).map_err(|e| TgError::Other(e.to_string()))?

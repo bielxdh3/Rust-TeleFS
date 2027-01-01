@@ -65,6 +65,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 mod recovery;
+mod removal;
 mod versions;
 
 type Vol<T> = Volume<TelegramStorage<T>>;
@@ -1084,6 +1085,8 @@ enum SyncPassState {
 }
 
 struct SnapCtx<T: Transport> {
+    id: String,
+    secrets: Arc<dyn SecretStore>,
     volume: Vol<T>,
     storage: TelegramStorage<T>,
     sync_send_gate: SyncSendGate,
@@ -1241,6 +1244,8 @@ impl<T: Transport> SnapCtx<T> {
 impl<T: Transport> Clone for SnapCtx<T> {
     fn clone(&self) -> Self {
         Self {
+            id: self.id.clone(),
+            secrets: self.secrets.clone(),
             volume: self.volume.clone(),
             storage: self.storage.clone(),
             sync_send_gate: self.sync_send_gate.clone(),
@@ -1558,6 +1563,7 @@ impl<T: Transport> SnapCtx<T> {
             .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
+        self.learn_removal(&store, latest.as_ref()).await;
         self.preserve_if_stale(latest).await
     }
 
@@ -1782,12 +1788,17 @@ impl<T: Transport> SnapCtx<T> {
     /// only once the publication has retired the oldest snapshot.
     async fn publish(&self) -> Result<SnapshotPublish, String> {
         let _one = self.lock.lock().await;
-        self.publish_held(None).await
+        self.publish_held(None, false).await
     }
 
     /// [`SnapCtx::publish`] with `lock` already held. `replacement` is a recovery envelope to
-    /// publish in place of the head's (empty for none).
-    async fn publish_held(&self, replacement: Option<&[u8]>) -> Result<SnapshotPublish, String> {
+    /// publish in place of the head's (empty for none); `removing` publishes the drive's key in
+    /// the clear, which takes its password off.
+    async fn publish_held(
+        &self,
+        replacement: Option<&[u8]>,
+        removing: bool,
+    ) -> Result<SnapshotPublish, String> {
         let envelope = key_envelope(&self.drive_dir).map_err(|e| e.message)?;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
             .with_key_envelope(envelope)
@@ -1799,6 +1810,9 @@ impl<T: Transport> SnapCtx<T> {
             .map_err(|e| e.to_string())?;
         let (latest, posted) =
             latest.map_or((None, None), |(head, envelope)| (Some(head), envelope));
+        self.learn_removal(&store, latest.as_ref()).await;
+        // Published with every head from then on, which puts it back where a release dropped it.
+        let password_removed = removing || removal::removed(&self.drive_dir);
         if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
             return Ok(SnapshotPublish::Conflict(conflict));
         }
@@ -1831,7 +1845,8 @@ impl<T: Transport> SnapCtx<T> {
         };
         let store = store
             .with_sync_position(sync_position)
-            .with_recovery(recovery);
+            .with_recovery(recovery)
+            .with_password_removed(password_removed);
         let routing = self.backup_routing();
         let head = match store
             .publish_if_head(&bytes, export_ms, routing, expected_head)
@@ -2956,6 +2971,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     rec.encrypted && rec.options.remember_password,
                 )
             };
+            if let Some(key) = removal::open_key(&self.paths.drive_dir(&id)) {
+                d.run.lock().await.key = Some(key);
+                continue;
+            }
             if !wanted {
                 continue;
             }
@@ -3268,7 +3287,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 (r.options.auto_mount, r.encrypted)
             };
             // a password this PC remembers has already opened the drive
-            let locked = enc && d.run.lock().await.key.is_none();
+            let mut locked = enc && d.run.lock().await.key.is_none();
+            if locked
+                && !allow_pending_local
+                && self.auth.state() == AuthState::LoggedIn
+                && let Some(key) = self.clear_key(&d).await
+            {
+                d.run.lock().await.key = Some(key);
+                locked = false;
+                self.emit_drive(&d).await;
+            }
             let can_mount_from_pending = allow_pending_local
                 && self
                     .session_pending
@@ -3805,6 +3833,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     fn snap_ctx(&self, d: &Drive<T>, run: &Running<T>) -> Option<SnapCtx<T>> {
         let id = lock(&d.rec).id.clone();
         Some(SnapCtx {
+            id: id.clone(),
+            secrets: self.secrets.clone(),
             volume: run.volume.clone()?,
             storage: run.storage.clone()?,
             sync_send_gate: run.sync_send_gate.clone()?,
@@ -4041,7 +4071,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             DriveState::Mounted
         } else if restore_error.is_some() || run.last_error.is_some() {
             DriveState::Error
-        } else if rec.encrypted && run.key.is_none() {
+        } else if rec.encrypted
+            && run.key.is_none()
+            && !removal::removed(&self.paths.drive_dir(&rec.id))
+        {
             DriveState::Locked
         } else {
             DriveState::Stopped
@@ -4078,7 +4111,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lost: run.volume.as_ref().map(lost_files).unwrap_or_default(),
             sync_setting_damaged,
             password_hint: saved_hint(&self.paths.drive_dir(&d_id)).filter(|h| !h.is_empty()),
-            password_removed: false,
+            password_removed: removal::removed(&self.paths.drive_dir(&d_id)),
         }
     }
 
@@ -4233,6 +4266,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 },
             ));
         }
+        // The password may have been removed on another device, which the head says.
+        if run.key.is_none() && !local_startup_mount && rec.encrypted {
+            let (relocked, found) = self.off_lock(d, run, self.clear_key(d)).await?;
+            run = relocked;
+            run.key = found.or(run.key.take());
+            rec = lock(&d.rec).clone();
+        }
         if rec.encrypted && run.key.is_none() {
             return Err(err(
                 ErrorCode::Locked,
@@ -4311,18 +4351,33 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             let staged = tmp.join(format!("restore-{}.db", rec.id));
             let _ = std::fs::remove_file(&staged);
-            let store = SnapshotStore::new(storage.clone(), run.key.clone())
-                .with_trusted_legacy_routing(RemoteRouting {
-                    folder_channels: rec.folder_channels.clone(),
-                    known_channels: rec.known_channels.clone(),
-                });
-            let (relocked, restored) = self
+            let routing = RemoteRouting {
+                folder_channels: rec.folder_channels.clone(),
+                known_channels: rec.known_channels.clone(),
+            };
+            let lists = |key| {
+                SnapshotStore::new(storage.clone(), key)
+                    .with_trusted_legacy_routing(routing.clone())
+            };
+            let store = lists(run.key.clone());
+            let (relocked, mut restored) = self
                 .off_lock(d, run, store.restore_to_with_routing(&staged))
                 .await
                 .inspect_err(|_| {
                     let _ = std::fs::remove_file(&staged);
                 })?;
             run = relocked;
+            // A drive added here and never unlocked may have had its password removed since.
+            if matches!(restored, Err(SnapshotError::KeyRequired)) {
+                let (relocked, found) = self.off_lock(d, run, self.clear_key(d)).await?;
+                run = relocked;
+                if let Some(key) = found {
+                    run.key = Some(key.clone());
+                    let store = lists(Some(key));
+                    let again = store.restore_to_with_routing(&staged);
+                    (run, restored) = self.off_lock(d, run, again).await?;
+                }
+            }
             // settings may have changed while the lock was free
             rec = lock(&d.rec).clone();
             match restored {
@@ -4364,6 +4419,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         .await
         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
         .map_err(core_err)?;
+        if removal::removed(&drive_dir) {
+            volume.set_sealing(false);
+        }
         if !rec.pending_remote_view_removals.is_empty() {
             // a chat still listed had its removal stopped half way: its folder stays
             let listed: HashSet<_> = lock(&self.imported_chats)
@@ -4427,6 +4485,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
             .map_err(|e| err(ErrorCode::Internal, format!("mount failed: {e}")))?;
         let snap = SnapCtx {
+            id: rec.id.clone(),
+            secrets: self.secrets.clone(),
             volume: volume.clone(),
             storage: storage.clone(),
             sync_send_gate: sync_send_gate.clone(),
@@ -5633,7 +5693,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 StorageConfig::default(),
                 CancellationToken::new(),
             );
-            let latest = SnapshotStore::new(storage, None).latest().await;
+            let store = SnapshotStore::new(storage, None);
+            let latest = store.latest().await;
+            // A drive whose password was removed opens with none.
+            if store.open_key_seen().is_some()
+                && let Some(key) = self.clear_key(&d).await
+            {
+                d.run.lock().await.key = Some(key);
+            }
             // only a convenience: what fails here does not undo the drive
             if let Ok(Some((_, head))) = latest
                 && let Some(hint) = head.password_hint
@@ -6587,6 +6654,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         delete_encrypted: bool,
     ) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
+        // Turning it off may delete files that open without a password, so a removal made on
+        // another device is looked for first.
+        if removal::removed(&self.paths.drive_dir(id))
+            || (!enabled && self.clear_key(&d).await.is_some())
+        {
+            return Err(err(ErrorCode::Conflict, PASSWORD_REMOVED));
+        }
         let mounted = self.stop_for_change(&d).await?;
         let changed = self
             .set_encryption(id, enabled, password, delete_encrypted)
@@ -6643,6 +6717,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     let (relocked, latest) = self.off_lock(&d, run, store.latest()).await?;
                     run = relocked;
                     let latest = latest.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                    if store.open_key_seen().is_some() {
+                        let (relocked, found) = self.off_lock(&d, run, self.clear_key(&d)).await?;
+                        run = relocked;
+                        if found.is_some() {
+                            return Err(err(ErrorCode::Conflict, PASSWORD_REMOVED));
+                        }
+                    }
                     if let Some((_, head)) = latest.filter(|(_, head)| head.encrypted) {
                         if let Some(hint) = &head.password_hint {
                             keep_hint(&self.paths.drive_dir(id), hint)?;
@@ -7760,6 +7841,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 hint,
             } => {
                 let d = self.need_drive(&drive)?;
+                if removal::removed(&self.paths.drive_dir(&drive)) {
+                    return Err(err(ErrorCode::Conflict, NO_PASSWORD));
+                }
                 // the old one too: a backup may still carry the key it opens
                 let chosen = checked_hint(hint.as_ref(), &[&new, &old])?;
                 let run = d.run.lock().await;
@@ -7798,16 +7882,27 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     return Err(err(ErrorCode::Conflict, "the drive is not encrypted"));
                 }
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
-                let key = unlock_key(&ks, password.expose()).map_err(core_err)?;
-                run.key = Some(key);
-                self.remember_password(&d, &password);
-                drop(run);
+                match unlock_key(&ks, password.expose()) {
+                    Ok(key) => {
+                        run.key = Some(key);
+                        if !removal::removed(&self.paths.drive_dir(&drive)) {
+                            self.remember_password(&d, &password);
+                        }
+                        drop(run);
+                    }
+                    // A drive whose password was removed opens whatever was typed.
+                    Err(error) => {
+                        drop(run);
+                        let Some(key) = self.clear_key(&d).await else {
+                            return Err(core_err(error));
+                        };
+                        d.run.lock().await.key = Some(key);
+                    }
+                }
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
-            RemovePassword { .. } => {
-                Err(err(ErrorCode::Conflict, telefs_ipc::protocol::NO_PASSWORD))
-            }
+            RemovePassword { drive, password } => self.remove_password(&drive, &password).await,
             GetRecovery { drive } => self.recovery_info(&drive).await,
             ConfirmRecoveryKey { drive } => self.confirm_recovery_key(&drive),
             RecoveryHeld { drive } => self.recovery_held(&drive),

@@ -291,6 +291,7 @@ mod dirty;
 mod future_sizes;
 mod import;
 mod offline;
+mod open_key;
 mod preview;
 mod reuse;
 pub(crate) use preview::PREVIEW_DIR;
@@ -308,6 +309,7 @@ pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
 pub use import::{ImportOptions, ImportReport};
+pub use open_key::sealed_part_opens;
 pub use trash::TrashEntry;
 pub use upload_progress::{
     SentPack, UnlistedFiles, UploadFileProgress, UploadFileState, UploadWindow,
@@ -467,7 +469,7 @@ struct Inner<S> {
     /// Largest part uploaded from RAM; a part size a person chose raises or lowers it.
     memory_part_cap: AtomicU64,
     /// The part size each file being uploaded started with: a new setting is for later files.
-    pinned_parts: Mutex<HashMap<NodeId, u64>>,
+    pinned_parts: Mutex<HashMap<NodeId, (u64, u64, u64)>>,
     /// The RAM buffer asked for. The cache's cap stays at least one pinned part above zero.
     staging_wanted: AtomicU64,
     db: Db,
@@ -478,6 +480,8 @@ struct Inner<S> {
     storage: Arc<S>,
     cfg: VolumeConfig,
     cipher: Option<Arc<BlockCipher>>,
+    /// New files are sealed: see [`Volume::set_sealing`].
+    seals: AtomicBool,
     /// Publications with a put in flight (an import, a spill part). Their journal rows are not
     /// orphans, whatever the file's current publication has become (F13).
     live: Live,
@@ -1031,6 +1035,7 @@ impl<S: RemoteStorage> Volume<S> {
                 previews,
                 recent_runs: Mutex::default(),
                 cfg,
+                seals: AtomicBool::new(cipher.is_some()),
                 cipher,
                 handles: Mutex::default(),
                 next_handle: AtomicU64::new(1),
@@ -2056,7 +2061,7 @@ impl<S: RemoteStorage> Volume<S> {
         };
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         let mut waiting_logged = false;
-        let part_size = self.file_geometry(id).2.max(1);
+        let part_size = self.file_part_size(id).max(1);
         while *applied < data.len() {
             let written = *applied;
             ensure_running(stop)?;
@@ -2891,7 +2896,7 @@ impl<S: RemoteStorage> Volume<S> {
         let (overhead, bs, ps) = {
             let _st = lock(&guard);
             let geometry = self.file_geometry(id);
-            self.pin_part_size(id, geometry.2);
+            self.pin_geometry(id, geometry);
             geometry
         };
         if !self
@@ -3042,8 +3047,8 @@ impl<S: RemoteStorage> Volume<S> {
                     &guard,
                     epoch0,
                     (attempt.offset, attempt.len, attempt.block_size),
-                    self.inner.cipher.as_ref().map(|cipher| CryptCtx {
-                        cipher: cipher.clone(),
+                    self.sealer(attempt.overhead).map(|cipher| CryptCtx {
+                        cipher,
                         node: id,
                         version: target,
                         part: attempt.idx,
@@ -3220,8 +3225,8 @@ impl<S: RemoteStorage> Volume<S> {
                     &guard,
                     epoch0,
                     (offset, len, bs),
-                    self.inner.cipher.as_ref().map(|cipher| CryptCtx {
-                        cipher: cipher.clone(),
+                    self.sealer(overhead).map(|cipher| CryptCtx {
+                        cipher,
                         node: id,
                         version: target,
                         part: idx,

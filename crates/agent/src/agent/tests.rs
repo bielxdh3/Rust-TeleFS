@@ -351,6 +351,8 @@ async fn disabling_sync_stops_active_and_queued_passes_before_they_publish_or_re
     let sync_file = dir.path().join("sync");
     std::fs::write(&sync_file, "on\nPC-A").unwrap();
     let ctx = SnapCtx {
+        id: "d1".into(),
+        secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
         volume: volume.clone(),
         storage,
         sync_send_gate: SyncSendGate::new(true),
@@ -429,6 +431,8 @@ async fn sync_off_while_waiting_for_upload_slot_does_not_start_document_send() {
     let sync_file = dir.path().join("sync");
     std::fs::write(&sync_file, "on\nPC-A").unwrap();
     let ctx = SnapCtx {
+        id: "d1".into(),
+        secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
         volume: volume.clone(),
         storage,
         sync_send_gate: SyncSendGate::new(true),
@@ -504,6 +508,8 @@ async fn sync_off_while_part_send_is_suspended_does_not_start_document_send() {
     let sync_file = dir.path().join("sync");
     std::fs::write(&sync_file, "on\nPC-A").unwrap();
     let ctx = SnapCtx {
+        id: "d1".into(),
+        secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
         volume: volume.clone(),
         storage,
         sync_send_gate: SyncSendGate::new(true),

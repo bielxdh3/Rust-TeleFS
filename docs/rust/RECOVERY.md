@@ -123,3 +123,79 @@ card of a mounted drive, and "Forgot the password?" is where a password is asked
 | damaged or unknown envelope | `integrity` |
 | set-up on a phone that does not publish the drive | `read_only` |
 | set-up while files are still uploading; removing one method while both are required | `wrong_state` |
+
+# Design: take a drive's password off (2.2)
+
+## What it does
+
+The drive stops asking for a password, on every device, and nothing is uploaded again:
+
+- the head gets one optional field, `open_key`: the master key itself, not wrapped;
+- files that were already sealed stay sealed, and open with that key;
+- new files are not encrypted;
+- the file list and the change log stay sealed with the same key, and `key_envelope` stays, so
+  1.2 and 2.0 go on opening the drive with the old password;
+- the password hint, the remembered password, the recovery envelope and both recovery halves go.
+
+The current password has to be typed, also when the drive is open or the password is remembered.
+A password cannot be set again on such a drive, and recovery and password changes do not apply.
+
+## What removal exposes
+
+**Anyone who can read the drive's channel can read everything on the drive**: the files sent from
+then on, which are not encrypted, and every file sent before, because the key is beside them. That
+includes the names, folders, versions and the recycle bin.
+
+It cannot be taken back. The key has been in the channel, and a copy of that head (forwarded,
+exported, saved by someone with access, or kept in Telegram's recent actions log) still holds it.
+The drive's key never changes: only a new drive gets a new one.
+
+Older messages in the channel are not rewritten:
+
+- sealed parts stay as they are, and the published key opens them;
+- heads from before the removal hold no key, but the ones that carried a password hint or a
+  recovery envelope are deleted only as new heads replace them. A copy of one still holds the
+  envelope, which no longer matters: the key it opens is published;
+- the password still opens `key_envelope`, so whoever knew it keeps the access they had.
+
+## When a device believes the field
+
+Anyone who can post in the channel can write `open_key`. A device uses it only when:
+
+1. it opens the sealed list the head points at;
+2. it is the same key as the one the device has, if it has it (the drive is open, or unlocked);
+3. otherwise, it opens what is sealed in the device's own catalog, if the device has one. A list
+   made up to fit a planted key cannot pass this.
+
+If not, nothing on the device changes and the drive still asks for its password. A device that has
+never seen the drive has only the first check to go by, as it has for the rest of the head.
+
+## Order of the steps
+
+1. Check the typed password.
+2. Publish the head with the field, without the hint and the recovery envelope.
+3. Read it back.
+4. Publish once more, so that the head with the hint and the envelope is deleted.
+5. Forget the hint, the recovery secrets and the remembered password, and keep the key
+   (`open.key` in the drive's folder on the device). The key is written last.
+6. Send new files in the clear.
+
+Stopped before 2 arrives, the drive has its password, as before. Stopped after, the next look at
+the head takes it from there (step 5). At every point each sealed file has its key, on the device
+and in the channel's `key_envelope`.
+
+A file already on its way keeps one mode from its first part to its last: a file with sealed parts
+stays sealed, also when it is edited later, and only what changed is sent. A copy of an old file
+made by reading and writing it is a new file: it is uploaded, in the clear.
+
+## Other devices and older releases
+
+- A phone learns of a removal when it opens or syncs the drive, and when it adds it. A PC does at
+  start, when it mounts, adds or fails to unlock the drive, and while the drive is mounted.
+- A device that learned the key keeps it, and goes on opening the drive without a password.
+- An older release that publishes the head drops the field. A device that may publish the drive
+  puts it back with its next head. Until then a device that never saw the drive asks for the
+  password, which still opens it.
+- An older release goes on asking for the password, and what it writes is sealed as before.
+- Only a device that may publish the drive's list takes the password off: on a phone, the one that
+  posted the head; on a PC, a mounted drive whose head it may publish.

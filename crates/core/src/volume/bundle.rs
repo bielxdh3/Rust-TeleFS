@@ -311,7 +311,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Does `id` go to the gatherer: to share a document or, with grouping off, only because
     /// it may be a copy.
     pub(super) fn bundles(&self, id: NodeId) -> Result<bool> {
-        let (overhead, block_size, room) = self.part_geometry();
+        let (overhead, block_size, room) = self.file_geometry(id);
         let size = match self.inner.catalog.get(id) {
             Ok(node) => node.size,
             Err(CoreError::NotFound) => return Ok(false),
@@ -926,7 +926,7 @@ impl<S: RemoteStorage> Volume<S> {
         publication_id: UploadId,
         data: &mut Vec<u8>,
     ) -> Result<(PartHashes, u64, u64)> {
-        let (overhead, bs, _) = self.part_geometry();
+        let (overhead, bs, _) = self.file_geometry(id);
         let (len, target) = (node.size, node.version + 1);
         let ent = self
             .inner
@@ -935,8 +935,8 @@ impl<S: RemoteStorage> Volume<S> {
             .filter(|e| e.dirty)
             .ok_or_else(|| CoreError::Integrity("dirty cache entry vanished".into()))?;
         let rv = self.remote_view(node, ent.base_len)?;
-        let crypt = self.inner.cipher.as_ref().map(|cipher| CryptCtx {
-            cipher: cipher.clone(),
+        let crypt = self.sealer(overhead).map(|cipher| CryptCtx {
+            cipher,
             node: id,
             version: target,
             part: 0,
