@@ -1024,9 +1024,18 @@ fn page(
     };
     let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
     let limit = state.upload_limit;
+    // our limit can only hold what is being sent, and not while Telegram asks to wait
+    let held = limit > 0
+        && state.telegram_wait_secs == 0
+        && visible_files.iter().any(|(_, file)| {
+            matches!(
+                effective_state(file),
+                UploadFileState::Sending | UploadFileState::Pausing
+            )
+        });
     let figure = if all_paused {
         tr("Paused").into_owned()
-    } else if limit > 0 && speed == 0 && ring == RingState::Active {
+    } else if held && speed == 0 {
         // between two chunks of a slow limit: held back, not stopped
         tr("Limited").into_owned()
     } else {

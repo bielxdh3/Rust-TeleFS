@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 0.1 MB/s: slower, and a part would not end within the time one upload attempt may take.
+/// 0.1 MB/s, about one 512 KiB chunk every five seconds: less is a typing mistake.
 pub const MIN_SPEED_LIMIT: u64 = 100_000;
 /// 10 000 MB/s, far above any connection: more is a typing mistake.
 pub const MAX_SPEED_LIMIT: u64 = 10_000_000_000;
