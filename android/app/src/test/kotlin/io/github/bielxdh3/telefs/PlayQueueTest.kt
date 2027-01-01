@@ -93,6 +93,13 @@ class PlayQueueTest {
         assertEquals(Sleep.Off, queue.sleep)
     }
 
+    /** A type added to [PLAYABLE] fails here until it is said to be heard or watched. */
+    @Test
+    fun everyPlayableTypeIsEitherAudioOrVideo() {
+        assertEquals(emptyList<String>(), PLAYABLE.filter { (it in AUDIO) == (it in VIDEO) })
+        assertEquals(PLAYABLE, AUDIO + VIDEO)
+    }
+
     @Test
     fun aFileNoLongerOnTheDriveIsPassedOver() {
         assertEquals(4, PlayQueue(files, 2).keep(setOf(1, 2, 4, 5)).next(random)!!.current)

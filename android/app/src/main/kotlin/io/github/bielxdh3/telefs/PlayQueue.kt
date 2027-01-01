@@ -75,7 +75,8 @@ data class Playback(val queue: PlayQueue, val loaded: Int, val playing: Boolean 
     val pending get() = queue.current != loaded
 }
 
-private val AUDIO = setOf("mp3", "m4a", "ogg", "wav", "flac")
+internal val AUDIO = setOf("mp3", "m4a", "ogg", "wav", "flac")
+internal val VIDEO = setOf("mp4", "webm", "mkv", "3gp")
 
 /** True for audio, false for video, null for what is not played here. */
 private fun audio(name: String): Boolean? {
