@@ -121,7 +121,13 @@ class UploadService : Service() {
             },
             UploadHost.io,
         )
-        LiveJobs.changed = ::showJobs
+        LiveJobs.changed = {
+            showJobs()
+            if (LiveJobs.jobs.isEmpty()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(lastStart)
+            }
+        }
     }
 
     private val rules by lazy { PhoneRules(this, UploadHost.policy) }
@@ -186,8 +192,10 @@ class UploadService : Service() {
         if (job == null) {
             ticking?.cancel()
             manager.cancel(JOB_ID)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(lastStart)
+            if (!uploading) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(lastStart)
+            }
             return
         }
         if (ticking?.isActive != true) {

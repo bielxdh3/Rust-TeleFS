@@ -81,7 +81,7 @@ fun ViewerScreen(model: AppModel, copy: File) {
                 "doc" -> Unreadable()
                 "xlsx" -> Spreadsheet(copy)
                 "pptx" -> Presentation(copy)
-                "xls", "ppt" -> Unreadable()
+                "xls", "ppt" -> Loading()
                 in TEXT -> Plain(copy)
                 in PLAYABLE -> Player(copy)
                 else -> Photo(copy)

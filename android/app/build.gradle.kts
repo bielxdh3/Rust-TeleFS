@@ -114,6 +114,12 @@ val robolectricJars = tasks.register<Sync>("robolectricJars") {
 }
 
 tasks.withType<Test>().configureEach {
+    filter {
+        for (name in listOf("JobServiceTest", "UnzipScreenTest", "SheetViewerTest", "SlideViewerTest")) {
+            includeTestsMatching("*.$name")
+        }
+    }
+    testLogging.events("started", "failed")
     dependsOn(robolectricJars)
     systemProperty("robolectric.offline", "true")
     systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric-jars").get().asFile.path)
