@@ -16,6 +16,8 @@
 pub mod backend;
 pub mod copy;
 pub mod crash;
+#[cfg(test)]
+mod direct_tests;
 #[doc(hidden)]
 pub mod fake;
 pub mod fonts;

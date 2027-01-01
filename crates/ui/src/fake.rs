@@ -994,4 +994,71 @@ mod tests {
             Ok(true)
         );
     }
+
+    /// The fake has no Explorer: turning direct upload on for a mounted drive starts a copy.
+    #[test]
+    fn a_direct_copy_shows_in_uploads_pauses_and_ends_with_the_drive() {
+        let a = FakeAgent::demo();
+        let copies = || match run(&a, RequestBody::Transfers { drive: None }).unwrap() {
+            ResponseBody::Transfers { transfers } => {
+                transfers.iter().map(|t| t.stats.direct_copies).sum::<u64>()
+            }
+            other => panic!("{other:?}"),
+        };
+        let rows = || match run(&a, RequestBody::UploadProgress { drive: None }).unwrap() {
+            ResponseBody::UploadProgress { drives } => {
+                drives.into_iter().flat_map(|d| d.files).collect::<Vec<_>>()
+            }
+            other => panic!("{other:?}"),
+        };
+        let turn_on = || {
+            run(
+                &a,
+                RequestBody::SetDirectUpload {
+                    drive: "photos".into(),
+                    on: true,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!((copies(), rows().len()), (0, 0));
+        turn_on();
+        assert_eq!(copies(), 1);
+        let row = rows().remove(0);
+        let direct = row.direct.unwrap();
+        assert!(direct.resumed_bytes > 0 && row.bytes_sent >= direct.resumed_bytes);
+        run(
+            &a,
+            RequestBody::SetUploadPaused {
+                drive: "photos".into(),
+                node: row.node,
+                path: row.path.clone(),
+                publication_id: row.publication_id,
+                paused: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(rows()[0].state, UploadFileState::Paused);
+        assert_eq!(rows()[0].direct.unwrap().wait, Some(DirectWait::Paused));
+        run(
+            &a,
+            RequestBody::CancelUploadExact {
+                drive: "photos".into(),
+                node: row.node,
+                path: row.path,
+                publication_id: row.publication_id,
+            },
+        )
+        .unwrap();
+        assert_eq!((copies(), rows().len()), (0, 0));
+        turn_on();
+        run(
+            &a,
+            RequestBody::Unmount {
+                drive: "photos".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!((copies(), rows().len()), (0, 0));
+    }
 }
