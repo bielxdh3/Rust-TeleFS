@@ -1874,6 +1874,22 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_without_direct_upload_is_read_as_off() {
+        let options: DriveOptions = serde_json::from_str(
+            r#"{"mount_point":"X:","label":"a","cache_limit":1000000000,"auto_mount":false}"#,
+        )
+        .unwrap();
+        assert!(!options.direct_upload);
+        let row: UploadFileProgress = serde_json::from_str(
+            r#"{"node":1,"path":"/a","name":"a","size":1,"part_size_bytes":1,"total_parts":1,
+                "confirmed_parts":0,"in_flight_parts":0,"started_at_ms":null,
+                "finished_at_ms":null,"bytes_sent":0,"state":"queued","retries":0}"#,
+        )
+        .unwrap();
+        assert_eq!(row.direct, None);
+    }
+
+    #[test]
     fn transfer_info_from_an_older_agent_still_parses() {
         let old = r#"{"staged":0,"queued":0,"uploading":0,"failed":0,"unverified":0,"pending_bytes":0,"failed_bytes":0,"confirmed_bytes":5,"retries":0,"obsolete_parts":0,"cache_used":0,"cache_limit":9,"cache_dirty_bytes":0}"#;
         let info: TransferInfo = serde_json::from_str(old).unwrap();

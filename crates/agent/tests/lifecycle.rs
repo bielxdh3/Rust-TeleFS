@@ -12841,3 +12841,86 @@ async fn a_queued_file_goes_once_the_file_list_can_be_read() {
     assert_eq!(volume.stats().unwrap().queue.retries, 0);
     fx.agent.shutdown().await;
 }
+
+// ---------- direct upload ----------
+
+async fn set_direct(a: &Ag, id: &str, on: bool) {
+    ok(
+        a,
+        RequestBody::SetDirectUpload {
+            drive: id.into(),
+            on,
+        },
+    )
+    .await;
+}
+
+async fn direct_copies(a: &Ag, id: &str) -> u64 {
+    match ok(
+        a,
+        RequestBody::Transfers {
+            drive: Some(id.into()),
+        },
+    )
+    .await
+    {
+        ResponseBody::Transfers { transfers } => transfers[0].stats.direct_copies,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_upload_is_turned_on_for_a_mounted_drive_and_kept() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Direct", "X:").await;
+    assert!(!drive.options.direct_upload, "off by default");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let before = volume.create("/before.bin").unwrap();
+    assert!(!volume.direct_begin(before, 5 << 20).unwrap());
+
+    set_direct(&fx.agent, &drive.id, true).await;
+    let h = volume.create("/after.bin").unwrap();
+    assert!(
+        volume.direct_begin(h, 5 << 20).unwrap(),
+        "a copy that starts now is direct, with no remount"
+    );
+    volume.direct_cancel(h).unwrap();
+    match ok(&fx.agent, RequestBody::ListDrives).await {
+        ResponseBody::Drives { drives } => assert!(drives[0].options.direct_upload),
+        other => panic!("{other:?}"),
+    }
+    let saved = load_drives(&fx.paths.drives_file()).unwrap();
+    assert!(saved[0].options.direct_upload);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmounting_interrupts_a_running_direct_copy_and_no_file_appears() {
+    const MIB: usize = 1 << 20;
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Direct", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    set_direct(&fx.agent, &drive.id, true).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let h = volume.create("/half.bin").unwrap();
+    assert!(volume.direct_begin(h, 5 * MIB as u64).unwrap());
+    volume.write(h, 0, &vec![7; 3 * MIB]).await.unwrap();
+    assert_eq!(direct_copies(&fx.agent, &drive.id).await, 1);
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        volume
+            .write(h, 3 * MIB as u64, &vec![7; MIB])
+            .await
+            .is_err()
+    );
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[1].1.clone();
+    assert!(volume.stat("/half.bin").is_err(), "no file appears");
+}

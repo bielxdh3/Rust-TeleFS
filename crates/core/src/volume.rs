@@ -289,6 +289,8 @@ impl<S: RemoteStorage> Drop for Claim<S> {
 
 mod bundle;
 mod direct;
+#[cfg(test)]
+mod direct_tests;
 mod dirty;
 #[cfg(test)]
 mod future_sizes;

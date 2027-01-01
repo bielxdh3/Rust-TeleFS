@@ -273,6 +273,9 @@ struct Inner {
     turnstiles: [Option<std::sync::Arc<tokio::sync::Semaphore>>; 3],
     /// Bytes an identified put reads before it waits for the gate.
     stall_after: Option<(u64, std::sync::Arc<tokio::sync::watch::Sender<bool>>)>,
+    /// Identified puts still to be stored and then answered with an error.
+    lose_answers: u32,
+    wait_remaining: Option<Duration>,
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -314,6 +317,16 @@ impl MemoryStorage {
             when: When::Always,
             fault,
         });
+    }
+
+    /// Store the next `count` identified puts and report each as failed: the answer was lost.
+    pub fn lose_answers(&self, count: u32) {
+        self.inner().lose_answers = count;
+    }
+
+    /// What [`RemoteStorage::wait_remaining`] reports, as a remote that asked to wait does.
+    pub fn set_wait_remaining(&self, left: Option<Duration>) {
+        self.inner().wait_remaining = left;
     }
 
     pub fn clear_faults(&self) {
@@ -554,6 +567,10 @@ impl RemoteStorage for MemoryStorage {
         self.inner().max_part_size.unwrap_or(u64::MAX)
     }
 
+    fn wait_remaining(&self) -> Option<Duration> {
+        self.inner().wait_remaining
+    }
+
     async fn put_part<R: AsyncRead + Send + Unpin>(
         &self,
         len: u64,
@@ -623,6 +640,10 @@ impl RemoteStorage for MemoryStorage {
         let remote = RemoteRef(format!("mem-{}", i.next_id));
         i.parts.insert(remote.0.clone(), buf);
         i.upload_ids.insert(upload_id, remote.clone());
+        if i.lose_answers > 0 {
+            i.lose_answers -= 1;
+            return Err(StorageError::transient("the answer was lost"));
+        }
         Ok(remote)
     }
 
