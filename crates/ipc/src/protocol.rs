@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PROTOCOL_VERSION: u16 = 2;
 /// How long the agent may spend asking for the latest release; a client waits a little longer.
@@ -85,7 +86,8 @@ pub enum WriteMode {
     SaveSsd,
 }
 
-/// A value that must never be printed: `Debug` hides it. It serialises as a plain string.
+/// A value that must never be printed: `Debug` hides it, and it is wiped when dropped. It
+/// serialises as a plain string.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(transparent)]
 pub struct Secret(String);
@@ -104,6 +106,44 @@ impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
+}
+
+impl Zeroize for Secret {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Secret {}
+
+/// What of a drive can set a new password without the old one, as its channel and this PC have
+/// it now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryInfo {
+    /// A recovery key does.
+    pub key: bool,
+    /// This PC does, or takes part.
+    pub this_pc: bool,
+    /// Only the two together do.
+    pub both: bool,
+}
+
+/// A change to how a drive's password can be recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryChange {
+    /// Make a recovery key, in place of any before.
+    NewKey,
+    RemoveKey,
+    TrustThisPc(bool),
+    /// Require the recovery key and this PC together, or either alone.
+    RequireBoth(bool),
 }
 
 /// Opaque drive identifier chosen by the agent: 1..=64 of `[a-z0-9-]`.
@@ -587,6 +627,23 @@ pub enum RequestBody {
         drive: DriveId,
         password: Secret,
     },
+    /// What of the drive can set a new password without the old one.
+    GetRecovery {
+        drive: DriveId,
+    },
+    /// Every set-up needs the current password.
+    SetRecovery {
+        drive: DriveId,
+        password: Secret,
+        change: RecoveryChange,
+    },
+    /// Set a new password without the old one and unlock the drive: with the recovery key, with
+    /// this PC (`key` is `None`), or both.
+    RecoverDrive {
+        drive: DriveId,
+        key: Option<Secret>,
+        new: Secret,
+    },
     /// Publish a catalog snapshot to the remote now.
     SnapshotNow {
         drive: DriveId,
@@ -952,7 +1009,18 @@ impl RequestBody {
                 d(drive)?;
                 s("password", password.expose(), MAX_SECRET)
             }
-            RemoveEncryptedFiles { drive } => d(drive),
+            RemoveEncryptedFiles { drive } | GetRecovery { drive } => d(drive),
+            SetRecovery {
+                drive, password, ..
+            } => {
+                d(drive)?;
+                s("password", password.expose(), MAX_SECRET)
+            }
+            RecoverDrive { drive, key, new } => {
+                d(drive)?;
+                s("key", key.as_ref().map_or("", |k| k.expose()), MAX_SECRET)?;
+                s("new", new.expose(), MAX_SECRET)
+            }
             ChangePassword {
                 drive,
                 old,
@@ -1460,6 +1528,11 @@ pub enum ResponseBody {
         drives: Vec<DriveInfo>,
     },
     Drive(DriveInfo),
+    /// A drive's recovery, and the recovery key a change has just made, to be shown once.
+    Recovery {
+        info: RecoveryInfo,
+        key: Option<Secret>,
+    },
     Auth(AuthInfo),
     CodeDelivery {
         delivery: Option<CodeDelivery>,
@@ -1584,6 +1657,55 @@ pub enum ServerFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_messages_cross_the_wire_and_keep_their_secrets() {
+        let set = RequestBody::SetRecovery {
+            drive: "d1".into(),
+            password: Secret::new("pw-secret"),
+            change: RecoveryChange::RequireBoth(true),
+        };
+        let recover = RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: Some(Secret::new("KEY-SECRET")),
+            new: Secret::new("new-secret"),
+        };
+        for body in [
+            RequestBody::GetRecovery { drive: "d1".into() },
+            set,
+            recover,
+        ] {
+            let wire = serde_json::to_string(&body).unwrap();
+            assert_eq!(serde_json::from_str::<RequestBody>(&wire).unwrap(), body);
+            assert!(body.validate().is_ok(), "{body:?}");
+            let shown = format!("{body:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("SECRET"),
+                "{shown}"
+            );
+        }
+        let long = Secret::new("x".repeat(MAX_SECRET + 1));
+        let refused = RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: Some(long.clone()),
+            new: Secret::new("new-password"),
+        };
+        assert!(refused.validate().is_err());
+        let reply = ResponseBody::Recovery {
+            info: RecoveryInfo::default(),
+            key: Some(Secret::new("KEY-SECRET")),
+        };
+        assert!(!format!("{reply:?}").contains("KEY-SECRET"));
+    }
+
+    #[test]
+    fn a_secret_is_wiped_when_it_goes() {
+        fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wipes_on_drop::<Secret>();
+        let mut secret = Secret::new("pw-secret");
+        zeroize::Zeroize::zeroize(&mut secret);
+        assert_eq!(secret.expose(), "");
+    }
 
     #[test]
     fn debug_never_shows_secrets() {

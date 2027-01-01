@@ -32,6 +32,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "signal", "macros"] }
 tokio-util.workspace = true
 getrandom.workspace = true
+zeroize.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tracing-appender = "0.2"

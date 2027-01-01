@@ -21,9 +21,9 @@ use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
     CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
-    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody,
-    ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState,
-    WriteMode,
+    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RecoveryChange,
+    RecoveryInfo, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo,
+    TrashItem, UploadFileState, WriteMode,
 };
 use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
 
@@ -319,6 +319,31 @@ pub enum Dialog {
         hint: SecretText,
         error: Option<String>,
     },
+    /// How the drive's password can be recovered; `info` is `None` while the agent is asked.
+    Recovery {
+        drive: DriveId,
+        info: Option<RecoveryInfo>,
+        /// The current password, which every set-up needs.
+        password: SecretText,
+        /// The warning before requiring both is on screen.
+        ask_both: bool,
+        error: Option<String>,
+    },
+    /// A new recovery key, shown this once: it stays until it was written down.
+    RecoveryKey {
+        drive: DriveId,
+        key: Secret,
+        written: bool,
+    },
+    /// "Forgot the password?"
+    Recover {
+        drive: DriveId,
+        info: RecoveryInfo,
+        key: SecretText,
+        new: SecretText,
+        confirm: SecretText,
+        error: Option<String>,
+    },
     Restore {
         drive: DriveId,
         name: String,
@@ -475,6 +500,12 @@ pub enum Action {
     ConfirmDisableEncryption,
     AskChangePassword(DriveId),
     SubmitChangePassword,
+    AskRecovery(DriveId),
+    /// Requiring both asks first: the same action again sends it.
+    SubmitRecovery(RecoveryChange),
+    CopyRecoveryKey,
+    AskRecover(DriveId),
+    SubmitRecover,
     CloseDialog,
     // transfers
     LoadUnverified(DriveId),
@@ -575,6 +606,8 @@ pub enum Effect {
     OpenUrl(String),
     PickMountFolder,
     CopyText(String),
+    /// [`Effect::CopyText`] of something `Debug` must not show.
+    CopySecret(Secret),
     SetAutostart(bool),
     /// Remove every start-with-Windows mechanism, remember the opt-out and read the state again.
     DisableAutostart,
@@ -626,6 +659,9 @@ enum Pending {
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
+    RecoveryStatus(DriveId),
+    SetRecovery(DriveId),
+    Recover(DriveId),
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
     ListTrash(DriveId),
@@ -676,6 +712,8 @@ impl Pending {
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
+                | Self::SetRecovery(_)
+                | Self::Recover(_)
                 | Self::Resolve(_, _, _)
                 | Self::Snapshot(_)
                 | Self::ImportChat(_)
@@ -826,6 +864,8 @@ pub struct Model {
     back: Vec<Page>,
     forward: Vec<Page>,
     pub dialog: Option<Dialog>,
+    /// What the agent last said can recover the drive whose password is being asked for.
+    pub recovery_offer: Option<(DriveId, RecoveryInfo)>,
     pub toasts: Vec<Toast>,
     pub busy: BTreeSet<Busy>,
     /// Restores whose replies may have been lost with a connection; keep the outcome visible.
@@ -1045,6 +1085,7 @@ impl Model {
             back: Vec::new(),
             forward: Vec::new(),
             dialog: None,
+            recovery_offer: None,
             toasts: Vec::new(),
             busy: BTreeSet::new(),
             restore_uncertain: BTreeSet::new(),
@@ -1423,7 +1464,11 @@ impl Model {
                     &self.dialog,
                     Some(Dialog::Restore { drive, .. }) if self.restore_uncertain.contains(drive)
                 );
-                if !matches!(self.dialog, Some(Dialog::CloseHint)) && !restore_dialog_is_pending {
+                if !matches!(
+                    self.dialog,
+                    Some(Dialog::CloseHint | Dialog::RecoveryKey { .. })
+                ) && !restore_dialog_is_pending
+                {
                     self.dialog = None;
                 }
                 if !self.agent_start_tried && self.prefs.start_agent && self.env.can_start_agent {
@@ -1512,7 +1557,16 @@ impl Model {
     }
 
     pub fn act(&mut self, action: Action) {
+        // A recovery key is shown this once: nothing takes it away before it is written down.
+        let unwritten = matches!(
+            self.dialog,
+            Some(Dialog::RecoveryKey { written: false, .. })
+        );
         match action {
+            Action::CloseDialog | Action::CloseRequested if unwritten => {}
+            Action::Tray(TrayCommand::Unlock(_)) if unwritten => {
+                self.act(Action::Tray(TrayCommand::Show));
+            }
             Action::Navigate(p) => {
                 self.visit(p);
                 self.show_page(p);
@@ -2087,10 +2141,108 @@ impl Model {
             Action::AskUnlock(id) => {
                 if self.drive(&id).is_some() {
                     self.dialog = Some(Dialog::Unlock {
-                        drive: id,
+                        drive: id.clone(),
                         password: SecretText::default(),
                         error: None,
                     });
+                    self.recovery_offer = None;
+                    self.ask_recovery(id);
+                }
+            }
+            Action::AskRecovery(id) => {
+                if self.drive(&id).is_some() {
+                    self.dialog = Some(Dialog::Recovery {
+                        drive: id.clone(),
+                        info: None,
+                        password: SecretText::default(),
+                        ask_both: false,
+                        error: None,
+                    });
+                    self.ask_recovery(id);
+                }
+            }
+            Action::SubmitRecovery(change) => {
+                if let Some(Dialog::Recovery {
+                    drive,
+                    password,
+                    ask_both,
+                    error,
+                    ..
+                }) = &mut self.dialog
+                {
+                    *error = None;
+                    if change == RecoveryChange::RequireBoth(true) && !*ask_both {
+                        *ask_both = true;
+                        return;
+                    }
+                    if password.is_empty() {
+                        *error = Some(tr("Enter the current password.").into_owned());
+                        return;
+                    }
+                    *ask_both = false;
+                    let (id, password) = (drive.clone(), password.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::SetRecovery {
+                            drive: id.clone(),
+                            password,
+                            change,
+                        },
+                        Pending::SetRecovery(id.clone()),
+                    );
+                }
+            }
+            Action::CopyRecoveryKey => {
+                if let Some(Dialog::RecoveryKey { key, .. }) = &self.dialog {
+                    self.effects.push(Effect::CopySecret(key.clone()));
+                }
+            }
+            Action::AskRecover(id) => {
+                if let Some(info) = self.offered_recovery(&id) {
+                    self.dialog = Some(Dialog::Recover {
+                        drive: id,
+                        info,
+                        key: SecretText::default(),
+                        new: SecretText::default(),
+                        confirm: SecretText::default(),
+                        error: None,
+                    });
+                }
+            }
+            Action::SubmitRecover => {
+                if let Some(Dialog::Recover {
+                    drive,
+                    info,
+                    key,
+                    new,
+                    confirm,
+                    error,
+                }) = &mut self.dialog
+                {
+                    // a trusted PC needs no key, unless both are required
+                    let typed = key.0.trim();
+                    if typed.is_empty() && info.key && (info.both || !info.this_pc) {
+                        *error = Some(tr("Enter the recovery key.").into_owned());
+                        return;
+                    }
+                    if let Err(e) = forms::check_new_password(&new.0, &confirm.0) {
+                        *error = Some(e);
+                        return;
+                    }
+                    *error = None;
+                    confirm.clear();
+                    // the typed key stays in its field: a refused one is corrected, not retyped
+                    let key = (!typed.is_empty()).then(|| Secret::new(typed));
+                    let (id, new) = (drive.clone(), new.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::RecoverDrive {
+                            drive: id.clone(),
+                            key,
+                            new,
+                        },
+                        Pending::Recover(id.clone()),
+                    );
                 }
             }
             Action::SubmitUnlock => {
@@ -2126,6 +2278,7 @@ impl Model {
                         understood: false,
                         error: None,
                     });
+                    self.recovery_offer = None;
                 }
             }
             Action::SubmitEnableEncryption => {
@@ -3156,6 +3309,81 @@ impl Model {
     }
 
     /// One request per drive at a time; the card stays disabled until the answer.
+    fn ask_recovery(&mut self, id: DriveId) {
+        self.request(
+            RequestBody::GetRecovery { drive: id.clone() },
+            Pending::RecoveryStatus(id),
+        );
+    }
+
+    /// What "Forgot the password?" can use; `None` while nothing of the drive's is set up.
+    pub fn offered_recovery(&self, drive: &str) -> Option<RecoveryInfo> {
+        let (of, info) = self.recovery_offer.as_ref()?;
+        (of == drive && (info.key || info.this_pc)).then_some(*info)
+    }
+
+    fn on_recovery_status(&mut self, id: DriveId, r: Result<ResponseBody, ReplyError>) {
+        match r {
+            Ok(ResponseBody::Recovery { info, .. }) => match &mut self.dialog {
+                Some(Dialog::Recovery {
+                    drive, info: shown, ..
+                }) if *drive == id => *shown = Some(info),
+                Some(Dialog::Unlock { drive, .. } | Dialog::EnableEncryption { drive, .. })
+                    if *drive == id =>
+                {
+                    self.recovery_offer = Some((id, info));
+                }
+                _ => {}
+            },
+            // Where a password is asked for, the link just stays away.
+            Err(e) => {
+                if let Some(Dialog::Recovery { drive, error, .. }) = &mut self.dialog
+                    && *drive == id
+                {
+                    *error = Some(e.message().to_owned());
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+
+    fn on_recovery_change(&mut self, id: DriveId, r: Result<ResponseBody, ReplyError>) {
+        self.busy.remove(&Busy::Drive(id.clone()));
+        match r {
+            // Shown whatever is on screen: this answer is the only time the agent has it.
+            Ok(ResponseBody::Recovery { key: Some(key), .. }) => {
+                self.dialog = Some(Dialog::RecoveryKey {
+                    drive: id,
+                    key,
+                    written: false,
+                });
+            }
+            Ok(ResponseBody::Recovery { info, key: None }) => {
+                if let Some(Dialog::Recovery {
+                    drive, info: shown, ..
+                }) = &mut self.dialog
+                    && *drive == id
+                {
+                    *shown = Some(info);
+                }
+                self.toast(ToastKind::Success, tr("Password recovery updated."));
+            }
+            Ok(_) => {}
+            Err(e) => match &mut self.dialog {
+                Some(Dialog::Recovery {
+                    drive,
+                    ask_both,
+                    error,
+                    ..
+                }) if *drive == id => {
+                    *ask_both = false;
+                    *error = Some(locked_or(&e, "The current password is not right."));
+                }
+                _ => self.fail(&id, &e),
+            },
+        }
+    }
+
     fn drive_request(&mut self, id: &str, body: RequestBody, p: Pending) {
         if !self.busy.insert(Busy::Drive(id.to_owned())) {
             return;
@@ -3174,7 +3402,9 @@ impl Model {
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
                 | Dialog::DisableEncryption { drive }
-                | Dialog::ChangePassword { drive, .. },
+                | Dialog::ChangePassword { drive, .. }
+                | Dialog::Recovery { drive, .. }
+                | Dialog::Recover { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
             Some(Dialog::Trash { drive, .. }) => self.is_busy(&Busy::Trash(drive.clone())),
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
@@ -3560,9 +3790,12 @@ impl Model {
                 | Pending::SetStorage(..)
                 | Pending::Unlock(_)
                 | Pending::SetEncryption(..)
-                | Pending::ChangePassword(_)),
+                | Pending::ChangePassword(_)
+                | Pending::Recover(_)),
                 r,
             ) => self.on_drive_reply(p, r),
+            (Pending::RecoveryStatus(id), r) => self.on_recovery_status(id, r),
+            (Pending::SetRecovery(id), r) => self.on_recovery_change(id, r),
             (Pending::DriveWriteBuffer(id, mb), r) => match r {
                 Ok(_) => {
                     if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
@@ -4014,7 +4247,8 @@ impl Model {
             | Pending::SetStorage(id, ..)
             | Pending::Unlock(id)
             | Pending::SetEncryption(id, _)
-            | Pending::ChangePassword(id) => id.clone(),
+            | Pending::ChangePassword(id)
+            | Pending::Recover(id) => id.clone(),
             _ => return,
         };
         self.busy.remove(&Busy::Drive(id.clone()));
@@ -4080,6 +4314,10 @@ impl Model {
                         name
                     ),
                     Pending::ChangePassword(_) => tf!("The password of {} was changed.", name),
+                    Pending::Recover(_) => tf!(
+                        "{} has its new password. Telegram gets it with the drive's next backup.",
+                        name
+                    ),
                     _ => String::new(),
                 };
                 self.close_drive_dialog(&id);
@@ -4124,6 +4362,10 @@ impl Model {
                 *error = Some(locked_or(&err, "The current password is not right."));
                 true
             }
+            (Pending::Recover(_), Some(Dialog::Recover { error, .. })) => {
+                *error = Some(err.message().to_owned());
+                true
+            }
             (Pending::SetStorage(..), Some(Dialog::DriveSettings { error, .. })) => {
                 *error = Some(err.message().to_owned());
                 true
@@ -4137,6 +4379,13 @@ impl Model {
             }
             _ => false,
         };
+        // The password of a drive added from another device did not open it: it may be recovered.
+        if in_dialog
+            && matches!(p, Pending::SetEncryption(_, true))
+            && matches!(&err, ReplyError::Server(b) if b.code == ErrorCode::Locked)
+        {
+            self.ask_recovery(id.clone());
+        }
         if !in_dialog {
             self.close_drive_dialog(&id);
             self.fail(&id, &err);
@@ -4158,7 +4407,8 @@ impl Model {
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
                 | Dialog::DisableEncryption { drive }
-                | Dialog::ChangePassword { drive, .. },
+                | Dialog::ChangePassword { drive, .. }
+                | Dialog::Recover { drive, .. },
             ) => drive == id,
             _ => false,
         };
