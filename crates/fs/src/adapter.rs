@@ -20,6 +20,7 @@ use winfsp_sys as w;
 use winfsp_sys::{Api, DirInfoHeader, FileInfo, FsInterface, FspFileSystem, NTSTATUS, PWSTR};
 
 use crate::append::{self, AppendLocks};
+use crate::probe::{Call, Deferred, Probe, Reply};
 use crate::{status, translate};
 
 /// State shared by all callbacks of one mount (reachable through `FSP_FILE_SYSTEM.UserContext`).
@@ -42,6 +43,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub append_locks: AppendLocks,
     /// Set when the mount starts to stop: reads waiting on remote data give up at once.
     pub reads_stop: tokio::sync::watch::Sender<bool>,
+    /// Set by test hosts only.
+    pub probe: Option<Probe>,
 }
 
 pub(crate) struct FileCtx {
@@ -286,6 +289,25 @@ fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(
     }
 }
 
+/// Shows a callback to the test host's probe, if there is one.
+fn probed<S: RemoteStorage>(
+    sh: &Shared<S>,
+    op: &'static str,
+    c: *mut c_void,
+    end: u64,
+    detail: impl FnOnce() -> String,
+) -> Reply {
+    match &sh.probe {
+        Some(probe) => (probe.0)(&Call {
+            op,
+            ctx: c as usize,
+            detail: &detail(),
+            end,
+        }),
+        None => Reply::Serve,
+    }
+}
+
 // ---- callbacks ---------------------------------------------------------------------------------
 
 unsafe extern "C" fn get_volume_info<S: RemoteStorage>(
@@ -362,13 +384,19 @@ unsafe extern "C" fn create<S: RemoteStorage>(
     _access: u32,
     attrs: u32,
     _sd: *mut c_void,
-    _alloc: u64,
+    alloc: u64,
     out_ctx: *mut *mut c_void,
     fi: *mut FileInfo,
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
+        let seen = probed(sh, "create", std::ptr::null_mut(), 0, || {
+            format!("{path} options={options:#x} attrs={attrs:#x} alloc={alloc}")
+        });
+        if let Reply::Fail(s) = seen {
+            return s;
+        }
         if let Err(e) = sh.vol.admit_arrival() {
             return st_for_create(&e);
         }
@@ -433,6 +461,12 @@ unsafe extern "C" fn open<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
+        let seen = probed(sh, "open", std::ptr::null_mut(), 0, || {
+            format!("{path} access={access:#x}")
+        });
+        if let Reply::Fail(s) = seen {
+            return s;
+        }
         let node = match sh.vol.drive_stat(&path) {
             Ok(n) => n,
             Err(e) => return st(&e),
@@ -487,11 +521,15 @@ unsafe extern "C" fn overwrite<S: RemoteStorage>(
     c: *mut c_void,
     _attrs: u32,
     _replace_attrs: u8,
-    _alloc: u64,
+    alloc: u64,
     fi: *mut FileInfo,
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
+        let seen = probed(sh, "overwrite", c, 0, || format!("alloc={alloc}"));
+        if let Reply::Fail(s) = seen {
+            return s;
+        }
         let c = ctx(c);
         if c.is_dir() {
             return w::STATUS_FILE_IS_A_DIRECTORY;
@@ -524,6 +562,8 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
 ) {
     let _ = run(|| unsafe {
         let sh = shared::<S>(fs);
+        // cleanup has no status to fail with: the probe only watches
+        let _ = probed(sh, "cleanup", c, 0, || format!("flags={flags:#x}"));
         let c = ctx(c);
         if flags & w::CLEANUP_DELETE != 0 && !name.is_null() {
             let path = pwstr(name);
@@ -547,6 +587,7 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
 unsafe extern "C" fn close<S: RemoteStorage>(fs: *mut FspFileSystem, c: *mut c_void) {
     let _ = run(|| unsafe {
         let sh = shared::<S>(fs);
+        let _ = probed(sh, "close", c, 0, String::new);
         if let Some(context) = sh.contexts.take(c) {
             release_ctx(&sh.vol, &sh.open_count, context, |db| {
                 (sh.api.FspFileSystemDeleteDirectoryBuffer)(db)
@@ -597,6 +638,14 @@ unsafe extern "C" fn write<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
+        let seen = probed(sh, "write", c, offset + u64::from(len), || {
+            format!("off={offset} len={len} to_end={to_end} constrained={constrained}")
+        });
+        let later = match seen {
+            Reply::Serve => None,
+            Reply::Fail(s) => return s,
+            Reply::Defer(later) => Some(later),
+        };
         let c = ctx(c);
         *done = 0;
         if c.is_dir() {
@@ -618,6 +667,12 @@ unsafe extern "C" fn write<S: RemoteStorage>(
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
+                if let Some(later) = later
+                    && let Some(deferred) = Deferred::capture(fs, *done, i)
+                {
+                    later(deferred);
+                    return w::STATUS_PENDING;
+                }
                 w::STATUS_SUCCESS
             }
             Err(e) => st_on_open_file(&e),
@@ -635,6 +690,9 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
             return w::STATUS_SUCCESS; // whole-volume flush: data is already durable locally
         }
         let sh = shared::<S>(fs);
+        if let Reply::Fail(s) = probed(sh, "flush", c, 0, String::new) {
+            return s;
+        }
         let c = ctx(c);
         if !c.is_dir()
             && let Err(e) = sh.vol.flush(c.handle)
@@ -680,6 +738,17 @@ unsafe extern "C" fn set_basic_info<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
+        let seen = probed(sh, "basicinfo", c, 0, || {
+            format!(
+                "attrs={attrs:#x} created={} accessed={} written={}",
+                ct != 0,
+                at != 0,
+                wt != 0
+            )
+        });
+        if let Reply::Fail(s) = seen {
+            return s;
+        }
         let c = ctx(c);
         if attrs != translate::INVALID_FILE_ATTRIBUTES
             && let Err(e) = sh
@@ -715,6 +784,12 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
+        let seen = probed(sh, "setsize", c, 0, || {
+            format!("size={new_size} allocation={set_allocation}")
+        });
+        if let Reply::Fail(s) = seen {
+            return s;
+        }
         let c = ctx(c);
         if c.is_dir() {
             return w::STATUS_INVALID_DEVICE_REQUEST;
@@ -747,12 +822,15 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
 
 unsafe extern "C" fn can_delete<S: RemoteStorage>(
     fs: *mut FspFileSystem,
-    _c: *mut c_void,
+    c: *mut c_void,
     name: PWSTR,
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
+        if let Reply::Fail(s) = probed(sh, "candelete", c, 0, || path.clone()) {
+            return s;
+        }
         let node = match sh.vol.stat(&path) {
             Ok(n) => n,
             Err(e) => return st(&e),
@@ -780,7 +858,7 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
 
 unsafe extern "C" fn rename<S: RemoteStorage>(
     fs: *mut FspFileSystem,
-    _c: *mut c_void,
+    c: *mut c_void,
     from: PWSTR,
     to: PWSTR,
     replace: u8,
@@ -788,6 +866,10 @@ unsafe extern "C" fn rename<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let (from, to) = (pwstr(from), pwstr(to));
+        let seen = probed(sh, "rename", c, 0, || format!("{from} -> {to}"));
+        if let Reply::Fail(s) = seen {
+            return s;
+        }
         match sh.vol.rename(&from, &to, replace != 0) {
             Ok(_) => w::STATUS_SUCCESS,
             // Replacing a directory (or a directory by a file) is refused by Windows semantics.
