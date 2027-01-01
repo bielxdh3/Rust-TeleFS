@@ -21,6 +21,7 @@ use winfsp_sys as w;
 use winfsp_sys::{Api, FspFileSystem};
 
 use crate::adapter::{self, Shared};
+use crate::pending::Gate;
 use crate::probe::Probe;
 use crate::{security, translate};
 
@@ -410,6 +411,7 @@ impl<S: RemoteStorage> Mount<S> {
             append_locks: Default::default(),
             reads_stop: tokio::sync::watch::channel(false).0,
             probe: opts.probe.clone(),
+            gate: Arc::new(Gate::default()),
         });
 
         let mut vp = w::VolumeParams::zeroed();
@@ -549,6 +551,8 @@ impl<S: RemoteStorage> Mount<S> {
                 // Reads still waiting on a remote give up now, so their callbacks return and the drain
                 // and the dispatcher stop can finish; the drive's own cancel comes only after this.
                 self.shared.reads_stop.send_replace(true);
+                // Direct copies being held say so to their programs, which then close.
+                self.shared.vol.interrupt_direct_copies();
                 let deadline = Instant::now() + self.drain_timeout;
                 while self.open_handles() > 0 && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
@@ -570,6 +574,8 @@ impl<S: RemoteStorage> Mount<S> {
                         },
                     );
                 });
+                // The stop cancelled whatever was still unanswered: nothing may be sent any more.
+                self.shared.gate.close();
                 // SAFETY: no callbacks can access the contexts or UserContext after the dispatcher stops.
                 unsafe {
                     (self.shared.api.FspFileSystemDelete)(self.fs);

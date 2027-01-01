@@ -16,6 +16,9 @@ mod adapter;
 mod mount;
 #[cfg(windows)]
 #[doc(hidden)]
+pub mod pending;
+#[cfg(windows)]
+#[doc(hidden)]
 pub mod probe;
 #[cfg(windows)]
 mod security;

@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use winfsp_sys as w;
 use winfsp_sys::{Api, FileInfo, FspFileSystem, NTSTATUS};
 
-type Send_ = unsafe extern "C" fn(*mut FspFileSystem, *mut w::TransactResponse);
+type SendResponse = unsafe extern "C" fn(*mut FspFileSystem, *mut w::TransactResponse);
 
 /// Open while the file system exists. Closed before it is deleted: WinFsp has cancelled what was
 /// still pending by then, and an answer sent afterwards would use freed memory.
@@ -28,7 +28,7 @@ impl Gate {
 pub struct Pending {
     gate: Arc<Gate>,
     fs: usize,
-    send: Send_,
+    send: SendResponse,
     response: w::TransactResponse,
     answered: bool,
 }
@@ -55,7 +55,13 @@ impl Pending {
         ))
     }
 
-    fn new(gate: &Arc<Gate>, fs: *mut FspFileSystem, send: Send_, kind: u32, hint: u64) -> Self {
+    fn new(
+        gate: &Arc<Gate>,
+        fs: *mut FspFileSystem,
+        send: SendResponse,
+        kind: u32,
+        hint: u64,
+    ) -> Self {
         Self {
             gate: Arc::clone(gate),
             fs: fs as usize,
@@ -119,9 +125,7 @@ mod tests {
     unsafe extern "C" fn record(_: *mut FspFileSystem, response: *mut w::TransactResponse) {
         // SAFETY: `answer` passes its own response.
         let r = unsafe { &*response };
-        SENT.lock()
-            .unwrap()
-            .push((r.Hint, r.Status, r.Information));
+        SENT.lock().unwrap().push((r.Hint, r.Status, r.Information));
     }
 
     fn pending(gate: &Arc<Gate>, hint: u64) -> Pending {

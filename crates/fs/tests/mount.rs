@@ -164,6 +164,12 @@ impl Fx {
         }
     }
 
+    /// Sends a command and waits for the line that answers it.
+    fn ask(&mut self, line: &str, reply: &str) -> String {
+        self.send(line);
+        self.wait_line(reply, 30)
+    }
+
     /// Asks the host to unmount and exit. Returns its drain report; kills it on timeout.
     fn finish(&mut self) -> (bool, usize) {
         self.send("quit");
@@ -210,6 +216,7 @@ macro_rules! fx {
     };
 }
 
+mod direct;
 mod probe;
 
 fn filetime(unix_ms: u64) -> FILETIME {

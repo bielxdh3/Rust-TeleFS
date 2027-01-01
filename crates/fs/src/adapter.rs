@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use telefs_core::catalog::{Node, NodeKind};
 use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
@@ -20,7 +20,8 @@ use winfsp_sys as w;
 use winfsp_sys::{Api, DirInfoHeader, FileInfo, FsInterface, FspFileSystem, NTSTATUS, PWSTR};
 
 use crate::append::{self, AppendLocks};
-use crate::probe::{Call, Deferred, Probe, Reply};
+use crate::pending::{Gate, Pending};
+use crate::probe::{Call, Probe, Reply};
 use crate::{status, translate};
 
 /// State shared by all callbacks of one mount (reachable through `FSP_FILE_SYSTEM.UserContext`).
@@ -45,6 +46,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub reads_stop: tokio::sync::watch::Sender<bool>,
     /// Set by test hosts only.
     pub probe: Option<Probe>,
+    /// Closed before the file system is deleted: answers sent later go nowhere.
+    pub gate: Arc<Gate>,
 }
 
 pub(crate) struct FileCtx {
@@ -53,6 +56,10 @@ pub(crate) struct FileCtx {
     /// This handle created the file as read-only. As on NTFS, the attribute is checked when a
     /// file is opened, so its creator still writes the content (a copy of a read-only file).
     made_read_only: bool,
+    /// This handle created the file: only such a writer can declare a direct copy.
+    created: bool,
+    /// The copy through this handle goes straight to the remote, and its calls may be held.
+    direct: AtomicBool,
     dirbuf: AtomicPtr<c_void>,
 }
 
@@ -219,7 +226,7 @@ fn info_of<S: RemoteStorage>(vol: &Volume<S>, n: &Node) -> FileInfo {
 }
 
 fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *mut c_void {
-    insert_ctx(sh, handle, is_dir, false)
+    insert_ctx(sh, handle, is_dir, false, false)
 }
 
 fn insert_ctx<S: RemoteStorage>(
@@ -227,12 +234,15 @@ fn insert_ctx<S: RemoteStorage>(
     handle: Handle,
     is_dir: bool,
     made_read_only: bool,
+    created: bool,
 ) -> *mut c_void {
     sh.open_count.fetch_add(1, Ordering::AcqRel);
     sh.contexts.insert(FileCtx {
         handle,
         is_dir,
         made_read_only,
+        created,
+        direct: AtomicBool::new(false),
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
     })
 }
@@ -306,6 +316,46 @@ fn probed<S: RemoteStorage>(
         }),
         None => Reply::Serve,
     }
+}
+
+/// Answers a write on a direct copy once `work` is done, without keeping this dispatcher thread:
+/// `work` may wait for the remote for as long as the copy takes. Only read, write and list may be
+/// answered later. On success the answer carries
+/// `written` and the file as it then is.
+///
+/// SAFETY: only inside the write callback for `fs`, which must return the status this returns.
+unsafe fn answer_later<S: RemoteStorage>(
+    fs: *mut FspFileSystem,
+    sh: &Shared<S>,
+    handle: Handle,
+    written: u32,
+    work: impl AsyncFnOnce(&Volume<S>) -> Result<(), CoreError> + Send + 'static,
+) -> NTSTATUS {
+    let Some(mut pending) = Pending::capture(&sh.api, &sh.gate, fs) else {
+        return w::STATUS_INTERNAL_ERROR;
+    };
+    let (vol, rt) = (sh.vol.clone(), sh.rt.clone());
+    // one blocking-pool thread for each held call
+    sh.rt.spawn_blocking(move || {
+        let done = rt.block_on(async {
+            work(&vol).await?;
+            vol.fstat(handle)
+        });
+        match done {
+            Ok(node) => {
+                pending.carry(written, info_of(&vol, &node));
+                pending.send(w::STATUS_SUCCESS);
+            }
+            Err(e) => pending.send(st_on_open_file(&e)),
+        }
+    });
+    w::STATUS_PENDING
+}
+
+/// `direct_finish` with the answer left to the caller. Nothing of ours cancels it: the token
+/// would end the whole copy, and a drive going away says so itself.
+async fn finish_direct<S: RemoteStorage>(vol: &Volume<S>, h: Handle) -> Result<(), CoreError> {
+    vol.direct_finish(h, &Default::default()).await.map(drop)
 }
 
 // ---- callbacks ---------------------------------------------------------------------------------
@@ -441,7 +491,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                     };
                     *fi = info_of(&sh.vol, &n);
                     let read_only = attrs & translate::FILE_ATTRIBUTE_READONLY != 0;
-                    *out_ctx = insert_ctx(sh, h, false, read_only);
+                    *out_ctx = insert_ctx(sh, h, false, read_only, true);
                     w::STATUS_SUCCESS
                 }
                 Err(e) => st_for_create(&e),
@@ -655,6 +705,25 @@ unsafe extern "C" fn write<S: RemoteStorage>(
             return s;
         }
         let data = std::slice::from_raw_parts(buf.cast::<u8>(), len as usize);
+        if c.direct.load(Ordering::Acquire) {
+            let size = match sh.vol.fstat(c.handle) {
+                Ok(n) => n.size,
+                Err(e) => return st_on_open_file(&e),
+            };
+            let window =
+                translate::write_window(offset, data.len(), size, to_end != 0, constrained != 0);
+            // nothing to write (paging I/O past the end): answered below, as any other
+            if let Some((at, n)) = window.filter(|&(_, n)| n > 0) {
+                // WinFsp's buffer is only ours until the request is answered
+                let data = data[..n].to_vec();
+                let h = c.handle;
+                return answer_later(fs, sh, h, n as u32, async move |vol: &Volume<S>| {
+                    vol.write_cancellable(h, at, &data, &Default::default())
+                        .await?;
+                    finish_direct(vol, h).await
+                });
+            }
+        }
         let req = append::WriteReq {
             offset,
             to_end: to_end != 0,
@@ -668,9 +737,10 @@ unsafe extern "C" fn write<S: RemoteStorage>(
             Ok(i) => {
                 *fi = i;
                 if let Some(later) = later
-                    && let Some(deferred) = Deferred::capture(fs, *done, i)
+                    && let Some(mut pending) = Pending::capture(&sh.api, &sh.gate, fs)
                 {
-                    later(deferred);
+                    pending.carry(*done, i);
+                    later(pending);
                     return w::STATUS_PENDING;
                 }
                 w::STATUS_SUCCESS
@@ -694,6 +764,13 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
             return s;
         }
         let c = ctx(c);
+        // A complete direct copy is held here too. WinFsp only lets read, write and list answer
+        // later, so this one waits on its thread: the held last write has done the waiting.
+        if c.direct.load(Ordering::Acquire)
+            && let Err(e) = sh.rt.block_on(finish_direct(&sh.vol, c.handle))
+        {
+            return st_on_open_file(&e);
+        }
         if !c.is_dir()
             && let Err(e) = sh.vol.flush(c.handle)
         {
@@ -805,8 +882,27 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
         } else {
             Some(new_size)
         };
+        // The writer of a new file saying how long it will be, before writing it.
+        if c.created
+            && set_allocation == 0
+            && new_size > 0
+            && !c.direct.load(Ordering::Acquire)
+            && matches!(sh.vol.fstat(c.handle), Ok(n) if n.size == 0)
+        {
+            match sh.vol.direct_begin(c.handle, new_size) {
+                Ok(direct) => c.direct.store(direct, Ordering::Release),
+                Err(e) => return st_on_open_file(&e),
+            }
+        }
         if let Some(t) = target
             && let Err(e) = sh.rt.block_on(sh.vol.truncate(c.handle, t))
+        {
+            return st_on_open_file(&e);
+        }
+        // After any size change, as the engine asks; it waits only for a copy that is complete.
+        if target.is_some()
+            && c.direct.load(Ordering::Acquire)
+            && let Err(e) = sh.rt.block_on(finish_direct(&sh.vol, c.handle))
         {
             return st_on_open_file(&e);
         }
@@ -1050,6 +1146,8 @@ mod tests {
             handle,
             is_dir: true,
             made_read_only: false,
+            created: false,
+            direct: AtomicBool::new(false),
             dirbuf: AtomicPtr::new(directory_buffer),
         });
         let deleted_buffers = AtomicUsize::new(0);
@@ -1089,6 +1187,8 @@ mod tests {
             handle,
             is_dir: false,
             made_read_only: false,
+            created: false,
+            direct: AtomicBool::new(false),
             dirbuf: AtomicPtr::new(std::ptr::null_mut()),
         });
 

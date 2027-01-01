@@ -1,5 +1,8 @@
 //! Serves an in-memory volume at a DIRECTORY mount point for integration tests.
 //!
+//! `--direct 1` turns direct upload on. `gate` and `ungate` hold and release the remote's uploads,
+//! `fail` makes every later upload fail, `remove <path>` deletes a file as the app's cancel does.
+//!
 //! With `--probe 1` every callback is logged, and rules can hold or fail it:
 //! `rule <op> <min_end> <count> fail <hex status>|park|defer` (`count` matches of `op` whose write
 //! ends at or after `min_end`), `release <hex status>`, `held` (answers `HELD <n>`), `clear`,
@@ -28,10 +31,11 @@ mod host {
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
     use std::time::{Duration, Instant};
     use telefs_core::queue::QueueConfig;
-    use telefs_core::storage::MemoryStorage;
+    use telefs_core::storage::{Fault, MemoryStorage, Op};
     use telefs_core::volume::{Volume, VolumeConfig};
     use telefs_fs::host::{self, Command, Watchdog};
-    use telefs_fs::probe::{Call, Deferred, Probe, Reply};
+    use telefs_fs::pending::Pending;
+    use telefs_fs::probe::{Call, Probe, Reply};
     use telefs_fs::{Mount, MountOptions};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
@@ -47,6 +51,7 @@ mod host {
         /// Turn the recycle bin on; while this file exists its folder is not in the drive.
         hide_trash: Option<PathBuf>,
         probe: bool,
+        direct: bool,
         /// Hard limit on this host's lifetime.
         watchdog: Duration,
         /// `VolumeParams.IrpTimeout`; 0 keeps WinFsp's default.
@@ -61,6 +66,7 @@ mod host {
         let mut upload_rate = 0u64;
         let mut hide_trash = None;
         let mut probe = false;
+        let mut direct = false;
         let mut watchdog = host::WATCHDOG;
         // Minimum the driver accepts: a dead server is given up on after a minute.
         let mut irp_timeout_ms = 60_000u32;
@@ -78,6 +84,7 @@ mod host {
                 "--upload-rate" => upload_rate = v.parse().map_err(|_| "bad --upload-rate")?,
                 "--hide-trash" => hide_trash = Some(PathBuf::from(v)),
                 "--probe" => probe = v == "1",
+                "--direct" => direct = v == "1",
                 "--watchdog-secs" => {
                     watchdog = Duration::from_secs(v.parse().map_err(|_| "bad --watchdog-secs")?);
                 }
@@ -98,6 +105,7 @@ mod host {
             upload_rate,
             hide_trash,
             probe,
+            direct,
             watchdog,
             irp_timeout_ms,
             threads,
@@ -128,7 +136,7 @@ mod host {
         /// Bumped by every release, which also says the status the parked calls answer.
         round: u64,
         status: i32,
-        deferred: Vec<Deferred>,
+        deferred: Vec<Pending>,
     }
 
     struct ProbeState {
@@ -205,6 +213,14 @@ mod host {
             for one in deferred {
                 one.send(status);
             }
+            self.released.notify_all();
+        }
+
+        fn unpark(&self) {
+            let mut held = self.lock();
+            held.rules.clear();
+            held.round += 1;
+            held.status = 0;
             self.released.notify_all();
         }
 
@@ -309,6 +325,7 @@ mod host {
             vol.default_trash_days(30).expect("recycle bin");
             vol.set_trash_hidden_file(marker);
         }
+        vol.set_direct_upload(args.direct);
         let probe = args.probe.then(|| {
             Arc::new(ProbeState {
                 held: Mutex::default(),
@@ -359,21 +376,40 @@ mod host {
                         }
                     }
                 }
-                Ok(Command::Puts) => {
-                    say(&format!(
-                        "PUTS {}",
-                        storage.calls(telefs_core::storage::Op::Put)
-                    ));
-                }
+                Ok(Command::Puts) => say(&format!("PUTS {}", storage.calls(Op::Put))),
                 Ok(Command::Block) => {
                     vol.set_write_blocked(true);
                     say("BLOCKED");
                 }
                 Ok(Command::Listings) => say(&format!("LISTINGS {}", mount.listings_built())),
-                Ok(Command::Probe(words)) => match &probe {
-                    Some(probe) => probe.command(&words),
-                    None => eprintln!("no probe: {words:?}"),
-                },
+                Ok(Command::Control(words)) => {
+                    match words
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                    {
+                        ["gate"] => {
+                            storage.close_gate(Op::Put);
+                            say("GATED");
+                        }
+                        ["ungate"] => {
+                            storage.open_gate(Op::Put);
+                            say("OPEN");
+                        }
+                        ["fail"] => {
+                            storage.fail_always(Op::Put, Fault::Permanent);
+                            say("FAILING");
+                        }
+                        ["remove", path] => {
+                            say(&format!("REMOVED {}", vol.delete(path).is_ok()));
+                        }
+                        _ => match &probe {
+                            Some(probe) => probe.command(&words),
+                            None => eprintln!("no probe: {words:?}"),
+                        },
+                    }
+                }
                 Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Unknown(c)) => eprintln!("unknown command {c:?}"),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -382,10 +418,10 @@ mod host {
                 }
             }
         }
-        // Held calls would keep the dispatcher from stopping.
+        // Parked calls would keep the dispatcher from stopping. Deferred answers stay pending:
+        // the unmount has to cope with them.
         if let Some(probe) = &probe {
-            probe.lock().rules.clear();
-            probe.release(0);
+            probe.unpark();
         }
         // Unmount on a helper thread so a stuck StopDispatcher cannot keep this process alive.
         let (dtx, drx) = mpsc::channel();

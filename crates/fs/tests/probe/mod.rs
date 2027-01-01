@@ -37,11 +37,6 @@ fn probe_host(extra: &[&str]) -> Option<Fx> {
 }
 
 impl Fx {
-    fn ask(&mut self, line: &str, reply: &str) -> String {
-        self.send(line);
-        self.wait_line(reply, 30)
-    }
-
     fn rule(&mut self, rule: &str) {
         self.ask(&format!("rule {rule}"), "RULE");
     }
