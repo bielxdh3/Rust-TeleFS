@@ -19,6 +19,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Writes the contents of the drive file [id] into [dest], which is open for writing. The bridge can
@@ -162,6 +164,8 @@ private fun fitting(name: String): String {
  */
 suspend fun shareCopy(context: Context, id: Int, name: String, held: HeldDrive = ExportHost.hold(), from: String? = null): File {
     if (from != null && from != held.drive) throw IOException("Another drive is open")
+    // Dropped before it began: nothing is fetched.
+    currentCoroutineContext().ensureActive()
     deleteShares(context, SHARE_KEPT_MS)
     val id36 = UUID.randomUUID().toString()
     val folder = File(shares(context), id36 + PART)
@@ -174,6 +178,8 @@ suspend fun shareCopy(context: Context, id: Int, name: String, held: HeldDrive =
         val copy = File(folder, fitting(safe))
         val mode = ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY
         ParcelFileDescriptor.open(copy, mode).use { held.exporter.export(id, it) }
+        // A kept copy is read without suspending: one dropped meanwhile is found out here.
+        currentCoroutineContext().ensureActive()
         // Signing out removes the folder under the export.
         if (!folder.renameTo(done)) throw IOException("The copy was removed while being made")
         // It is kept from when it is ready, however long it took.

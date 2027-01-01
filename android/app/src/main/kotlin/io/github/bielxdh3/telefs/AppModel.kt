@@ -16,6 +16,10 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.random.Random
@@ -1741,6 +1745,7 @@ class AppModel(
     }
 
     /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
+    @OptIn(DelicateCoroutinesApi::class)
     fun sharing(file: Entry, copy: suspend () -> File) {
         val open = viewing
         // The next file of the player's queue stays in the player.
@@ -1753,11 +1758,16 @@ class AppModel(
         val mine = Preparing(file.id, open)
         preparing = mine
         set(state)
-        mine.job = scope.launch {
+        // Atomic: a copy dropped before it could start still reaches the clean-up below.
+        mine.job = scope.launch(start = CoroutineStart.ATOMIC) {
             var made: File? = null
             var handedOut = false
             try {
-                val result = attempt { copy().also { made = it } }
+                // Entered even when already unwanted, and waited for: whatever it made is then known
+                // here and deleted. One that suspends is stopped by the cancel it starts with.
+                val result = coroutineScope {
+                    async(copies, CoroutineStart.ATOMIC) { runCatching { copy().also { made = it } } }.await()
+                }
                 if (preparing !== mine || state.fileId != file.id) return@launch
                 result.fold(
                     {
