@@ -232,7 +232,9 @@ private fun Main(
             }
         },
     ) { padding ->
-        Box(Modifier.padding(padding).fillMaxSize()) {
+        Column(Modifier.padding(padding).fillMaxSize()) {
+        NewerDriveBanner(state.newerDrive)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
             if (state.viewer != null) ViewerScreen(model, state.viewer)
             else if (state.trash != null) TrashScreen(model, state)
             else when (state.tab) {
@@ -242,6 +244,7 @@ private fun Main(
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }
+        }
         }
     }
 }

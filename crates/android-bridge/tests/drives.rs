@@ -21,7 +21,7 @@ use telefs_telegram::snapshot::{RemoteRouting, SnapshotStore, catalog_bytes};
 use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
 use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
-use telefs_telegram::transport::{ChannelRef, ChannelRoute};
+use telefs_telegram::transport::{ChannelRef, ChannelRoute, Transport};
 use tokio_util::sync::CancellationToken;
 
 const GIB: u64 = 1 << 30;
@@ -1524,4 +1524,110 @@ fn a_password_hint_reaches_another_phone_and_never_holds_the_password() {
         )
         .unwrap();
     assert_eq!(other.password_hint(&record.id, &cancel).unwrap(), None);
+}
+
+/// Pin a file list as a later TeleFS might write it: only its `v` is sure to be there.
+async fn pin_newer(fake: &FakeTransport, drive: &DriveRecord) -> i32 {
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    let message = fake
+        .send_text(channel, "telefs:1 head {\"v\":3}")
+        .await
+        .unwrap();
+    fake.pin_message(channel, message.id).await.unwrap();
+    message.id
+}
+
+#[tokio::test]
+async fn a_phone_restores_nothing_past_a_newer_file_list() {
+    for older in [false, true] {
+        let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let fake = Arc::new(FakeTransport::new());
+        let drive = record(&fake, "aa", false);
+        if older {
+            published_by_a_pc(pc.path(), &fake, &drive).await;
+        }
+        pin_newer(&fake, &drive).await;
+        let phone = registry(dir.path(), &fake);
+        phone.add(drive).unwrap();
+
+        let opened = phone.open("aa", None, &Cancellation::new());
+
+        assert_eq!(
+            code(opened),
+            ErrorCode::UnsupportedSchema,
+            "older list: {older}"
+        );
+        assert!(!dir.path().join("drives/aa/vol/catalog.db").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_copy_of_a_drive_still_opens_under_a_newer_list_and_says_so() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let first = registry(dir.path(), &fake);
+    first.add(drive.clone()).unwrap();
+    read_the_pcs_file(&first).await;
+    drop(first);
+    pin_newer(&fake, &drive).await;
+
+    let phone = registry(dir.path(), &fake);
+    read_the_pcs_file(&phone).await;
+
+    let synced = phone.sync("aa", &Cancellation::new());
+    assert_eq!(code(synced), ErrorCode::UnsupportedSchema);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_keeps_its_unsent_file_under_a_newer_list_and_sends_it_once_it_can_be_read() {
+    for older in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeTransport::new());
+        let drive = record(&fake, "aa", false);
+        let phone = registry(dir.path(), &fake);
+        phone.add(drive.clone()).unwrap();
+        let cancel = Cancellation::new();
+        let open = phone.open("aa", None, &cancel).unwrap();
+        if older {
+            put(&open, "sent.txt").await;
+            open.run_uploads(|| true, &cancel).await.unwrap();
+            assert_eq!(phone.sync("aa", &cancel).unwrap(), SyncState::UpToDate);
+        }
+        let newer = pin_newer(&fake, &drive).await;
+        let before = (
+            fake.message_ids(drive.channel_id),
+            fake.calls("pin_message"),
+        );
+
+        let synced = phone.sync("aa", &cancel);
+        assert_eq!(
+            code(synced),
+            ErrorCode::UnsupportedSchema,
+            "older list: {older}"
+        );
+        // `put` runs an upload pass too
+        put(&open, "later.txt").await;
+
+        assert_eq!(
+            (
+                fake.message_ids(drive.channel_id),
+                fake.calls("pin_message")
+            ),
+            before
+        );
+        assert!(open.next_upload_due().unwrap().is_some(), "still queued");
+
+        fake.unpin_for_test(drive.channel_id, newer);
+        phone.sync("aa", &cancel).unwrap();
+        open.run_uploads(|| true, &cancel).await.unwrap();
+
+        assert_eq!(open.next_upload_due().unwrap(), None);
+        assert_eq!(phone.sync("aa", &cancel).unwrap(), SyncState::UpToDate);
+        assert!(fake.message_ids(drive.channel_id).len() > before.0.len());
+    }
 }

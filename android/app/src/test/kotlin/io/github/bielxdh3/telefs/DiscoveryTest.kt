@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.FoundDrive
 
 /** Holds the calls to the account until the test lets them run, as a slow network does. */
@@ -89,6 +90,17 @@ class DiscoveryTest {
         model.adopt(3)
 
         assertEquals(DriveNote.AddFailed, state.driveNote)
+        assertNull(state.adding)
+    }
+
+    @Test
+    fun aDriveWhoseListANewerTeleFsSavedSaysToUpdate() {
+        account.addFails = BridgeException.Failed("unsupported_schema", null)
+        model.qrScanned()
+        model.adopt(3)
+
+        assertEquals(DriveNote.Newer, state.driveNote)
+        assertEquals(listOf(HOME), state.found)
         assertNull(state.adding)
     }
 
