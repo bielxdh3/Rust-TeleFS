@@ -37,6 +37,9 @@ use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
+/// The newest head, and the key it carries in the clear.
+type Looked = (Option<(i32, Head)>, Option<MasterKey>);
+
 mod recovery;
 mod removal;
 
@@ -1212,7 +1215,7 @@ impl<T: Transport> Registry<T> {
 fn head_through<T: Transport>(
     storage: TelegramStorage<T>,
     cancel: &CancellationToken,
-) -> Result<(Option<(i32, Head)>, Option<MasterKey>)> {
+) -> Result<Looked> {
     let store = SnapshotStore::new(storage, None);
     let latest = wait(cancellable(cancel, store.latest()))?.map_err(restore_error)?;
     Ok((latest, store.open_key_seen()))
