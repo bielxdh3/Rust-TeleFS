@@ -1538,6 +1538,19 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 {
                     actions.push(Action::AskChangePassword(id.clone()));
                 }
+                // set up on a mounted drive: this PC publishes it with the drive's file list
+                if drive.state == DriveState::Mounted
+                    && widgets::button(
+                        ui,
+                        widgets::Kind::Secondary,
+                        Some(widgets::icon::SHIELD),
+                        "Password recovery",
+                        !busy,
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::AskRecovery(id.clone()));
+                }
                 if widgets::button(
                     ui,
                     widgets::Kind::Ghost,
@@ -3014,9 +3027,16 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         _ => false,
     };
     let in_memory = model.total_transfers().ram_only_files;
+    let recoverable = match &model.dialog {
+        Some(Dialog::Unlock { drive, .. } | Dialog::EnableEncryption { drive, .. }) => {
+            model.offered_recovery(drive).is_some()
+        }
+        _ => false,
+    };
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
+    let unwritten = matches!(dialog, Dialog::RecoveryKey { written: false, .. });
     let busy = dialog_is_busy(dialog, &model.busy);
     let title = dialog_title(dialog);
     egui::Modal::new(Id::unique("telefs-dialog"))
@@ -3033,7 +3053,8 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
             ui.horizontal(|ui| {
                 widgets::title(ui, title, 20.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::icon_button(ui, widgets::icon::CLOSE, "Close dialog", !busy).clicked() {
+                    let closable = !busy && !unwritten;
+                    if widgets::icon_button(ui, widgets::icon::CLOSE, "Close dialog", closable).clicked() {
                         actions.push(Action::CloseDialog);
                     }
                 });
@@ -3253,6 +3274,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::M);
                         saved_hint(ui, &model.drives, drive);
                         widgets::field(ui, "Drive password", &mut password.0, "Password", true, 256);
+                        forgot_password(ui, recoverable, drive, actions);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitUnlock, "Unlock drive", busy, false);
                     }
@@ -3261,6 +3283,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "New encryption password", &mut password.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm password", &mut confirm.0, "Enter it again", true, 256);
+                        forgot_password(ui, recoverable, drive, actions);
                         saved_hint(ui, &model.drives, drive);
                         hint_field(ui, &mut hint.0);
                         ui.checkbox(understood, tr("I understand that losing this password can make encrypted files unreadable."));
@@ -3286,6 +3309,57 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         hint_field(ui, &mut hint.0);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
+                    }
+                    Dialog::Recovery { info, password, ask_both, error, .. } => {
+                        match info {
+                            Some(info) => recovery_settings(ui, *info, &mut password.0, *ask_both, busy, actions),
+                            None => { widgets::muted(ui, "Loading…"); }
+                        }
+                        if let Some(error) = error { error_message(ui, error); }
+                        ui.add_space(theme::space::L);
+                        if widgets::button(ui, widgets::Kind::Ghost, None, "Close", !busy).clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                    }
+                    Dialog::RecoveryKey { key, written, .. } => {
+                        widgets::banner(ui, widgets::Tone::Warning, widgets::icon::WARNING, "Write it down now", "It is shown only this once.", |_| {});
+                        ui.add_space(theme::space::M);
+                        // group by group, so a narrow window never splits one
+                        ui.horizontal_wrapped(|ui| {
+                            for group in key.expose().split('-') {
+                                ui.label(egui::RichText::new(group).monospace().size(18.0));
+                                ui.add_space(theme::space::S);
+                            }
+                        });
+                        ui.add_space(theme::space::S);
+                        if widgets::button(ui, widgets::Kind::Secondary, None, "Copy", true).clicked() {
+                            actions.push(Action::CopyRecoveryKey);
+                        }
+                        ui.add_space(theme::space::M);
+                        ui.checkbox(written, tr("I wrote it down"));
+                        ui.add_space(theme::space::L);
+                        if widgets::button(ui, widgets::Kind::Primary, None, "Done", *written).clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                    }
+                    Dialog::Recover { info, key, new, confirm, error, .. } => {
+                        if info.both && !info.this_pc {
+                            error_message(ui, tr("This drive also needs the PC that was set up for it.").as_ref());
+                        }
+                        if info.key {
+                            let hint = if info.this_pc && !info.both {
+                                "Leave empty to use this PC"
+                            } else {
+                                "14 groups of 4 characters"
+                            };
+                            widgets::field(ui, "Recovery key", &mut key.0, hint, false, 256);
+                        } else {
+                            widgets::muted(ui, "This PC sets the new password.");
+                        }
+                        widgets::field(ui, "New password", &mut new.0, &forms::password_hint(), true, 256);
+                        widgets::field(ui, "Confirm new password", &mut confirm.0, "Enter it again", true, 256);
+                        if let Some(error) = error { error_message(ui, error); }
+                        dialog_buttons(ui, actions, Action::SubmitRecover, "Set a new password", busy, false);
                     }
                     Dialog::Restore { drive, name } => {
                         widgets::muted(ui, tf!("Restore the latest backup of {}?", name));
@@ -3426,6 +3500,93 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                 }
             });
         });
+}
+
+/// Where a drive's password is asked for, and only when something is set up to recover it.
+fn forgot_password(ui: &mut egui::Ui, offered: bool, drive: &str, actions: &mut Vec<Action>) {
+    if offered && widgets::link(ui, "Forgot the password?").clicked() {
+        actions.push(Action::AskRecover(drive.into()));
+    }
+}
+
+/// The ways to set a new password without the old one, each behind the current password.
+fn recovery_settings(
+    ui: &mut egui::Ui,
+    info: telefs_ipc::protocol::RecoveryInfo,
+    password: &mut String,
+    ask_both: bool,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    use telefs_ipc::protocol::RecoveryChange;
+    let mut change = |change| actions.push(Action::SubmitRecovery(change));
+    widgets::field(
+        ui,
+        "Current password",
+        password,
+        "Current password",
+        true,
+        256,
+    );
+    ui.add_space(theme::space::S);
+    widgets::muted(
+        ui,
+        if info.key {
+            "A recovery key is set up."
+        } else {
+            "No recovery key."
+        },
+    );
+    ui.horizontal_wrapped(|ui| {
+        let label = if info.key {
+            "Replace recovery key"
+        } else {
+            "Create recovery key"
+        };
+        let key = Some(widgets::icon::KEY);
+        if widgets::button(ui, widgets::Kind::Secondary, key, label, !busy).clicked() {
+            change(RecoveryChange::NewKey);
+        }
+        let remove = "Remove recovery key";
+        if info.key
+            && !info.both
+            && widgets::button(ui, widgets::Kind::Ghost, None, remove, !busy).clicked()
+        {
+            change(RecoveryChange::RemoveKey);
+        }
+    });
+    ui.add_space(theme::space::M);
+    let mut this_pc = info.this_pc;
+    ui.add_enabled_ui(!busy && !info.both, |ui| {
+        let label = "This PC can set a new password";
+        if widgets::toggle(ui, &mut this_pc, label, None).changed() {
+            change(RecoveryChange::TrustThisPc(this_pc));
+        }
+    });
+    ui.add_space(theme::space::S);
+    let mut both = info.both;
+    ui.add_enabled_ui(!busy, |ui| {
+        let label = "Require the key and this PC together";
+        if widgets::toggle(ui, &mut both, label, None).changed() {
+            change(RecoveryChange::RequireBoth(both));
+        }
+    });
+    if ask_both {
+        ui.add_space(theme::space::S);
+        widgets::banner(
+            ui,
+            widgets::Tone::Danger,
+            widgets::icon::WARNING,
+            "Recovery can be lost",
+            "If this PC or the written key is lost, a forgotten password cannot be recovered.",
+            |ui| {
+                let confirm = "Require both";
+                if widgets::button(ui, widgets::Kind::Danger, None, confirm, !busy).clicked() {
+                    change(RecoveryChange::RequireBoth(true));
+                }
+            },
+        );
+    }
 }
 
 /// The size Windows shows for a drive: a typed number and its unit.
@@ -3604,6 +3765,9 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::EnableEncryption { .. } => "Enable encryption",
         Dialog::DisableEncryption { .. } => "Turn encryption off?",
         Dialog::ChangePassword { .. } => "Change encryption password",
+        Dialog::Recovery { .. } => "Password recovery",
+        Dialog::RecoveryKey { .. } => "Your recovery key",
+        Dialog::Recover { .. } => "Set a new password",
         Dialog::Restore { .. } => "Restore from a backup?",
         Dialog::UnmountBeforeRestore { .. } => "Unmount before restore?",
         Dialog::FolderMapping { .. } => "Choose a channel for a folder",
@@ -3625,6 +3789,8 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. }
+        | Dialog::Recovery { drive, .. }
+        | Dialog::Recover { drive, .. }
         | Dialog::KeepOffline { drive, .. }
         | Dialog::WatchFolder { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
@@ -3633,7 +3799,10 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
         Dialog::StopAgent { .. } => Busy::Shutdown,
-        Dialog::CancelAll { .. } | Dialog::CancelUpload { .. } | Dialog::CloseHint => {
+        Dialog::CancelAll { .. }
+        | Dialog::CancelUpload { .. }
+        | Dialog::CloseHint
+        | Dialog::RecoveryKey { .. } => {
             return false;
         }
     };
@@ -3852,6 +4021,7 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::OpenUrl(_) => "open the link",
         crate::model::Effect::PickMountFolder => "choose the mount folder",
         crate::model::Effect::CopyText(_) => "copy the diagnostics",
+        crate::model::Effect::CopySecret(_) => "copy the recovery key",
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
         crate::model::Effect::DisableAutostart => "turn off starting with Windows",
         crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",

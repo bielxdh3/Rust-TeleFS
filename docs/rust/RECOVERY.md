@@ -83,6 +83,23 @@ sync does step 3. On a phone that does not publish the drive (reinstalled, or a 
 it), step 3 cannot happen: the new password works on this phone only, and the recovery key keeps
 working everywhere it did.
 
+## On a PC
+
+The PC has the same three methods, with the envelope and the secret in the same format: "this
+phone" reads "this PC", and its secret is in the agent's DPAPI store. The settings are on the
+card of a mounted drive, and "Forgot the password?" is where a password is asked for.
+
+- Setting up needs the drive mounted, its password, nothing left to upload, and no newer head
+  from another device (a PC that syncs the drive follows it first).
+- The PC's copy is published again only over a head this PC posted (an older release on the same
+  PC drops the field). Over a head it only followed through sync, the copy follows that head, so
+  a key removed on another PC stays removed.
+- Restoring the drive's list from the channel, or turning encryption off, drops the copy.
+- The new password is in use at once; the channel gets it with the drive's next backup. A drive
+  added from another device can be recovered too, before it was ever unlocked there.
+- Signing out forgets a PC that is trusted alone. A half stays: it opens nothing by itself.
+  Removing the drive from the PC forgets either one, so with both required, recovery is lost.
+
 ## Errors
 
 | What happened | Code |

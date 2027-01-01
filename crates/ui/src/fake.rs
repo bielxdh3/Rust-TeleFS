@@ -38,6 +38,7 @@ struct State {
     compressed: std::collections::BTreeSet<DriveId>,
     watched: BTreeMap<DriveId, WatchFolder>,
     passwords: BTreeMap<DriveId, String>,
+    recovery: BTreeMap<DriveId, RecoveryInfo>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
     logs: Vec<String>,
@@ -124,6 +125,7 @@ impl FakeAgent {
             compressed: Default::default(),
             watched: BTreeMap::new(),
             passwords: BTreeMap::new(),
+            recovery: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
             logs: vec!["agent started (fake)".into()],
@@ -623,6 +625,55 @@ impl FakeAgent {
                 if s.passwords.get(&drive).map(String::as_str) != Some(password.expose()) {
                     return Err(err(ErrorCode::Locked, "wrong password"));
                 }
+                if s.drives[i].state == DriveState::Locked {
+                    s.drives[i].state = DriveState::Stopped;
+                }
+                let d = s.drives[i].clone();
+                Ok(self.changed(&d))
+            }
+            GetRecovery { drive } => {
+                Self::find(&mut s, &drive)?;
+                let info = s.recovery.get(&drive).copied().unwrap_or_default();
+                Ok(ResponseBody::Recovery { info, key: None })
+            }
+            SetRecovery {
+                drive,
+                password,
+                change,
+            } => {
+                Self::find(&mut s, &drive)?;
+                if s.passwords.get(&drive).map(String::as_str) != Some(password.expose()) {
+                    return Err(err(ErrorCode::Locked, "wrong password"));
+                }
+                let info = s.recovery.entry(drive).or_default();
+                let mut made = false;
+                match change {
+                    RecoveryChange::NewKey => (info.key, made) = (true, true),
+                    RecoveryChange::RemoveKey => info.key = false,
+                    RecoveryChange::TrustThisPc(on) => info.this_pc = on,
+                    RecoveryChange::RequireBoth(on) => {
+                        (info.both, info.key, info.this_pc, made) = (on, true, true, true);
+                    }
+                }
+                let key = made.then(|| Secret::new(["0000"; 14].join("-")));
+                Ok(ResponseBody::Recovery { info: *info, key })
+            }
+            RecoverDrive { drive, key, new } => {
+                let i = Self::find(&mut s, &drive)?;
+                let info = s.recovery.get(&drive).copied().unwrap_or_default();
+                let opens = match key {
+                    Some(_) => info.key,
+                    None => info.this_pc && !info.both,
+                };
+                if !opens {
+                    return Err(err(
+                        ErrorCode::Locked,
+                        "that recovery key does not open this drive",
+                    ));
+                }
+                s.passwords.insert(drive, new.expose().into());
+                s.drives[i].encrypted = true;
+                s.drives[i].password_hint = None;
                 if s.drives[i].state == DriveState::Locked {
                     s.drives[i].state = DriveState::Stopped;
                 }
