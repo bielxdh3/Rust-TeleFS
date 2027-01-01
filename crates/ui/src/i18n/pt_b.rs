@@ -1601,4 +1601,38 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Limited", "Limitado"),
     ("Limit: {} MB/s", "Limite: {} MB/s"),
+    ("Direct upload", "Envio direto"),
+    ("Direct", "Direto"),
+    (
+        "The copy goes at the speed of your internet, and the Windows window stays open until the end.",
+        "A cópia anda na velocidade da sua internet e a janela do Windows fica aberta até o fim.",
+    ),
+    ("Telegram asked to wait", "O Telegram pediu para esperar"),
+    ("Waiting for the internet", "Esperando a internet"),
+    ("Waiting behind other copies", "Esperando as outras cópias"),
+    ("{} · gives up in {}", "{} · desiste em {}"),
+    (
+        "The copy in Windows stops too.",
+        "A cópia no Windows também para.",
+    ),
+    (
+        "A direct copy is running; it will be interrupted.",
+        "Há uma cópia direta em andamento; ela será interrompida.",
+    ),
+    ("Direct copy running", "Cópia direta em andamento"),
+    ("Interrupt and unmount", "Interromper e desmontar"),
+    ("Interrupt and install", "Interromper e instalar"),
+    ("Cancelled", "Cancelado"),
+    (
+        "No progress for five minutes. Try the copy again.",
+        "Cinco minutos sem avançar. Copie de novo.",
+    ),
+    (
+        "{} was not written from start to end, so it is sent in the background instead of directly.",
+        "{} não foi gravado do começo ao fim, então é enviado em segundo plano em vez de direto.",
+    ),
+    (
+        "the drive is read-only until the login is confirmed",
+        "O drive fica somente para leitura até o login ser confirmado",
+    ),
 ];

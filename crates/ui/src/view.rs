@@ -5,8 +5,8 @@
 
 use crate::i18n::{tr, trf};
 use crate::model::{
-    Action, Busy, Connection, Controller, Dialog, ImportPeriod, LoginMethod, LoginStep, Model,
-    Page, Screen, ToastKind, TrayEntry, WinFsp,
+    Action, Busy, Connection, Controller, Dialog, DirectNext, ImportPeriod, LoginMethod, LoginStep,
+    Model, Page, Screen, ToastKind, TrayEntry, WinFsp,
 };
 use crate::tf;
 use crate::{
@@ -3070,6 +3070,28 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         _ => false,
     };
     let in_memory = model.total_transfers().ram_only_files;
+    // what closing or confirming this dialog would interrupt
+    let direct_running = match &model.dialog {
+        Some(Dialog::StopAgent { .. } | Dialog::Logout) => model.direct_running(None),
+        Some(Dialog::UnmountBeforeRestore { drive, .. }) => model.direct_running(Some(drive)),
+        _ => 0,
+    } > 0;
+    let direct_was_on = matches!(&model.dialog, Some(Dialog::DriveSettings { drive, .. })
+        if model.drives.iter().any(|d| d.id == *drive && d.options.direct_upload));
+    // cancelling a direct copy also fails the copy Windows is making
+    let cancels_direct = match &model.dialog {
+        Some(Dialog::CancelUpload { drive, node, .. }) => model
+            .uploads
+            .files
+            .get(&(drive.clone(), *node))
+            .is_some_and(|file| file.direct.is_some()),
+        Some(Dialog::CancelAll { drive, .. }) => {
+            model.uploads.files.iter().any(|((of, _), file)| {
+                file.direct.is_some() && drive.as_ref().is_none_or(|drive| drive == of)
+            })
+        }
+        _ => false,
+    };
     let delete_wait = model.delete_wait();
     let Some(dialog) = model.dialog.as_mut() else {
         return;
@@ -3228,6 +3250,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         retention,
                         write_buffer_mb,
                         remember_password,
+                        direct_upload,
                         error,
                     } => {
                         widgets::field(ui, "Drive name", name, "e.g. Archive", false, forms::MAX_NAME);
@@ -3310,6 +3333,15 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 + u32::from(write_buffer_mb.unwrap_or(buffer_automatic));
                             if total > u32::from(telefs_ipc::write_buffer::warning_mb(buffer_cap)) {
                                 error_message(ui, tr(ABOVE_MEMORY_SHARE).as_ref());
+                            }
+                            ui.add_space(theme::space::S);
+                            ui.checkbox(direct_upload, tr("Direct upload"));
+                            // the cost is said when it is chosen
+                            if *direct_upload && !direct_was_on {
+                                widgets::small_muted(
+                                    ui,
+                                    "The copy goes at the speed of your internet, and the Windows window stays open until the end.",
+                                );
                             }
                         });
                         if let Some(error) = error { error_message(ui, error); }
@@ -3441,6 +3473,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, tf!("Files to cancel: {}", files));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "What was not sent leaves the drive. Files already sent stay.");
+                        if cancels_direct {
+                            widgets::small_muted(ui, "The copy in Windows stops too.");
+                        }
                         ui.add_space(theme::space::L);
                         ui.horizontal_wrapped(|ui| {
                             if widgets::button(ui, widgets::Kind::Ghost, None, "Keep uploading", true).clicked() {
@@ -3455,6 +3490,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, tf!("Stop uploading {}?", path));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "The file is removed from the drive and TeleFS deletes its copy of it. This cannot be undone. To stop for now, pause the upload instead.");
+                        if cancels_direct {
+                            widgets::small_muted(ui, "The copy in Windows stops too.");
+                        }
                         ui.add_space(theme::space::L);
                         ui.horizontal_wrapped(|ui| {
                             if widgets::button(ui, widgets::Kind::Ghost, None, "Keep the file", true).clicked() {
@@ -3469,6 +3507,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.");
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "This does not delete drive contents or remote messages.");
+                        direct_warning(ui, direct_running);
                         dialog_buttons(ui, actions, Action::ConfirmLogout, "Sign out", busy, true);
                     }
                     Dialog::StopAgent { pending_files, pending_bytes } => {
@@ -3482,7 +3521,16 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             };
                             widgets::banner(ui, widgets::Tone::Danger, widgets::icon::WARNING, "Uploads are still pending", &body, |_| {});
                         }
+                        direct_warning(ui, direct_running);
                         dialog_buttons(ui, actions, Action::ConfirmStopAgent, "Stop agent", busy, true);
+                    }
+                    Dialog::DirectRunning { next } => {
+                        direct_warning(ui, true);
+                        let confirm = match next {
+                            DirectNext::Unmount(_) => "Interrupt and unmount",
+                            DirectNext::Install(_) => "Interrupt and install",
+                        };
+                        dialog_buttons(ui, actions, Action::ConfirmDirectInterrupt, confirm, false, true);
                     }
                     Dialog::CloseHint => {
                         widgets::muted(ui, "Closing this window keeps TeleFS in the notification area. Your agent and transfers will continue.");
@@ -3492,6 +3540,20 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                 }
             });
         });
+}
+
+fn direct_warning(ui: &mut egui::Ui, running: bool) {
+    if running {
+        ui.add_space(theme::space::S);
+        widgets::banner(
+            ui,
+            widgets::Tone::Warning,
+            widgets::icon::WARNING,
+            "Direct upload",
+            "A direct copy is running; it will be interrupted.",
+            |_| {},
+        );
+    }
 }
 
 /// The size Windows shows for a drive: a typed number and its unit.
@@ -3743,6 +3805,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::Logout => "Sign out?",
         Dialog::StopAgent { .. } => "Stop the agent?",
         Dialog::CloseHint => "Keep running in the notification area",
+        Dialog::DirectRunning { .. } => "Direct copy running",
     }
 }
 
@@ -3765,7 +3828,10 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
         Dialog::StopAgent { .. } => Busy::Shutdown,
-        Dialog::CancelAll { .. } | Dialog::CancelUpload { .. } | Dialog::CloseHint => {
+        Dialog::CancelAll { .. }
+        | Dialog::CancelUpload { .. }
+        | Dialog::DirectRunning { .. }
+        | Dialog::CloseHint => {
             return false;
         }
     };

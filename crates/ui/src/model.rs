@@ -313,6 +313,7 @@ pub enum Dialog {
         /// The drive's own RAM buffer; `None` is automatic.
         write_buffer_mb: Option<u16>,
         remember_password: bool,
+        direct_upload: bool,
         error: Option<String>,
     },
     Unlock {
@@ -365,6 +366,10 @@ pub enum Dialog {
         path: String,
         publication_id: [u8; 16],
     },
+    /// A direct copy is running and `next` would interrupt it.
+    DirectRunning {
+        next: DirectNext,
+    },
     Logout,
     StopAgent {
         pending_files: u64,
@@ -372,6 +377,14 @@ pub enum Dialog {
     },
     /// First close of the window: TeleFS keeps running in the notification area.
     CloseHint,
+}
+
+/// What waits for a yes while a direct copy is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectNext {
+    Unmount(DriveId),
+    /// Open the downloaded installer of an update.
+    Install(String),
 }
 
 /// Entries of the notification-area menu.
@@ -578,6 +591,7 @@ pub enum Action {
     ConfirmLogout,
     AskStopAgent,
     ConfirmStopAgent,
+    ConfirmDirectInterrupt,
     LoadLogs,
     CopyLogs,
     ClearLogs,
@@ -660,6 +674,7 @@ enum Pending {
     WriteMode(WriteMode, u16),
     DriveWriteBuffer(DriveId, Option<u16>),
     RememberPassword(DriveId, bool),
+    DirectUpload(DriveId, bool),
     RenameDrive(DriveId),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
@@ -711,6 +726,7 @@ impl Pending {
                 | Self::WriteMode(..)
                 | Self::DriveWriteBuffer(..)
                 | Self::RememberPassword(..)
+                | Self::DirectUpload(..)
                 | Self::RenameDrive(_)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
@@ -1014,11 +1030,23 @@ pub(crate) fn localized_message(message: &str) -> String {
             count
         );
     }
+    if let Some(name) = message.strip_prefix(DIRECT_LEFT) {
+        return tf!(
+            "{} was not written from start to end, so it is sent in the background instead of directly.",
+            name
+        );
+    }
     engine_message(message).unwrap_or_else(|| tr(message).into_owned())
 }
 
 /// The agent passes the drive engine's errors on as they are written for developers.
 fn engine_message(message: &str) -> Option<String> {
+    if message == "cancelled" {
+        return Some(tr("Cancelled").into_owned());
+    }
+    if message == "transient storage error: no progress for five minutes: try the copy again" {
+        return Some(tr("No progress for five minutes. Try the copy again.").into_owned());
+    }
     // The uploader files a failure of this PC under "storage" too: that one is not Telegram's.
     if let Some(detail) = message
         .strip_prefix("transient storage error: ")
@@ -1292,8 +1320,38 @@ impl Model {
             t.cache_limit = t.cache_limit.saturating_add(s.cache_limit);
             t.cache_dirty_bytes += s.cache_dirty_bytes;
             t.ram_only_files += s.ram_only_files;
+            t.direct_copies += s.direct_copies;
         }
         t
+    }
+
+    /// Direct copies that unmounting `drive`, or ending the agent (`None`), would interrupt.
+    pub fn direct_running(&self, drive: Option<&str>) -> u64 {
+        // an agent that is gone is copying nothing
+        if !matches!(self.connection, Connection::Online) {
+            return 0;
+        }
+        match drive {
+            Some(id) => self.transfers.get(id).map_or(0, |s| s.direct_copies),
+            None => self.total_transfers().direct_copies,
+        }
+    }
+
+    fn ask_before_interrupting(&mut self, next: DirectNext) {
+        // asked from the notification area, the question needs the window
+        if !self.window_visible {
+            self.window_visible = true;
+            self.effects.push(Effect::ShowWindow);
+        }
+        self.dialog = Some(Dialog::DirectRunning { next });
+    }
+
+    fn unmount(&mut self, id: &str) {
+        self.drive_request(
+            id,
+            RequestBody::Unmount { drive: id.into() },
+            Pending::Unmount(id.into()),
+        );
     }
 
     /// What Windows shows when a shutdown or sign-out would lose files.
@@ -1978,11 +2036,23 @@ impl Model {
                 RequestBody::Mount { drive: id.clone() },
                 Pending::Mount(id.clone()),
             ),
-            Action::Unmount(id) => self.drive_request(
-                &id,
-                RequestBody::Unmount { drive: id.clone() },
-                Pending::Unmount(id.clone()),
-            ),
+            Action::Unmount(id) => {
+                if self.direct_running(Some(&id)) > 0 {
+                    self.ask_before_interrupting(DirectNext::Unmount(id));
+                } else {
+                    self.unmount(&id);
+                }
+            }
+            Action::ConfirmDirectInterrupt => {
+                if let Some(Dialog::DirectRunning { next }) = &self.dialog {
+                    let next = next.clone();
+                    self.dialog = None;
+                    match next {
+                        DirectNext::Unmount(id) => self.unmount(&id),
+                        DirectNext::Install(path) => self.effects.push(Effect::OpenPath(path)),
+                    }
+                }
+            }
             Action::ConfirmUnmountForRestore => {
                 if let Some(Dialog::UnmountBeforeRestore { drive, .. }) = &self.dialog {
                     let id = drive.clone();
@@ -2097,6 +2167,7 @@ impl Model {
                         retention: d.options.cache_retention,
                         write_buffer_mb: d.options.write_buffer_mb,
                         remember_password: d.options.remember_password,
+                        direct_upload: d.options.direct_upload,
                         error: None,
                     });
                 }
@@ -2114,6 +2185,7 @@ impl Model {
                     retention,
                     write_buffer_mb,
                     remember_password,
+                    direct_upload,
                     error,
                 }) = &mut self.dialog
                 {
@@ -2158,6 +2230,7 @@ impl Model {
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
                     let write_buffer_mb = *write_buffer_mb;
                     let remember = *remember_password;
+                    let direct = *direct_upload;
                     let Some((old_name, mut options)) =
                         self.drive(&id).map(|d| (d.name.clone(), d.options.clone()))
                     else {
@@ -2199,6 +2272,15 @@ impl Model {
                                 remember,
                             },
                             Pending::RememberPassword(id.clone(), remember),
+                        );
+                    }
+                    if direct != options.direct_upload && !self.is_busy(&Busy::Drive(id.clone())) {
+                        self.request(
+                            RequestBody::SetDirectUpload {
+                                drive: id.clone(),
+                                on: direct,
+                            },
+                            Pending::DirectUpload(id.clone(), direct),
                         );
                     }
                     self.drive_request(
@@ -3571,7 +3653,11 @@ impl Model {
                         installer_path,
                     }) if prepared_version == version => {
                         self.update_error = None;
-                        self.effects.push(Effect::OpenPath(installer_path));
+                        if self.direct_running(None) > 0 {
+                            self.ask_before_interrupting(DirectNext::Install(installer_path));
+                        } else {
+                            self.effects.push(Effect::OpenPath(installer_path));
+                        }
                     }
                     Ok(ResponseBody::UpdatePrepared { .. }) => {
                         self.update_error = Some(
@@ -3861,6 +3947,14 @@ impl Model {
                 Ok(_) => {
                     if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
                         d.options.remember_password = on;
+                    }
+                }
+                Err(e) => self.fail(&id, &e),
+            },
+            (Pending::DirectUpload(id, on), r) => match r {
+                Ok(_) => {
+                    if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                        d.options.direct_upload = on;
                     }
                 }
                 Err(e) => self.fail(&id, &e),
@@ -4350,11 +4444,13 @@ impl Model {
                             // saved by its own request, which may have been refused
                             let write_buffer_mb = d.options.write_buffer_mb;
                             let remember = d.options.remember_password;
+                            let direct = d.options.direct_upload;
                             let label = std::mem::take(&mut d.options.label);
                             d.options = *options;
                             d.options.label = label;
                             d.options.write_buffer_mb = write_buffer_mb;
                             d.options.remember_password = remember;
+                            d.options.direct_upload = direct;
                         }
                         tr("Drive settings saved.").into_owned()
                     }
