@@ -278,8 +278,8 @@ class AppModel(
     private val onOffline: (Boolean) -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined),
     private val io: CoroutineDispatcher = Dispatchers.Unconfined,
-    /** Copying a file takes long: not on [io], where the queue would wait for it. */
-    private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
+    /** Copying a file takes long: not on [io], where the queue would wait for it. The viewer reads on it too. */
+    val copies: CoroutineDispatcher = Dispatchers.Unconfined,
     /** The Telegram sign-in; null in the demonstration. */
     private val login: Login? = null,
     /** The free bytes where a picked file is copied to. */
