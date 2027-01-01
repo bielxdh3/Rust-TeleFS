@@ -56,6 +56,7 @@ fun TrashScreen(model: AppModel, state: AppState) {
                 TextButton(model::askEmptyTrash) { Text(stringResource(R.string.trash_empty)) }
             }
         }
+        EarlierVersionsRow(model, state)
         if (state.catalogError) {
             Problem(Icons.close, stringResource(R.string.catalog_error)) {
                 MainButton(stringResource(R.string.retry), model::retryCatalog)

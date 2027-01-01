@@ -94,6 +94,7 @@ object Icons {
     val newFolder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5")
     val edit = icon("M4.5 19.5l1-4L16 5l3 3L8.5 18.5zM14 7l3 3")
     val trash = icon("M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13")
+    val history = icon("M5 12a7 7 0 1 0 2-4.9M6.5 3.5v4h4M12 8.5V12l3 2")
 }
 
 @Composable
@@ -289,7 +290,7 @@ internal fun hintIsSafe(password: String, hint: String): Boolean {
 }
 
 @Composable
-private fun SecretField(value: String, label: Int, onChange: (String) -> Unit) =
+internal fun SecretField(value: String, label: Int, onChange: (String) -> Unit) =
     TextField(
         value,
         onChange,

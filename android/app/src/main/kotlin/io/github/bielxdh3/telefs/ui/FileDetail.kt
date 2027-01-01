@@ -199,6 +199,7 @@ fun FileScreen(model: AppModel, state: AppState) {
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
             StarButton(model, state, file.id)
+            VersionsButton(model, state, file)
             if (!state.readOnly) {
                 IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
                 IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
