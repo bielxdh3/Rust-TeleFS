@@ -255,6 +255,6 @@ class XlsxTest {
             (0..3).map { sheet.text(0, it) },
         )
         // The marks take no room on screen.
-        assertEquals(6, sheet.longest[0])
+        assertEquals(7, sheet.longest[0])
     }
 }

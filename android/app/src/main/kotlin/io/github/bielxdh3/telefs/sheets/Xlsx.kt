@@ -30,7 +30,8 @@ private val ON = setOf("1", "true")
 /** How a string holds a character XML cannot, or that Excel will not write as it is. */
 private val ESCAPE = Regex("_x([0-9A-Fa-f]{4})_")
 
-private fun unescaped(text: String) = ESCAPE.replace(text) { it.groupValues[1].toInt(16).toChar().toString() }
+private fun unescaped(text: String) =
+    unmarked(ESCAPE.replace(text) { it.groupValues[1].toInt(16).toChar().toString() })
 
 class Words(val yes: String, val no: String, val locale: Locale)
 
@@ -131,12 +132,19 @@ private fun formats(parts: Parts, styles: String): List<String> {
 private fun richText(xml: Elements): String {
     val text = StringBuilder()
     var guide = 0
+    var script = 0
     xml.inside {
         if (it == "rPh") guide = xml.depth
         if (guide > 0 && xml.depth <= guide && it != "rPh") guide = 0
-        if (it == "t" && guide == 0 && text.length < MAX_CELL_TEXT) text.append(xml.text())
+        if (it == "r") script = 0
+        if (it == "vertAlign") script = when (xml.attribute("val")) {
+            "superscript" -> 1
+            "subscript" -> -1
+            else -> 0
+        }
+        if (it == "t" && guide == 0 && text.length < MAX_CELL_TEXT) text.appendRun(unescaped(xml.text()), script)
     }
-    return unescaped(text.take(MAX_CELL_TEXT).toString())
+    return text.take(MAX_CELL_TEXT).toString()
 }
 
 fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Parts(file).use { parts ->
@@ -239,7 +247,7 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
     val longest = IntArray(columns)
     for ((cell, text) in cells) {
         val at = cell % MAX_COLUMNS
-        longest[at] = maxOf(longest[at], text.length)
+        longest[at] = maxOf(longest[at], text.count { !isScriptMark(it) })
     }
     var leftOut = drawing?.let { drawn(parts, parts.relationships(book.sheets[index].part)[it]?.first) }.orEmpty()
     if (embedded && leftOut.isEmpty()) leftOut = listOf(LeftOut.OBJECT to "")
