@@ -152,11 +152,40 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
         options.renderer = eframe::Renderer::Glow;
     }
 
+    // memprobe (measurement branch, never merged): change only the size of wgpu's memory blocks.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        let base = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            match std::env::var("TELEFS_PROBE_MEM").as_deref() {
+                Ok("low") => descriptor.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage,
+                Ok("big") => {
+                    descriptor.memory_hints = eframe::wgpu::MemoryHints::Manual {
+                        suballocated_device_memory_block_size: (256 << 20)..(256 << 20),
+                    }
+                }
+                _ => {}
+            }
+            descriptor
+        });
+    }
+
     eframe::run_native(
         "TeleFS",
         options,
         Box::new(move |creation| {
             fonts::install(&creation.egui_ctx);
+            if let (Some(path), Some(state)) = (
+                std::env::var_os("TELEFS_PROBE_REPORT"),
+                creation.wgpu_render_state.as_ref(),
+            ) {
+                let (device, info) = (state.device.clone(), state.adapter.get_info());
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(40));
+                    let report = device.generate_allocator_report();
+                    let _ = std::fs::write(path, format!("{info:#?}\n{report:#?}\n"));
+                });
+            }
             creation
                 .egui_ctx
                 .add_plugin(telefs_ui::copy::CopySelected::new(

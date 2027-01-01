@@ -1,0 +1,26 @@
+name: memprobe
+
+on:
+  push:
+    branches: [rust/12-sonnet-memprobe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: choco install winfsp -y --no-progress
+      - run: cargo build --release --locked -p telefs-ui -p telefs-agent
+      - run: ./scripts/memprobe/measure.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: memprobe
+          path: memprobe-out
