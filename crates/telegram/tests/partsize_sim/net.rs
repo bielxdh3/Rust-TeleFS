@@ -97,9 +97,6 @@ fn next(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Switches the injected limits and failures.
-const INJECT: bool = false;
-
 impl SimTransport {
     pub fn new(net: Net, seed: u64) -> Self {
         let fake = Arc::new(FakeTransport::new());
@@ -108,7 +105,7 @@ impl SimTransport {
             Link::Shared(rate) => fake.set_shared_upload_cap(rate),
             Link::PerConnection(rate) => fake.set_connection_cap(8, rate),
         }
-        if let Some(l) = net.bytes_limit.filter(|_| INJECT) {
+        if let Some(l) = net.bytes_limit {
             fake.set_upload_rate_limit(l.per_sec as u64, l.burst as u64, l.wait_secs);
         }
         let mut rng = seed;
@@ -187,7 +184,7 @@ impl SimTransport {
     /// Whether the failure scheduled at `next` is due once `sent` bytes went out.
     fn due(next: &mut u64, every: Option<u64>, sent: u64) -> bool {
         match every {
-            Some(every) if INJECT && sent >= *next => {
+            Some(every) if sent >= *next => {
                 *next += every;
                 true
             }
@@ -197,7 +194,7 @@ impl SimTransport {
 
     /// Seconds to wait if the message limit refuses a publication now.
     fn message_refused(&self) -> Option<u32> {
-        let limit = self.net.message_limit.filter(|_| INJECT)?;
+        let limit = self.net.message_limit?;
         let mut s = self.state();
         let now = Instant::now();
         let since = s.refilled.map_or(Duration::ZERO, |at| now - at);
