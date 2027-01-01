@@ -235,7 +235,7 @@ fn all(c: &Connection) -> Result<Vec<Found>> {
     let mut out = Vec::new();
     for root in roots(c)? {
         let mut st = c.prepare(
-            "SELECT id, uid, size, ctime FROM nodes WHERE parent = ?1 AND kind = 1 AND deleted = 0
+            "SELECT id, uid, size, mtime FROM nodes WHERE parent = ?1 AND kind = 1 AND deleted = 0
                AND uid >= 'version:' AND uid < 'version;'",
         )?;
         let rows = st.query_map([root as i64], |r| {
@@ -395,8 +395,8 @@ fn make_root(c: &Connection) -> Result<NodeId> {
     Ok(made)
 }
 
-/// Keep the published content of `node`, which had `path`. Nothing is made when there is none,
-/// or when the newest version already holds it.
+/// Keep the published content of `node`, which had `path`, and say which version holds it. Nothing
+/// is made when there is none; when the newest version already holds it, that one counts from now.
 fn keep(c: &Connection, node: &Node, path: &str) -> Result<Option<NodeId>> {
     let content = pieces(c, node.id, node.version, "live")?;
     if content.is_empty() {
@@ -406,7 +406,11 @@ fn keep(c: &Connection, node: &Node, path: &str) -> Result<Option<NodeId>> {
         && newest.path == path
         && same(&content_of(c, newest.id)?, &content)
     {
-        return Ok(None);
+        c.execute(
+            "UPDATE nodes SET mtime = ?2 WHERE id = ?1",
+            (newest.id as i64, now_ms()),
+        )?;
+        return Ok(Some(newest.id));
     }
     let root = match roots(c)?.first() {
         Some(&root) => root,

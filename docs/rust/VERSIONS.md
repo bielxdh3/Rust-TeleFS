@@ -13,7 +13,7 @@ An ordinary file in the folder `/.Versions`, the way a deleted file is an ordina
 | parts | copies of the replaced part rows: same remote message, offset and seal, state `live` |
 | name | the file's name with a random tag, so two PCs never collide |
 | uid | `version:<tag>:<path it had>:<uid of the file>` |
-| ctime, mtime | when it was kept |
+| mtime | when its content was last replaced (sync carries it) |
 | read-only | set |
 
 A node is a version only while it sits in `/.Versions` under such a uid. One the person moves out
@@ -42,6 +42,9 @@ folders, for an empty file, for files in `/.Versions`, or within the minimum tim
 one. That last rule keeps the older content and skips those in between. An upload that finishes
 after its file went to the recycle bin still keeps what it replaced, under the path the file had.
 
+When the newest version already holds the replaced content, no second one is made: that version
+counts from now.
+
 Identical means the same length and the same hashes, part by part. Content sent with a different
 part size counts as different.
 
@@ -51,7 +54,8 @@ Days kept, versions per file and total size; the oldest go first. Zero days or z
 no limit. The size limit counts the length of each version, even when two share a message.
 
 Limits apply when a version is made and on the periodic pass, and only on a PC where the settings
-were saved at least once. A PC that never set them removes nothing.
+were saved at least once. A PC that never set them removes nothing. The settings travel with the
+catalog backup, as the recycle bin's days do.
 
 ## Restore, delete, turning off
 
