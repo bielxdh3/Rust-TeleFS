@@ -11,6 +11,7 @@ pub mod error;
 #[cfg(feature = "grammers")]
 pub mod grammers_impl;
 pub mod lanes;
+pub mod limiter;
 pub mod ranges;
 pub mod secrets;
 pub mod snapshot;
