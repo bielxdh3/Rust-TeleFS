@@ -13,7 +13,7 @@ pub const PORTABLE_MARKER: &str = "portable";
 
 /// The rule with its inputs given, so it can be tested. `exists` says whether a path exists.
 /// A file in the data folder whose presence turns on the experimental grouping of small files
-/// into one upload: the window writes it, the agent looks for it at every mount.
+/// into one upload: the window writes it, the agent watches for it.
 pub const GROUP_SMALL_FILES_FILE: &str = "group-small-files";
 
 pub fn resolve_from(

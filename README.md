@@ -51,7 +51,7 @@
 
 - Set both age and size limits for the read cache, or choose no size limit while reserving free disk space.
 - Copy files inside a drive without uploading the same remote parts again. Later edits to each copy remain independent.
-- Optionally group small files into one upload. This is experimental, off by default, and applies from the next drive mount.
+- Optionally group small files into one upload. This is experimental, off by default, and takes effect at once, also for files already waiting.
 - Schedule a daily catalog backup and restore the latest saved catalog when needed.
 
 ### Check updates and keep working

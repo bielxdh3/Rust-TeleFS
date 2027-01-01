@@ -117,7 +117,7 @@ The document name and size reveal how much was bundled, not the file names or bo
 ## Not done yet
 
 - On by default: the app has an experimental setting, 'Group small files into one upload', off
-  unless chosen and read at each mount. Making it the default needs a decision about two agent
+  unless chosen; a change reaches mounted drives, and the files waiting, at once. Making it the default needs a decision about two agent
   tests that expect eight small files to be published at once.
 - Speed on a real account has not been measured.
 
