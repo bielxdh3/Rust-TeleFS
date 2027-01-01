@@ -54,12 +54,13 @@ It is an independent rewrite, written entirely in Rust, including the native int
 |---|---|---|---|
 | Saves your SSD (TBW) while uploading | **Yes, by default:** the copy goes into RAM. It is fast while the file fits the buffer (1 GB, less on PCs with little RAM); beyond that it runs at upload speed. Until Telegram confirms, keep the PC on | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache | Uploads from the original files; no drive in File Explorer (WebDAV optional) |
 | Installer download | **about 13 MB** | about 138 MB | about 35 MB |
+| RAM at idle (Task Manager "Memory", before sign-in) | **about 14 MB** | about 32 MB | about 43 MB |
 | Built with | Rust, native interface | JavaScript, Electron, rclone | Rust and Tauri (web interface) |
 | Optional encryption | XChaCha20-Poly1305: a tampered file is detected | AES-256-CTR: file contents are not authenticated | XChaCha20-Poly1305 (beta, not audited) |
 | Drive in File Explorer | **Yes** | Yes | No (own window; WebDAV optional) |
 | Own Telegram API key | Not needed with the official installer | You create and enter one | You create and enter one |
 
-Based on the public pages and source code of each project on 31 December 2026. Speed was not compared.
+Based on the public pages and source code of each project on 31 December 2026. Speed was not compared. RAM: median of 3 runs on a GitHub-hosted Windows machine, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2.
 
 ## How it works
 

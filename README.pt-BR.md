@@ -54,12 +54,13 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 |---|---|---|---|
 | Poupa o SSD (TBW) ao enviar | **Sim, por padrão:** a cópia vai para a RAM. É rápida enquanto o arquivo cabe no buffer (1 GB, menos em PCs com pouca RAM); acima disso, anda na velocidade do envio. Até o Telegram confirmar, deixe o PC ligado | Envio direto, sem disco, mas a cópia é mais lenta; a cópia rápida usa cache em disco | Envia a partir dos arquivos originais; sem unidade no Explorador (WebDAV opcional) |
 | Download do instalador | **cerca de 13 MB** | cerca de 138 MB | cerca de 35 MB |
+| RAM parado (coluna "Memória" do Gerenciador de Tarefas, antes do login) | **cerca de 14 MB** | cerca de 32 MB | cerca de 43 MB |
 | Feito com | Rust, interface nativa | JavaScript, Electron, rclone | Rust e Tauri (interface web) |
 | Criptografia opcional | XChaCha20-Poly1305: arquivo adulterado é detectado | AES-256-CTR: o conteúdo não é autenticado | XChaCha20-Poly1305 (beta, sem auditoria) |
 | Unidade no Explorador de Arquivos | **Sim** | Sim | Não (janela própria; WebDAV opcional) |
 | Chave de API do Telegram | Dispensada no instalador oficial | Você cria e informa | Você cria e informa |
 
-Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada.
+Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada. RAM: mediana de 3 execuções numa máquina Windows do GitHub, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2.
 
 ## Como funciona
 
