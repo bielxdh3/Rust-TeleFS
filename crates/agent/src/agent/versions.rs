@@ -50,12 +50,22 @@ pub(super) fn apply(rules: &mut VersionRules, new: VersionSettings) {
     }
 }
 
-/// One page of `entries`, which are newest first: all of them may not fit in one frame.
-pub(super) fn page(entries: Vec<VersionEntry>, offset: u64) -> ResponseBody {
-    let total = entries.len() as u64;
+/// The versions from `offset` on, newest first.
+pub(super) fn list<S: RemoteStorage>(
+    vol: &Volume<S>,
+    offset: u64,
+) -> Result<ResponseBody, ErrorBody> {
+    let (entries, total, older) = vol
+        .version_page(None, offset, VERSIONS_PAGE)
+        .map_err(core_err)?;
+    let total = shown_total(total, offset, entries.len(), older);
+    Ok(page(entries, total))
+}
+
+/// `entries`, which are newest first, as one reply: all of them may not fit in one frame.
+pub(super) fn page(entries: Vec<VersionEntry>, total: u64) -> ResponseBody {
     let entries = entries
         .into_iter()
-        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         .take(VERSIONS_PAGE)
         .map(|e| VersionItem {
             id: e.id,
@@ -66,6 +76,11 @@ pub(super) fn page(entries: Vec<VersionEntry>, offset: u64) -> ResponseBody {
         })
         .collect();
     ResponseBody::Versions { entries, total }
+}
+
+/// The count to send with a page.
+pub(super) fn shown_total(total: u64, _offset: u64, _len: usize, _older: bool) -> u64 {
+    total
 }
 
 pub(super) fn restore<S: RemoteStorage>(

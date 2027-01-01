@@ -6854,8 +6854,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             ListVersions { drive, offset } => {
                 let (_, vol) = self.volume_of(&drive).await?;
-                let entries = vol.all_versions().map_err(core_err)?;
-                Ok(versions::page(entries, offset))
+                versions::list(&vol, offset)
             }
             RestoreVersion { drive, id } => {
                 let (_, vol) = self.volume_of(&drive).await?;
