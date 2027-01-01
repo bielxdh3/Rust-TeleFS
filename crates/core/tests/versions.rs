@@ -998,3 +998,40 @@ async fn an_older_release_can_bin_and_rename_versions_without_losing_content() {
         [b"two".to_vec(), b"one".to_vec()]
     );
 }
+
+#[tokio::test]
+async fn a_new_file_with_a_binned_files_old_content_leaves_its_history() {
+    let fx = fx();
+    fx.vol.set_trash_days(30).unwrap();
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+    fx.vol.delete("/a.txt").unwrap();
+
+    save(&fx, "/a.txt", b"one").await;
+    let binned = fx.vol.trash().unwrap()[0].id;
+    let back = fx.vol.restore(binned).unwrap().id;
+
+    assert_eq!(fx.vol.versions(back).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_chosen_folder_still_counts_for_an_upload_that_ends_in_the_bin() {
+    let fx = fx();
+    fx.vol.set_trash_days(30).unwrap();
+    let folder = fx.vol.mkdir("/in").unwrap().id;
+    fx.vol
+        .set_version_rules(&VersionRules {
+            folders: vec![folder],
+            ..rules()
+        })
+        .unwrap();
+    save(&fx, "/in/a.txt", b"one").await;
+    write(&fx.vol, "/in/a.txt", b"two").await;
+    fx.vol.delete("/in/a.txt").unwrap();
+
+    fx.upload_all().await;
+
+    let versions = fx.vol.all_versions().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].path, "/in/a.txt");
+}
