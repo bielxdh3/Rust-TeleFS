@@ -7619,5 +7619,6 @@ fn qr_failure_notice(e: &telefs_telegram::auth::AuthError) -> Option<String> {
     }
 }
 
+mod shared_channel;
 #[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@ use telefs_core::catalog::ROOT_ID;
 use telefs_telegram::error::TgError;
 use telefs_telegram::snapshot::RemoteRouting;
 use telefs_telegram::testing::FakeTransport;
-use telefs_telegram::transport::{ChannelRef, ChannelRoute};
+use telefs_telegram::transport::{ChannelRef, ChannelRoute, Transport};
 
 type Done = Result<(), BridgeError>;
 
@@ -143,11 +143,18 @@ fn nothing_local_is_touched_when_telegram_refuses_or_is_out_of_reach() {
     }
 }
 
+/// What a deleted channel answers, and one this account merely cannot reach.
+const GONE_ANSWERS: [(i32, &str); 3] = [
+    (406, "CHANNEL_PRIVATE"),
+    (400, "CHANNEL_INVALID"),
+    (400, "CHAT_FORBIDDEN"),
+];
+
 #[test]
 fn a_private_or_invalid_answer_for_a_channel_still_there_deletes_nothing() {
     let phone = phone();
     let drive = phone.make("Holidays");
-    for (code, name) in [(406, "CHANNEL_PRIVATE"), (400, "CHANNEL_INVALID")] {
+    for (code, name) in GONE_ANSWERS {
         phone
             .fake
             .fail_next("delete_channel", 1, TgError::rpc(code, name, None));
@@ -210,7 +217,7 @@ fn trying_again_finishes_a_delete_the_app_died_in() {
 
 #[test]
 fn a_channel_deleted_elsewhere_can_still_be_deleted_here() {
-    for (code, name) in [(406, "CHANNEL_PRIVATE"), (400, "CHANNEL_INVALID")] {
+    for (code, name) in GONE_ANSWERS {
         let phone = phone();
         let drive = phone.make("Holidays");
         phone.delete(&drive).unwrap();
@@ -374,6 +381,64 @@ fn the_file_list_of_a_drive_never_opened_here_names_the_channel_it_uses() {
 
     assert_eq!(refused.unwrap_err().code, ErrorCode::InUse);
     assert_eq!(first.fake.calls("delete_channel"), 0);
+}
+
+/// Delete `drive`'s channel from outside, as another device does.
+async fn delete_elsewhere(phone: &Phone, drive: &DriveRecord) {
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    phone.fake.delete_channel(channel).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_drive_whose_channel_is_gone_holds_nothing_back() {
+    for (code, name) in GONE_ANSWERS {
+        let phone = phone();
+        let (holder, other) = (phone.make("Holder"), phone.make("Other"));
+        delete_elsewhere(&phone, &other).await;
+        // Telegram refuses to read a deleted channel; the fake would answer an empty one.
+        phone
+            .fake
+            .fail_next("pinned_messages", 1, TgError::rpc(code, name, None));
+
+        let deleted = phone.delete(&holder);
+
+        assert!(deleted.is_ok(), "{name}: {deleted:?}");
+        phone.assert_gone(&holder);
+    }
+}
+
+#[test]
+fn a_file_list_that_cannot_be_read_refuses_and_says_why() {
+    let phone = phone();
+    let (holder, _) = (phone.make("Holder"), phone.make("Other"));
+    let private = || TgError::rpc(406, "CHANNEL_PRIVATE", None);
+    for (error, code) in [
+        (TgError::Io("reset".into()), ErrorCode::NetworkTransient),
+        (
+            TgError::rpc(420, "FLOOD_WAIT", Some(30)),
+            ErrorCode::FloodWait,
+        ),
+        // Still one of the account's channels: only the access failed.
+        (private(), ErrorCode::Telegram),
+    ] {
+        phone.fake.fail_next("pinned_messages", 1, error.clone());
+        assert_eq!(phone.delete(&holder).unwrap_err().code, code, "{error}");
+        phone.assert_kept(&holder);
+    }
+    // Nor when Telegram cannot say whether the channel is still there.
+    phone.fake.fail_next("pinned_messages", 1, private());
+    phone
+        .fake
+        .fail_next("owned_channels", 1, TgError::Io("reset".into()));
+    assert_eq!(
+        phone.delete(&holder).unwrap_err().code,
+        ErrorCode::NetworkTransient
+    );
+    phone.assert_kept(&holder);
+    assert_eq!(phone.fake.calls("delete_channel"), 0);
 }
 
 /// The app died after the record's app data went, before the record did.

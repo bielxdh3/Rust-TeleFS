@@ -64,7 +64,7 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 class DriveNotReady : Exception()
 
 /** Why the open drive was not removed or deleted. */
-enum class RemoveNote { Unsent, Unreachable, Busy, InUse, Failed }
+enum class RemoveNote { Unsent, Unreachable, Busy, InUse, Wait, Failed }
 
 enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed, Copied, CopyFailed }
 

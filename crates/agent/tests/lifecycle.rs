@@ -9,7 +9,7 @@ use telefs_agent::config::Paths;
 use telefs_agent::drive::{DriveRecord, FileKeyStore, load_drives, save_drives};
 use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
-use telefs_core::crypto::{KdfParams, create_key};
+use telefs_core::crypto::{KdfParams, MasterKey, MemoryKeyStore, create_key};
 use telefs_core::db::CURRENT_SCHEMA_VERSION;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::upgrade::{BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING};
@@ -17,6 +17,7 @@ use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_ipc::speed::{SpeedLimit, SpeedSettings};
+use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::error::TgError;
 use telefs_telegram::secrets::{ApiCreds, MemorySecretStore, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
@@ -12172,6 +12173,141 @@ async fn a_channel_another_drive_keeps_folder_files_in_is_not_deleted() {
     assert!(message.contains("borrower"), "{message}");
     assert_eq!(fx.transport.calls("delete_channel"), 0);
     assert_kept(&fx, &target.id, channel).await;
+}
+
+/// A drive another device made and published with `routing` in its list, sealed when `key` is
+/// given, then imported on this PC and never mounted. Returns its id here and its channel.
+async fn import_published(
+    fx: &Fx,
+    name: &str,
+    mount_point: &str,
+    routing: RemoteRouting,
+    key: Option<MasterKey>,
+) -> (String, ChannelRef) {
+    let (made, _) = ChannelManager::new(fx.transport.clone())
+        .create(name)
+        .await
+        .unwrap();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        made.channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    SnapshotStore::new(storage, key)
+        .publish_with_routing(b"catalog", 1, routing)
+        .await
+        .unwrap();
+    let request = RequestBody::AddDrive(AddDrive {
+        name: name.into(),
+        channel: Some(made.channel.id),
+        options: opts(mount_point),
+    });
+    match ok(&fx.agent, request).await {
+        ResponseBody::Drive(d) => (d.id, made.channel),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The routes of a drive with a folder whose files are in `channel`.
+fn folder_in(channel: ChannelRef) -> RemoteRouting {
+    let route = ChannelRoute {
+        dialog_id: 1,
+        channel,
+        node_id: None,
+    };
+    RemoteRouting {
+        folder_channels: BTreeMap::from([("Shared".to_owned(), route)]),
+        ..RemoteRouting::default()
+    }
+}
+
+/// This PC has no routes of a drive it never mounted: its file list has them.
+#[tokio::test]
+async fn the_file_list_of_a_drive_never_mounted_names_the_channel_it_uses() {
+    let fx = fixture(fast(), true).await;
+    let target = add(&fx.agent, "target", "X:").await;
+    let channel = channel_of(&fx, &target.id);
+    import_published(&fx, "borrower", "Y:", folder_in(channel), None).await;
+
+    let message = refusal(&fx, delete(&target.id, "target")).await;
+
+    assert!(message.contains("borrower"), "{message}");
+    assert_eq!(fx.transport.calls("delete_channel"), 0);
+    assert!(on_telegram(&fx, channel).await);
+    assert_eq!(load_drives(&fx.paths.drives_file()).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_drive_whose_channel_is_gone_holds_nothing_back() {
+    for name in ["CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_FORBIDDEN"] {
+        let fx = fixture(fast(), true).await;
+        let target = add(&fx.agent, "target", "X:").await;
+        let other = add(&fx.agent, "other", "Y:").await;
+        fx.transport
+            .delete_channel(channel_of(&fx, &other.id))
+            .await
+            .unwrap();
+        // Telegram refuses to read a deleted channel; the fake would answer an empty one.
+        fx.transport
+            .fail_next("pinned_messages", 1, TgError::rpc(400, name, None));
+
+        ok(&fx.agent, delete(&target.id, "target")).await;
+
+        assert_eq!(load_drives(&fx.paths.drives_file()).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_file_list_that_cannot_be_read_refuses_and_says_why() {
+    let fx = fixture(fast(), true).await;
+    let target = add(&fx.agent, "target", "X:").await;
+    add(&fx.agent, "other", "Y:").await;
+    let channel = channel_of(&fx, &target.id);
+    let private = || TgError::rpc(400, "CHANNEL_PRIVATE", None);
+    let refused = async |said: &str| {
+        let error = fx
+            .agent
+            .handle(delete(&target.id, "target"))
+            .await
+            .expect_err(said);
+        assert!(error.message.contains(said), "{}", error.message);
+        assert!(error.message.contains("deleted"), "{}", error.message);
+        assert!(on_telegram(&fx, channel).await);
+    };
+    for (error, said) in [
+        (TgError::Io("reset".into()), "Could not reach Telegram"),
+        (
+            TgError::rpc(420, "FLOOD_WAIT_30", None),
+            "limiting requests",
+        ),
+        // Still one of the account's channels: only the access failed.
+        (private(), "Could not check"),
+    ] {
+        fx.transport.fail_next("pinned_messages", 1, error);
+        refused(said).await;
+    }
+    // Nor when Telegram cannot say whether the channel is still there.
+    fx.transport.fail_next("pinned_messages", 1, private());
+    fx.transport
+        .fail_next("owned_channels", 1, TgError::Io("reset".into()));
+    refused("Could not reach Telegram").await;
+    assert_eq!(fx.transport.calls("delete_channel"), 0);
+}
+
+/// An encrypted list publishes no routes in clear, so a drive never opened here cannot be told
+/// apart from one that does not use the channel, and does not hold the deletion.
+#[tokio::test]
+async fn an_encrypted_drive_never_opened_here_does_not_refuse() {
+    let fx = fixture(fast(), true).await;
+    let target = add(&fx.agent, "target", "X:").await;
+    let channel = channel_of(&fx, &target.id);
+    let key = create_key(&MemoryKeyStore::new(), "a password", fast().kdf).unwrap();
+    import_published(&fx, "sealed", "Y:", folder_in(channel), Some(key)).await;
+
+    ok(&fx.agent, delete(&target.id, "target")).await;
+
+    assert!(!on_telegram(&fx, channel).await);
 }
 
 /// The answer can be lost after Telegram did delete the channel.
