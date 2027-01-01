@@ -82,6 +82,8 @@ fun ViewerScreen(model: AppModel, copy: File) {
             when (copy.extension.lowercase()) {
                 "pdf" -> Pdf(copy)
                 "zip" -> Zip(copy)
+                "xlsx" -> Spreadsheet(copy)
+                "xls" -> Unreadable()
                 in TEXT -> Plain(copy)
                 in PLAYABLE -> Player(copy)
                 else -> Photo(copy)
@@ -92,11 +94,11 @@ fun ViewerScreen(model: AppModel, copy: File) {
 
 /** Null while reading; a failure when the file cannot be shown. */
 @Composable
-private fun <T> read(key: Any, work: () -> T): Result<T>? =
+internal fun <T> read(key: Any, work: () -> T): Result<T>? =
     produceState<Result<T>?>(null, key) { value = withContext(Dispatchers.IO) { runCatching(work) } }.value
 
 @Composable
-private fun Unreadable() = Text(stringResource(R.string.cannot_show), Modifier.padding(16.dp))
+internal fun Unreadable() = Text(stringResource(R.string.cannot_show), Modifier.padding(16.dp))
 
 internal fun decodePhoto(file: File): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

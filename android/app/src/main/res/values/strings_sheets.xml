@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sheet_true">TRUE</string>
+    <string name="sheet_false">FALSE</string>
+    <string name="sheet_cell">Row %1$d, column %2$s: %3$s</string>
+    <string name="sheet_empty">empty</string>
+    <string name="sheet_cut">Only the start of the sheet is shown.</string>
+</resources>
