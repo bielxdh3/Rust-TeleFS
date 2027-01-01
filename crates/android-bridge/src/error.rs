@@ -49,6 +49,8 @@ pub enum ErrorCode {
     SecretIo,
     /// This phone has files or changes that Telegram does not.
     Unsent,
+    /// Another drive here keeps files in this drive's channel.
+    InUse,
 }
 
 impl ErrorCode {
@@ -92,6 +94,7 @@ impl ErrorCode {
             Self::SecretUnreadable => "secret_unreadable",
             Self::SecretIo => "secret_io",
             Self::Unsent => "unsent",
+            Self::InUse => "in_use",
         }
     }
 }
