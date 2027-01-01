@@ -259,6 +259,8 @@ pub struct VolumeStats {
     pub queue: QueueStats,
     pub cache: CacheStats,
     pub storage: StorageDiagnostics,
+    /// Unpublished files whose bytes exist only in RAM.
+    pub ram_only_files: u64,
 }
 
 /// Holds a drain's claim on a job until the attempt returns. Dropped with the drain (a caller's
@@ -302,7 +304,9 @@ use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
 pub use import::{ImportOptions, ImportReport};
 pub use trash::TrashEntry;
-pub use upload_progress::{UploadFileProgress, UploadFileState};
+pub use upload_progress::{
+    SentPack, UnlistedFiles, UploadFileProgress, UploadFileState, UploadWindow,
+};
 
 struct PartRec {
     idx: u32,
@@ -430,6 +434,16 @@ struct RecentRun {
 /// How many downloaded runs are kept in memory (each is at most `MAX_RUN_BLOCKS` blocks).
 const RECENT_RUNS: usize = 4;
 
+/// How long nothing new has to be asked of the drive for a copy to count as over.
+const COPY_QUIET: Duration = Duration::from_secs(10);
+
+/// Times are tokio's, so tests can move them.
+#[derive(Default)]
+struct Arrivals {
+    last: Option<tokio::time::Instant>,
+    refuse_until: Option<tokio::time::Instant>,
+}
+
 struct OpenHandle {
     node: NodeId,
     /// Changed content it has not flushed.
@@ -498,6 +512,8 @@ struct Inner<S> {
     bundle_wait_ms: AtomicU64,
     /// Longest a bundle goes on reading more files before what it has is sent.
     bundle_gather_ms: AtomicU64,
+    /// What Windows is copying in right now, for "Cancel all".
+    arrivals: Mutex<Arrivals>,
     /// Woken when a file is paused: a bundle on its way holding it is stopped.
     paused: tokio::sync::Notify,
     /// One bundle is gathered or settled at a time.
@@ -515,6 +531,7 @@ struct Inner<S> {
     claims: Arc<Mutex<reuse::Claims>>,
     /// What the remote said about the messages of copies; held while it is asked.
     copy_checks: tokio::sync::Mutex<bundle::CopyChecks>,
+    copy_queue: bundle::CopyQueue,
     /// Files the gatherer found to be new content while grouping was off.
     not_copies: Mutex<HashSet<NodeId>>,
     /// Maximum part writers this backend's chunk window can feed at once.
@@ -885,8 +902,10 @@ impl<S: RemoteStorage> Volume<S> {
         db.tx(|c| {
             let now = now_ms();
             c.execute(
-                "INSERT OR IGNORE INTO upload_jobs(node, state, updated_at, upload_id)
-                 SELECT node, 'staged', ?1, randomblob(16) FROM cache_entries WHERE dirty = 1",
+                "INSERT OR IGNORE INTO upload_jobs(node, state, updated_at, upload_id, paused)
+                 SELECT node, 'staged', ?1, randomblob(16),
+                     COALESCE((SELECT value FROM meta WHERE key = 'uploads_paused'), 0)
+                 FROM cache_entries WHERE dirty = 1",
                 [now],
             )?;
             c.execute(
@@ -976,6 +995,7 @@ impl<S: RemoteStorage> Volume<S> {
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
                 bundle_gather_ms: AtomicU64::new(5000),
+                arrivals: Mutex::default(),
                 paused: tokio::sync::Notify::new(),
                 bundling: tokio::sync::Mutex::default(),
                 bundle_slots: Semaphore::new(max_upload_parts),
@@ -986,6 +1006,7 @@ impl<S: RemoteStorage> Volume<S> {
                 offline_full: Mutex::default(),
                 claims: Arc::default(),
                 copy_checks: Default::default(),
+                copy_queue: Default::default(),
                 not_copies: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
@@ -2596,26 +2617,23 @@ impl<S: RemoteStorage> Volume<S> {
         workers: usize,
         token: &CancellationToken,
     ) -> Result<Vec<UploadReport>> {
-        // A file this large fills the chunk window of a whole part: only a few go at once. A
-        // smaller one takes as many chunk slots as it has chunks, so many go side by side.
-        let per_part = self.inner.storage.upload_chunks_per_part();
-        let window_filling = if per_part > 1 {
-            self.inner
-                .storage
-                .upload_chunk_size()
-                .saturating_mul(per_part as u64 - 1)
-        } else {
-            u64::MAX
-        };
+        let window_filling = self.window_filling();
         let mut set = JoinSet::new();
-        let mut large = 0;
+        let mut large = 0_usize;
         // Only one worker gathers small files: more would each claim one and wait for the lock.
         // It frees the permit before it sends, so the next document is gathered meanwhile.
         let gathering = Arc::new(Semaphore::new(1));
         let mut all = Vec::new();
         loop {
-            while set.len() < workers.max(1) && !token.is_cancelled() {
-                let max_size = if large < LARGE_UPLOAD_JOBS {
+            // one waiting for a copy check sends nothing: it does not take a job's place
+            let waiting = self.inner.copy_queue.waiting.load(Ordering::SeqCst);
+            let jobs = workers.max(1) + waiting.min(bundle::MAX_COPY_WAITERS);
+            while set.len() < jobs && !token.is_cancelled() {
+                // nor does a large one waiting for its check keep other large files back
+                // shortcut: originals refused all at once are then sent side by side, held
+                // only by the upload slots; re-queue them if that shows up as flood waits.
+                let checking = self.inner.copy_queue.large.load(Ordering::SeqCst);
+                let max_size = if large.saturating_sub(checking) < LARGE_UPLOAD_JOBS {
                     u64::MAX
                 } else {
                     window_filling
@@ -2668,8 +2686,22 @@ impl<S: RemoteStorage> Volume<S> {
                     all.extend(reports?);
                 }
                 _ = gathering.acquire(), if gathering.available_permits() == 0 => {}
+                () = self.inner.copy_queue.started.notified() => {}
                 () = tokio::time::sleep(QUEUE_POLL) => {}
             }
+        }
+    }
+
+    /// A file larger than this fills the chunk window of a whole part: only a few go at once.
+    /// A smaller one takes as many chunk slots as it has chunks, so many go side by side.
+    fn window_filling(&self) -> u64 {
+        match self.inner.storage.upload_chunks_per_part() {
+            0 | 1 => u64::MAX,
+            per_part => self
+                .inner
+                .storage
+                .upload_chunk_size()
+                .saturating_mul(per_part as u64 - 1),
         }
     }
 
@@ -3216,7 +3248,10 @@ impl<S: RemoteStorage> Volume<S> {
                 } else {
                     None
                 };
+            let checking = (reused.is_some() && node.size > self.window_filling())
+                .then(|| bundle::Waiting::on(&self.inner.copy_queue.large));
             let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
+            drop(checking);
             let (remote, h, place) = if let Some(source) = reused {
                 (source.remote, source.hashes, source.place)
             } else {
@@ -3926,6 +3961,7 @@ impl<S: RemoteStorage> Volume<S> {
             },
             queue,
             cache,
+            ram_only_files: self.inner.queue.ram_only()?.0,
         })
     }
 

@@ -3411,3 +3411,79 @@ async fn a_remote_view_read_without_cache_does_not_download_the_same_block_again
         assert_eq!(fx.storage.calls(Op::Get), 1, "{case}: downloaded again");
     }
 }
+
+#[tokio::test]
+async fn pause_all_also_holds_the_files_that_arrive_later() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/one.bin", &pattern(2000)).await;
+    assert_eq!(fx.vol.pause_all_uploads().unwrap(), 1);
+
+    fx.put_file("/two.bin", &pattern(3000)).await;
+    fx.reopen();
+    fx.put_file("/three.bin", &pattern(100)).await;
+    assert!(fx.vol.run_uploads(3).await.unwrap().is_empty());
+    assert!(
+        fx.vol
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .all(|file| file.state == telefs_core::volume::UploadFileState::Paused)
+    );
+
+    assert_eq!(fx.vol.resume_all_uploads().unwrap(), 3);
+    fx.put_file("/four.bin", &pattern(100)).await;
+    assert_eq!(fx.vol.run_uploads(4).await.unwrap().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_all_refuses_the_rest_of_an_arriving_copy_until_it_goes_quiet() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/sent.bin", &pattern(100)).await;
+    fx.upload_all().await;
+    fx.vol.admit_arrival().unwrap();
+    fx.put_file("/queued.bin", &pattern(100)).await;
+
+    assert_eq!(fx.vol.cancel_all_uploads().unwrap(), 1);
+
+    assert_eq!(kind(fx.vol.admit_arrival()), ErrorKind::Cancelled);
+    // every refused attempt keeps the copy refused
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert_eq!(kind(fx.vol.admit_arrival()), ErrorKind::Cancelled);
+    }
+    tokio::time::advance(Duration::from_secs(11)).await;
+    fx.vol.admit_arrival().unwrap();
+    fx.vol.stat("/sent.bin").unwrap();
+    assert_eq!(kind(fx.vol.stat("/queued.bin")), ErrorKind::NotFound);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_all_with_nothing_arriving_refuses_nothing() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.vol.admit_arrival().unwrap();
+    fx.put_file("/queued.bin", &pattern(100)).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    assert_eq!(fx.vol.cancel_all_uploads().unwrap(), 1);
+    fx.vol.admit_arrival().unwrap();
+}
+
+#[tokio::test]
+async fn cancel_all_drops_a_file_still_being_created_and_ends_the_pause() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/queued.bin", &pattern(100)).await;
+    fx.vol.pause_all_uploads().unwrap();
+    let arriving = fx.vol.create("/arriving.bin").unwrap();
+
+    fx.vol.cancel_all_uploads().unwrap();
+
+    assert_eq!(
+        kind(fx.vol.write(arriving, 0, &pattern(100)).await),
+        ErrorKind::NotFound
+    );
+    let _ = fx.vol.close(arriving);
+    assert_eq!(kind(fx.vol.stat("/arriving.bin")), ErrorKind::NotFound);
+    fx.put_file("/later.bin", &pattern(100)).await;
+    assert_eq!(fx.vol.run_uploads(2).await.unwrap().len(), 1);
+}

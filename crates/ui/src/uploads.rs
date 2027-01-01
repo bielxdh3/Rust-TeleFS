@@ -12,6 +12,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, Frame, Label, Layout, Margin, Painter, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Theme, Ui, WidgetInfo, vec2,
 };
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
     DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UPLOAD_PACK_PAGE,
@@ -495,6 +496,15 @@ fn is_active(state: UploadFileState) -> bool {
 /// The agent cancels a part up to this size on pause and finishes a larger one.
 const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
 
+/// The list shows what is being sent, then what waits (or needs the person), then what is over.
+fn list_rank(file: &UploadFileProgress) -> u8 {
+    match effective_state(file) {
+        UploadFileState::Sending | UploadFileState::Pausing => 0,
+        UploadFileState::Confirmed | UploadFileState::Cancelled => 2,
+        _ => 1,
+    }
+}
+
 fn state_order(state: UploadFileState) -> u8 {
     match state {
         UploadFileState::Sending | UploadFileState::Pausing => 0,
@@ -869,7 +879,14 @@ fn page(
                 .as_ref()
                 .is_none_or(|selected| selected == *drive)
         })
-        .flat_map(|(drive, packs)| packs.iter().map(|pack| (drive.clone(), pack.clone())))
+        .flat_map(|(drive, packs)| {
+            // numbered as listed: the agent starts over whenever the upload catches up
+            packs.iter().zip(1..).map(|(pack, number)| {
+                let mut pack = pack.clone();
+                (pack.number, pack.of) = (number, packs.len() as u64);
+                (drive.clone(), pack)
+            })
+        })
         .collect();
     let can_pause_all = shown_packs.iter().any(|(_, pack)| pack.sending > 0)
         || state.files.iter().any(|((drive, _), file)| {
@@ -961,7 +978,7 @@ fn page(
         ui.add_space(theme::space::M);
     }
 
-    let visible_files: Vec<_> = state
+    let mut visible_files: Vec<_> = state
         .files
         .iter()
         .filter(|((drive, _), _)| {
@@ -971,6 +988,8 @@ fn page(
                 .is_none_or(|selected| selected == drive)
         })
         .collect();
+    // a stable sort of the map's order: rows of one rank and size never trade places
+    visible_files.sort_by_key(|(_, file)| (list_rank(file), Reverse(file.size)));
     if write_mode == WriteMode::SaveSsd
         && visible_files.iter().any(|(_, file)| {
             matches!(
@@ -1131,6 +1150,22 @@ fn page(
             (totals.finished_files, totals.sent_bytes),
         );
     }
+    // while Windows copies, neither the packages nor the files of the last one have a total yet
+    let so_far = shown_packs
+        .iter()
+        .filter(|(drive, _)| state.receiving.contains(drive))
+        .count();
+    if so_far > 0 {
+        let line = if so_far == 1 {
+            tr("1 package so far · Windows is still copying").into_owned()
+        } else {
+            trf(
+                "{} packages so far · Windows is still copying",
+                &[so_far.to_string()],
+            )
+        };
+        caption(ui, &line, TEXT_BODY, tones.muted);
+    }
     ui.add_space(ui.spacing().item_spacing.y);
     let open = state.open_pack.clone();
     let opened = open.as_ref().and_then(|open| {
@@ -1156,6 +1191,7 @@ fn page(
                     &tones,
                     &mut PackList {
                         packs: &shown_packs,
+                        receiving: &state.receiving,
                         open: shown_open,
                         now_ms,
                         actions: &mut actions,
@@ -1171,7 +1207,10 @@ fn page(
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
                 let height = match opened {
-                    Some((drive, pack)) => pack_panel(ui, &tones, drive, pack, &mut actions),
+                    Some((drive, pack)) => {
+                        let around = Around::of(&shown_packs, &state.receiving, drive, pack);
+                        pack_panel(ui, &tones, drive, pack, around, &mut actions)
+                    }
                     None => detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions),
                 };
                 remember(ui, &mut state.detail_height, height);
@@ -1189,6 +1228,7 @@ fn page(
             &tones,
             &mut PackList {
                 packs: &shown_packs,
+                receiving: &state.receiving,
                 open: shown_open,
                 now_ms,
                 actions: &mut actions,
@@ -1202,7 +1242,10 @@ fn page(
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             let height = match opened {
-                Some((drive, pack)) => pack_panel(ui, &tones, drive, pack, &mut actions),
+                Some((drive, pack)) => {
+                    let around = Around::of(&shown_packs, &state.receiving, drive, pack);
+                    pack_panel(ui, &tones, drive, pack, around, &mut actions)
+                }
                 None => detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions),
             };
             remember(ui, &mut state.detail_height, height);
@@ -2055,7 +2098,8 @@ fn file_list(
                         }
                         // a thousand files a row: there are never many
                         for (drive, pack) in list.packs {
-                            if pack_row(ui, tones, drive, pack).clicked() {
+                            let around = Around::of(list.packs, list.receiving, drive, pack);
+                            if pack_row(ui, tones, drive, pack, around).clicked() {
                                 list.actions.push(Action::OpenPack {
                                     drive: drive.clone(),
                                     pack: pack.pack,
@@ -2097,29 +2141,79 @@ fn file_list(
 /// The package rows of the list, the package whose files replace them, and what they ask for.
 struct PackList<'a> {
     packs: &'a [(DriveId, UploadPack)],
+    receiving: &'a BTreeSet<DriveId>,
     open: Option<&'a OpenPack>,
     now_ms: i64,
     actions: &'a mut Vec<Action>,
 }
 
-fn pack_title(pack: &UploadPack) -> String {
+/// Where a package stands among those of its drive.
+#[derive(Debug, Clone, Copy)]
+struct Around {
+    previous: Option<u64>,
+    next: Option<u64>,
+    /// Windows is still copying: more packages may come.
+    receiving: bool,
+}
+
+impl Around {
+    fn of(
+        packs: &[(DriveId, UploadPack)],
+        receiving: &BTreeSet<DriveId>,
+        drive: &str,
+        pack: &UploadPack,
+    ) -> Self {
+        let ids = || {
+            let of_drive = packs.iter().filter(|(of, _)| of == drive);
+            of_drive.map(|(_, other)| other.pack)
+        };
+        Self {
+            previous: ids().filter(|&id| id < pack.pack).max(),
+            next: ids().filter(|&id| id > pack.pack).min(),
+            receiving: receiving.contains(drive),
+        }
+    }
+
+    /// The last package still takes the files Windows hands over.
+    fn growing(self) -> bool {
+        self.receiving && self.next.is_none()
+    }
+}
+
+fn pack_title(pack: &UploadPack, receiving: bool) -> String {
+    if receiving {
+        return trf("Package {}", &[pack.number.to_string()]);
+    }
     trf(
         "Package {} of {}",
         &[pack.number.to_string(), pack.of.to_string()],
     )
 }
 
-fn pack_progress(pack: &UploadPack) -> String {
+fn pack_progress(pack: &UploadPack, growing: bool) -> String {
+    if growing {
+        let waiting = pack.files.saturating_sub(pack.sent_files);
+        return trf(
+            "{} files sent, {} waiting so far",
+            &[pack.sent_files.to_string(), waiting.to_string()],
+        );
+    }
     trf(
         "{} of {} files sent",
         &[pack.sent_files.to_string(), pack.files.to_string()],
     )
 }
 
-fn pack_row(ui: &mut Ui, tones: &Tones, drive: &str, pack: &UploadPack) -> egui::Response {
+fn pack_row(
+    ui: &mut Ui,
+    tones: &Tones,
+    drive: &str,
+    pack: &UploadPack,
+    around: Around,
+) -> egui::Response {
     let background = ui.painter().add(Shape::Noop);
-    let title = pack_title(pack);
-    let sent = pack_progress(pack);
+    let title = pack_title(pack, around.receiving);
+    let sent = pack_progress(pack, around.growing());
     let content = ui.scope(|ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
@@ -2135,11 +2229,14 @@ fn pack_row(ui: &mut Ui, tones: &Tones, drive: &str, pack: &UploadPack) -> egui:
                 caption(ui, &sent, TEXT_CAPTION, tones.muted);
                 // by files, as the line above the bar counts
                 let fraction = pack.sent_files as f32 / pack.files.max(1) as f32;
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_height(4.0)
-                        .fill(tones.accent),
-                );
+                // a share of a total that still grows would always read almost done
+                if !around.growing() {
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_height(4.0)
+                            .fill(tones.accent),
+                    );
+                }
                 ui.add_space(10.0);
             });
         });
@@ -2225,6 +2322,7 @@ fn pack_panel(
     tones: &Tones,
     drive: &DriveId,
     pack: &UploadPack,
+    around: Around,
     actions: &mut Vec<Action>,
 ) -> f32 {
     let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
@@ -2234,7 +2332,25 @@ fn pack_panel(
         Margin::symmetric(PANEL_PADDING_X, PANEL_PADDING_Y),
         min_inner,
         |ui| {
-            widgets::title(ui, &pack_title(pack), 16.0);
+            widgets::title(ui, &pack_title(pack, around.receiving), 16.0);
+            ui.add_space(theme::space::S);
+            ui.horizontal_wrapped(|ui| {
+                for (label, target) in [
+                    ("Previous package", around.previous),
+                    ("Next package", around.next),
+                ] {
+                    let enabled = target.is_some();
+                    if widgets::button(ui, Kind::Secondary, None, label, enabled).clicked()
+                        && let Some(pack) = target
+                    {
+                        actions.push(Action::OpenPack {
+                            drive: drive.clone(),
+                            pack,
+                            offset: 0,
+                        });
+                    }
+                }
+            });
             ui.add_space(theme::space::M);
             received_and_sent(
                 ui,
