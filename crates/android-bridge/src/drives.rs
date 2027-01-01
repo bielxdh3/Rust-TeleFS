@@ -8,6 +8,7 @@
 use crate::error::{BridgeError, ErrorCode};
 use crate::facade::Drive;
 use crate::runtime::{Cancellation, wait};
+use crate::shared_channel::{OtherUse, may_be_gone, published_use, routed_into};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -25,6 +26,7 @@ use telefs_core::volume::{
     DeviceResourceProfile, Volume, VolumeConfig, has_unconfirmed_local_data, try_holds_a_catalog,
 };
 use telefs_telegram::channel::{ChannelManager, DiscoveredVolume, VolumeMarker};
+use telefs_telegram::error::TgError;
 use telefs_telegram::snapshot::{
     Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
 };
@@ -463,8 +465,11 @@ impl<T: Transport> Registry<T> {
         let token = cancel.token();
         let gate = self.gate(id);
         let _turn = wait(cancellable(&token, gate.lock()))?;
-        if self.used_by_another(&record, &token)? {
-            return Err(ErrorCode::InUse.into());
+        match self.used_by_another(&record, &token)? {
+            OtherUse::Used => return Err(ErrorCode::InUse.into()),
+            // Not known is let through: a warning about it belongs here.
+            OtherUse::Unknown => {}
+            OtherUse::Unused => {}
         }
         self.delete_channel(channel_of(&record), &token)?;
         self.drop_local(id, DELETED, forget)
@@ -513,36 +518,61 @@ impl<T: Transport> Registry<T> {
         let Err(error) = wait(cancellable(token, deleting))? else {
             return Ok(());
         };
-        // A deleted channel answers as a private or an invalid one, and so can one that is still
-        // there: it is gone only if the account's own channels no longer have it.
-        if matches!(error.name(), Some("CHANNEL_INVALID" | "CHANNEL_PRIVATE")) {
-            let own = wait(cancellable(token, self.transport.owned_channels()))??;
-            if own.iter().all(|info| info.channel.id != channel.id) {
-                return Ok(());
-            }
+        if self.gone(channel, &error, token)? {
+            return Ok(());
         }
         Err(error.into())
     }
 
+    /// Whether `error` came from a channel that is gone: see [`may_be_gone`].
+    fn gone(
+        &self,
+        channel: ChannelRef,
+        error: &TgError,
+        token: &CancellationToken,
+    ) -> Result<bool> {
+        if !may_be_gone(error) {
+            return Ok(false);
+        }
+        let own = wait(cancellable(token, self.transport.owned_channels()))??;
+        Ok(own.iter().all(|info| info.channel.id != channel.id))
+    }
+
     /// Whether another drive here keeps folder files in `record`'s channel, now or before: the PC
     /// can set that up, and deleting the channel would take them. A drive's routes are here once it
-    /// was opened; before that its latest file list has them, unless it is encrypted.
-    fn used_by_another(&self, record: &DriveRecord, token: &CancellationToken) -> Result<bool> {
-        let uses = |routing: &RemoteRouting| {
-            (routing.folder_channels.values().map(|route| route.channel))
-                .chain(routing.known_channels.iter().copied())
-                .any(|channel| channel.id == record.channel_id)
-        };
-        for other in self.drives()?.iter().filter(|other| other.id != record.id) {
-            if uses(&load_routing(&self.folder(&other.id))?) {
-                return Ok(true);
-            }
-            let latest = self.head(channel_of(other), token)?;
-            if latest.is_some_and(|(_, head)| uses(&head.routing)) {
-                return Ok(true);
+    /// was opened; its latest file list has them too, unless it is encrypted. A drive whose own
+    /// channel is gone has no list left to read; one that cannot be read refuses with why.
+    fn used_by_another(&self, record: &DriveRecord, token: &CancellationToken) -> Result<OtherUse> {
+        let mut others = self.drives()?;
+        others.retain(|other| other.id != record.id);
+        for other in &others {
+            if routed_into(&load_routing(&self.folder(&other.id))?, record.channel_id) {
+                return Ok(OtherUse::Used);
             }
         }
-        Ok(false)
+        let mut answer = OtherUse::Unused;
+        for other in &others {
+            let channel = channel_of(other);
+            match self.latest(channel, token)? {
+                Ok(latest) => {
+                    let root = self.folder(&other.id).join("vol");
+                    let opened = try_holds_a_catalog(&root).map_err(CoreError::Io)?;
+                    let head = latest.as_ref().map(|(_, head)| head);
+                    match published_use(head, opened, record.channel_id) {
+                        OtherUse::Used => return Ok(OtherUse::Used),
+                        OtherUse::Unknown => answer = OtherUse::Unknown,
+                        OtherUse::Unused => {}
+                    }
+                }
+                Err(SnapshotError::Transport(error)) => {
+                    if !self.gone(channel, &error, token)? {
+                        return Err(error.into());
+                    }
+                }
+                Err(error) => return Err(restore_error(error)),
+            }
+        }
+        Ok(answer)
     }
 
     /// Stop the drive's uploads, close it and delete what is here. The caller holds its gate.
@@ -732,10 +762,18 @@ impl<T: Transport> Registry<T> {
     }
 
     fn head(&self, channel: ChannelRef, cancel: &CancellationToken) -> Result<Option<(i32, Head)>> {
+        self.latest(channel, cancel)?.map_err(restore_error)
+    }
+
+    /// The channel's latest file list, with why it could not be read still told apart.
+    fn latest(
+        &self,
+        channel: ChannelRef,
+        cancel: &CancellationToken,
+    ) -> Result<std::result::Result<Option<(i32, Head)>, SnapshotError>> {
         let storage = self.storage(channel, &self.volume_config(), CancellationToken::new());
         let store = SnapshotStore::new(storage, None);
-        let latest = wait(cancellable(cancel, store.latest()))?.map_err(restore_error)?;
-        Ok(latest)
+        wait(cancellable(cancel, store.latest()))
     }
 
     /// A new phone has no wrapped key yet: the PC publishes it with each encrypted snapshot.
