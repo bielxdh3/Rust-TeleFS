@@ -21,6 +21,9 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the real proxy has to connect to Telegram, its own sign-in included.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the answer may go on once the client has stopped sending. Telegram's library only
+/// stops when it drops the connection, and a proxy that never closes would keep it for good.
+const LINGER: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxySettings {
@@ -209,6 +212,13 @@ impl Relay {
     pub fn start(mut settings: ProxySettings) -> Result<Self, ProxyError> {
         // an IPv6 address may be typed in brackets
         settings.host = settings.host.trim().trim_matches(['[', ']']).to_owned();
+        // Looking up a pasted address would send it, login included, to the name server.
+        let address_part = settings.host.split('%').next().unwrap_or_default();
+        if settings.host.contains(['@', '/'])
+            || (address_part.contains(':') && address_part.parse::<std::net::Ipv6Addr>().is_err())
+        {
+            return Err(ProxyError::Unreachable);
+        }
         let listener = listen()
             .and_then(TcpListener::from_std)
             .map_err(|_| ProxyError::NoLoopback)?;
@@ -313,9 +323,32 @@ async fn serve(mut client: TcpStream, place: OwnedSemaphorePermit, shared: Arc<S
     if client.write_all(&answer).await.is_err() {
         return;
     }
-    if let Ok(mut server) = server {
-        // passes each side's end on, through two fixed buffers
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    if let Ok(server) = server {
+        pass(client, server).await;
+    }
+}
+
+/// Carries both directions through two fixed buffers, passing each side's end on, until both
+/// have ended, one fails, or [`LINGER`] after the client's end.
+async fn pass(mut client: TcpStream, mut server: TcpStream) {
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_server, mut to_server) = server.split();
+    let up = async {
+        tokio::io::copy(&mut from_client, &mut to_server).await?;
+        to_server.shutdown().await
+    };
+    let down = async {
+        tokio::io::copy(&mut from_server, &mut to_client).await?;
+        to_client.shutdown().await
+    };
+    tokio::pin!(up, down);
+    tokio::select! {
+        sent = &mut up => if sent.is_ok() {
+            let _ = tokio::time::timeout(LINGER, down).await;
+        },
+        answered = &mut down => if answered.is_ok() {
+            let _ = up.await;
+        },
     }
 }
 

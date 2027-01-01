@@ -182,3 +182,19 @@ async fn the_catalog_is_not_limited() {
     assert_eq!(secs(start), 0);
     waiting.abort();
 }
+
+/// A timer wakes on a tick, a millisecond here and about 15 on Windows: what a wait overshot
+/// must not be lost, or a high limit runs far below the number chosen.
+#[tokio::test(start_paused = true)]
+async fn a_late_timer_does_not_lower_the_rate() {
+    let limit = crate::limiter::RateLimiter::default();
+    // 3 bytes at 2000 a second: one grant every 1.5 ms
+    limit.set_bytes_per_sec(2000);
+    let start = Instant::now();
+    for _ in 0..101 {
+        limit.take(3).await;
+    }
+    let taken = start.elapsed();
+    assert!(taken >= Duration::from_millis(150), "{taken:?}");
+    assert!(taken < Duration::from_millis(160), "{taken:?}");
+}

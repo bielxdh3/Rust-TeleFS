@@ -238,3 +238,29 @@ async fn a_rebuilt_connection_and_another_data_centre_go_through_the_proxy() {
     assert!(reports.try_recv().is_err(), "a direct connection was made");
     t.disconnect();
 }
+
+#[tokio::test]
+async fn saving_a_switched_off_proxy_cuts_nothing_when_none_was_on() {
+    let (address, mut reports) = black_hole();
+    let t = start(session_at(address), MemorySecretStore::new());
+    let stuck = {
+        let t = t.clone();
+        tokio::spawn(async move { t.is_authorized().await })
+    };
+    assert_eq!(
+        next_connection_event(&mut reports).await,
+        Connection::Opened(1)
+    );
+
+    let typed = ProxySettings {
+        host: "proxy.example".into(),
+        port: 1080,
+        ..Default::default()
+    };
+    t.set_proxy(Some(&typed)).unwrap();
+
+    let cut = tokio::time::timeout(Duration::from_secs(2), reports.recv()).await;
+    assert!(cut.is_err(), "the connection in use was cut: {cut:?}");
+    stuck.abort();
+    t.disconnect();
+}
