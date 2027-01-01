@@ -1,5 +1,10 @@
 package io.github.bielxdh3.telefs.sheets
 
+import io.github.bielxdh3.telefs.LeftOut
+import io.github.bielxdh3.telefs.NO_EQUATION
+import io.github.bielxdh3.telefs.Term
+import io.github.bielxdh3.telefs.equation
+import io.github.bielxdh3.telefs.graphicKind
 import io.github.bielxdh3.telefs.letters
 import io.github.bielxdh3.telefs.roman
 import java.io.File
@@ -27,6 +32,8 @@ data class TextBlock(val title: Boolean, val paragraphs: List<Paragraph>) : Bloc
 data class Table(val rows: List<List<String>>) : Block
 
 data class Picture(val part: String, val description: String) : Block
+
+data class Missing(val what: LeftOut) : Block
 
 data class Slide(val blocks: List<Block>, val notes: List<String>)
 
@@ -74,6 +81,15 @@ private class Room {
     var cells = MAX_CELLS
 }
 
+/** The element the reader is at, with all it holds, as a part of an equation. */
+private fun term(xml: Elements, name: String): Term {
+    val value = xml.reference("val") ?: xml.attribute("val")
+    if (name == "t") return Term(name, value, xml.text(), emptyList())
+    val children = ArrayList<Term>()
+    xml.inside { children += term(xml, it) }
+    return Term(name, value, "", children)
+}
+
 private fun paragraph(xml: Elements, room: Room): Draft {
     val text = StringBuilder()
     var level = 0
@@ -91,6 +107,9 @@ private fun paragraph(xml: Elements, room: Room): Draft {
             }
             "t" -> text.append(xml.text().take(room.text - text.length))
             "br" -> if (text.length < room.text) text.append('\n')
+            "oMath", "oMathPara" -> text.append((equation(term(xml, it)) ?: NO_EQUATION).take(room.text - text.length))
+            // The equation again, as a picture or as bare text.
+            "Fallback" -> xml.inside { }
         }
     }
     room.text -= text.length
@@ -134,10 +153,15 @@ private fun listed(shape: Shape): List<Paragraph> {
     }
 }
 
-private fun table(xml: Elements, room: Room): Table? {
+/** A graphic frame: a table is read, anything else is marked. */
+private fun frame(xml: Elements, room: Room): Block? {
     val rows = ArrayList<MutableList<String>>()
+    var table = false
+    var kind = ""
     xml.inside {
         when (it) {
+            "graphicData" -> kind = xml.attribute("uri").orEmpty()
+            "tbl" -> table = true
             // A row that got no cell is reused, so that empty ones cannot pile up.
             "tr" -> if (room.cells > 0 && rows.lastOrNull()?.isEmpty() != true) rows += ArrayList<String>()
             "tc" -> {
@@ -151,20 +175,28 @@ private fun table(xml: Elements, room: Room): Table? {
         }
     }
     rows.removeAll { it.isEmpty() }
-    return if (rows.isEmpty()) null else Table(rows)
+    return when {
+        rows.isNotEmpty() -> Table(rows)
+        table -> null
+        else -> Missing(graphicKind(kind))
+    }
 }
 
-private fun picture(xml: Elements, links: Map<String, Pair<String, String>>): Picture? {
+private fun picture(xml: Elements, links: Map<String, Pair<String, String>>): Block? {
     var description = ""
     var part: String? = null
+    var outside = false
     xml.inside {
         when (it) {
             "cNvPr" -> description = xml.attribute("descr").orEmpty().take(1_000)
             // A linked picture has no "embed": it is outside the file, and nothing is fetched.
-            "blip" -> part = links[xml.reference("embed")]?.first
+            "blip" -> {
+                part = links[xml.reference("embed")]?.first
+                outside = xml.reference("link") != null
+            }
         }
     }
-    return part?.let { Picture(it, description) }
+    return part?.let { Picture(it, description) } ?: Missing(LeftOut.PICTURE).takeIf { outside }
 }
 
 /** Calls [found] for each shape of a slide or of its notes, and for its tables and pictures. */
@@ -180,7 +212,9 @@ private fun shapes(
         xml.each {
             when (it) {
                 "sp" -> onShape(shape(xml, room))
-                "graphicFrame" -> table(xml, room)?.let(other)
+                "graphicFrame" -> frame(xml, room)?.let(other)
+                // Ink.
+                "contentPart" -> other(Missing(LeftOut.OBJECT))
                 "pic" -> picture(xml, links)?.let(other)
                 // The same content again, for programs that cannot read the first choice.
                 "Fallback" -> xml.inside { }

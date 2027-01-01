@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.sheets
 
+import io.github.bielxdh3.telefs.LeftOut
+import io.github.bielxdh3.telefs.NO_EQUATION
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -141,5 +143,34 @@ class PptxTest {
         val picture = """<p:pic><p:blipFill><a:blip r:embed="cat.png"/></p:blipFill></p:pic>"""
         pptx(file, listOf(picture.repeat(200)), pictures = mapOf("cat.png" to "bytes"))
         assertEquals(30, slides().single().blocks.size)
+    }
+
+    @Test
+    fun oneHugeTextIsNotReadWhole() {
+        pptx(file, listOf(shape(paragraph("x".repeat(5 * 1024 * 1024)))))
+        assertThrows(Exception::class.java) { slides() }
+    }
+
+    @Test
+    fun anEquationKeepsItsPowersOrSaysThatItIsNotShown() {
+        fun t(text: String) = "<m:r><m:t>$text</m:t></m:r>"
+        fun math(body: String) = """<a:p><mc:AlternateContent xmlns:mc="mc" xmlns:a14="a14" xmlns:m="m">""" +
+            """<mc:Choice Requires="a14"><a14:m><m:oMathPara><m:oMath>$body</m:oMath></m:oMathPara></a14:m></mc:Choice>""" +
+            "<mc:Fallback><a:r><a:t>?</a:t></a:r></mc:Fallback></mc:AlternateContent></a:p>"
+        val power = math("<m:sSup><m:e>${t("x")}</m:e><m:sup>${t("2")}</m:sup></m:sSup>")
+        pptx(file, listOf(shape(power + math("<m:groupChr><m:e>${t("x")}</m:e></m:groupChr>"))))
+        assertEquals(listOf("x^2", NO_EQUATION), texts(slides().single()))
+    }
+
+    @Test
+    fun whatIsLeftOutOfASlideLeavesAMark() {
+        fun frame(kind: String) = "<p:graphicFrame><a:graphic>" +
+            """<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/$kind"/></a:graphic></p:graphicFrame>"""
+        val linked = """<p:pic><p:blipFill><a:blip r:link="web"/></p:blipFill></p:pic>"""
+        pptx(file, listOf(frame("chart") + frame("diagram") + frame("ole") + linked + "<p:contentPart r:id=\"ink\"/>"))
+        assertEquals(
+            listOf(LeftOut.CHART, LeftOut.DIAGRAM, LeftOut.OBJECT, LeftOut.PICTURE, LeftOut.OBJECT).map(::Missing),
+            slides().single().blocks,
+        )
     }
 }

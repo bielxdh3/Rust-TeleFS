@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.sheets
 
+import io.github.bielxdh3.telefs.LeftOut
 import java.io.File
 import java.util.Locale
 import org.junit.Assert.assertEquals
@@ -185,5 +186,56 @@ class XlsxTest {
         xlsx(file, listOf("S" to hostile))
         val book = openWorkbook(file)
         assertThrows(Exception::class.java) { readSheet(file, book, 0, words) }
+    }
+
+    // The parser holds a whole text in memory before it can be cut to a cell's length.
+    @Test
+    fun oneHugeStringIsNotReadWhole() {
+        val row = """<row><c t="s"><v>0</v></c></row>"""
+        xlsx(file, listOf("S" to worksheet(row)), "<si><t>${"x".repeat(5 * 1024 * 1024)}</t></si>")
+        val sheet = first(file)
+        assertTrue(sheet.cut)
+        assertEquals("", sheet.text(0, 0))
+    }
+
+    @Test
+    fun hiddenRowsAndColumnsAreKnown() {
+        val rows = """<row r="1"><c r="A1"><v>1</v></c><c r="E1"><v>5</v></c></row>
+            <row r="2" hidden="1"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row>
+            <row r="9" hidden="1"/>"""
+        val columns = """<cols><col min="2" max="3" hidden="1"/><col min="7" max="16384" hidden="true"/></cols>"""
+        xlsx(file, listOf("S" to worksheet(rows).replace("<sheetData>", "$columns<sheetData>")))
+        val sheet = first(file)
+        // Only those among the rows and columns that are shown.
+        assertEquals(setOf(1), sheet.hiddenRows)
+        assertEquals(setOf(1, 2), sheet.hiddenColumns)
+    }
+
+    @Test
+    fun whatIsDrawnOverTheCellsIsNamedWithItsPlace() {
+        val type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        fun anchor(column: Int, row: Int, inside: String) =
+            "<xdr:twoCellAnchor><xdr:from><xdr:col>$column</xdr:col><xdr:row>$row</xdr:row></xdr:from>" +
+                "<xdr:to><xdr:col>9</xdr:col><xdr:row>9</xdr:row></xdr:to>$inside</xdr:twoCellAnchor>"
+        fun frame(kind: String) =
+            """<xdr:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/$kind"/></a:graphic></xdr:graphicFrame>"""
+        val drawing = """<xdr:wsDr xmlns:xdr="x" xmlns:a="a">""" + anchor(3, 1, frame("chart")) +
+            anchor(0, 9, "<xdr:pic/>") + anchor(1, 2, frame("diagram")) +
+            anchor(2, 2, "<xdr:sp><xdr:txBody><a:p><a:r><a:t>note</a:t></a:r></a:p></xdr:txBody></xdr:sp>") +
+            anchor(4, 4, "<xdr:cxnSp/>") + "</xdr:wsDr>"
+        zipOf(
+            file,
+            mapOf(
+                "xl/workbook.xml" to """<workbook xmlns:r="$type"><sheets><sheet name="S" r:id="a"/></sheets></workbook>""",
+                "xl/_rels/workbook.xml.rels" to relationships("a" to "worksheets/s.xml"),
+                "xl/worksheets/s.xml" to """<worksheet xmlns:r="$type"><sheetData/><drawing r:id="d"/></worksheet>""",
+                "xl/worksheets/_rels/s.xml.rels" to relationships("d" to "../drawings/drawing1.xml"),
+                "xl/drawings/drawing1.xml" to drawing,
+            ),
+        )
+        assertEquals(
+            listOf(LeftOut.CHART to "D2", LeftOut.PICTURE to "A10", LeftOut.DIAGRAM to "B3", LeftOut.TEXT_BOX to "C3"),
+            first(file).leftOut,
+        )
     }
 }

@@ -129,4 +129,15 @@ class DocxScreenTest {
         rule.waitForIdle()
         assertEquals(listOf(copy), handedOut)
     }
+
+    @Test
+    fun aMarkStaysWhereSomethingIsLeftOut() {
+        open(
+            writeDocx(
+                temp("chart.docx"),
+                """<w:p><w:r><w:drawing xmlns:c="c"><c:chart/></w:drawing></w:r></w:p>""",
+            ),
+        )
+        shows("[Chart not shown]")
+    }
 }

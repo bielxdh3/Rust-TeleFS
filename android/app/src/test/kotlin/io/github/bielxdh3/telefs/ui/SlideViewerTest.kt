@@ -77,4 +77,13 @@ class SlideViewerTest {
         waitForText("This file cannot be shown here.")
         assertEquals(emptyList<File>(), handedOut)
     }
+
+    @Test
+    fun aMarkStaysWhereSomethingIsLeftOut() {
+        val chart = """<p:graphicFrame><a:graphic><a:graphicData uri="x/chart"/></a:graphic></p:graphicFrame>"""
+        val equation = """<a:p><a14:m xmlns:a14="a14" xmlns:m="m"><m:oMath><m:box/></m:oMath></a14:m></a:p>"""
+        open(pptx(temp("deck.pptx"), listOf(chart + shape(equation))))
+        waitForText("[Chart not shown]")
+        rule.onNodeWithText("[Equation not shown]").assertExists()
+    }
 }

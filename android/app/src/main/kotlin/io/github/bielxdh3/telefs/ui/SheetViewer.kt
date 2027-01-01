@@ -102,15 +102,33 @@ private fun Grid(sheet: Sheet) {
     val lefts = remember(sheet, scale) {
         IntArray(sheet.columns + 1).also {
             for (column in 0 until sheet.columns) {
-                it[column + 1] = it[column] + ((sheet.longest[column] * 8 + 16).coerceIn(64, 240) * scale).toInt()
+                val wide = ((sheet.longest[column] * 8 + 16).coerceIn(64, 240) * scale).toInt()
+                // A hidden column has no width, and is not drawn.
+                it[column + 1] = it[column] + if (column in sheet.hiddenColumns) 0 else wide
             }
         }
     }
     val height = (40 * scale).dp
+    val rows = remember(sheet) { (0 until sheet.rows).filterNot(sheet.hiddenRows::contains) }
+    val names = leftOutNames()
     val numbers = (NUMBERS * scale).toInt()
     Column(Modifier.fillMaxSize()) {
         if (sheet.cut) {
             Text(stringResource(R.string.sheet_cut), Modifier.padding(16.dp, 8.dp), style = MaterialTheme.typography.labelLarge)
+        }
+        if (sheet.hiddenRows.isNotEmpty() || sheet.hiddenColumns.isNotEmpty()) {
+            Text(
+                stringResource(R.string.leftout_hidden),
+                Modifier.padding(16.dp, 8.dp),
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
+        if (sheet.leftOut.isNotEmpty()) {
+            val marks = sheet.leftOut.map { (what, at) ->
+                val name = names.getValue(what)
+                if (at.isEmpty()) name else stringResource(R.string.leftout_at, name, at)
+            }
+            Text(marks.joinToString(", "), Modifier.padding(16.dp, 8.dp), style = MaterialTheme.typography.labelLarge)
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val shown = maxWidth.value - numbers
@@ -142,12 +160,14 @@ private fun Grid(sheet: Sheet) {
                     Box(Modifier.width(numbers.dp))
                     Box(Modifier.weight(1f).clipToBounds()) {
                         for (column in first until after) {
+                            if (column in sheet.hiddenColumns) continue
                             Cell(columnName(column), lefts[column], lefts[column + 1] - lefts[column], height, across, header = true)
                         }
                     }
                 }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-                    items(sheet.rows) { row ->
+                    items(rows.size) { index ->
+                        val row = rows[index]
                         Row(Modifier.height(height)) {
                             Cell("${row + 1}", 0, numbers, height, Modifier, header = true)
                             Box(Modifier.weight(1f).clipToBounds()) {
@@ -158,8 +178,12 @@ private fun Grid(sheet: Sheet) {
                                     val left = merge?.left ?: column
                                     val right = merge?.right ?: column
                                     val width = lefts[right + 1] - lefts[left]
+                                    if (width == 0) {
+                                        column = right + 1
+                                        continue
+                                    }
                                     // The rows a merge covers below its first one are blank and silent.
-                                    val covered = merge != null && row > merge.top
+                                    val covered = merge != null && index > 0 && rows[index - 1] >= merge.top
                                     val text = if (covered) "" else sheet.text(row, left)
                                     val spoken = if (covered) {
                                         null
@@ -178,7 +202,7 @@ private fun Grid(sheet: Sheet) {
                                         height,
                                         across,
                                         spoken = spoken,
-                                        line = merge == null || row == merge.bottom,
+                                        line = merge == null || index == rows.lastIndex || rows[index + 1] > merge.bottom,
                                     )
                                     column = right + 1
                                 }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="leftout_chart">Chart not shown</string>
+    <string name="leftout_diagram">SmartArt not shown</string>
+    <string name="leftout_equation">Equation not shown</string>
+    <string name="leftout_object">Object not shown</string>
+    <string name="leftout_picture">Picture not shown</string>
+    <string name="leftout_text_box">Text box not shown</string>
+    <string name="leftout_at">%1$s (%2$s)</string>
+    <string name="leftout_hidden">This sheet has hidden rows or columns.</string>
+    <string name="leftout_notes">Notes</string>
+</resources>
