@@ -15,6 +15,7 @@ import androidx.compose.ui.test.performTextReplacement
 import io.github.bielxdh3.telefs.ui.ProxyHint
 import io.github.bielxdh3.telefs.ui.ProxyScreen
 import io.github.bielxdh3.telefs.ui.TeleFsTheme
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -96,6 +97,36 @@ class ProxyTest {
         rule.onNodeWithText("Telegram proxy links are not supported. Only SOCKS5 proxies work.")
             .performScrollTo().assertIsDisplayed()
         rule.onNodeWithText("Use proxy").assertIsNotEnabled()
+    }
+
+    @Test
+    fun aLinkInTheServerFieldDoesNotKeepTheProxyOn() {
+        val stored = Proxy(enabled = true, host = "proxy.example", port = 1080)
+        show(stored)
+
+        rule.onNodeWithText("Server").performTextReplacement("tg://proxy?server=a.example&port=443&secret=ee")
+        rule.onNodeWithText("Use proxy").performScrollTo().performClick()
+        rule.waitForIdle()
+
+        assertEquals(listOf(stored.copy(enabled = false)), saved)
+    }
+
+    @Test
+    fun theResultOfATestIsNotShownForSomethingElse() {
+        val answer = CompletableDeferred<ProxyCheck>()
+        val access = object : ProxyAccess {
+            override fun load() = Proxy(host = "proxy.example", port = 1080)
+
+            override suspend fun check(proxy: Proxy) = answer.await()
+        }
+        rule.setContent { TeleFsTheme(false) { ProxyScreen(access, {}, {}, Dispatchers.Unconfined) } }
+
+        rule.onNodeWithText("Test").performScrollTo().performClick()
+        rule.onNodeWithText("Server").performScrollTo().performTextReplacement("other.example")
+        answer.complete(ProxyCheck.Works)
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Telegram answers through this proxy.").assertDoesNotExist()
     }
 
     @Test

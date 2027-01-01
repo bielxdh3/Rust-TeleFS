@@ -93,7 +93,9 @@ private fun Form(
     fun typed() = Proxy(on, host.trim(), port.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0, user, password)
     fun usable(proxy: Proxy) = proxy.host.isNotEmpty() && proxy.port != 0 && !isTelegramProxyLink(proxy.host)
     fun keep() {
-        val now = typed()
+        var now = typed()
+        // Switching off counts whatever the fields hold.
+        if (!now.enabled && isTelegramProxyLink(now.host)) now = kept.copy(enabled = false)
         // A proxy that is on is never replaced by one that cannot work.
         if (now == kept || isTelegramProxyLink(now.host) || (now.enabled && !usable(now))) return
         kept = now
@@ -143,7 +145,9 @@ private fun Form(
                 testing = true
                 found = null
                 scope.launch {
-                    found = runCatching { withContext(io) { access.check(tried) } }.getOrDefault(ProxyCheck.NoAnswer)
+                    val answer = runCatching { withContext(io) { access.check(tried) } }.getOrDefault(ProxyCheck.NoAnswer)
+                    // The fields may have changed meanwhile: this answer is only about what was tried.
+                    if (typed().copy(enabled = tried.enabled) == tried) found = answer
                     testing = false
                 }
             },

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -64,6 +65,19 @@ class SpeedLimitTest {
         rule.waitForIdle()
         assertEquals(1, applied)
         assertEquals(1_000_000L, speedLimit(prefs, LIMIT_UPLOAD))
+    }
+
+    @Test
+    fun aNumberThatIsNotTakenDoesNotStayOnScreen() {
+        prefs.edit().putBoolean(LIMIT_UPLOAD, true).commit()
+        show()
+        val field = rule.onNodeWithText("Upload (MB/s)")
+
+        field.performTextReplacement("0.01")
+        field.performImeAction()
+        rule.waitForIdle()
+
+        field.assertTextContains("1")
     }
 
     @Test

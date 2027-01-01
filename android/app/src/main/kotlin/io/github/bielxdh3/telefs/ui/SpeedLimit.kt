@@ -54,7 +54,10 @@ private fun Direction(prefs: SharedPreferences, key: String, switch: Int, unit: 
     fun commit() {
         // Turning the phone is not the end of typing.
         if (activity?.isChangingConfigurations == true) return
-        if (megabytes(typed) == null || typed == prefs.getString(rateKey(key), DEFAULT_RATE)) return
+        val kept = prefs.getString(rateKey(key), DEFAULT_RATE).orEmpty()
+        // A number that is not taken must not stay on screen as if it were in force.
+        if (megabytes(typed) == null) typed = kept
+        if (typed == kept) return
         prefs.edit().putString(rateKey(key), typed).apply()
         changed()
     }
