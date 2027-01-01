@@ -304,8 +304,13 @@ class PlayerQueueTest {
         tap("Repeat: off")
         tap("Sleep timer: Off")
         tapText("30 minutes")
+        // A playing file is polled for its place, and the clock would never come to rest.
+        tap("Pause")
 
+        // With the clock held, the screen is never taken down: the restore would do nothing.
+        rule.mainClock.autoAdvance = true
         restore!!.emulateSavedInstanceStateRestore()
+        rule.mainClock.autoAdvance = false
         settle()
 
         shows("b.mp3")

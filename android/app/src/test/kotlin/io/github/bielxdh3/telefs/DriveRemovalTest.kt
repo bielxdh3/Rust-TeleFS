@@ -181,6 +181,16 @@ class DriveRemovalTest {
     }
 
     @Test
+    fun aChannelAnotherDriveUsesIsSaidAndNothingGoes() {
+        val model = real()
+        registry.refusal = "in_use"
+        model.deleteDrive()
+
+        assertBothKept()
+        assertEquals(RemoveNote.InUse, model.state.removeNote)
+    }
+
+    @Test
     fun deletingDropsItsUnfinishedSendsAndLeavesTheOtherDrive() {
         sends.all = listOf(
             SavedSend("a", null, "a.mp4", 1, "uri-a", paused = true),
