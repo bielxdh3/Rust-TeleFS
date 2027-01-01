@@ -370,7 +370,7 @@ class AppModel(
         showSends()
     }
 
-    private fun send(id: Int, into: Destination, open: () -> Int) {
+    private fun send(id: Int, into: Destination, on: Repository = repository.held(), open: () -> Int) {
         val send = sending[id] ?: return
         if (send.cancel != null) return
         if (send.saved.stopped) {
@@ -402,7 +402,7 @@ class AppModel(
             }
             if (done.isSuccess && sending.remove(id) != null) {
                 dropSend(send.saved)
-                attempt { sentByBackup(send.saved) }
+                attempt { sentByBackup(send.saved, on) }
                 val old = send.saved.replaces
                 // On another drive by now, both stay.
                 if (old != null && repository.openDrive == send.saved.drive) {
@@ -422,11 +422,16 @@ class AppModel(
     private val main get() = scope.coroutineContext[ContinuationInterceptor] ?: Dispatchers.Unconfined
 
     /** The list of sends and the screen belong to the main dispatcher; files are copied off it. */
-    private suspend fun sendInParts(saved: SavedSend, into: Destination, open: () -> Int) = withContext(main) {
+    private suspend fun sendInParts(
+        saved: SavedSend,
+        into: Destination,
+        on: Repository = repository.held(),
+        open: () -> Int,
+    ) = withContext(main) {
         val id = nextSend--
         sending[id] = Sending(saved)
         keepSend(saved)
-        send(id, into, open)
+        send(id, into, on, open)
     }
 
     private fun toggleSend(id: Int) {
@@ -510,6 +515,9 @@ class AppModel(
 
     private var backingUp = false
 
+    /** Changes and reads of the drive still under way. */
+    private var refreshing = 0
+
     /** The key of the drive on screen, whichever one is open. */
     private fun screenDrive() = state.drive?.let(repository::driveKey) ?: repository.openDrive
 
@@ -592,14 +600,19 @@ class AppModel(
     /** Backs up every drive that can be opened with nobody to ask; [send] empties the open drive's queue. */
     suspend fun backUpUnattended(send: suspend () -> Unit) {
         // Screens in use stay on the drive the person is on.
-        if (state.screen == Screen.Main) return backUpAndSend(send)
+        if (state.screen == Screen.Main) {
+            // What a PC changed comes in, for the folders kept offline.
+            refreshDrive()
+            settle()
+            return backUpAndSend(send)
+        }
         if (state.screen != Screen.Phone) return
         start()
         settle()
         if (state.screen == Screen.Phone) return
         for (drive in state.drives) {
             val key = repository.driveKey(drive) ?: continue
-            if (backups.folders.none { it.drive == key }) continue
+            if (backups.folders.none { it.drive == key } && marks.folders.none { it.startsWith("$key/") }) continue
             // Its password is not kept: it waits for the person.
             if (drive.encrypted && !repository.opensAlone(drive)) continue
             openDrive(drive.id)
@@ -622,7 +635,7 @@ class AppModel(
     }
 
     /** Something here is at work on the open drive. */
-    val busy get() = asking || backingUp || unzip.running || state.keeping != null || sending.values.any { it.cancel != null }
+    val busy get() = asking || backingUp || unzip.running || state.keeping != null || sending.values.any { it.cancel != null } || refreshing > 0
 
     /**
      * Whether the drive open now is the one on the screen. A background run may have opened another:
@@ -728,14 +741,15 @@ class AppModel(
     }
 
     /** A large file of a backup is on the drive now: with its proof kept, a move can delete it. */
-    private fun sentByBackup(sent: SavedSend) {
+    private fun sentByBackup(sent: SavedSend, on: Repository) {
         val path = sent.path ?: return
-        if (repository.openDrive != sent.drive) return
+        // Another drive may be the open one by now.
+        if (on.openDrive != sent.drive) return
         val folder = backups.folders.find { it.drive == sent.drive && it.tree == sent.tree } ?: return
         // A newer version was queued meanwhile: this send says nothing about it.
         if (backups.sent(folder, path) != sent.stamp) return
         val hash = sent.hash?.takeIf { it.isNotEmpty() } ?: return
-        val node = repository.entries.find { it.parent == sent.parent && !it.isFolder && it.name == sent.name } ?: return
+        val node = on.entries.find { it.parent == sent.parent && !it.isFolder && it.name == sent.name } ?: return
         backups.mark(folder, nodeKey(path), proof(node, hash))
     }
 
@@ -760,7 +774,7 @@ class AppModel(
                 drive, parent, name, file.size, file.source,
                 tree = tree, path = path, stamp = file.stamp, hash = file.hash,
             )
-            sendInParts(saved, into) { sends.open(file.source) }
+            sendInParts(saved, into, held) { sends.open(file.source) }
         }
     }
 
@@ -1289,26 +1303,32 @@ class AppModel(
         val mine = session0
         val drive = state.drive
         scope.launch {
-            val done = attempt { act() }
-            if (session0 !== mine || state.drive != drive) return@launch
-            // Another drive's list is not to be shown as this one's.
-            if (!onScreen()) return@launch if (done.isFailure) refuse() else reclaim()
-            // Out of reach, it is tried again after the next change.
-            val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
-            val read = attempt { repository.entries }
-            val bin = if (state.trash == null) null else attempt { repository.trash() }
-            if (session0 !== mine || state.drive != drive) return@launch
-            if (!onScreen()) return@launch reclaim()
-            val entries = read.map(::onPhone).getOrDefault(state.entries)
-            val failed = done.isFailure || read.isFailure || bin?.isFailure == true
-            // Closed meanwhile, it stays closed.
-            val trash = state.trash?.let { bin?.getOrNull() ?: it }
-            val trashRead = state.trashRead || bin?.isSuccess == true
-            // The open folder may be gone: hidden by a setting, or removed on another device.
-            val folderId = state.folderId?.takeIf { id -> entries.any { it.id == id } }
-            set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
-            // On its own only off mobile data.
-            if (!metered()) keepMarked()
+            refreshing++
+            try {
+                val done = attempt { act() }
+                if (session0 !== mine || state.drive != drive) return@launch
+                // Another drive's list is not to be shown as this one's.
+                if (!onScreen()) return@launch if (done.isFailure) refuse() else reclaim()
+                // Out of reach, it is tried again after the next change.
+                val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
+                val read = attempt { repository.entries }
+                val bin = if (state.trash == null) null else attempt { repository.trash() }
+                if (session0 !== mine || state.drive != drive) return@launch
+                if (!onScreen()) return@launch reclaim()
+                val entries = read.map(::onPhone).getOrDefault(state.entries)
+                val failed = done.isFailure || read.isFailure || bin?.isFailure == true
+                // Closed meanwhile, it stays closed.
+                val trash = state.trash?.let { bin?.getOrNull() ?: it }
+                val trashRead = state.trashRead || bin?.isSuccess == true
+                // The open folder may be gone: hidden by a setting, or removed on another device.
+                val folderId = state.folderId?.takeIf { id -> entries.any { it.id == id } }
+                set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
+                dropMovedOut()
+                // On its own only off mobile data.
+                if (!metered()) keepMarked()
+            } finally {
+                refreshing--
+            }
         }
     }
 
@@ -1784,6 +1804,26 @@ class AppModel(
         set(state.copy(entries = state.entries.map { if (it.id in dropped) it.copy(onPhone = false) else it }))
     }
 
+    /** A file a PC moved out of a kept folder loses the copy that folder made. It stays on the drive. */
+    private fun dropMovedOut() {
+        val drive = repository.openDrive ?: return
+        if (!onScreen()) return
+        val prefix = markPrefix()
+        val inside = state.keptFolders.flatMap(state::filesIn).mapTo(mutableSetOf()) { "$prefix${it.id}" }
+        val chosen = marks.kept.toSet()
+        val followed = marks.followed.toSet() +
+            state.entries.filter { it.onPhone && "$prefix${it.id}" in inside }.map { "$prefix${it.id}" }
+        // Only what is still listed, outside the recycle bin: a deleted file keeps its copy.
+        val out = state.live().filter { !it.isFolder && "$prefix${it.id}".let { m -> m in followed && m !in inside } }
+        out.filter { "$prefix${it.id}" !in chosen }.forEach { kept.drop(drive, it) }
+        val left = out.mapTo(mutableSetOf()) { "$prefix${it.id}" }
+        marks.followed = (followed - left - chosen).toList()
+        val dropped = out.filter { "$prefix${it.id}" !in chosen }.mapTo(mutableSetOf()) { it.id }
+        if (dropped.isNotEmpty()) {
+            set(state.copy(entries = state.entries.map { if (it.id in dropped) it.copy(onPhone = false) else it }))
+        }
+    }
+
     /** The files a copy is asked of: those in the kept folders and those chosen by themselves. */
     private fun wanted(): List<Entry> {
         val prefix = markPrefix()
@@ -1823,6 +1863,8 @@ class AppModel(
             } else {
                 state.entries
             }
+            val mark = "$prefix${file.id}"
+            if (done && mark !in marks.kept && mark !in marks.followed) marks.followed = marks.followed + mark
             val note = if (broken) FileNote.KeepFailed else state.handOutNote
             val unkept = if (broken) state.unkept + file.id else state.unkept - file.id
             set(state.copy(keeping = null, entries = entries, handOutNote = note, unkept = unkept))
@@ -2012,7 +2054,7 @@ class AppModel(
                         val descriptor = file.descriptor
                         if (descriptor != null && drive != null && file.size > room() / 2) {
                             val saved = SavedSend(drive, folder, name, file.size, file.source, replaces = replacing)
-                            sendInParts(saved, into, descriptor)
+                            sendInParts(saved, into, open = descriptor)
                         } else {
                             content().use { into.add(folder, name, it) }
                             if (replacing != null) {
