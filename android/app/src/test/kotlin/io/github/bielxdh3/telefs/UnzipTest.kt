@@ -78,6 +78,14 @@ class UnzipTest {
     }
 
     @Test
+    fun ofTwoEntriesWithOneNameTheFailedOneIsStillListed() {
+        val broken = Raw("a".toByteArray(), "2".toByteArray(), crc = 1)
+        val result = extract(zipFile(Raw("a", "1"), broken))
+        assertEquals(listOf("a"), result.extracted)
+        assertEquals(listOf("a"), result.left)
+    }
+
+    @Test
     fun aPasswordIsNotSupportedAndSaidSo() {
         val result = extract(zipFile(Raw("a"), Raw("secret", flags = 1)))
         assertEquals(Refusal.Password, result.refusal)
@@ -161,5 +169,18 @@ class UnzipTest {
         assertEquals(listOf("b", "c"), result.left)
         assertTrue(result.ended)
         assertFalse(unzip.running)
+    }
+
+    @Test
+    fun oneClosedStaysStoppedWhenAnotherStarts() {
+        drive.adding = {
+            if (it == "b") {
+                unzip.close()
+                unzip.start("other.zip")
+            }
+        }
+        val result = extract(zipFile(Raw("a"), Raw("b"), Raw("c")))
+        assertEquals(mapOf("notes/a" to "a"), drive.files())
+        assertEquals(Unzipping("other.zip"), result)
     }
 }
