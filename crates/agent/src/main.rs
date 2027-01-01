@@ -260,6 +260,7 @@ mod app {
                     return 2;
                 }
             };
+            agent.set_proxy_control(transport.clone());
             let listener = match PipeListener::bind(&pipe) {
                 Ok(l) => l,
                 Err(e) => {

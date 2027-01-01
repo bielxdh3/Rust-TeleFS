@@ -31,6 +31,8 @@ struct State {
     auth: AuthInfo,
     require_2fa: bool,
     drives: Vec<DriveInfo>,
+    proxy: telefs_ipc::proxy::ProxyInfo,
+    speed: telefs_ipc::speed::SpeedSettings,
     available_chats: Vec<ChatInfo>,
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
@@ -121,6 +123,8 @@ impl FakeAgent {
                 },
             ],
             imported_chats: BTreeMap::new(),
+            proxy: Default::default(),
+            speed: Default::default(),
             folder_channels: BTreeMap::new(),
             kept: Default::default(),
             compressed: Default::default(),
@@ -311,6 +315,58 @@ impl FakeAgent {
                 };
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
+            }
+            GetProxy => Ok(ResponseBody::Proxy {
+                proxy: s.proxy.clone(),
+            }),
+            SetProxy { proxy } => {
+                proxy
+                    .validate(proxy.enabled)
+                    .map_err(|why| err(ErrorCode::BadRequest, why))?;
+                s.proxy = telefs_ipc::proxy::ProxyInfo {
+                    enabled: proxy.enabled,
+                    host: proxy.host,
+                    port: proxy.port,
+                    user: proxy.user,
+                    has_password: proxy.password.is_some() || s.proxy.has_password,
+                };
+                Ok(ResponseBody::Ack)
+            }
+            TestProxy { .. } => Ok(ResponseBody::ProxyChecked {
+                result: telefs_ipc::proxy::ProxyCheck::Works,
+            }),
+            CheckTelegram => Ok(ResponseBody::TelegramReach { unreachable: false }),
+            GetSpeedLimits => Ok(ResponseBody::SpeedLimits { limits: s.speed }),
+            SetSpeedLimits { limits } => {
+                limits
+                    .validate()
+                    .map_err(|e| err(ErrorCode::BadRequest, &e))?;
+                s.speed = limits;
+                Ok(ResponseBody::Ack)
+            }
+            DeleteDriveInfo { drive } => {
+                let i = Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::DeleteDriveInfo {
+                    drive: s.drives[i].id.clone(),
+                    synced: false,
+                    unsent: false,
+                    linked_folders: Vec::new(),
+                })
+            }
+            DeleteDrive { drive, name } => {
+                let i = Self::find(&mut s, &drive)?;
+                if s.drives[i].state == DriveState::Mounted {
+                    return Err(err(ErrorCode::Conflict, "unmount the drive first"));
+                }
+                if s.drives[i].name.trim() != name.trim() {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "the typed name is not the drive's name",
+                    ));
+                }
+                s.drives.remove(i);
+                s.transfers.remove(&drive);
+                Ok(ResponseBody::Ack)
             }
             RemoveDrive { drive } => {
                 let i = Self::find(&mut s, &drive)?;

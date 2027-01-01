@@ -97,7 +97,7 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
         Screen::Welcome => render_welcome(ui, model, &mut actions),
         Screen::Connecting => render_connection(ui, model, &mut actions, false),
         Screen::Offline => render_connection(ui, model, &mut actions, true),
-        Screen::Loading => render_loading(ui),
+        Screen::Loading => render_loading(ui, model, &mut actions),
         Screen::Login(step) => render_login(ui, model, cache, step, &mut actions),
         Screen::Main => {
             // not behind a dialog: it belongs to the screen it was opened on
@@ -439,12 +439,22 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
     });
 }
 
-fn render_loading(ui: &mut egui::Ui) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.32).max(32.0));
-        ui.add(egui::Spinner::new());
-        ui.add_space(theme::space::M);
-        widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+fn render_loading(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    // a saved login waits here while Telegram cannot be reached: the proxy is set from here
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.32).max(32.0));
+            ui.add(egui::Spinner::new());
+            ui.add_space(theme::space::M);
+            widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+            ui.add_space(theme::space::L);
+            ui.scope(|ui| {
+                ui.set_max_width(640.0);
+                if !crate::proxy::panel(ui, model, actions) {
+                    crate::proxy::link(ui, model, actions);
+                }
+            });
+        });
     });
 }
 
@@ -455,8 +465,21 @@ fn render_login(
     step: LoginStep,
     actions: &mut Vec<Action>,
 ) {
+    // with the proxy recommendation, or its card, taller than the smallest window
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        login_page(ui, model, cache, step, actions);
+    });
+}
+
+fn login_page(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    cache: &ViewCache,
+    step: LoginStep,
+    actions: &mut Vec<Action>,
+) {
     ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.08).max(20.0));
+        ui.add_space((ui.ctx().content_rect().height() * 0.08).max(20.0));
         widgets::brand_mark(ui, 56.0);
         ui.add_space(theme::space::M);
         widgets::title(ui, "Connect your Telegram account", 26.0);
@@ -464,6 +487,11 @@ fn render_login(
 
         ui.scope(|ui| {
             ui.set_max_width(640.0);
+            if model.proxy_panel && model.proxy.is_some() {
+                crate::proxy::panel(ui, model, actions);
+                return;
+            }
+            crate::proxy::recommend(ui, model, actions);
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     let qr_selected = model.login.method == LoginMethod::Qr;
@@ -483,6 +511,8 @@ fn render_login(
                     LoginStep::Password { hint } => render_password_step(ui, model, hint, actions),
                 }
             });
+            ui.add_space(theme::space::M);
+            crate::proxy::link(ui, model, actions);
         });
     });
 }
@@ -825,6 +855,10 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                 restore_outcome_banner(ui);
             }
             lost_files_banners(ui, model, actions);
+            if model.telegram_unreachable && model.page != Page::Settings {
+                ui.add_space(theme::space::S);
+                crate::proxy::recommend(ui, model, actions);
+            }
             ui.add_space(theme::space::S);
             let content_height = ui.available_height();
             ui.horizontal(|ui| {
@@ -1613,6 +1647,17 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             .clicked()
             {
                 actions.push(Action::AskRemove(id.clone()));
+            }
+            if widgets::button(
+                ui,
+                widgets::Kind::Danger,
+                Some(widgets::icon::DELETE),
+                "Delete from Telegram",
+                !busy,
+            )
+            .clicked()
+            {
+                actions.push(Action::AskDelete(id.clone()));
             }
         });
         if drive.state != DriveState::Mounted && model.env.winfsp == WinFsp::Missing {
@@ -2474,6 +2519,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::XS);
     ui.add_space(theme::space::L);
 
+    if model.telegram_unreachable {
+        crate::proxy::recommend(ui, model, actions);
+        crate::proxy::card(ui, model, actions);
+    }
+
     if let Some(error) = &model.update_error {
         widgets::card(ui, |ui| error_message(ui, error));
         ui.add_space(theme::space::M);
@@ -2656,6 +2706,12 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.add_space(theme::space::S);
     });
     ui.add_space(theme::space::M);
+
+    if !model.telegram_unreachable {
+        crate::proxy::card(ui, model, actions);
+    }
+
+    crate::speed::card(ui, model, actions);
 
     widgets::card(ui, |ui| {
         widgets::title(ui, "How file copies are saved", 18.0);
@@ -3068,6 +3124,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
             .is_some_and(|info| info.both && info.this_pc),
         _ => false,
     };
+    let delete_wait = model.delete_wait();
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3124,6 +3181,15 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             );
                         }
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
+                    }
+                    Dialog::DeleteDrive {
+                        name,
+                        typed,
+                        info,
+                        error,
+                        ..
+                    } => {
+                        delete_drive_dialog(ui, name, typed, info.as_ref(), error.as_deref(), delete_wait, busy, actions);
                     }
                     Dialog::ClearCache { name, .. } => {
                         widgets::muted(ui, tf!("Clear the cache of {}?", name));
@@ -3811,10 +3877,75 @@ fn form_letter(target: &forms::MountTarget) -> Option<char> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn delete_drive_dialog(
+    ui: &mut egui::Ui,
+    name: &str,
+    typed: &mut String,
+    info: Option<&crate::model::DeleteInfo>,
+    error: Option<&str>,
+    wait: Option<u64>,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    widgets::muted(ui, tf!("Delete {}? There is no undo.", name));
+    ui.add_space(theme::space::S);
+    if let Some(info) = info {
+        widgets::small_muted(
+            ui,
+            if info.synced {
+                "This erases the drive on Telegram and for every device it is synced with."
+            } else {
+                "This erases the drive and all its files, on Telegram and on this computer."
+            },
+        );
+        if info.unsent {
+            widgets::small_muted(ui, "Files not sent yet are lost too.");
+        }
+        if !info.linked_folders.is_empty() {
+            widgets::small_muted(
+                ui,
+                tf!(
+                    "The channels linked to these folders stay on Telegram: {}",
+                    info.linked_folders.join(", ")
+                ),
+            );
+        }
+        ui.add_space(theme::space::M);
+        widgets::field(ui, "Type the drive's name", typed, name, false, 128);
+    } else if error.is_none() {
+        widgets::small_muted(ui, "Checking the drive…");
+    }
+    if let Some(error) = error {
+        error_message(ui, error);
+    }
+    // the countdown has to move without the mouse doing so
+    if wait.is_some_and(|secs| secs > 0) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    let label = match wait {
+        Some(secs) if secs > 0 => tf!("Delete drive ({})", secs),
+        _ => tr("Delete drive").into_owned(),
+    };
+    let ready = wait == Some(0) && typed.trim() == name.trim() && !busy;
+    ui.add_space(theme::space::L);
+    ui.horizontal(|ui| {
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy).clicked() {
+            actions.push(Action::CloseDialog);
+        }
+        let label = if busy { "Working…" } else { &label };
+        if widgets::button(ui, widgets::Kind::Danger, None, label, ready).clicked() {
+            actions.push(Action::ConfirmDelete);
+        }
+    });
+}
+
 fn dialog_title(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::AddDrive(_) => "Add a drive",
         Dialog::RemoveDrive { .. } => "Remove drive",
+        Dialog::DeleteDrive { .. } => "Delete drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
         Dialog::Versions(_) => "Earlier versions",
@@ -3843,6 +3974,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
     let key = match dialog {
         Dialog::AddDrive(_) => Busy::AddDrive,
         Dialog::RemoveDrive { drive, .. }
+        | Dialog::DeleteDrive { drive, .. }
         | Dialog::ClearCache { drive, .. }
         | Dialog::DriveSettings { drive, .. }
         | Dialog::Unlock { drive, .. }
@@ -3976,6 +4108,37 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
+    // Unlike `ui`, eframe also runs this while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = std::time::Instant::now();
+        let unix_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
+        self.controller.model.tick(now, unix_now);
+        self.controller.pump();
+
+        if self.platform.show_requested() {
+            self.controller
+                .act(Action::Tray(crate::model::TrayCommand::Show));
+            // `ui` carries that out, and is not run until the window is no longer minimized.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        let reason = self.controller.model.shutdown_block_reason();
+        if self.shutdown_reason != reason {
+            if let Err(error) = self.platform.sync_shutdown_block(reason.as_deref()) {
+                self.controller
+                    .model
+                    .effect_failed("ask Windows to wait", &error);
+            }
+            self.shutdown_reason = reason;
+        }
+
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // First, so that a show this pass asks for (a tray Show) is queued after the hide.
         self.first_frame.apply(ui.ctx());
@@ -3988,13 +4151,6 @@ impl eframe::App for DesktopApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.controller.act(Action::CloseRequested);
         }
-
-        let now = std::time::Instant::now();
-        let unix_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs() as i64);
-        self.controller.model.tick(now, unix_now);
-        self.controller.pump();
 
         for command in self.platform.tray_commands() {
             self.controller.act(Action::Tray(command));
@@ -4019,16 +4175,6 @@ impl eframe::App for DesktopApp {
                     .effect_failed("update the notification-area menu", &error);
             }
             self.tray_entries = entries;
-        }
-
-        let reason = self.controller.model.shutdown_block_reason();
-        if self.shutdown_reason != reason {
-            if let Err(error) = self.platform.sync_shutdown_block(reason.as_deref()) {
-                self.controller
-                    .model
-                    .effect_failed("ask Windows to wait", &error);
-            }
-            self.shutdown_reason = reason;
         }
 
         let effects = self.controller.model.take_effects();
@@ -4074,8 +4220,6 @@ impl eframe::App for DesktopApp {
                 }
             }
         }
-
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 }
 
@@ -7883,6 +8027,61 @@ mod tests {
         );
     }
 
+    fn delete_dialog(synced: bool, unsent: bool, linked: &[&str], wait: u64) -> TestUi {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::DeleteDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+            typed: "Archive".into(),
+            info: Some(crate::model::DeleteInfo {
+                synced,
+                unsent,
+                linked_folders: linked.iter().map(|f| (*f).to_owned()).collect(),
+            }),
+            ready_at: Some(state.model.now + std::time::Duration::from_secs(wait)),
+            error: None,
+        });
+        state
+    }
+
+    #[test]
+    fn the_delete_confirmation_says_what_is_lost() {
+        let state = delete_dialog(true, true, &["/Photos", "/Docs"], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("for every device it is synced with");
+        harness.get_by_label_contains("Files not sent yet are lost too.");
+        harness.get_by_label_contains("stay on Telegram: /Photos, /Docs");
+
+        let state = delete_dialog(false, false, &[], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("There is no undo.");
+        for absent in ["every device", "Files not sent yet", "stay on Telegram:"] {
+            assert_eq!(
+                harness.query_all_by_label_contains(absent).count(),
+                0,
+                "{absent}"
+            );
+        }
+
+        let state = pt(delete_dialog(true, true, &[], 0));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("em todos os aparelhos com que ele é sincronizado");
+        harness.get_by_label_contains("Os arquivos que ainda não foram enviados também se perdem.");
+    }
+
+    #[test]
+    fn the_delete_button_shows_its_countdown_and_unlocks() {
+        let locked = harness_for(delete_dialog(false, false, &[], 3), vec2(1_080.0, 1_100.0));
+        let button =
+            locked.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive (3)");
+        assert!(button.accesskit_node().is_disabled());
+
+        let open = harness_for(delete_dialog(false, false, &[], 0), vec2(1_080.0, 1_100.0));
+        let button = open.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive");
+        assert!(!button.accesskit_node().is_disabled());
+    }
+
     fn min_window_pt(page: Page, drives: Vec<DriveInfo>) -> Harness<'static, TestUi> {
         let mut state = pt(logged_in_ui());
         state.model.page = page;
@@ -8170,5 +8369,139 @@ mod tests {
         state.model.prefs.lang = Some(Lang::EnUs);
         let harness = harness_for(state, vec2(1_080.0, 1_600.0));
         harness.get_by_label("No log lines loaded.");
+    }
+
+    /// With the recommendation on top, the sign-in screen is taller than the smallest window.
+    #[test]
+    fn the_sign_in_screen_scrolls_to_its_end_in_the_smallest_window() {
+        for lang in [Lang::EnUs, Lang::PtBr] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.auth = Some(AuthInfo::LoggedOut);
+            state.model.telegram_unreachable = true;
+            state.model.proxy = Some(Default::default());
+            let link = match lang {
+                Lang::PtBr => "Configurações de proxy",
+                _ => "Proxy settings",
+            };
+            let mut harness = harness_for(state, vec2(860.0, 620.0));
+            harness.hover_at(egui::pos2(430.0, 500.0));
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(20);
+            let bottom = harness.get_by_label(link).rect().bottom();
+            assert!(bottom <= 620.0, "{lang:?}: the link ends at {bottom}");
+        }
+    }
+
+    fn speed_settings(
+        lang: Lang,
+        speed: Option<telefs_ipc::speed::SpeedSettings>,
+    ) -> Harness<'static, TestUi> {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(lang);
+        state.model.page = Page::Settings;
+        state.model.speed = speed;
+        harness_for(state, vec2(1_080.0, 2_000.0))
+    }
+
+    fn upload_on() -> telefs_ipc::speed::SpeedSettings {
+        let mut speed = telefs_ipc::speed::SpeedSettings::default();
+        speed.upload.on = true;
+        speed
+    }
+
+    fn type_upload_limit(harness: &mut Harness<'static, TestUi>, text: &str) {
+        let role = egui::accesskit::Role::TextInput;
+        harness.get_by_role_and_label(role, "Upload limit").click();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness
+            .get_by_role_and_label(role, "Upload limit")
+            .type_text(text);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(4);
+    }
+
+    fn limits_asked(harness: &Harness<'static, TestUi>) -> Vec<telefs_ipc::speed::SpeedSettings> {
+        harness
+            .state()
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetSpeedLimits(speed) => Some(*speed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_speed_limit_is_a_switch_and_a_typed_number_with_its_unit() {
+        for (lang, title, switch, field) in [
+            (
+                Lang::EnUs,
+                "Speed limit",
+                "Limit upload speed",
+                "Upload limit",
+            ),
+            (
+                Lang::PtBr,
+                "Limite de velocidade",
+                "Limitar a velocidade de envio",
+                "Limite de envio",
+            ),
+        ] {
+            let harness = speed_settings(lang, Some(upload_on()));
+            harness.get_by_label(title);
+            harness.get_by_role_and_label(egui::accesskit::Role::Switch, switch);
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, field);
+            assert_eq!(harness.query_all_by_label("MB/s").count(), 2, "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_speed_limit_is_sent_in_bytes() {
+        let mut harness = speed_settings(Lang::EnUs, Some(upload_on()));
+        type_upload_limit(&mut harness, "2,5");
+        let mut wanted = upload_on();
+        wanted.upload.bytes_per_sec = 2_500_000;
+        assert_eq!(limits_asked(&harness), vec![wanted]);
+    }
+
+    #[test]
+    fn an_unusable_speed_limit_says_why_and_changes_nothing() {
+        for (typed, why) in [
+            ("0", "The lowest limit is 0.1 MB/s."),
+            ("-1", "The lowest limit is 0.1 MB/s."),
+            ("999999", "The highest limit is 10000 MB/s."),
+            ("fast", "Type a number of MB/s."),
+        ] {
+            let mut harness = speed_settings(Lang::EnUs, Some(upload_on()));
+            type_upload_limit(&mut harness, typed);
+            harness.get_by_label(why);
+            assert_eq!(limits_asked(&harness), vec![], "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_switch_turns_a_speed_limit_on() {
+        let mut harness = speed_settings(Lang::EnUs, Some(Default::default()));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, "Limit upload speed")
+            .click();
+        harness.run_steps(4);
+        assert_eq!(limits_asked(&harness), vec![upload_on()]);
+    }
+
+    #[test]
+    fn an_agent_without_speed_limits_shows_none() {
+        let harness = speed_settings(Lang::EnUs, None);
+        assert!(harness.query_by_label("Speed limit").is_none());
     }
 }

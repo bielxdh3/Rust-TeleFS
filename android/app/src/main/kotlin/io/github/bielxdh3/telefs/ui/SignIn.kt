@@ -423,4 +423,5 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
 @Composable
 fun ConnectionError(model: AppModel) = Problem(Icons.close, stringResource(R.string.no_connection), logo = true) {
     MainButton(stringResource(R.string.retry), model::retryConnection)
+    ProxyAdvice(model)
 }

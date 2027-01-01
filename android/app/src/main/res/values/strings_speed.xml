@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="speed_limit">Speed limit</string>
+    <string name="speed_limit_upload">Limit upload</string>
+    <string name="speed_limit_download">Limit download</string>
+    <string name="speed_upload">Upload (MB/s)</string>
+    <string name="speed_download">Download (MB/s)</string>
+</resources>

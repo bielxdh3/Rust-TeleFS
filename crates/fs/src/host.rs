@@ -31,6 +31,9 @@ pub enum Command {
     Puts,
     /// Answer `LISTINGS <n>`: how many whole directory listings the mount has built so far.
     Listings,
+    /// Refuse every change from now on, as a drive whose login is not confirmed yet does;
+    /// answer `BLOCKED`.
+    Block,
     /// Unmount and exit; answer `BYE drained=<bool> left=<n>`.
     Quit,
     Unknown(String),
@@ -41,6 +44,7 @@ pub fn parse_command(line: &str) -> Command {
         "uploads" => Command::Uploads,
         "puts" => Command::Puts,
         "listings" => Command::Listings,
+        "block" => Command::Block,
         "quit" => Command::Quit,
         other => Command::Unknown(other.to_owned()),
     }

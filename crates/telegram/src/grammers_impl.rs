@@ -2,6 +2,7 @@
 //! without an explicit opt-in (see `tests/live_smoke.rs`).
 
 use crate::error::TgError;
+use crate::proxy::{ProxyError, ProxySettings, Relay};
 use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
 use grammers_client::client::PasswordToken;
@@ -804,6 +805,38 @@ pub fn main_connection_params() -> ConnectionParams {
     }
 }
 
+/// A proxy address nothing can connect to: what a proxy that cannot be used turns into, so that
+/// it never means a direct connection.
+const NO_PROXY_USABLE: &str = "socks5://[::1]:0";
+/// How long the Test button waits for Telegram.
+const PROXY_TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The proxy in use, if the person turned one on.
+type ProxyRoute = Option<Result<Relay, ProxyError>>;
+
+fn proxy_route(settings: Option<&ProxySettings>) -> ProxyRoute {
+    settings
+        .filter(|settings| settings.enabled)
+        .map(|settings| Relay::start(settings.clone()))
+}
+
+fn url_of(route: &ProxyRoute) -> Option<String> {
+    route.as_ref().map(|route| match route {
+        Ok(relay) => relay_url(relay),
+        Err(_) => NO_PROXY_USABLE.to_owned(),
+    })
+}
+
+/// The library's `proxy_url` for a relay. Its user and password are URL-safe.
+fn relay_url(relay: &Relay) -> String {
+    let at = relay.settings();
+    let address = std::net::SocketAddr::new(
+        at.host.parse().expect("the relay listens on an address"),
+        at.port,
+    );
+    format!("socks5://{}:{}@{address}", at.user, at.password)
+}
+
 /// Our message among the ones in a sendMedia answer: the one Telegram tied to our random_id, or,
 /// when the answer carries no such tie, the one with our caption.
 fn pick_sent_message(
@@ -910,6 +943,8 @@ struct UploadLanes {
     clients: Vec<Client>,
     /// The pool behind each client, to drop one connection that keeps stalling.
     pools: Vec<SenderPoolFatHandle>,
+    /// The tasks running the pools, stopped outright when the proxy changes.
+    runners: Vec<tokio::task::AbortHandle>,
 }
 
 impl UploadLanes {
@@ -928,12 +963,21 @@ struct MainPool {
 
 /// Start a pool for the main connection on `session`, with the task that runs it and the task that
 /// drains its updates. Nothing connects until the first request.
-fn spawn_main_pool(api_id: i32, session: Arc<MemSession>, login_update: Arc<Notify>) -> MainPool {
+fn spawn_main_pool(
+    api_id: i32,
+    session: Arc<MemSession>,
+    login_update: Arc<Notify>,
+    proxy_url: Option<String>,
+) -> MainPool {
+    let params = ConnectionParams {
+        proxy_url,
+        ..main_connection_params()
+    };
     let SenderPool {
         runner,
         handle,
         mut updates,
-    } = SenderPool::with_configuration(session, api_id, main_connection_params());
+    } = SenderPool::with_configuration(session, api_id, params);
     let client = Client::new(handle);
     let runner = tokio::spawn(runner.run());
     tokio::spawn(async move {
@@ -950,6 +994,8 @@ fn spawn_main_pool(api_id: i32, session: Arc<MemSession>, login_update: Arc<Noti
 pub struct GrammersTransport {
     /// The main connection's pool. A pool whose connection is stuck is replaced (`rebuild_main`).
     main: Mutex<MainPool>,
+    /// What every connection goes through. Locked after `main` or `uploaders`, never before.
+    proxy: Mutex<ProxyRoute>,
     /// Upload-only senders (see [`UPLOAD_SENDERS`]), made on the first chunk once signed in and
     /// made again when the main session's key changes (a new sign-in).
     uploaders: Mutex<Option<UploadLanes>>,
@@ -990,12 +1036,19 @@ impl GrammersTransport {
     /// until the first request.
     pub fn start(api_id: i32, session: Arc<MemSession>, secrets: Arc<dyn SecretStore>) -> Self {
         let login_update = Arc::new(Notify::new());
+        // A stored proxy that cannot be read counts as one that cannot be used.
+        let proxy = ProxySettings::load(&*secrets)
+            .map_or(Some(Err(ProxyError::Unreachable)), |saved| {
+                proxy_route(saved.as_ref())
+            });
         Self {
             main: Mutex::new(spawn_main_pool(
                 api_id,
                 session.clone(),
                 login_update.clone(),
+                url_of(&proxy),
             )),
+            proxy: Mutex::new(proxy),
             uploaders: Mutex::new(None),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(
                 crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
@@ -1027,6 +1080,96 @@ impl GrammersTransport {
         }
     }
 
+    /// The `proxy_url` of a connection made now.
+    fn proxy_url(&self) -> Option<String> {
+        url_of(&self.proxy.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether connections are to go through a proxy, one that cannot be used included.
+    pub fn proxied(&self) -> bool {
+        self.proxy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Put every connection behind `settings`, or back to direct with `None` or a switched-off
+    /// one, at once. On an error nothing connects until the proxy changes again. Must be called
+    /// inside a Tokio runtime.
+    pub fn set_proxy(&self, settings: Option<&ProxySettings>) -> Result<(), ProxyError> {
+        let route = proxy_route(settings);
+        // Off and still off, as when the fields are typed with the switch off: nothing to cut.
+        if route.is_none() && !self.proxied() {
+            return Ok(());
+        }
+        let result = match &route {
+            Some(Err(error)) => Err(*error),
+            _ => Ok(()),
+        };
+        // dropping the old relay closes what went through it
+        drop(std::mem::replace(
+            &mut *self.proxy.lock().unwrap_or_else(PoisonError::into_inner),
+            route,
+        ));
+        self.rebuild_main();
+        let lanes = self
+            .uploaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(lanes) = lanes {
+            // a sender stuck in a connect would not answer a polite disconnect
+            for runner in &lanes.runners {
+                runner.abort();
+            }
+        }
+        result
+    }
+
+    /// Whether Telegram answers through `settings`, on a connection of its own with a key of its
+    /// own, whether or not they are switched on.
+    pub async fn test_proxy(&self, settings: &ProxySettings) -> Result<(), ProxyError> {
+        let relay = Relay::start(settings.clone())?;
+        // the account's data centres, without its keys
+        let mut data = {
+            let session = self.session.data();
+            SessionData {
+                home_dc: session.home_dc,
+                dc_options: session.dc_options.clone(),
+                ..SessionData::default()
+            }
+        };
+        for option in data.dc_options.values_mut() {
+            option.auth_key = None;
+        }
+        let session = Arc::new(MemSession {
+            data: Mutex::new(data),
+            signed_out: AtomicBool::new(false),
+        });
+        let params = ConnectionParams {
+            proxy_url: Some(relay_url(&relay)),
+            ..upload_connection_params()
+        };
+        let SenderPool {
+            runner,
+            handle,
+            mut updates,
+        } = SenderPool::with_configuration(session, self.api_id, params);
+        let runner = tokio::spawn(runner.run());
+        tokio::spawn(async move { while updates.recv().await.is_some() {} });
+        let client = Client::new(handle);
+        let answer = tokio::time::timeout(
+            PROXY_TEST_TIMEOUT,
+            client.invoke(&tl::functions::help::GetNearestDc {}),
+        )
+        .await;
+        runner.abort();
+        match answer {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(relay.last_failure().unwrap_or(ProxyError::NoAnswer)),
+        }
+    }
+
     /// The main connection's client, through its current pool.
     fn client(&self) -> Client {
         self.main
@@ -1042,11 +1185,16 @@ impl GrammersTransport {
     /// connect or a handshake: it serves its queue one request at a time, so a disconnect sent to
     /// it would wait behind the stuck connect and never be served.
     fn rebuild_main(&self) {
-        let fresh = spawn_main_pool(self.api_id, self.session.clone(), self.login_update.clone());
-        let stuck = std::mem::replace(
-            &mut *self.main.lock().unwrap_or_else(PoisonError::into_inner),
-            fresh,
+        // The proxy is read under this lock, so a pool made with an older one cannot land after
+        // the pool of a newer one.
+        let mut main = self.main.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = spawn_main_pool(
+            self.api_id,
+            self.session.clone(),
+            self.login_update.clone(),
+            self.proxy_url(),
         );
+        let stuck = std::mem::replace(&mut *main, fresh);
         stuck.runner.abort();
     }
 
@@ -1086,6 +1234,8 @@ impl GrammersTransport {
         let mut key = None;
         let mut clients = Vec::new();
         let mut pools = Vec::new();
+        let mut runners = Vec::new();
+        let proxy_url = self.proxy_url();
         for _ in 0..UPLOAD_SENDERS {
             let (session, k) = upload_session(&self.session)?;
             key = Some(k);
@@ -1097,9 +1247,12 @@ impl GrammersTransport {
             } = SenderPool::with_configuration(
                 session.clone(),
                 self.api_id,
-                upload_connection_params(),
+                ConnectionParams {
+                    proxy_url: proxy_url.clone(),
+                    ..upload_connection_params()
+                },
             );
-            tokio::spawn(runner.run());
+            runners.push(tokio::spawn(runner.run()).abort_handle());
             // the pool's update channel is bounded: it must always be drained
             tokio::spawn(async move { while updates.recv().await.is_some() {} });
             pools.push(handle.clone());
@@ -1109,6 +1262,7 @@ impl GrammersTransport {
             key: key?,
             clients,
             pools,
+            runners,
         })
     }
 
@@ -2547,6 +2701,8 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    mod proxy;
 
     #[test]
     fn an_emailed_code_and_a_required_email_are_told_apart() {

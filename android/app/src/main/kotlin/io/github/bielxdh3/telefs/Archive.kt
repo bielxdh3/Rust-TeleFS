@@ -65,7 +65,7 @@ private class Rearranging(private val drive: Repository, private val receiving: 
 
     private fun inside(parent: Int?) = entries.filter { it.parent == parent }
 
-    private fun names(parent: Int?) = inside(parent).map { it.name.lowercase() }.toSet()
+    private fun names(parent: Int?) = inside(parent).map { nameKey(it.name) }.toSet()
 
     /** The archive's own two folders, which nothing is merged into. */
     private fun own(folder: Entry): Boolean {

@@ -429,6 +429,16 @@ pub enum RequestBody {
     RemoveDrive {
         drive: DriveId,
     },
+    /// What the confirmation of [`RequestBody::DeleteDrive`] has to say.
+    DeleteDriveInfo {
+        drive: DriveId,
+    },
+    /// Delete the drive's own channel on Telegram, then this PC's copy. There is no undo.
+    DeleteDrive {
+        drive: DriveId,
+        /// The drive's name as the person typed it; the agent checks it again.
+        name: String,
+    },
     /// Give a drive another name: in the app, as its Explorer label and on its Telegram channel.
     RenameDrive {
         drive: DriveId,
@@ -615,6 +625,24 @@ pub enum RequestBody {
     SetDriveWriteBuffer {
         drive: DriveId,
         write_buffer_mb: Option<u16>,
+    },
+    /// The saved proxy, without its password.
+    GetProxy,
+    /// Keep a proxy and put every connection behind it at once.
+    SetProxy {
+        proxy: crate::proxy::ProxyForm,
+    },
+    /// Whether Telegram answers through this proxy, which is not saved.
+    TestProxy {
+        proxy: crate::proxy::ProxyForm,
+    },
+    /// Whether there is internet while Telegram does not answer, without a proxy.
+    CheckTelegram,
+    /// The speed limits for all drives together.
+    GetSpeedLimits,
+    /// Keep new speed limits; they also hold transfers already going on.
+    SetSpeedLimits {
+        limits: crate::speed::SpeedSettings,
     },
     SetRememberPassword {
         drive: DriveId,
@@ -807,6 +835,7 @@ impl RequestBody {
                 Ok(())
             }
             RemoveDrive { drive }
+            | DeleteDriveInfo { drive }
             | SetRememberPassword { drive, .. }
             | Mount { drive }
             | Unmount { drive }
@@ -847,6 +876,10 @@ impl RequestBody {
                 Ok(())
             }
             SetDriveSync { drive, .. } => d(drive),
+            DeleteDrive { drive, name } => {
+                d(drive)?;
+                s("name", name, 128)
+            }
             ForgetSyncDevice { drive, device } => {
                 d(drive)?;
                 s("device", device, 128)
@@ -946,6 +979,9 @@ impl RequestBody {
                 }
                 Ok(())
             }
+            SetProxy { proxy } => proxy.validate(proxy.enabled).map_err(Into::into),
+            TestProxy { proxy } => proxy.validate(true).map_err(Into::into),
+            SetSpeedLimits { limits } => limits.validate(),
             SetWriteMode {
                 buffer_limit_mb, ..
             } => {
@@ -1109,6 +1145,9 @@ impl RequestBody {
                 }
             }
             Status
+            | GetProxy
+            | CheckTelegram
+            | GetSpeedLimits
             | CheckForUpdates
             | ListDrives
             | AuthStatus
@@ -1616,7 +1655,28 @@ pub struct VersionItem {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
     Ack,
+    DeleteDriveInfo {
+        drive: DriveId,
+        /// Sync is on: the other devices lose the drive too.
+        synced: bool,
+        /// Some files are only on this PC.
+        unsent: bool,
+        /// Folders linked to channels of their own, which are not deleted.
+        linked_folders: Vec<String>,
+    },
     Status(StatusInfo),
+    Proxy {
+        proxy: crate::proxy::ProxyInfo,
+    },
+    ProxyChecked {
+        result: crate::proxy::ProxyCheck,
+    },
+    TelegramReach {
+        unreachable: bool,
+    },
+    SpeedLimits {
+        limits: crate::speed::SpeedSettings,
+    },
     Drives {
         drives: Vec<DriveInfo>,
     },

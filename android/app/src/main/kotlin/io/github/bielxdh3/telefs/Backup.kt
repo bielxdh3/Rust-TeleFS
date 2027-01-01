@@ -42,6 +42,11 @@ interface BackupStore {
     fun sent(folder: BackupFolder, path: String): String?
 
     fun mark(folder: BackupFolder, path: String, stamp: String)
+
+    /** The drive is gone from this phone: what was chosen for it goes too. */
+    fun forget(drive: String) {
+        folders = folders.filterNot { it.drive == drive }
+    }
 }
 
 /** Nothing chosen: backup is off. */
@@ -147,7 +152,7 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                     store.mark(folder, file.path, stamp)
                     continue
                 }
-                val name = freeName(parts.last(), there.map { it.name.lowercase() }.toSet())
+                val name = freeName(parts.last(), there.map { nameKey(it.name) }.toSet())
                 // With no record kept there is no proof to keep, so the file is read only to be sent.
                 if (hash == null && store !== NoBackups) hash = hash(file.source)
                 drive.add(parent, name, file.copy(hash = hash.orEmpty()))
@@ -208,8 +213,8 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
         val there = entries.filter { it.parent == parent }
         // A phone folder named like the archive does not go into it.
         val archive = archiveRoot(entries)?.id
-        there.find { it.isFolder && it.id != archive && it.name.equals(name, ignoreCase = true) }?.let { return it.id }
-        val free = freeName(name, there.map { it.name.lowercase() }.toSet())
+        there.find { it.isFolder && it.id != archive && nameKey(it.name) == nameKey(name) }?.let { return it.id }
+        val free = freeName(name, there.map { nameKey(it.name) }.toSet())
         createFolder(parent, free)
         return entries.first { it.parent == parent && it.isFolder && it.name == free }.id
     }

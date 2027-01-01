@@ -30,6 +30,7 @@ use telefs_core::crypto::{
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
+use telefs_core::storage::RemoteStorage;
 use telefs_core::upgrade::{
     BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING, changed_by_older_release, not_upgraded,
     only_copy_elsewhere, upgrade_volume,
@@ -814,6 +815,9 @@ struct Running<T: Transport> {
     /// Set (under this lock) when the drive leaves the registry: a request that looked the drive
     /// up before that must not bring it back to life.
     removed: bool,
+    /// A deletion was refused once because the channel is not in this account and files are
+    /// only on this PC. Asking again goes on.
+    channel_missing_told: bool,
 }
 
 struct Drive<T: Transport> {
@@ -1911,8 +1915,10 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     paths: Paths,
     timings: Timings,
     write_settings: Mutex<WriteSettings>,
+    speed: crate::speed::Speed,
     /// Where the passwords of drives that remember theirs are kept.
     secrets: Arc<dyn SecretStore>,
+    proxy: crate::proxy::Proxy,
     events: broadcast::Sender<Event>,
     /// The saved login could not be checked yet (offline); see [`Agent::start`].
     session_pending: std::sync::atomic::AtomicBool,
@@ -2138,6 +2144,24 @@ mod trash_listing_tests {
     }
 }
 
+/// Delete the folders; the ones that stay are returned with why.
+async fn remove_dirs(folders: Vec<PathBuf>) -> Vec<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut failures = Vec::new();
+        for dir in folders {
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    failures.push(format!("{}: {e}", dir.display()));
+                }
+                _ => {}
+            }
+        }
+        failures
+    })
+    .await
+    .unwrap_or_else(|e| vec![e.to_string()])
+}
+
 /// Files of an imported chat the window lists, newest first.
 const LISTED_DOCUMENTS: usize = 2000;
 
@@ -2299,6 +2323,9 @@ async fn keep_uploading<T: Transport>(volume: Vol<T>, token: CancellationToken) 
         }
     }
 }
+
+/// How long a stop lets Telegram's answer arrive before it cuts the drive's flood waits.
+const FLOOD_GRACE: Duration = Duration::from_secs(5);
 
 const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.";
 /// What [`UNSAVED_EDITS`] turns into once the uploader of the refused stop has sent everything.
@@ -2479,6 +2506,7 @@ impl<T: Transport> Running<T> {
             last_error: None,
             ram_buffer: false,
             removed: false,
+            channel_missing_told: false,
         }
     }
 
@@ -2577,13 +2605,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .parent()
                 .unwrap_or(Path::new(".")),
         ));
+        let speed = crate::speed::Speed::load(paths.speed_limits_file());
         let agent = Arc::new(Self {
+            speed,
             transport,
             auth,
             mounter: Arc::new(mounter),
             paths,
             timings,
             write_settings: Mutex::new(write_settings),
+            proxy: crate::proxy::Proxy::new(Arc::clone(&secrets)),
             secrets,
             events,
             drives,
@@ -2805,6 +2836,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     pub fn set_bundle_limit(&self, limit: u64) {
         self.bundle_limit
             .store(limit, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What the proxy requests act on. Without one they only read and save.
+    pub fn set_proxy_control(&self, control: Arc<dyn crate::proxy::ProxyControl>) {
+        self.proxy.connect(control);
     }
 
     /// Fired when a `Shutdown` request arrives; the process should then call [`Agent::shutdown`].
@@ -4169,6 +4205,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             StorageConfig {
                 upload_parallelism: UPLOAD_PARALLELISM,
                 upload_ram_budget: Some(Arc::clone(&d.ram_budget)),
+                speed_limits: Some(self.speed.limits()),
                 ..StorageConfig::default()
             },
             storage_cancel.clone(),
@@ -4993,6 +5030,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         ]
     }
 
+    /// Waits for `step` until `deadline`. Past `grace` it first calls `cut`, which ends the
+    /// Telegram flood wait that `step` may be sitting out.
+    async fn past_flood_waits<F: Future + Unpin>(
+        mut step: F,
+        grace: Instant,
+        deadline: Instant,
+        cut: &impl Fn(),
+    ) -> Option<F::Output> {
+        let soft = grace
+            .min(deadline)
+            .saturating_duration_since(Instant::now());
+        if let Ok(done) = tokio::time::timeout(soft, &mut step).await {
+            return Some(done);
+        }
+        cut();
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::timeout(left, step).await.ok()
+    }
+
     /// Stop background work, unmount, try a short upload pass, then save any remaining RAM writes
     /// to the cache file before dropping the volume. If that local save fails, the volume stays in
     /// the agent and the caller receives an error instead of a successful unmount.
@@ -5013,11 +5069,47 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Some(stop) = run.remote.take() {
             stop.cancel();
         }
+        // A flood wait (up to an hour) keeps a publication from ending. After a short grace, if the
+        // wait would outlast this attempt, the drive's storage is cancelled: a publication Telegram
+        // accepted is found by its marker, any other stays journaled and is sent after the next
+        // mount.
+        let grace = Instant::now() + (budget / 2).min(FLOOD_GRACE);
+        let storage_cancel = run.storage_cancel.clone();
+        let storage = run.storage.clone();
+        let ram_volume = run.volume.clone().filter(|_| run.ram_buffer);
+        let provisional = run.provisional.is_some();
+        let cut = || {
+            let Some(cancel) = storage_cancel.as_ref().filter(|_| !provisional) else {
+                return;
+            };
+            // Only a flood wait is cut. A transfer that is merely slow is still waited for, and
+            // a refused stop leaves the drive sending.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wait = storage.as_ref().and_then(|s| s.wait_remaining());
+            if wait.is_none_or(|wait| wait <= left) {
+                return;
+            }
+            // A cancelled storage sends nothing again, so never while an edit exists only in RAM.
+            // Writes are refused first: none may arrive after the look.
+            if let Some(vol) = &ram_volume {
+                vol.set_write_blocked(true);
+                if !matches!(vol.ram_only_uploads(), Ok((0, _))) {
+                    vol.set_write_blocked(false);
+                    return;
+                }
+            }
+            cancel.cancel();
+        };
+        let cut_off = || {
+            storage_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
         // before anything is torn down: a refused stop leaves the drive as it was
-        let left = deadline.saturating_duration_since(Instant::now());
-        if tokio::time::timeout(left, d.publishing.lock())
+        let publishing = std::pin::pin!(d.publishing.lock());
+        if Self::past_flood_waits(publishing, grace, deadline, &cut)
             .await
-            .is_err()
+            .is_none()
         {
             tracing::warn!("a snapshot is still being saved; still in progress");
             return Stop::InProgress;
@@ -5031,14 +5123,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let mut tasks = std::mem::take(&mut run.tasks).into_iter();
         while let Some(mut t) = tasks.next() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if tokio::time::timeout(left, &mut t).await.is_err() {
+            if Self::past_flood_waits(&mut t, grace, deadline, &cut)
+                .await
+                .is_none()
+            {
                 tracing::warn!("a background task did not stop in time; still in progress");
                 run.tasks.push(t);
                 run.tasks.extend(tasks);
                 // Those tasks were told to end, and the drive stays up with edits that only an
                 // upload can save.
                 if run.ram_buffer
+                    && !cut_off()
                     && run.provisional.is_none()
                     && run
                         .drain
@@ -5053,13 +5148,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Stop::InProgress;
             }
         }
-        if let Some(gate) = &run.sync_send_gate
-            && !gate
-                .wait_idle(deadline.saturating_duration_since(Instant::now()))
-                .await
-        {
-            tracing::warn!("a sync channel send is still active; still in progress");
-            return Stop::InProgress;
+        if let Some(gate) = &run.sync_send_gate {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let idle = std::pin::pin!(gate.wait_idle(left));
+            if Self::past_flood_waits(idle, grace, deadline, &cut).await != Some(true) {
+                tracing::warn!("a sync channel send is still active; still in progress");
+                return Stop::InProgress;
+            }
         }
         let mut drained = true;
         let pending = match run.mount.take() {
@@ -5098,7 +5193,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             vol.set_bundle_wait(Duration::ZERO);
             // A drive whose login was never confirmed may hold nothing but queued data that is
             // already on disk: it stops like a disk-backed one, without sending anything.
-            let on_disk_only = run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
+            // A cut storage means the RAM held nothing to send.
+            let on_disk_only =
+                cut_off() || run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
             if run.ram_buffer && !on_disk_only {
                 // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
                 // stop waits for the uploads within its budget and otherwise is refused. A drain still
@@ -5154,7 +5251,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 run.last_error = None;
             } else {
                 // nothing is sent for a login that was never confirmed: the queue is on disk
-                if run.provisional.is_none() {
+                if run.provisional.is_none() && !cut_off() {
                     let upload_budget = deadline
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(500));
@@ -5569,20 +5666,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drop(run);
         self.resize_buffers().await;
         // Telegram is never touched: only this PC's own copy of the drive goes away.
-        let failures = tokio::task::spawn_blocking(move || {
-            let mut failures = Vec::new();
-            for dir in folders {
-                match std::fs::remove_dir_all(&dir) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        failures.push(format!("{}: {e}", dir.display()));
-                    }
-                    _ => {}
-                }
-            }
-            failures
-        })
-        .await
-        .unwrap_or_default();
+        let failures = remove_dirs(folders).await;
         if !failures.is_empty() {
             let message = format!(
                 "could not delete the local files of the removed drive: {}",
@@ -5592,6 +5676,223 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.emit(Event::Notice {
                 drive: None,
                 message,
+            });
+        }
+        Ok(ResponseBody::Ack)
+    }
+
+    /// What the confirmation of a deletion has to say. Nothing here goes to Telegram.
+    async fn delete_drive_info(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        let rec = lock(&d.rec).clone();
+        // a volume kept by a refused unmount holds edits that are not sent
+        let in_memory = {
+            let mut run = d.run.lock().await;
+            // a new confirmation is warned again
+            run.channel_missing_told = false;
+            run.volume.is_some()
+        };
+        // a setting that cannot be read may well be on: warn
+        let synced = match saved_sync_setting(&sync_file(&self.paths.drive_dir(id))) {
+            Ok(saved) => saved.is_some_and(|(on, _)| on),
+            Err(_) => true,
+        };
+        let unsent = self.unsent_files(id, in_memory).await?;
+        let linked_folders = rec
+            .folder_channels
+            .iter()
+            .filter(|(_, route)| route.channel.id != rec.channel_id)
+            .map(|(folder, _)| format!("/{folder}"))
+            .collect();
+        Ok(ResponseBody::DeleteDriveInfo {
+            drive: rec.id,
+            synced,
+            unsent,
+            linked_folders,
+        })
+    }
+
+    /// Whether some files of a stopped drive are only on this PC. What cannot be read counts.
+    async fn unsent_files(&self, id: &str, in_memory: bool) -> Result<bool, ErrorBody> {
+        let root = self.paths.volume_dir(id);
+        Ok(in_memory
+            || tokio::task::spawn_blocking(move || {
+                has_unconfirmed_local_data(&root).unwrap_or(true)
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?)
+    }
+
+    /// The name of another drive that keeps folder files in `channel`, now or before: a route
+    /// that was changed leaves what was already sent there.
+    fn other_drive_using(&self, id: &str, channel: i64) -> Option<String> {
+        lock(&self.drives)
+            .iter()
+            .filter(|(other, _)| other.as_str() != id)
+            .find_map(|(_, other)| {
+                let rec = lock(&other.rec);
+                let uses = rec
+                    .folder_channels
+                    .values()
+                    .map(|route| route.channel)
+                    .chain(rec.known_channels.iter().copied())
+                    .any(|used| used.id == channel);
+                uses.then(|| rec.name.clone())
+            })
+    }
+
+    /// Delete the drive's own channel; `true` when it was already gone.
+    async fn delete_own_channel(&self, channel: ChannelRef) -> Result<bool, TgError> {
+        let Err(error) = self.transport.delete_channel(channel).await else {
+            return Ok(false);
+        };
+        // A deleted channel answers like one this account cannot reach: it is gone only if the
+        // account's own channels no longer have it.
+        if matches!(
+            error.name(),
+            Some("CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_FORBIDDEN")
+        ) {
+            let own = self.transport.owned_channels().await?;
+            if own.iter().all(|info| info.channel.id != channel.id) {
+                return Ok(true);
+            }
+        }
+        Err(error)
+    }
+
+    /// Delete the drive on Telegram, then everything of it on this PC. There is no undo.
+    /// Telegram comes first: if it does not agree, nothing here is touched. The drive's record
+    /// goes last, so that trying again finishes a deletion that was cut short. Linked channels
+    /// and imported chats are never deleted.
+    async fn delete_drive(&self, id: &str, name: &str) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let d = self.need_drive(id)?;
+        let _lifecycle = d.lifecycle.lock().await;
+        let run = d.run.lock().await;
+        if run.removed {
+            return Err(err(ErrorCode::NotFound, "no such drive"));
+        }
+        self.ensure_available()?;
+        if run.active() {
+            return Err(err(ErrorCode::Conflict, "unmount the drive first"));
+        }
+        let rec = lock(&d.rec).clone();
+        if name.trim() != rec.name.trim() {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "the typed name is not the drive's name",
+            ));
+        }
+        let folders = local_data_dirs(&self.paths.root().join("drives"), &rec.options, id)
+            .map_err(|m| err(ErrorCode::Internal, m))?;
+        self.ensure_upgraded(
+            id,
+            "the drive is not upgraded yet; free disk space and restart TeleFS to delete it",
+        )?;
+        if let Some(folder) = only_copy_elsewhere(&self.paths.drive_dir(id))
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        {
+            return Err(err(
+                ErrorCode::Conflict,
+                format!(
+                    "copy your files with the older TeleFS version, delete this folder, then \
+                     delete the drive: {}",
+                    folder.display()
+                ),
+            ));
+        }
+        if let Some(other) = self.other_drive_using(id, rec.channel_id) {
+            return Err(err(
+                ErrorCode::Conflict,
+                format!(
+                    "another drive keeps folder files in this drive's channel; remove that \
+                     drive from this PC first: {other}"
+                ),
+            ));
+        }
+        let (mut run, deleted) = self
+            .off_lock(&d, run, self.delete_own_channel(Self::channel_of(&rec)))
+            .await?;
+        let already_gone = deleted.map_err(|e| {
+            tracing::warn!("deleting the channel of drive {id} failed: {e}");
+            let message = match classify(&e) {
+                telefs_telegram::error::Action::Flood(_) => {
+                    "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes."
+                }
+                // the answer may be what was lost: only this PC is sure to be untouched
+                _ if matches!(e, TgError::Io(_)) => {
+                    "Could not reach Telegram. Nothing on this PC was deleted; try again."
+                }
+                _ => "Telegram did not delete the drive's channel. Nothing was deleted.",
+            };
+            err(ErrorCode::Internal, message)
+        })?;
+        // A channel of another account answers like a deleted one: files that are only here
+        // are not dropped before the person has read that.
+        if already_gone
+            && !run.channel_missing_told
+            && self.unsent_files(id, run.volume.is_some()).await?
+        {
+            run.channel_missing_told = true;
+            return Err(err(
+                ErrorCode::Conflict,
+                "The drive's channel is not in this Telegram account: it was already deleted, or it belongs to another account. Some files are only on this PC. Nothing was deleted; delete again to lose them with this PC's copy.",
+            ));
+        }
+        // The channel is gone: what was still to be sent has nowhere to go.
+        run.removed = true;
+        if let Some((token, task)) = run.drain.take() {
+            token.cancel();
+            task.abort();
+            let _ = task.await;
+        }
+        for task in std::mem::take(&mut run.tasks) {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(cancel) = run.cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = run.storage_cancel.take() {
+            cancel.cancel();
+        }
+        let volume = run.volume.take();
+        run.storage = None;
+        run.sync_send_gate = None;
+        run.provisional = None;
+        drop(run);
+        if let Some(volume) = volume {
+            volume.stop_part_uploads(Duration::ZERO).await;
+        }
+        let failures = remove_dirs(folders).await;
+        if !failures.is_empty() {
+            // kept in the list, to be deleted again
+            d.run.lock().await.removed = false;
+            return Err(err(
+                ErrorCode::Internal,
+                format!(
+                    "could not delete the local files of the drive: {}",
+                    failures.join("; ")
+                ),
+            ));
+        }
+        let removed = lock(&self.drives).remove(id);
+        if let Err(e) = self.save() {
+            d.run.lock().await.removed = false;
+            if let Some(removed) = removed {
+                lock(&self.drives).insert(id.to_owned(), removed);
+            }
+            return Err(e);
+        }
+        if let Err(error) = self.forget_password(id) {
+            tracing::warn!("drive {id} deleted, its saved password was not: {error:?}");
+        }
+        self.resize_buffers().await;
+        if already_gone {
+            // it may be in another account: do not let this pass for a deletion there
+            self.emit(Event::Notice {
+                drive: None,
+                message: "The drive's channel was not in this Telegram account, so only this PC's copy was deleted.".into(),
             });
         }
         Ok(ResponseBody::Ack)
@@ -6685,6 +6986,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             AddDrive(a) => self.add_drive(a).await,
             RemoveDrive { drive } => self.remove_drive(&drive).await,
+            DeleteDriveInfo { drive } => self.delete_drive_info(&drive).await,
+            DeleteDrive { drive, name } => self.delete_drive(&drive, &name).await,
             Mount { drive } => {
                 let d = self.need_drive(&drive)?;
                 self.do_mount(&d, false).await?;
@@ -7172,6 +7475,34 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     }
                 }
                 self.resize_buffers().await;
+                Ok(ResponseBody::Ack)
+            }
+            GetProxy => Ok(ResponseBody::Proxy {
+                proxy: self.proxy.info(),
+            }),
+            SetProxy { proxy } => {
+                self.proxy.set(proxy)?;
+                Ok(ResponseBody::Ack)
+            }
+            TestProxy { proxy } => Ok(ResponseBody::ProxyChecked {
+                result: self.proxy.test(proxy).await?,
+            }),
+            CheckTelegram => Ok(ResponseBody::TelegramReach {
+                unreachable: self.proxy.telegram_unreachable().await,
+            }),
+            GetSpeedLimits => Ok(ResponseBody::SpeedLimits {
+                limits: self.speed.get(),
+            }),
+            SetSpeedLimits { limits } => {
+                limits
+                    .validate()
+                    .map_err(|e| err(ErrorCode::BadRequest, e))?;
+                self.speed.set(limits).map_err(|e| {
+                    err(
+                        ErrorCode::Internal,
+                        format!("could not save the speed limits: {e}"),
+                    )
+                })?;
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode {

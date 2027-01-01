@@ -27,7 +27,12 @@ pub trait Handler: Send + Sync + 'static {
 /// Requests that only read, can take minutes, and are worth nothing once the client that asked
 /// has gone.
 fn ends_with_the_client(body: &RequestBody) -> bool {
-    matches!(body, RequestBody::ListImportedChatDocuments { .. })
+    matches!(
+        body,
+        RequestBody::ListImportedChatDocuments { .. }
+            | RequestBody::TestProxy { .. }
+            | RequestBody::CheckTelegram
+    )
 }
 
 fn reply(id: u64, body: Result<ResponseBody, ErrorBody>) -> ServerFrame {
@@ -456,6 +461,37 @@ mod tests {
             panic!()
         };
         assert_eq!(r.body.unwrap_err().code, ErrorCode::BadRequest);
+    }
+
+    /// A window newer than its agent gets an answer, and keeps its connection.
+    #[tokio::test]
+    async fn an_unknown_request_is_refused_with_its_id_and_the_connection_stays() {
+        let (c, s) = duplex(1 << 16);
+        let h = Arc::new(Echo(broadcast::channel(4).0));
+        tokio::spawn(serve_connection(s, h));
+        let (mut rd, mut wr) = split(c);
+        for (id, kind) in [(7, "a_request_of_a_later_release"), (8, "status")] {
+            crate::frame::write_json(
+                &mut wr,
+                &serde_json::json!({"v": PROTOCOL_VERSION, "id": id, "body": {"type": kind}}),
+            )
+            .await
+            .unwrap();
+            let ServerFrame::Response(r) =
+                read_json::<ServerFrame, _>(&mut rd).await.unwrap().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(r.id, id);
+            assert_eq!(
+                r.body.map_err(|e| e.code),
+                if id == 7 {
+                    Err(ErrorCode::BadRequest)
+                } else {
+                    Ok(ResponseBody::Ack)
+                }
+            );
+        }
     }
 
     #[tokio::test]

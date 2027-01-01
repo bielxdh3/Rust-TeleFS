@@ -413,6 +413,7 @@ mod tests {
             ("uploads.rs", include_str!("uploads.rs")),
             ("view/versions.rs", include_str!("view/versions.rs")),
             ("model/versions.rs", include_str!("model/versions.rs")),
+            ("proxy.rs", include_str!("proxy.rs")),
         ];
         let mut missing = Vec::new();
         let mut visible = Vec::new();

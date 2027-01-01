@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -18,6 +19,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Writes the contents of the drive file [id] into [dest], which is open for writing. The bridge can
@@ -161,6 +164,8 @@ private fun fitting(name: String): String {
  */
 suspend fun shareCopy(context: Context, id: Int, name: String, held: HeldDrive = ExportHost.hold(), from: String? = null): File {
     if (from != null && from != held.drive) throw IOException("Another drive is open")
+    // Dropped before it began: nothing is fetched.
+    currentCoroutineContext().ensureActive()
     deleteShares(context, SHARE_KEPT_MS)
     val id36 = UUID.randomUUID().toString()
     val folder = File(shares(context), id36 + PART)
@@ -173,6 +178,8 @@ suspend fun shareCopy(context: Context, id: Int, name: String, held: HeldDrive =
         val copy = File(folder, fitting(safe))
         val mode = ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY
         ParcelFileDescriptor.open(copy, mode).use { held.exporter.export(id, it) }
+        // A kept copy is read without suspending: one dropped meanwhile is found out here.
+        currentCoroutineContext().ensureActive()
         // Signing out removes the folder under the export.
         if (!folder.renameTo(done)) throw IOException("The copy was removed while being made")
         // It is kept from when it is ready, however long it took.
@@ -216,8 +223,25 @@ fun sendCopy(context: Context, copy: File) {
     }
 }
 
-// shortcut: copies go on the next share, app start or sign-out, not on a timer. A receiver that
-// reads later than SHARE_KEPT_MS finds nothing.
+/** Puts [copy] on the clipboard: the system grants the read to whoever pastes it. */
+fun copyImage(context: Context, copy: File) {
+    if (!copy.isFile) throw FileNotFoundException("The copy is gone")
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.share", copy)
+    // The hour there is to paste it starts now.
+    copy.parentFile?.setLastModified(System.currentTimeMillis())
+    val clip = ClipData(copy.name, arrayOf(mimeType(copy.name)), ClipData.Item(uri))
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+}
+
+/** For when the copies go: a copied one could then only paste an error, and it still shows its name. */
+fun clearCopiedImage(context: Context) {
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val copied = clipboard.primaryClip?.getItemAt(0)?.uri
+    if (copied?.authority == "${context.packageName}.share") clipboard.clearPrimaryClip()
+}
+
+// shortcut: copies go on the next share or copy, app start or sign-out, not on a timer. A receiver
+// that reads or pastes later than SHARE_KEPT_MS may find nothing.
 fun deleteShares(context: Context, olderThanMs: Long) {
     val limit = System.currentTimeMillis() - olderThanMs
     shares(context).listFiles()?.filter {

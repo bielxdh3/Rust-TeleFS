@@ -159,6 +159,89 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
+    ("Delete from Telegram", "Apagar do Telegram"),
+    ("Delete drive", "Apagar drive"),
+    ("Delete drive ({})", "Apagar drive ({})"),
+    (
+        "Delete {}? There is no undo.",
+        "Apagar {}? Não dá para desfazer.",
+    ),
+    (
+        "This erases the drive on Telegram and for every device it is synced with.",
+        "Isto apaga o drive no Telegram e em todos os aparelhos com que ele é sincronizado.",
+    ),
+    (
+        "This erases the drive and all its files, on Telegram and on this computer.",
+        "Isto apaga o drive e todos os arquivos dele, no Telegram e neste computador.",
+    ),
+    (
+        "Files not sent yet are lost too.",
+        "Os arquivos que ainda não foram enviados também se perdem.",
+    ),
+    (
+        "The channels linked to these folders stay on Telegram: {}",
+        "Os canais vinculados a estas pastas continuam no Telegram: {}",
+    ),
+    ("Type the drive's name", "Digite o nome do drive"),
+    ("Checking the drive…", "Verificando o drive…"),
+    ("deleting it", "apagá-lo"),
+    ("{} was deleted.", "{} foi apagado."),
+    (
+        "The running TeleFS is older than this window. Restart TeleFS and try again.",
+        "O TeleFS em execução é mais antigo que esta janela. Reinicie o TeleFS e tente de novo.",
+    ),
+    (
+        "could not delete the local files of the drive: {}",
+        "não foi possível apagar os arquivos locais do drive: {}",
+    ),
+    (
+        "copy your files with the older TeleFS version, delete this folder, then delete the drive: {}",
+        "copie seus arquivos com a versão anterior do TeleFS, apague esta pasta e depois apague o drive: {}",
+    ),
+    (
+        "the drive is not upgraded yet; free disk space and restart TeleFS to delete it",
+        "o drive ainda não foi atualizado; libere espaço em disco e reinicie o TeleFS para apagá-lo",
+    ),
+    (
+        "the typed name is not the drive's name",
+        "o nome digitado não é o nome do drive",
+    ),
+    (
+        "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes.",
+        "O Telegram está limitando os pedidos agora. Nada foi apagado; tente de novo em alguns minutos.",
+    ),
+    (
+        "Could not reach Telegram. Nothing on this PC was deleted; try again.",
+        "Não foi possível falar com o Telegram. Nada foi apagado neste PC; tente de novo.",
+    ),
+    (
+        "another drive keeps folder files in this drive's channel; remove that drive from this PC first: {}",
+        "outro drive guarda arquivos de pastas no canal deste drive; remova aquele drive deste PC primeiro: {}",
+    ),
+    (
+        "The drive's channel is not in this Telegram account: it was already deleted, or it belongs to another account. Some files are only on this PC. Nothing was deleted; delete again to lose them with this PC's copy.",
+        "O canal do drive não está nesta conta do Telegram: ele já foi apagado ou é de outra conta. Há arquivos que só estão neste PC. Nada foi apagado; apague de novo para perdê-los junto com a cópia deste PC.",
+    ),
+    (
+        "could not save the speed limits: {}",
+        "não foi possível salvar os limites de velocidade: {}",
+    ),
+    (
+        "Type the user name and password in their own fields.",
+        "Digite o usuário e a senha nos campos próprios.",
+    ),
+    (
+        "Type the port in its own field.",
+        "Digite a porta no campo próprio.",
+    ),
+    (
+        "Telegram did not delete the drive's channel. Nothing was deleted.",
+        "O Telegram não apagou o canal do drive. Nada foi apagado.",
+    ),
+    (
+        "The drive's channel was not in this Telegram account, so only this PC's copy was deleted.",
+        "O canal do drive não estava nesta conta do Telegram, então só a cópia deste PC foi apagada.",
+    ),
     (
         "Remove {} from this computer?",
         "Remover {} deste computador?",
@@ -1599,4 +1682,83 @@ pub static PT_B: &[(&str, &str)] = &[
         "este arquivo ainda está sendo enviado; restaure depois que o envio terminar",
     ),
     ("Close", "Fechar"),
+    ("Proxy", "Proxy"),
+    ("Proxy settings", "Configurações de proxy"),
+    ("Use a SOCKS5 proxy", "Usar um proxy SOCKS5"),
+    ("Server", "Servidor"),
+    ("Port", "Porta"),
+    ("User name (optional)", "Usuário (opcional)"),
+    ("Password (optional)", "Senha (opcional)"),
+    ("Saved", "Salva"),
+    ("Test", "Testar"),
+    ("Testing…", "Testando…"),
+    ("Back", "Voltar"),
+    ("Set up a proxy", "Configurar um proxy"),
+    ("Proxy settings saved.", "Configurações de proxy salvas."),
+    ("Telegram does not answer", "O Telegram não responde"),
+    (
+        "There is an internet connection, so this network may be blocking Telegram. A proxy may help.",
+        "Há conexão com a internet, então esta rede pode estar bloqueando o Telegram. Um proxy pode ajudar.",
+    ),
+    (
+        "The proxy works: Telegram answered.",
+        "O proxy funciona: o Telegram respondeu.",
+    ),
+    (
+        "The proxy cannot be reached. Check the server and the port.",
+        "Não foi possível alcançar o proxy. Confira o servidor e a porta.",
+    ),
+    (
+        "The proxy refused the user name or password.",
+        "O proxy recusou o usuário ou a senha.",
+    ),
+    (
+        "The proxy answers, but Telegram does not answer through it.",
+        "O proxy responde, mas o Telegram não responde através dele.",
+    ),
+    (
+        "The server, user name and password can have up to 255 characters.",
+        "O servidor, o usuário e a senha podem ter até 255 caracteres.",
+    ),
+    (
+        "Only a SOCKS5 proxy works. MTProto (tg://proxy) and HTTP proxies are not supported.",
+        "Só proxy SOCKS5 funciona. Proxies MTProto (tg://proxy) e HTTP não são suportados.",
+    ),
+    ("Type the proxy server.", "Digite o servidor do proxy."),
+    (
+        "The port must be between 1 and 65535.",
+        "A porta deve ficar entre 1 e 65535.",
+    ),
+    (
+        "This connection cannot use a proxy.",
+        "Esta conexão não pode usar um proxy.",
+    ),
+    (
+        "Could not save the proxy settings.",
+        "Não foi possível salvar as configurações de proxy.",
+    ),
+    (
+        "This PC could not start the proxy. Nothing connects to Telegram until it is changed or turned off.",
+        "Este PC não conseguiu iniciar o proxy. Nada se conecta ao Telegram até ele ser alterado ou desligado.",
+    ),
+    (
+        "This PC could not start the proxy test.",
+        "Este PC não conseguiu iniciar o teste do proxy.",
+    ),
+    ("Speed limit", "Limite de velocidade"),
+    ("Limit upload speed", "Limitar a velocidade de envio"),
+    ("Limit download speed", "Limitar a velocidade de download"),
+    ("Upload limit", "Limite de envio"),
+    ("Download limit", "Limite de download"),
+    ("Type a number of MB/s.", "Digite um número em MB/s."),
+    (
+        "The lowest limit is 0.1 MB/s.",
+        "O menor limite é 0,1 MB/s.",
+    ),
+    (
+        "The highest limit is 10000 MB/s.",
+        "O maior limite é 10000 MB/s.",
+    ),
+    ("Limited", "Limitado"),
+    ("Limit: {} MB/s", "Limite: {} MB/s"),
 ];

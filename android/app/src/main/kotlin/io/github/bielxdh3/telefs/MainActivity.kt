@@ -71,6 +71,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         scope = viewModelScope,
         io = UploadHost.io.limitedParallelism(1),
         copies = UploadHost.io,
+        proxyIo = UploadHost.io.limitedParallelism(1),
         room = Backend.room,
         sends = Backend.sends,
         backups = Backend.backups,
@@ -81,6 +82,8 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         metered = Backend.metered,
         kept = Backend.kept,
         dropPartial = Backend.dropPartial,
+        // Counts the time the phone sleeps, which the sleep timer is about.
+        uptime = SystemClock::elapsedRealtime,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -213,11 +216,20 @@ class MainActivity : ComponentActivity() {
             val from = viewModel.model.screenKey
             viewModel.model.sharing(file) { shareCopy(app, file.id, name, held, from) }
         }
+        viewModel.model.onCopy = { copyImage(app, it) }
         viewModel.model.hasDefaultApp = { hasDefaultApp(app, it) }
         viewModel.model.onSignOut = {
             viewModel.ready = null
+            clearCopiedImage(app)
             deleteShares(app, 0)
         }
+        viewModel.model.onDriveGone = {
+            viewModel.ready = null
+            clearCopiedImage(app)
+            deleteShares(app, 0)
+        }
+        // Turning the phone comes through here: the copy on screen is not an old one.
+        viewModel.model.state.viewer?.parentFile?.setLastModified(System.currentTimeMillis())
         deleteShares(app, SHARE_KEPT_MS)
         val updater = viewModel.updater(this)
         setContent { App(viewModel.model, viewModel.state, lock, updater, ::ask) }
@@ -283,7 +295,11 @@ class MainActivity : ComponentActivity() {
         if (!copy.exists()) return
         // The hour the receiver has starts now.
         copy.parentFile?.setLastModified(System.currentTimeMillis())
-        if (viewModel.model.viewing) viewCopy(this, copy) else sendCopy(this, copy)
+        when {
+            viewModel.model.copying -> viewModel.model.putOnClipboard(copy)
+            viewModel.model.viewing -> viewCopy(this, copy)
+            else -> sendCopy(this, copy)
+        }
     }
 
     /** Reports on the main thread whether there is a network to reach Telegram with. */

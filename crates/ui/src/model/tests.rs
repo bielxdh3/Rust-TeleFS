@@ -4473,3 +4473,225 @@ fn neither_the_tray_nor_a_sign_out_takes_an_unwritten_key_away() {
         r.m().dialog
     );
 }
+
+fn delete_dialog(r: &Rig) -> (&str, &Option<DeleteInfo>, &Option<String>) {
+    match &r.m().dialog {
+        Some(Dialog::DeleteDrive {
+            drive, info, error, ..
+        }) => (drive, info, error),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn type_name(r: &mut Rig, text: &str) {
+    let Some(Dialog::DeleteDrive { typed, .. }) = &mut r.c.model.dialog else {
+        panic!("{:?}", r.m().dialog)
+    };
+    *typed = text.into();
+}
+
+#[test]
+fn deleting_asks_the_agent_what_is_at_stake_and_waits_for_the_name_and_three_seconds() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::AskDelete("d1".into()));
+    assert_eq!(r.m().dialog, None, "a mounted drive is unmounted first");
+    r.act(Action::AskDelete("d2".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::DeleteDriveInfo { drive: "d2".into() }]
+    );
+    assert_eq!(r.m().delete_wait(), None, "nothing is known yet");
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDriveInfo { .. }),
+        Ok(ResponseBody::DeleteDriveInfo {
+            drive: "d2".into(),
+            synced: true,
+            unsent: true,
+            linked_folders: vec!["/Archive".into()],
+        }),
+    );
+    assert_eq!(
+        delete_dialog(&r).1,
+        &Some(DeleteInfo {
+            synced: true,
+            unsent: true,
+            linked_folders: vec!["/Archive".into()],
+        })
+    );
+
+    type_name(&mut r, "Drive d2");
+    r.act(Action::ConfirmDelete);
+    r.advance(2.9);
+    r.act(Action::ConfirmDelete);
+    assert!(r.sent().is_empty(), "the button is locked for 3 seconds");
+    assert_eq!(r.m().delete_wait(), Some(1));
+
+    r.advance(0.2);
+    assert_eq!(r.m().delete_wait(), Some(0));
+    type_name(&mut r, "drive d2");
+    r.act(Action::ConfirmDelete);
+    assert!(r.sent().is_empty(), "the name has to match");
+
+    type_name(&mut r, "Drive d2");
+    r.act(Action::ConfirmDelete);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::DeleteDrive {
+            drive: "d2".into(),
+            name: "Drive d2".into()
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDrive { .. }),
+        server(ErrorCode::Internal, "no answer"),
+    );
+    assert_eq!(delete_dialog(&r).2.as_deref(), Some("no answer"));
+    assert!(r.m().drive("d2").is_some());
+
+    r.act(Action::ConfirmDelete);
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDrive { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(r.m().drive("d2").is_none());
+    assert!(r.m().drive("d1").is_some());
+}
+
+#[test]
+fn an_older_agent_is_explained_in_the_delete_dialog() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskDelete("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDriveInfo { .. }),
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `delete_drive_info`",
+        ),
+    );
+    let (drive, info, error) = delete_dialog(&r);
+    assert_eq!((drive, info), ("d1", &None));
+    assert!(error.as_deref().unwrap().contains("older"), "{error:?}");
+    assert_eq!(r.m().delete_wait(), None);
+}
+
+#[test]
+fn signing_in_puts_the_proxy_card_away() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    r.act(Action::OpenProxy);
+    assert!(r.m().proxy_panel);
+    r.event(Event::Auth(AuthInfo::LoggedIn));
+    // so that the next sign-out starts at the sign-in screen
+    assert!(!r.m().proxy_panel);
+}
+
+#[test]
+fn a_speed_limit_that_cannot_be_saved_is_said_in_the_persons_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    assert_eq!(
+        super::localized_message("could not save the speed limits: denied"),
+        "não foi possível salvar os limites de velocidade: denied"
+    );
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+// --- speed limits -------------------------------------------------------------------------------
+
+fn limits(upload_on: bool, upload: u64) -> telefs_ipc::speed::SpeedSettings {
+    telefs_ipc::speed::SpeedSettings {
+        upload: telefs_ipc::speed::SpeedLimit {
+            on: upload_on,
+            bytes_per_sec: upload,
+        },
+        ..Default::default()
+    }
+}
+
+/// Connected, with the agent's answer about its limits still to come.
+fn asking_for_limits() -> Rig {
+    let mut r = Rig::new();
+    r.incoming(Incoming::Connected);
+    r.reply(
+        |b| *b == RequestBody::Status,
+        Ok(ResponseBody::Status(status(AuthInfo::LoggedIn))),
+    );
+    assert!(r.sent().contains(&RequestBody::GetSpeedLimits));
+    r
+}
+
+#[test]
+fn the_speed_limits_come_from_the_agent() {
+    let mut r = asking_for_limits();
+    assert_eq!(r.m().speed, None, "nothing is shown before the agent says");
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits {
+            limits: limits(true, 2_000_000),
+        }),
+    );
+    assert_eq!(r.m().speed, Some(limits(true, 2_000_000)));
+    assert_eq!(r.m().uploads.upload_limit, 2_000_000);
+}
+
+#[test]
+fn an_older_agent_has_no_speed_limits_and_nothing_is_said() {
+    let mut r = asking_for_limits();
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `get_speed_limits`",
+        ),
+    );
+    assert_eq!(r.m().speed, None);
+    assert!(r.toast_texts().is_empty(), "{:?}", r.toast_texts());
+}
+
+#[test]
+fn a_new_limit_shows_at_once_and_a_refused_one_is_asked_again() {
+    let mut r = asking_for_limits();
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits {
+            limits: limits(false, 1_000_000),
+        }),
+    );
+    r.mark();
+    let chosen = limits(true, 500_000);
+    r.act(Action::SetSpeedLimits(chosen));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::SetSpeedLimits { limits: chosen }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetSpeedLimits { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().speed, Some(chosen));
+    assert_eq!(r.m().uploads.upload_limit, 500_000);
+
+    r.act(Action::SetSpeedLimits(limits(false, 500_000)));
+    r.reply(
+        |b| matches!(b, RequestBody::SetSpeedLimits { limits } if !limits.upload.on),
+        server(ErrorCode::Internal, "disk full"),
+    );
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits { limits: chosen }),
+    );
+    assert_eq!(
+        r.m().speed,
+        Some(chosen),
+        "what the agent holds stays shown"
+    );
+    assert!(
+        r.toast_texts()
+            .iter()
+            .any(|(kind, text)| *kind == ToastKind::Error && text.contains("disk full")),
+        "{:?}",
+        r.toast_texts()
+    );
+}

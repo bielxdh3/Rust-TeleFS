@@ -47,6 +47,21 @@ interface Repository {
 
     fun renameDrive(id: Int, name: String): Unit = throw UnsupportedOperationException()
 
+    /** Whether other devices have drive [id] too. Asks Telegram: not for the main thread. */
+    fun driveShared(id: Int): Boolean = false
+
+    /** Finishes the removals the app died in; [forget] is as in [removeDrive]. */
+    fun finishRemovals(forget: (String) -> Unit) = Unit
+
+    /**
+     * Takes drive [id] off this phone; Telegram keeps it. [forget] gets its key, once it is going,
+     * to drop what the app keeps of it. Asks Telegram: not for the main thread.
+     */
+    fun removeDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
+
+    /** The same, deleting it from Telegram first. There is no undo. */
+    fun deleteDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
+
     /** Whether the open drive's channel has everything changed here. */
     fun upToDate(): Boolean = false
 
@@ -100,6 +115,11 @@ interface Repository {
     fun setReadCacheLimit(bytes: Long) = Unit
 
     fun clearReadCache() = Unit
+
+    /** Bytes per second each way for all drives together; 0 is no limit. */
+    fun setSpeedLimits(upload: Long, download: Long) = Unit
+
+    val proxies: ProxyAccess get() = NoProxy
 
     /** Whether an encrypted drive's password is asked again after the app restarts. */
     var asksDrivePassword: Boolean
@@ -185,6 +205,12 @@ class FakeRepository(
 
     override fun adopt(channelId: Long) = Drive(3, "TeleFS - Casa").also { listed += it }
     override val demo = true
+
+    override fun removeDrive(id: Int, forget: (String) -> Unit) {
+        listed.removeAll { it.id == id }
+    }
+
+    override fun deleteDrive(id: Int, forget: (String) -> Unit) = removeDrive(id, forget)
     override val account = Account("Marina Alves", "+55 11 9••••-4321")
     override val passwordHint = "nome do primeiro cachorro"
 

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="proxy">Proxy</string>
+    <string name="proxy_use">Usar proxy</string>
+    <string name="proxy_host">Servidor</string>
+    <string name="proxy_port">Porta</string>
+    <string name="proxy_user">Usuário (opcional)</string>
+    <string name="proxy_password">Senha (opcional)</string>
+    <string name="proxy_test">Testar</string>
+    <string name="proxy_testing">Testando…</string>
+    <string name="proxy_done">Concluir</string>
+    <string name="proxy_works">O Telegram responde por este proxy.</string>
+    <string name="proxy_login">Usuário ou senha incorretos.</string>
+    <string name="proxy_unreachable">Não foi possível alcançar o proxy.</string>
+    <string name="proxy_refused">O proxy não conseguiu conectar ao Telegram.</string>
+    <string name="proxy_no_answer">O Telegram não responde por este proxy.</string>
+    <string name="proxy_no_loopback">Este telefone não consegue usar proxy.</string>
+    <string name="proxy_link">Links de proxy do Telegram não são aceitos. Só proxies SOCKS5 funcionam.</string>
+    <string name="proxy_unsaved">Não foi possível salvar a alteração do proxy. Ela será desfeita quando o app reiniciar.</string>
+    <string name="proxy_hint">O Telegram não está respondendo. Um proxy pode ajudar.</string>
+</resources>

@@ -231,7 +231,10 @@ private fun Found(model: AppModel, state: AppState) {
     }
     if (state.searchFailed) {
         Text(stringResource(R.string.drive_search_failed), said, color = MaterialTheme.colorScheme.error)
-        Column(Modifier.padding(horizontal = 16.dp)) { OutlineButton(stringResource(R.string.retry), model::discover) }
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            OutlineButton(stringResource(R.string.retry), model::discover)
+            ProxyAdvice(model)
+        }
     }
     if (state.found.isEmpty()) return
     Section(stringResource(R.string.drive_found))

@@ -126,6 +126,7 @@ fun App(
             } }
             // Over whatever screen: a new key is not lost to leaving the drive while it was made.
             if (!lock.locked) RecoveryKeyDialog(model.recovery)
+            if (state.proxyUnsaved && !lock.locked) ProxyUnsaved(model::proxyUnsavedRead)
             }
             }
         }
@@ -235,7 +236,7 @@ private fun Main(
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
-            if (state.viewer != null) ViewerScreen(model, state.viewer)
+            if (state.viewer != null) ViewerScreen(model, state.viewer, state, state.handOutNote)
             else if (state.trash != null) TrashScreen(model, state)
             else if (state.archive != null) {
                 if (state.file != null) FileScreen(model, state) else ArchivedScreen(model, state)
