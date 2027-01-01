@@ -246,6 +246,21 @@ impl DirectCopy {
     fn complete(&self) -> bool {
         lock(&self.order).prefix == self.len
     }
+
+    /// Nothing was ever written: the writer only gave the new file a size.
+    fn untouched(&self) -> bool {
+        let order = lock(&self.order);
+        order.prefix == 0 && order.pending.is_empty() && order.ahead.is_empty()
+    }
+
+    /// While a write waits for a part slot or for RAM room.
+    pub(super) fn waiting(&self, waits: bool) {
+        if waits {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -539,8 +554,9 @@ impl<S: RemoteStorage> Volume<S> {
         };
         if copy.live() {
             // held in `direct_finish`, the writer has not been told it is done
-            if closed && copy.complete() && !copy.finishing.load(Ordering::SeqCst) {
-                // the writer was told all of it was taken: it is never dropped
+            let told = copy.complete() && !copy.finishing.load(Ordering::SeqCst);
+            if closed && (told || copy.untouched()) {
+                // what the writer was told is there is never dropped, be it bytes or a size
                 if let Err(e) = self.direct_leave(id, false) {
                     tracing::warn!(node = id, "could not move a direct copy to disk: {e}");
                 }

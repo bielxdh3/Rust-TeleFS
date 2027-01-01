@@ -2220,11 +2220,14 @@ impl<S: RemoteStorage> Volume<S> {
             copy.check()?;
             return room.await; // an ordinary file from here on
         }
-        tokio::select! {
+        copy.waiting(true); // what others free counts as progress meanwhile
+        let result = tokio::select! {
             biased;
             () = copy.stopped() => copy.check(),
             r = room => r,
-        }
+        };
+        copy.waiting(false);
+        result
     }
 
     /// [`Volume::fetch_blocks`], which a writer stops waiting for once it is stopped: the

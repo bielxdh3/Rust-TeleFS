@@ -983,8 +983,15 @@ impl Cache {
     ) -> Result<()> {
         let pinned = is_pinned(c, node)?;
         let others: i64 = c.query_row(OTHERS_BYTES, [node as i64], |r| r.get(0))?;
+        let existing_volatile = entry(c, node)?
+            .filter(|entry| entry.dirty)
+            .map(|entry| entry.volatile);
+        let volatile = dirty && existing_volatile.unwrap_or(self.ram_mode);
+        // a direct copy on a drive that stages on disk: its bytes are in RAM, bounded by its
+        // part slots, and take no room of the disk's
+        let direct = volatile && !self.ram_mode;
         let staging_limit = self.staging_limit();
-        if dirty && staging_limit != u64::MAX {
+        if dirty && !direct && staging_limit != u64::MAX {
             let others_dirty: i64 = c.query_row(OTHERS_DIRTY_BYTES, [node as i64], |r| r.get(0))?;
             if others_dirty as u64 + bytes > staging_limit {
                 return Err(CoreError::NoSpace);
@@ -993,10 +1000,6 @@ impl Cache {
         // Dirty data on disk must leave the reserve free. With no size limit the reserve also
         // bounds clean data, and clean files make way for either before anyone has to wait.
         let unlimited = self.limit == u64::MAX;
-        let existing_volatile = entry(c, node)?
-            .filter(|entry| entry.dirty)
-            .map(|entry| entry.volatile);
-        let volatile = dirty && existing_volatile.unwrap_or(self.ram_mode);
         let on_disk = !dirty || (!self.ram_mode && !volatile);
         let mut short_of_reserve = 0;
         if on_disk
@@ -1028,7 +1031,7 @@ impl Cache {
             }
         }
         // a marked file may go past the size limit; only the disk bounds it
-        let over_limit = if pinned && !dirty {
+        let over_limit = if (pinned && !dirty) || direct {
             0
         } else {
             (others as u64 + bytes).saturating_sub(self.limit)
