@@ -150,7 +150,7 @@ class DeleteDriveTest {
         marks.folders = listOf("a/3", "b/3")
         val passwords = RememberedPasswords(secrets, { false }, {})
         val model = AppModel(
-            repository = BridgeRepository(registry, keys, passwords, kept = copies),
+            repository = BridgeRepository(registry, keys, passwords),
             executor = OpenDriveExecutor(),
             login = SignedIn(),
             sends = sends,
