@@ -61,7 +61,7 @@ pub(crate) fn recommend(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Acti
         |ui| {
             if widgets::button(ui, widgets::Kind::Secondary, None, "Set up a proxy", true).clicked()
             {
-                let _ = actions.len();
+                actions.push(Action::CloseProxy);
             }
         },
     );
