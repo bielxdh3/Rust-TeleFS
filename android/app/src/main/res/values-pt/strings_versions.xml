@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="versions_title">Versões anteriores</string>
+    <string name="versions_keep">Guardar versões anteriores</string>
+    <string name="versions_warning">A lixeira pode encher rápido com as versões anteriores.</string>
+    <string name="versions_per_file">Versões por arquivo</string>
+    <string name="versions_minutes">Minutos entre versões</string>
+    <string name="versions_days">Dias para guardar</string>
+    <string name="versions_max">Espaço máximo em MB (vazio: sem limite)</string>
+    <string name="versions_folders">Pastas</string>
+    <string name="versions_whole_drive">Drive inteiro</string>
+    <string name="versions_renames">Contar renomeações</string>
+    <string name="versions_include_log">Incluir arquivos .log</string>
+    <string name="versions_include_tmp">Incluir arquivos .tmp e .temp</string>
+    <string name="versions_show_change">Mostrar a diferença de tamanho</string>
+    <string name="versions_open">Versões</string>
+    <string name="versions_of">Versões de %1$s</string>
+    <string name="versions_none">Nenhuma versão anterior.</string>
+    <string name="versions_restore">Restaurar</string>
+    <string name="versions_delete">Excluir</string>
+    <string name="versions_restore_title">Restaurar esta versão?</string>
+    <string name="versions_restore_text">O conteúdo atual de %1$s vira uma versão.</string>
+    <string name="versions_delete_title">Excluir esta versão?</string>
+    <string name="versions_delete_text">Ela será excluída de vez.</string>
+    <string name="versions_restore_label">Restaurar %1$s de %2$s</string>
+    <string name="versions_delete_label">Excluir %1$s de %2$s</string>
+    <string name="versions_more">%1$s a mais que a versão anterior</string>
+    <string name="versions_less">%1$s a menos que a versão anterior</string>
+    <string name="versions_read_failed">Não foi possível ler as versões.</string>
+    <string name="versions_save_failed">Não foi salvo. Tente de novo.</string>
+    <string name="versions_restore_failed">Não foi restaurada. Tente de novo.</string>
+    <string name="versions_delete_failed">Não foi excluída. Tente de novo.</string>
+    <string name="versions_done">Concluir</string>
+</resources>

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recovery_title">Password recovery</string>
+    <string name="recovery_key">Recovery key</string>
+    <string name="recovery_new_key">New recovery key</string>
+    <string name="recovery_new_key_warning">The key you have now stops working.</string>
+    <string name="recovery_remove_warning">The key you wrote down stops working.</string>
+    <string name="recovery_phone">Trust this phone</string>
+    <string name="recovery_both">Require both</string>
+    <string name="recovery_both_warning">Losing either one, the key or this phone, loses everything.</string>
+    <string name="recovery_confirm">Confirm</string>
+    <string name="recovery_key_title">Your recovery key</string>
+    <string name="recovery_copy">Copy</string>
+    <string name="recovery_written">I wrote it down</string>
+    <string name="recovery_done">Done</string>
+    <string name="recovery_forgot">Forgot the password?</string>
+    <string name="recovery_recover_title">Create a new password</string>
+    <string name="recovery_key_optional">Recovery key (optional on this phone)</string>
+    <string name="recovery_recover">Save new password</string>
+    <string name="recovery_missing">Enter the recovery key.</string>
+    <string name="recovery_wrong">Wrong recovery key.</string>
+    <string name="recovery_failed">Not done. Try again.</string>
+</resources>
