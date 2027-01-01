@@ -854,3 +854,44 @@ async fn published_heads_remember_when_the_catalog_was_taken() {
         "the oldest generation is gone"
     );
 }
+
+/// The recovery envelope of the head the channel points at.
+async fn recovery(store: &SnapshotStore<FakeTransport>) -> Option<Vec<u8>> {
+    store.latest_with_recovery().await.unwrap().unwrap().1
+}
+
+#[tokio::test]
+async fn the_recovery_envelope_stays_in_the_head_until_it_is_taken_away() {
+    let (_, plain, _) = store(Some(key()));
+    let rows = catalog(1);
+    let keyed = |envelope: Vec<u8>| {
+        SnapshotStore::new(plain.storage.clone(), Some(key())).with_recovery(Some(envelope))
+    };
+    plain.publish(&rows, 1).await.unwrap();
+    assert_eq!(recovery(&plain).await, None);
+
+    keyed(vec![7, 8, 9]).publish(&rows, 2).await.unwrap();
+    assert_eq!(recovery(&plain).await, Some(vec![7, 8, 9]));
+    // A publisher that knows nothing of it, as the computer's, keeps it.
+    plain.publish(&rows, 3).await.unwrap();
+    assert_eq!(recovery(&plain).await, Some(vec![7, 8, 9]));
+
+    keyed(vec![]).publish(&rows, 4).await.unwrap();
+    assert_eq!(recovery(&plain).await, None);
+    plain.publish(&rows, 5).await.unwrap();
+    assert_eq!(recovery(&plain).await, None);
+}
+
+#[tokio::test]
+async fn a_head_without_encryption_never_carries_a_recovery_envelope() {
+    let (transport, plain, channel) = store(None);
+    let setter = SnapshotStore::new(plain.storage.clone(), None).with_recovery(Some(vec![1]));
+    setter.publish(&catalog(1), 1).await.unwrap();
+    assert_eq!(recovery(&plain).await, None);
+    // Nothing for an older release to trip over.
+    let pinned = transport
+        .pinned_messages(ChannelRef_of(channel))
+        .await
+        .unwrap();
+    assert!(!pinned[0].text.contains("recovery"), "{}", pinned[0].text);
+}

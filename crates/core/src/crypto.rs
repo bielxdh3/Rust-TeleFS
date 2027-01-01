@@ -15,6 +15,8 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use std::sync::{Mutex, PoisonError};
 use zeroize::Zeroizing;
 
+pub mod recovery;
+
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 /// Bytes encryption adds to every stored block.
