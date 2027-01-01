@@ -39,6 +39,12 @@ class NameCaseTest {
         runBlocking { Backup(phone, NoBackups).run(camera, drive, root = null) }
     }
 
+    /** The drive keeps the sharp s and its capital apart, which lowercase() does not. */
+    @Test
+    fun aCapitalSharpSIsNotNumberedForASharpS() {
+        assertEquals("\u1E9E", freeName("\u1E9E", setOf(nameKey("\u00df"))))
+    }
+
     @Test
     fun backupNumbersAFileTheDriveTakesForOneItHas() {
         val folder = drive.put(null, "Camera", folder = true)
