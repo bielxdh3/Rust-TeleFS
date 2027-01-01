@@ -3536,3 +3536,21 @@ fn the_limit_is_named_only_while_there_is_one() {
     assert!(harness.query_by_label("Limited").is_none());
     assert!(harness.query_by_label_contains("Limit:").is_none());
 }
+
+#[test]
+fn limited_is_said_only_while_the_limit_is_what_holds_a_transfer() {
+    set_lang(Lang::EnUs);
+    // nothing is being sent: the limit holds nothing back
+    for idle in [UploadFileState::Queued, UploadFileState::Unverified] {
+        let mut state = limited_state(500_000, 0);
+        state.files.insert(("d1".into(), 7), file(idle));
+        let harness = harness_with(1_280.0, state);
+        assert!(harness.query_by_label("Limited").is_none(), "{idle:?}");
+        harness.get_by_label("Idle");
+    }
+    // Telegram asked to wait: that is what holds it, and the screen already says so
+    let mut state = limited_state(500_000, 0);
+    state.telegram_wait_secs = 30;
+    let harness = harness_with(1_280.0, state);
+    assert!(harness.query_by_label("Limited").is_none());
+}
