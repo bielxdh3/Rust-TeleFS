@@ -17,6 +17,9 @@ interface MarkStore {
 
     /** The files let go one by one: their folder does not copy them again. */
     var left: List<String>
+
+    /** The copies a kept folder made: they go when their file leaves it. */
+    var followed: List<String>
 }
 
 class MemoryMarks : MarkStore {
@@ -26,6 +29,7 @@ class MemoryMarks : MarkStore {
     override var folders = emptyList<String>()
     override var kept = emptyList<String>()
     override var left = emptyList<String>()
+    override var followed = emptyList<String>()
 }
 
 class PrefMarks(context: Context) : MarkStore {
@@ -50,6 +54,10 @@ class PrefMarks(context: Context) : MarkStore {
     override var left
         get() = read("leftFiles")
         set(value) = write("leftFiles", value)
+
+    override var followed
+        get() = read("followedFiles")
+        set(value) = write("followedFiles", value)
 
     override var downloads
         get() = read("downloads")
