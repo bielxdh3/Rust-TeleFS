@@ -39,16 +39,38 @@ $vmmap = "$env:RUNNER_TEMP\vmmap\vmmap64.exe"
 
 $probe = (Resolve-Path target\release\telefs.exe).Path
 
-$variants = @(
-    @{ name = 'v12';               mem = '';    heap = '';  args = @() }
-    @{ name = 'v12-heap';          mem = '';    heap = '1'; args = @() }
-    @{ name = 'v12-low-heap';      mem = 'low'; heap = '1'; args = @() }
-    @{ name = 'v12-low-heap-tray'; mem = 'low'; heap = '1'; args = @('--background') }
+Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors | Out-String | Tee-Object "$out\machine.txt" | Write-Host
+(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory | Tee-Object -Append "$out\machine.txt" | Write-Host
+$clean = @(
+    @{ name = 'clean';           mem = '';    heap = '';  args = @() }
+    @{ name = 'clean-low';       mem = 'low'; heap = '';  args = @() }
 )
+$after = @(
+    @{ name = 'installed';       mem = '';    heap = '';  args = @() }
+    @{ name = 'installed-heap';  mem = '';    heap = '1'; args = @() }
+    @{ name = 'installed-low';   mem = 'low'; heap = '';  args = @() }
+    @{ name = 'installed-low-heap'; mem = 'low'; heap = '1'; args = @() }
+)
+function Save-Profile($name) {
+    Get-ChildItem "$env:APPDATA\TeleFS", "$env:LOCALAPPDATA\TeleFS" -Recurse -File -ErrorAction SilentlyContinue |
+        ForEach-Object { "== $($_.FullName) $($_.Length)"; if ($_.Extension -eq '.json') { Get-Content $_.FullName -Raw } } |
+        Set-Content "$out\profile-$name.txt"
+}
+function Install-Release {
+    $release = Join-Path $env:RUNNER_TEMP 'TeleFS-Setup-x64-1.0.1-unsigned.exe'
+    Invoke-WebRequest 'https://github.com/bielxdh3/Rust-TeleFS/releases/download/v1.0.1/TeleFS-Setup-x64-1.0.1-unsigned.exe' -OutFile $release
+    if ((Get-FileHash $release -Algorithm SHA256).Hash -ne '821cafbd95d64eb260d166f351c9e8d8a391f228c850fa3afd4eb26cf6c0b6ca') { throw 'SHA256 mismatch' }
+    $setup = Start-Process $release -ArgumentList '/S' -PassThru
+    $null = $setup.Handle
+    if (-not $setup.WaitForExit(240000) -or $setup.ExitCode -ne 0) { throw 'TeleFS 1.0.1 setup failed' }
+}
+$variants = $clean + $after
 foreach ($v in $variants) { $v.exe = $probe }
 $rows = @()
-foreach ($run in 1..3) {
-    foreach ($v in $variants) {
+foreach ($phase in 'clean', 'installed') {
+    if ($phase -eq 'installed') { Save-Profile 'clean'; Install-Release; Save-Profile 'installed' }
+    foreach ($run in 1..2) {
+    foreach ($v in $(if ($phase -eq 'clean') { $clean } else { $after })) {
         Get-Process telefs, telefs-agent -ErrorAction SilentlyContinue | Stop-Process -Force
         Start-Sleep 3
         $id = "$($v.name)-$run"
@@ -90,7 +112,8 @@ foreach ($run in 1..3) {
         $row | Format-List | Out-String | Write-Host
         Stop-Process -Id $p.Id -Force
     }
+    }
 }
 $rows | Export-Csv "$out\summary.csv" -NoTypeInformation
 $rows | Format-Table -AutoSize | Out-String -Width 250 | Write-Host
-Get-Content "$out\allocator-v12-low-heap-1.txt" -ErrorAction SilentlyContinue | Select-Object -First 80 | Write-Host
+Get-Content "$out\allocator-installed-1.txt" -ErrorAction SilentlyContinue | Select-Object -First 80 | Write-Host
