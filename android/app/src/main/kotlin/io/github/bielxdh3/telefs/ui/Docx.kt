@@ -99,7 +99,14 @@ private fun Block(file: File, block: DocxBlock, scrolls: MutableMap<Int, ScrollS
             val label = stringResource(R.string.docx_page_break)
             HorizontalDivider(Modifier.padding(vertical = 16.dp).semantics { contentDescription = label })
         }
-        DocxBlock.Notes -> {}
+        DocxBlock.Notes -> {
+            HorizontalDivider(Modifier.padding(top = 16.dp, bottom = 8.dp))
+            Text(
+                stringResource(R.string.leftout_notes),
+                Modifier.semantics { heading() },
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
         is DocxBlock.Row -> {
             // At least wide enough to read; a table with many columns scrolls sideways.
             val column = maxOf((LocalConfiguration.current.screenWidthDp - 32).dp / block.columns, 96.dp)
@@ -121,6 +128,7 @@ private fun Block(file: File, block: DocxBlock, scrolls: MutableMap<Int, ScrollS
 @Composable
 private fun Paragraph(paragraph: DocxBlock.Paragraph, ask: (String) -> Unit) {
     val linked = TextLinkStyles(SpanStyle(MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline))
+    val names = leftOutNames()
     val text = buildAnnotatedString {
         for (span in paragraph.spans) {
             val lines = listOfNotNull(
@@ -138,11 +146,12 @@ private fun Paragraph(paragraph: DocxBlock.Paragraph, ask: (String) -> Unit) {
                 },
                 fontSize = if (span.script == 0) TextUnit.Unspecified else 0.75.em,
             )
+            val shown = span.leftOut?.let { "[${names.getValue(it)}]" } ?: span.text
             val link = span.link
             if (link == null) {
-                withStyle(style) { append(span.text) }
+                withStyle(style) { append(shown) }
             } else {
-                withLink(LinkAnnotation.Clickable(link, linked) { ask(link) }) { withStyle(style) { append(span.text) } }
+                withLink(LinkAnnotation.Clickable(link, linked) { ask(link) }) { withStyle(style) { append(shown) } }
             }
         }
     }

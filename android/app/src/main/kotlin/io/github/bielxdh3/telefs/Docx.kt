@@ -1,6 +1,8 @@
 package io.github.bielxdh3.telefs
 
 import android.util.Xml
+import io.github.bielxdh3.telefs.sheets.Capped
+import io.github.bielxdh3.telefs.sheets.MAX_STEP
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipFile
@@ -49,10 +51,11 @@ sealed interface DocxBlock {
 
 /** The document's final text, in order. Throws when the file cannot be shown. */
 fun readDocx(file: File): List<DocxBlock> = ZipFile(file).use { zip ->
-    val rels = zip.part("word/_rels/document.xml.rels")?.children.orEmpty().associateBy { it.attrs["Id"] }
+    fun rels(part: String) =
+        zip.part("word/_rels/$part.xml.rels")?.children.orEmpty().associateBy { it.attrs["Id"] }
     val styles = zip.part("word/styles.xml")?.children.orEmpty().filter { it.name == "style" }
         .associateBy { it.attrs["styleId"] }
-    val reader = Reader(rels, styles, Numbering(zip.part("word/numbering.xml")))
+    val reader = Reader(rels("document"), styles, Numbering(zip.part("word/numbering.xml")))
     val out = mutableListOf<DocxBlock>()
     val xml = Markup(zip.bytes("word/document.xml", MAX_XML)!!)
     // One child of the body at a time, so that the whole tree is never held.
@@ -62,6 +65,27 @@ fun readDocx(file: File): List<DocxBlock> = ZipFile(file).use { zip ->
             XmlPullParser.START_TAG -> reader.block(xml.tree(), out)
             XmlPullParser.END_TAG -> break
             XmlPullParser.END_DOCUMENT -> error("cut short")
+        }
+    }
+    // The footnotes, then the endnotes, that the text refers to. Copied: a note may refer to notes.
+    val referred = reader.notes.toList()
+    if (referred.isNotEmpty()) out += DocxBlock.Notes
+    for (kind in listOf("footnote", "endnote")) {
+        val wanted = referred.filter { it.first.first == kind }
+        if (wanted.isEmpty()) continue
+        val notes = zip.part("word/${kind}s.xml")?.children.orEmpty().associateBy { it.attrs["id"] }
+        reader.startNotes(rels("${kind}s"))
+        for ((note, mark) in wanted) {
+            val blocks = mutableListOf<DocxBlock>()
+            notes[note.second]?.children?.forEach { reader.block(it, blocks) }
+            val first = blocks.firstOrNull()
+            if (first is DocxBlock.Paragraph && first.marker == null) {
+                blocks[0] = first.copy(marker = mark)
+            } else {
+                val lost = if (first == null) listOf(DocxSpan("", leftOut = LeftOut.OBJECT)) else emptyList()
+                blocks.add(0, DocxBlock.Paragraph(lost, 0, mark, 0))
+            }
+            out += blocks
         }
     }
     out
@@ -107,14 +131,16 @@ private class Node(val name: String, val attrs: Map<String, String>) {
 
 /** The platform's pull parser, with no DTD and with limits on what it will walk. */
 private class Markup(bytes: ByteArray) {
+    private val input = Capped(bytes.inputStream(), Long.MAX_VALUE, MAX_STEP)
     private val parser = Xml.newPullParser().apply {
         setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
         setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
-        setInput(bytes.inputStream(), null)
+        setInput(input, null)
     }
     private var elements = 0
 
     fun next(): Int {
+        input.step()
         val event = parser.nextToken()
         check(event != XmlPullParser.DOCDECL) { "has a DTD" }
         if (event == XmlPullParser.START_TAG) {
@@ -252,10 +278,15 @@ private fun inside(target: String): String? {
 private class Field {
     val code = StringBuilder()
     var link: String? = null
+    var result = false
 }
 
+private val EQUATION_FIELD = Regex("^\\s*EQ\\s", RegexOption.IGNORE_CASE)
+
+private fun Node.term(): Term = Term(name, value, text.toString(), children.map { it.term() })
+
 private class Reader(
-    private val rels: Map<String?, Node>,
+    private var rels: Map<String?, Node>,
     private val styles: Map<String?, Node>,
     private val numbering: Numbering,
 ) {
@@ -264,11 +295,29 @@ private class Reader(
     // A field's start and end may be paragraphs apart.
     private val fields = ArrayDeque<Field>()
 
+    /** The mark of each footnote and endnote referred to, by kind and id, in the text's order. */
+    val notes = LinkedHashMap<Pair<String, String?>, String>()
+    private val numbered = mutableMapOf<String, Int>()
+
+    /** What follows is a notes part, with links of its own. */
+    fun startNotes(links: Map<String?, Node>) {
+        rels = links
+        fields.clear()
+    }
+
+    private fun alone(what: LeftOut) =
+        DocxBlock.Paragraph(listOf(DocxSpan("", leftOut = what)), 0, null, 0)
+
     fun block(node: Node, out: MutableList<DocxBlock>) {
         when (node.name) {
             "p" -> Paragraph(node, out).read()
             "tbl" -> table(node, out)
             "del", "moveFrom", "sectPr", "Fallback", "tcPr" -> {}
+            "oMath", "oMathPara" -> out += equation(node.term())?.let {
+                DocxBlock.Paragraph(listOf(DocxSpan(it)), 0, null, 0)
+            } ?: alone(LeftOut.EQUATION)
+            // Another document, or ink, put inside this one.
+            "altChunk", "subDoc", "contentPart" -> out += alone(LeftOut.OBJECT)
             // Content controls, tracked insertions and the like: what they hold.
             else -> node.children.forEach { block(it, out) }
         }
@@ -328,6 +377,8 @@ private class Reader(
         private var description = ""
         private var counted = false
         private var emitted = false
+        /** A note whose mark is the text that follows its reference. */
+        private var ownMark: Pair<String, String?>? = null
 
         private val heading = run {
             val level = properties?.child("outlineLvl")?.value?.toIntOrNull()
@@ -382,7 +433,14 @@ private class Reader(
                         val rel = rels[child.attrs["id"]]?.takeIf { it.attrs["TargetMode"] == "External" }
                         linked(child, rel?.attrs?.get("Target"))
                     }
-                    "fldSimple" -> linked(child, HYPERLINK.find(child.attrs["instr"].orEmpty())?.groupValues?.get(1))
+                    "fldSimple" -> {
+                        val code = child.attrs["instr"].orEmpty()
+                        if (EQUATION_FIELD.containsMatchIn(code) && child.children.isEmpty()) missing(LeftOut.EQUATION)
+                        linked(child, HYPERLINK.find(code)?.groupValues?.get(1))
+                    }
+                    "oMath", "oMathPara" -> equation(child.term())?.let(::add) ?: missing(LeftOut.EQUATION)
+                    "drawing", "pict", "object" -> graphic(child)
+                    "contentPart" -> missing(LeftOut.OBJECT)
                     "pPr", "del", "moveFrom", "Fallback" -> {}
                     else -> inline(child)
                 }
@@ -409,13 +467,22 @@ private class Reader(
                 else -> 0
             }
             format = DocxSpan("", has("b"), has("i"), has("u"), has("strike") || has("dstrike"), script = script)
+            ownMark = null
             content(run)
         }
 
         private fun content(node: Node) {
             for (child in node.children) {
                 when (child.name) {
-                    "t" -> add(child.text.toString())
+                    "t" -> {
+                        val text = child.text.toString()
+                        ownMark?.let { if (text.isNotBlank()) notes[it] = text.trim().take(10) }
+                        ownMark = null
+                        add(text)
+                    }
+                    "footnoteReference" -> note("footnote", child)
+                    "endnoteReference" -> note("endnote", child)
+                    "contentPart" -> missing(LeftOut.OBJECT)
                     "tab" -> add("\t")
                     "cr" -> add("\n")
                     "noBreakHyphen" -> add("\u2011")
@@ -424,10 +491,7 @@ private class Reader(
                     "br" -> if (child.attrs["type"] == "page") between(DocxBlock.PageBreak) else add("\n")
                     "fldChar" -> field(child.attrs["fldCharType"])
                     "instrText" -> fields.lastOrNull()?.code?.let { if (it.length < 4000) it.append(child.text.take(4000)) }
-                    "drawing", "pict", "object" -> {
-                        description = ""
-                        drawing(child)
-                    }
+                    "drawing", "pict", "object" -> graphic(child)
                     "rPr", "del", "Fallback" -> {}
                     else -> content(child)
                 }
@@ -437,12 +501,49 @@ private class Reader(
         private fun field(type: String?) {
             when (type) {
                 "begin" -> if (fields.size < MAX_DEPTH) fields.add(Field())
-                "separate" -> fields.lastOrNull()?.let { it.link = address(HYPERLINK.find(it.code)?.groupValues?.get(1)) }
-                "end" -> fields.removeLastOrNull()
+                "separate" -> fields.lastOrNull()?.let {
+                    it.result = true
+                    it.link = address(HYPERLINK.find(it.code)?.groupValues?.get(1))
+                }
+                "end" -> fields.removeLastOrNull()?.let {
+                    if (!it.result && EQUATION_FIELD.containsMatchIn(it.code)) missing(LeftOut.EQUATION)
+                }
             }
         }
 
-        private fun drawing(node: Node) {
+        private fun note(kind: String, reference: Node) {
+            val note = kind to reference.attrs["id"]
+            if (reference.attrs["customMarkFollows"] in setOf("1", "true", "on")) {
+                notes.getOrPut(note) { "*" }
+                ownMark = note
+                return
+            }
+            // Word's usual numbers: 1, 2, 3 for footnotes and i, ii, iii for endnotes.
+            val mark = notes.getOrPut(note) {
+                val number = (numbered[kind] ?: 0) + 1
+                numbered[kind] = number
+                if (kind == "endnote") roman(number) else "$number"
+            }
+            val outer = format
+            format = format.copy(script = 1)
+            add(mark)
+            format = outer
+        }
+
+        private fun missing(what: LeftOut) {
+            spans += DocxSpan("", leftOut = what)
+            length += 20
+            if (length >= MAX_PIECE) flush()
+        }
+
+        private fun graphic(node: Node) {
+            description = ""
+            if (!drawing(node)) missing(LeftOut.OBJECT)
+        }
+
+        /** Whether anything of [node] was shown, or marked as not shown. */
+        private fun drawing(node: Node): Boolean {
+            var shown = false
             for (child in node.children) {
                 when (child.name) {
                     "Fallback" -> continue
@@ -451,16 +552,32 @@ private class Reader(
                         val rel = rels[child.attrs["embed"] ?: child.attrs["link"] ?: child.attrs["id"]]
                         val target = rel?.takeIf { it.attrs["TargetMode"] != "External" }?.attrs?.get("Target")
                         between(DocxBlock.Picture(target?.let(::inside), description))
+                        shown = true
                     }
                     // A text box: its paragraphs follow the line it is anchored in.
                     "txbxContent" -> {
                         between(null)
                         block(child, out)
+                        shown = true
                         continue
                     }
+                    "chart" -> {
+                        missing(LeftOut.CHART)
+                        shown = true
+                    }
+                    "relIds" -> {
+                        missing(LeftOut.DIAGRAM)
+                        shown = true
+                    }
+                    // WordArt keeps its words in an attribute.
+                    "textpath" -> child.attrs["string"]?.let {
+                        add(it)
+                        shown = true
+                    }
                 }
-                drawing(child)
+                if (drawing(child)) shown = true
             }
+            return shown
         }
 
         private fun add(text: String) {

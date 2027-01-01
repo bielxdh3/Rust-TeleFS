@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs.sheets
 
 import io.github.bielxdh3.telefs.LeftOut
+import io.github.bielxdh3.telefs.graphicKind
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -13,6 +14,9 @@ private const val MAX_MERGES = 5_000
 private const val MAX_SHEETS = 256
 private const val MAX_STYLES = 65_536
 
+// How many of the things drawn over a sheet are named.
+private const val MAX_MARKS = 20
+
 /** Excel holds no more in one cell. */
 private const val MAX_CELL_TEXT = 32_767
 
@@ -20,6 +24,8 @@ private const val MAX_CELL_TEXT = 32_767
 private const val MAX_TEXT = 8_000_000
 
 private const val WORKBOOK = "xl/workbook.xml"
+
+private val ON = setOf("1", "true")
 
 /** How a string holds a character XML cannot, or that Excel will not write as it is. */
 private val ESCAPE = Regex("_x([0-9A-Fa-f]{4})_")
@@ -138,6 +144,10 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
     // Cells that point into the shared strings, by cell.
     val shared = HashMap<Int, Int>()
     val merges = ArrayList<Merge>()
+    val hiddenRows = HashSet<Int>()
+    val hiddenColumns = HashSet<Int>()
+    var drawing: String? = null
+    var embedded = false
     var cut = false
     var full = false
     var characters = 0
@@ -150,7 +160,15 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
                     "row" -> if (!full) {
                         row = xml.attribute("r")?.toIntOrNull()?.let { it - 1 } ?: (row + 1)
                         column = -1
+                        if (row in 0 until MAX_ROWS && xml.attribute("hidden") in ON) hiddenRows += row
                     }
+                    "col" -> if (xml.attribute("hidden") in ON) {
+                        val from = xml.attribute("min")?.toIntOrNull()?.coerceIn(1, MAX_COLUMNS + 1)
+                        val to = xml.attribute("max")?.toIntOrNull()?.coerceIn(0, MAX_COLUMNS)
+                        if (from != null && to != null) for (at in from..to) hiddenColumns += at - 1
+                    }
+                    "drawing" -> drawing = xml.reference("id")
+                    "oleObject" -> embedded = true
                     "c" -> if (!full) {
                         val at = xml.attribute("r")?.let(::cellAt)
                         row = at?.first ?: row.coerceAtLeast(0)
@@ -223,7 +241,48 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
         val at = cell % MAX_COLUMNS
         longest[at] = maxOf(longest[at], text.length)
     }
-    Sheet(cells, rows, longest, merges, cut)
+    var leftOut = drawing?.let { drawn(parts, parts.relationships(book.sheets[index].part)[it]?.first) }.orEmpty()
+    if (embedded && leftOut.isEmpty()) leftOut = listOf(LeftOut.OBJECT to "")
+    hiddenRows.removeAll { it >= rows }
+    hiddenColumns.removeAll { it >= columns }
+    Sheet(cells, rows, longest, merges, cut, hiddenRows, hiddenColumns, leftOut)
+}
+
+/** What the drawing part of a sheet holds, each with the cell it starts at. */
+private fun drawn(parts: Parts, part: String?): List<Pair<LeftOut, String>> {
+    val found = ArrayList<Pair<LeftOut, String>>()
+    try {
+        parts.xml(part ?: throw IOException("no drawing")) { xml ->
+            xml.each { if (it.endsWith("Anchor") && found.size < MAX_MARKS) anchored(xml)?.let(found::add) }
+        }
+    } catch (_: IOException) {
+        found += LeftOut.OBJECT to ""
+    }
+    return found
+}
+
+private fun anchored(xml: Elements): Pair<LeftOut, String>? {
+    var column = -1
+    var row = -1
+    var what: LeftOut? = null
+    var shape = false
+    xml.inside {
+        when (it) {
+            "from" -> xml.inside { child ->
+                if (child == "col") column = xml.text().toIntOrNull() ?: -1
+                if (child == "row") row = xml.text().toIntOrNull() ?: -1
+            }
+            "graphicData" -> what = what ?: graphicKind(xml.attribute("uri").orEmpty())
+            "pic" -> what = what ?: LeftOut.PICTURE
+            "sp" -> shape = true
+            "t" -> what = what ?: LeftOut.TEXT_BOX
+            "Fallback" -> xml.inside { }
+        }
+    }
+    val kind = what ?: LeftOut.OBJECT.takeIf { shape } ?: return null
+    // The sheet's own limits: 16,384 columns and 1,048,576 rows.
+    val cell = if (column in 0..16_383 && row in 0..1_048_575) columnName(column) + (row + 1) else ""
+    return kind to cell
 }
 
 private fun show(value: String, type: String?, style: Int, book: Workbook, words: Words): String = when (type) {
