@@ -67,6 +67,33 @@ class KeptFolderTest {
         override fun clear() = held.clear()
     }
 
+    /** The drive as a PC leaves it, once [moved] is set. */
+    private class Changing(private val real: Repository = Real()) : Repository by real {
+        var moved = emptySet<Int>()
+        override val entries
+            get() = real.entries.map { if (it.id in moved) it.copy(parent = null) else it }
+    }
+
+    @Test
+    fun aFileThePcMovesOutOfAKeptFolderLosesItsCopy() {
+        val drive = Changing()
+        val model = AppModel(drive, kept = store).apply {
+            qrScanned()
+            openDrive(state.drives.first().id)
+        }
+        model.keepOffline(13, true)
+        model.keepFolderOffline(1, true)
+
+        drive.moved = setOf(10, 13)
+        model.refreshDrive()
+
+        assertEquals(false, 10 in held)
+        // Chosen by itself: its copy is not the folder's to remove.
+        assertEquals(true, 13 in held)
+        assertEquals(true, 22 in held)
+        assertEquals(false, model.state.entries.first { it.id == 10 }.onPhone)
+    }
+
     private val model by lazy {
         AppModel(Real(), kept = store, metered = { metered }).apply {
             qrScanned()
