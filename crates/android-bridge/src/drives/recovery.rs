@@ -6,7 +6,7 @@ use super::{
 };
 use crate::error::ErrorCode;
 use crate::runtime::{Cancellation, wait};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use telefs_core::crypto::recovery::{
     PhoneHalf, PhoneSecret, RecoveryKey, needs_phone, open as open_envelope, seal, set_password,
 };
@@ -274,10 +274,6 @@ impl<T: Transport> Registry<T> {
         Ok(head.is_some_and(|(_, head)| head.key_envelope == envelope))
     }
 
-    fn folder(&self, id: &str) -> PathBuf {
-        self.dir.join("drives").join(id)
-    }
-
     fn encrypted(&self, id: &str) -> Result<DriveRecord> {
         let record = self.record(id)?;
         if !record.encrypted {
@@ -312,7 +308,11 @@ impl<T: Transport> Registry<T> {
         record: &DriveRecord,
         cancel: &CancellationToken,
     ) -> Result<(Vec<u8>, bool)> {
-        let storage = self.storage(channel_of(record), &self.volume_config());
+        let storage = self.storage(
+            channel_of(record),
+            &self.volume_config(),
+            CancellationToken::new(),
+        );
         let store = SnapshotStore::new(storage, None);
         let latest = wait(cancellable(cancel, store.latest_with_recovery()))?;
         let latest = latest.map_err(restore_error)?;
