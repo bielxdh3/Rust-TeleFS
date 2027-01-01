@@ -102,6 +102,8 @@ class RecoveryWiringTest {
         model.unlockDrive(password)
         show()
         rule.runOnUiThread { model.select(Tab.Settings) }
+        // The section reads the drive when it is first drawn: before a test holds the calls.
+        rule.waitForIdle()
     }
 
     private fun askedForThePassword() {
