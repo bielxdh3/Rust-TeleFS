@@ -35,9 +35,12 @@ pub(super) fn apply(rules: &mut VersionRules, new: VersionSettings) {
     rules.per_file = new.per_file;
     rules.minutes_apart = new.minutes_apart;
     rules.days = new.days;
+    // one switch for two types, which may differ: both change only when the switch did
+    let temp_moved = new.include_temp == TEMP.iter().any(|e| rules.ignored.contains(*e));
+    let temp = TEMP.into_iter().filter(|_| temp_moved);
     let left_out = [(LOG, new.include_log)]
         .into_iter()
-        .chain(TEMP.map(|e| (e, new.include_temp)));
+        .chain(temp.map(|e| (e, new.include_temp)));
     for (extension, include) in left_out {
         if include {
             rules.ignored.remove(extension);

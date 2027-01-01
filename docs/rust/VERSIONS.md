@@ -23,6 +23,9 @@ The folder itself is told by its uid (`versions:...`) and its name: `.Versions`,
 ` (...)` when the name was taken. A folder the person made never counts, and renaming ours to
 anything else makes it an ordinary folder.
 
+On the PC a switch keeps that folder out of the mounted drive, as the recycle bin's does (shown unless
+switched off). The versions window still lists everything, and a folder the person made stays.
+
 There is no second table and no new column; three indexes on the uid answer each lookup. This is what keeps the content safe: every place that
 asks "is this message still used?" already counts the rows of files, and so does every older
 release, sync, the catalog backup and the rewriting of bundles.

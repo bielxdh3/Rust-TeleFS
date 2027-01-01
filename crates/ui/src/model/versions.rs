@@ -177,9 +177,11 @@ impl Model {
         self.busy.remove(&Busy::Versions(drive.clone()));
         match result {
             Ok(ResponseBody::Versions { entries, total }) => {
-                // the last one of a page may be gone by now
+                // what was on this page may be gone by now: go to the last one there is
                 if entries.is_empty() && offset > 0 {
-                    self.list_versions(drive, offset.saturating_sub(VERSIONS_PAGE as u64));
+                    let page = VERSIONS_PAGE as u64;
+                    let last = total.saturating_sub(1) / page * page;
+                    self.list_versions(drive, last.min(offset.saturating_sub(page)));
                 } else if let Some(view) = self.versions_view(&drive) {
                     view.list = Some(VersionList {
                         offset,
@@ -223,7 +225,7 @@ impl Model {
         }
     }
 
-    /// After a restore or a delete the drive's list is not the one shown.
+    /// After a restore or a delete, done or refused, the drive's list may not be the one shown.
     pub(super) fn on_version_changed(
         &mut self,
         drive: DriveId,
@@ -239,12 +241,12 @@ impl Model {
                     tr("The version was deleted.")
                 };
                 self.toast(ToastKind::Success, said.into_owned());
-                if let Some(view) = self.versions_view(&drive) {
-                    let offset = view.list.as_ref().map_or(0, |list| list.offset);
-                    self.list_versions(drive, offset);
-                }
             }
             Err(e) => self.fail(&drive, &e),
+        }
+        if let Some(view) = self.versions_view(&drive) {
+            let offset = view.list.as_ref().map_or(0, |list| list.offset);
+            self.list_versions(drive, offset);
         }
     }
 }

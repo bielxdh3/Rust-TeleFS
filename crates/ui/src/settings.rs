@@ -221,12 +221,18 @@ impl PrefsFile {
         )
     }
 
+    /// Whether the earlier versions are also a folder in the drive (on unless switched off).
     pub fn versions_folder(&self) -> bool {
-        true
+        !self
+            .marker(telefs_ipc::data_dir::HIDE_VERSIONS_FOLDER_FILE)
+            .is_file()
     }
 
-    pub fn set_versions_folder(&self, _on: bool) -> std::io::Result<()> {
-        Ok(())
+    pub fn set_versions_folder(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::HIDE_VERSIONS_FOLDER_FILE),
+            !on,
+        )
     }
 
     fn group_small_files_file(&self) -> PathBuf {

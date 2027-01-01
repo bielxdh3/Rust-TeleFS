@@ -2907,7 +2907,10 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
-            Action::SetVersionsFolder(_) => {}
+            Action::SetVersionsFolder(b) => {
+                self.versions_folder = b;
+                self.effects.push(Effect::SaveVersionsFolder(b));
+            }
             Action::SetTrashFolder(b) => {
                 self.trash_folder = b;
                 self.effects.push(Effect::SaveTrashFolder(b));
@@ -3500,7 +3503,8 @@ impl Model {
         }
     }
 
-    /// Only a mounted drive is synced; anything else must not keep its last answer.
+    /// Only a mounted drive is synced or has versions to show; anything else must not keep its
+    /// last answer.
     fn forget_stopped_sync(&mut self) {
         let drives = &self.drives;
         let mounted = |id: &DriveId| {
@@ -3510,6 +3514,11 @@ impl Model {
         };
         self.sync.retain(|id, _| mounted(id));
         self.sync_unchecked.retain(mounted);
+        if let Some(Dialog::Versions(view)) = &self.dialog
+            && !mounted(&view.drive)
+        {
+            self.dialog = None;
+        }
     }
 
     fn mark_first_drive_created_if_needed(&mut self) -> bool {

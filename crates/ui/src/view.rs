@@ -1263,6 +1263,10 @@ fn number_box(
     let draft = ui.data(|data| data.get_temp::<String>(id));
     let mut text = draft.unwrap_or_else(|| format::localized(&format!("{value:.decimals$}")));
     let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(56.0));
+    // a whole number takes digits only, so "1.000" is a thousand and not one
+    if decimals == 0 {
+        text.retain(|c| c.is_ascii_digit());
+    }
     let typed = text.trim().replace(',', ".").parse::<f64>().ok();
     let new = match typed {
         Some(typed) if response.lost_focus() => typed.clamp(*range.start(), *range.end()),
@@ -2692,6 +2696,12 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         let label = "Show the recycle bin folder in the drive";
         if widgets::toggle(ui, &mut folder, label, None).changed() {
             actions.push(Action::SetTrashFolder(folder));
+        }
+        ui.add_space(theme::space::M);
+        let mut folder = model.versions_folder;
+        let label = "Show the earlier versions folder in the drive";
+        if widgets::toggle(ui, &mut folder, label, None).changed() {
+            actions.push(Action::SetVersionsFolder(folder));
         }
     });
     ui.add_space(theme::space::M);

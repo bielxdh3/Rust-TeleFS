@@ -1,7 +1,7 @@
-//! Recycle bin.
+//! Recycle bin, and what the mounted drive leaves out of its root.
 
 use super::*;
-use crate::catalog::TRASH_DIR;
+use crate::catalog::{TRASH_DIR, VERSIONS_DIR};
 use crate::path::name_key;
 
 /// One file in the trash. `path` is where it was, relative to the drive.
@@ -26,25 +26,35 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.default_trash_days(days)
     }
 
-    /// While `path` exists the trash folder is not in the drive, only in [`Volume::trash`].
+    /// While `path` exists the trash folder is not in the drive, only in [`Volume::trash`]. The
+    /// versions folder has its own switch beside it: the file `hide-versions-folder`.
     pub fn set_trash_hidden_file(&self, path: std::path::PathBuf) {
         let _ = self.inner.trash_hidden_file.set(path);
     }
 
-    /// Whether the root's child `name` is a trash folder being kept out of the drive.
+    /// Whether the root's child `name` is a trash or versions folder being kept out of the drive.
+    /// Only ours: a folder the person made under either name is never one.
     fn hidden_from_drive(&self, name: &str) -> Result<bool> {
         // the name first: Windows asks about every path, and only these need the disk
-        if !name_key(name).starts_with(&name_key(TRASH_DIR))
-            || !self
-                .inner
-                .trash_hidden_file
-                .get()
-                .is_some_and(|p| p.is_file())
-        {
+        let key = name_key(name);
+        let trash = key.starts_with(&name_key(TRASH_DIR));
+        if !trash && !key.starts_with(&name_key(VERSIONS_DIR)) {
+            return Ok(false);
+        }
+        let Some(marker) = self.inner.trash_hidden_file.get() else {
+            return Ok(false);
+        };
+        let hidden = if trash {
+            marker.is_file()
+        } else {
+            marker.with_file_name("hide-versions-folder").is_file()
+        };
+        if !hidden {
             return Ok(false);
         }
         match self.inner.catalog.lookup(ROOT_ID, name) {
-            Ok(node) => self.inner.catalog.is_trash_root(node.id),
+            Ok(node) if trash => self.inner.catalog.is_trash_root(node.id),
+            Ok(node) => Ok(self.version_folders()?.contains(&node.id)),
             Err(CoreError::NotFound) => Ok(false),
             Err(e) => Err(e),
         }
