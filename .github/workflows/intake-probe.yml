@@ -9,7 +9,29 @@ permissions:
   contents: read
 
 jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: New tests (dedup)
+        shell: bash
+        run: cargo test -p telefs-core --test pending_copy
+      - name: New tests (publication pacing)
+        if: always()
+        shell: bash
+        run: cargo test -p telefs-telegram publication
+      - name: New tests (chart hover)
+        if: always()
+        shell: bash
+        run: cargo test -p telefs-ui hovering
   probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [head, v1.0.1]
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -18,32 +40,17 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Probe this tree
-        shell: bash
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: cargo test --release -p telefs-core --test zz_intake_probe -- --nocapture
-      - name: Probe v1.0.1
-        if: always()
+        with:
+          key: ${{ matrix.tree }}
+      - name: Probe ${{ matrix.tree }}
         shell: bash
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: |
-          git worktree add ../v101 v1.0.1
-          grep -v '//NEW' crates/core/tests/zz_intake_probe.rs > ../v101/crates/core/tests/zz_intake_probe.rs
-          cd ../v101
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --release -p telefs-core --test zz_intake_probe -- --nocapture
-      - name: New tests (dedup)
-        if: always()
-        shell: bash
-        run: cargo test --release -p telefs-core --test pending_copy
-      - name: New tests (publication pacing)
-        if: always()
-        shell: bash
-        run: cargo test --release -p telefs-telegram publication
-      - name: New tests (chart hover)
-        if: always()
-        shell: bash
-        run: cargo test --release -p telefs-ui hovering
+          if [ "${{ matrix.tree }}" != head ]; then
+            git worktree add ../v101 "${{ matrix.tree }}"
+            grep -v '//NEW' crates/core/tests/zz_intake_probe.rs > ../v101/crates/core/tests/zz_intake_probe.rs
+            cd ../v101
+          fi
+          timeout 1500 cargo test --release -p telefs-core --test zz_intake_probe -- --nocapture

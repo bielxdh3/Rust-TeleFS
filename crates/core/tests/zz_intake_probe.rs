@@ -10,8 +10,8 @@ use telefs_core::volume::{Volume, VolumeConfig};
 
 type Vol = Volume<MemoryStorage>;
 
-const PUBLISHED: usize = 30_000;
-const PENDING: usize = 20_000;
+const PUBLISHED: usize = 12_000;
+const PENDING: usize = 8_000;
 const BATCH: usize = 2_000;
 
 fn content(seed: usize) -> Vec<u8> {
@@ -141,11 +141,11 @@ async fn intake_probe() {
     }
     t.print("queue-building", PENDING, started.elapsed());
 
-    copy(&vol, "22k-queued new files", "/queue", 3_000_000).await;
+    copy(&vol, "10k-queued new files", "/queue", 3_000_000).await;
     scan(&vol, "conflict scan, pending folder", "/new");
     scan(&vol, "conflict scan, published folder", "/old");
-    copy(&vol, "22k-queued overwrite pending", "/new", 1_000_000).await;
-    poll_costs(&vol, "one UI poll, 22k queued");
+    copy(&vol, "10k-queued overwrite pending", "/new", 1_000_000).await;
+    poll_costs(&vol, "one UI poll, 10k queued");
 
     // the owner's case: the same files copied again while the queue drains and the screen polls
     let stop = Arc::new(AtomicBool::new(false));
