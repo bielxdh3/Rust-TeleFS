@@ -201,6 +201,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
         }
         if (!state.demo) SpeedLimits(prefs) { model.applySpeedLimits(prefs) }
+        if (!state.demo) ProxyRow(model)
         // Nothing can be sent to a drive that only reads.
         if (!state.demo && !state.readOnly) {
             val unnamed = stringResource(R.string.phone_folder)

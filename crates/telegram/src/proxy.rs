@@ -4,14 +4,20 @@
 
 use crate::secrets::{SecretError, SecretStore};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 pub const KEY_PROXY: &str = "proxy";
 /// Connections that may be in the relay's sign-in at once.
 pub const MAX_WAITING: usize = 64;
 /// How long a connection has to sign in to the relay.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the real proxy has to connect to Telegram.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxySettings {
@@ -22,19 +28,33 @@ pub struct ProxySettings {
     pub password: String,
 }
 
+/// Where the proxy is, never how to sign in to it.
 impl std::fmt::Debug for ProxySettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ProxySettings")
+        f.debug_struct("ProxySettings")
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
     }
 }
 
 impl ProxySettings {
-    pub fn load(_store: &dyn SecretStore) -> Result<Option<Self>, SecretError> {
-        Ok(None)
+    pub fn load(store: &dyn SecretStore) -> Result<Option<Self>, SecretError> {
+        store
+            .get(KEY_PROXY)?
+            .map(|bytes| {
+                // the parser's own message may quote what it read
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| SecretError::Format("proxy settings".into()))
+            })
+            .transpose()
     }
 
-    pub fn save(&self, _store: &dyn SecretStore) -> Result<(), SecretError> {
-        Ok(())
+    pub fn save(&self, store: &dyn SecretStore) -> Result<(), SecretError> {
+        let bytes =
+            serde_json::to_vec(self).map_err(|_| SecretError::Format("proxy settings".into()))?;
+        store.put(KEY_PROXY, &bytes)
     }
 }
 
@@ -52,30 +72,237 @@ pub enum ProxyError {
     NoLoopback,
 }
 
-/// A connection through the proxy to `target`: a SOCKS5 address type, address and port.
-pub async fn connect_through(
-    _settings: &ProxySettings,
-    _target: &[u8],
-) -> Result<TcpStream, ProxyError> {
-    Err(ProxyError::NoAnswer)
+fn unreachable(_: std::io::Error) -> ProxyError {
+    ProxyError::Unreachable
 }
 
-pub struct Relay(());
+/// A SOCKS5 address type, address and port, as it stands in a request or an answer.
+async fn read_address(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut address = vec![stream.read_u8().await?];
+    let len = match address[0] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            address.push(stream.read_u8().await?);
+            usize::from(address[1])
+        }
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    let start = address.len();
+    address.resize(start + len + 2, 0);
+    stream.read_exact(&mut address[start..]).await?;
+    Ok(address)
+}
+
+/// A connection through the proxy to `target`: a SOCKS5 address type, address and port.
+pub async fn connect_through(
+    settings: &ProxySettings,
+    target: &[u8],
+) -> Result<TcpStream, ProxyError> {
+    let (user, password) = (settings.user.as_bytes(), settings.password.as_bytes());
+    let (Ok(user_len), Ok(password_len)) = (u8::try_from(user.len()), u8::try_from(password.len()))
+    else {
+        return Err(ProxyError::Login);
+    };
+    // the system's resolver: the host may be a name
+    let mut stream = TcpStream::connect((settings.host.as_str(), settings.port))
+        .await
+        .map_err(unreachable)?;
+    let methods: &[u8] = if user.is_empty() {
+        &[5, 1, 0]
+    } else {
+        &[5, 2, 0, 2]
+    };
+    stream.write_all(methods).await.map_err(unreachable)?;
+    let mut answer = [0; 2];
+    stream.read_exact(&mut answer).await.map_err(unreachable)?;
+    match answer {
+        [5, 0] => {}
+        [5, 2] if !user.is_empty() => {
+            let login = [&[1, user_len][..], user, &[password_len], password].concat();
+            stream.write_all(&login).await.map_err(unreachable)?;
+            let mut status = [0; 2];
+            stream.read_exact(&mut status).await.map_err(unreachable)?;
+            if status[1] != 0 {
+                return Err(ProxyError::Login);
+            }
+        }
+        // none of what was offered will do
+        [5, _] => return Err(ProxyError::Login),
+        _ => return Err(ProxyError::Unreachable),
+    }
+    let request = [&[5, 1, 0][..], target].concat();
+    stream.write_all(&request).await.map_err(unreachable)?;
+    let mut head = [0; 3];
+    stream.read_exact(&mut head).await.map_err(unreachable)?;
+    match head {
+        [5, 0, _] => {}
+        [5, ..] => return Err(ProxyError::Refused),
+        _ => return Err(ProxyError::Unreachable),
+    }
+    read_address(&mut stream).await.map_err(unreachable)?;
+    Ok(stream)
+}
+
+/// What every connection to one relay shares.
+struct Shared {
+    settings: ProxySettings,
+    user: String,
+    password: String,
+    failure: Mutex<Option<ProxyError>>,
+}
+
+impl Shared {
+    fn failure(&self) -> std::sync::MutexGuard<'_, Option<ProxyError>> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A SOCKS5 server on loopback that goes on through the person's proxy. Dropping it closes the
+/// port and every connection through it.
+pub struct Relay {
+    address: std::net::SocketAddr,
+    shared: Arc<Shared>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// 128 random bits as hex.
+fn token() -> Result<String, ProxyError> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| ProxyError::NoLoopback)?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+}
+
+fn listen() -> std::io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind("[::1]:0").or_else(|error| {
+        // Telegram's library looks an IPv4 address up with a resolver Android does not have.
+        if cfg!(target_os = "android") {
+            Err(error)
+        } else {
+            std::net::TcpListener::bind("127.0.0.1:0")
+        }
+    })?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
 
 impl Relay {
     /// Must be called inside a Tokio runtime.
-    pub fn start(_settings: ProxySettings) -> Result<Self, ProxyError> {
-        Ok(Self(()))
+    pub fn start(mut settings: ProxySettings) -> Result<Self, ProxyError> {
+        // an IPv6 address may be typed in brackets
+        settings.host = settings.host.trim().trim_matches(['[', ']']).to_owned();
+        let listener = listen()
+            .and_then(TcpListener::from_std)
+            .map_err(|_| ProxyError::NoLoopback)?;
+        let address = listener.local_addr().map_err(|_| ProxyError::NoLoopback)?;
+        let shared = Arc::new(Shared {
+            settings,
+            user: token()?,
+            password: token()?,
+            failure: Mutex::default(),
+        });
+        let task = tokio::spawn(accept(listener, shared.clone()));
+        Ok(Self {
+            address,
+            shared,
+            task,
+        })
     }
 
     /// How to sign in to the relay itself.
     pub fn settings(&self) -> ProxySettings {
-        ProxySettings::default()
+        ProxySettings {
+            enabled: true,
+            host: self.address.ip().to_string(),
+            port: self.address.port(),
+            user: self.shared.user.clone(),
+            password: self.shared.password.clone(),
+        }
     }
 
     /// Why the latest connection could not be made.
     pub fn last_failure(&self) -> Option<ProxyError> {
-        None
+        *self.shared.failure()
+    }
+}
+
+async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    let waiting = Arc::new(Semaphore::new(MAX_WAITING));
+    // dropped with this task, which closes every connection
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((client, _)) => {
+                    // without a free place the connection is dropped, which closes it
+                    if let Ok(place) = waiting.clone().try_acquire_owned() {
+                        connections.spawn(serve(client, place, shared.clone()));
+                    }
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            },
+            Some(_) = connections.join_next() => {}
+        }
+    }
+}
+
+/// The relay's side of the sign-in: the target asked for, or `None` to close.
+async fn greet(client: &mut TcpStream, shared: &Shared) -> std::io::Result<Option<Vec<u8>>> {
+    async fn field(client: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; usize::from(client.read_u8().await?)];
+        client.read_exact(&mut bytes).await?;
+        Ok(bytes)
+    }
+    let version = client.read_u8().await?;
+    let methods = field(client).await?;
+    if version != 5 || !methods.contains(&2) {
+        client.write_all(&[5, 0xff]).await?;
+        return Ok(None);
+    }
+    client.write_all(&[5, 2]).await?;
+    client.read_u8().await?;
+    let user = field(client).await?;
+    let password = field(client).await?;
+    // comparing hashes takes the same time however much of a guess is right
+    let right = (blake3::hash(&user) == blake3::hash(shared.user.as_bytes()))
+        & (blake3::hash(&password) == blake3::hash(shared.password.as_bytes()));
+    client.write_all(&[1, u8::from(!right)]).await?;
+    if !right {
+        return Ok(None);
+    }
+    let mut head = [0; 3];
+    client.read_exact(&mut head).await?;
+    if head != [5, 1, 0] {
+        return Ok(None);
+    }
+    read_address(client).await.map(Some)
+}
+
+async fn serve(mut client: TcpStream, place: OwnedSemaphorePermit, shared: Arc<Shared>) {
+    let greeting = tokio::time::timeout(HANDSHAKE_TIMEOUT, greet(&mut client, &shared)).await;
+    let Ok(Ok(Some(target))) = greeting else {
+        return;
+    };
+    drop(place);
+    let server = tokio::time::timeout(UPSTREAM_TIMEOUT, connect_through(&shared.settings, &target))
+        .await
+        .unwrap_or(Err(ProxyError::Unreachable));
+    *shared.failure() = server.as_ref().err().copied();
+    // success, or a general failure: never a connection of our own
+    let code = u8::from(server.is_err());
+    let answer = [5, code, 0, 1, 0, 0, 0, 0, 0, 0];
+    if client.write_all(&answer).await.is_err() {
+        return;
+    }
+    if let Ok(mut server) = server {
+        // passes each side's end on, through two fixed buffers
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
     }
 }
 

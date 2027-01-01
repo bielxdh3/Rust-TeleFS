@@ -25,5 +25,8 @@ interface ProxyAccess {
 
 object NoProxy : ProxyAccess
 
-/** A link that sets Telegram's own proxy kinds up, which this app does not have. */
-fun isTelegramProxyLink(typed: String): Boolean = false
+private val TELEGRAM_PROXY_LINK =
+    Regex("^(tg://|(https?://)?(t|telegram)\\.me/)proxy\\?", RegexOption.IGNORE_CASE)
+
+/** A link that sets Telegram's own proxy kind up, which this app does not have. */
+fun isTelegramProxyLink(typed: String): Boolean = TELEGRAM_PROXY_LINK.containsMatchIn(typed.trim())

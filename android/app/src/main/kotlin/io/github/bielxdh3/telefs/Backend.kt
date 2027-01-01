@@ -97,7 +97,7 @@ object Backend {
         val compressCopies = { prefs.getBoolean(MainActivity.COMPRESS_OFFLINE, false) }
         val store = KeptStore(File(private, "offline"), compressCopies) { ExportHost.hold() }
         kept = store
-        drives = BridgeRepository(registry, keys, passwords, trashFolder, store) { drive ->
+        drives = BridgeRepository(registry, keys, passwords, trashFolder, store, BridgeProxy(backend)) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
             TeleFsDocumentsProvider.changed(app)
         }
