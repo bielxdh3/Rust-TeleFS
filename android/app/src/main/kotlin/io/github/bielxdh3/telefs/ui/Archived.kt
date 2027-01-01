@@ -36,6 +36,7 @@ import io.github.bielxdh3.telefs.archiveRoot
 import io.github.bielxdh3.telefs.deleteArchived
 import io.github.bielxdh3.telefs.folded
 import io.github.bielxdh3.telefs.formatSize
+import io.github.bielxdh3.telefs.itemsQuantity
 import io.github.bielxdh3.telefs.keepArchiveNote
 import io.github.bielxdh3.telefs.openArchive
 import io.github.bielxdh3.telefs.putBack
