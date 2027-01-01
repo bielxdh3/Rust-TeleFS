@@ -1124,7 +1124,7 @@ impl<T: Transport> TelegramStorage<T> {
         let upload_slots = inner.t.upload_slots();
         let adaptive_window = inner.t.adaptive_upload_window();
         let mut tasks = JoinSet::new();
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = Box::<blake3::Hasher>::default();
         let mut failure = None;
         // Only file contents are limited: snapshots and sync records are small requests.
         let limit = inner
