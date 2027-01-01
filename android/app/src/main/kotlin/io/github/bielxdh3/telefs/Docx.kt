@@ -1,6 +1,21 @@
 package io.github.bielxdh3.telefs
 
+import android.util.Xml
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipFile
+import org.xmlpull.v1.XmlPullParser
+
+// A document from outside is hostile until read: these bound what it can cost.
+private const val MAX_XML = 16 * 1024 * 1024
+private const val MAX_PICTURE = 16 * 1024 * 1024
+private const val MAX_ELEMENTS = 500_000
+private const val MAX_DEPTH = 100
+
+/** A paragraph longer than this is shown in pieces: one huge text would stall the screen. */
+private const val MAX_PIECE = 10_000
+private const val MAX_COLUMNS = 63
+private const val MAX_NUMBER = 32_767
 
 data class DocxSpan(
     val text: String,
@@ -24,4 +39,397 @@ sealed interface DocxBlock {
     data class Row(val table: Int, val columns: Int, val cells: List<DocxCell>) : DocxBlock
 }
 
-fun readDocx(file: File): List<DocxBlock> = emptyList()
+/** The document's final text, in order. Throws when the file cannot be shown. */
+fun readDocx(file: File): List<DocxBlock> = ZipFile(file).use { zip ->
+    val rels = zip.part("word/_rels/document.xml.rels")?.children.orEmpty().associateBy { it.attrs["Id"] }
+    val styles = zip.part("word/styles.xml")?.children.orEmpty().filter { it.name == "style" }
+        .associateBy { it.attrs["styleId"] }
+    val reader = Reader(rels, styles, Numbering(zip.part("word/numbering.xml")))
+    val out = mutableListOf<DocxBlock>()
+    val xml = Markup(zip.bytes("word/document.xml", MAX_XML)!!)
+    // One child of the body at a time, so that the whole tree is never held.
+    xml.startOf("body")
+    while (true) {
+        when (xml.next()) {
+            XmlPullParser.START_TAG -> reader.block(xml.tree(), out)
+            XmlPullParser.END_TAG -> break
+            XmlPullParser.END_DOCUMENT -> error("cut short")
+        }
+    }
+    out
+}
+
+/** The bytes of the picture [entry] names; only ever looked up inside [file]. */
+fun docxPicture(file: File, entry: String): ByteArray = ZipFile(file).use { it.bytes(entry, MAX_PICTURE)!! }
+
+private fun ZipFile.bytes(name: String, max: Int): ByteArray? {
+    val entry = getEntry(name) ?: return null
+    return getInputStream(entry).use { input ->
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            // What is really unpacked, not the size the archive claims.
+            check(out.size() + read <= max) { "too large" }
+            out.write(buffer, 0, read)
+        }
+        out.toByteArray()
+    }
+}
+
+private fun ZipFile.part(name: String): Node? = bytes(name, MAX_XML)?.let {
+    val xml = Markup(it)
+    xml.startOf(null)
+    xml.tree()
+}
+
+/** An element; names are without their namespace prefix. */
+private class Node(val name: String, val attrs: Map<String, String>) {
+    val children = mutableListOf<Node>()
+    val text = StringBuilder()
+    val value get() = attrs["val"]
+    fun child(name: String) = children.firstOrNull { it.name == name }
+
+    /** A property such as bold: there, and not turned off. */
+    val on get() = value !in setOf("0", "false", "off", "none")
+}
+
+/** The platform's pull parser, with no DTD and with limits on what it will walk. */
+private class Markup(bytes: ByteArray) {
+    private val parser = Xml.newPullParser().apply {
+        setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+        setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+        setInput(bytes.inputStream(), null)
+    }
+    private var elements = 0
+
+    fun next(): Int {
+        val event = parser.nextToken()
+        check(event != XmlPullParser.DOCDECL) { "has a DTD" }
+        if (event == XmlPullParser.START_TAG) {
+            check(++elements <= MAX_ELEMENTS && parser.depth <= MAX_DEPTH) { "too large" }
+        }
+        return event
+    }
+
+    /** Moves to the start of the first element called [name], or of the first element. */
+    fun startOf(name: String?) {
+        while (true) {
+            val event = next()
+            check(event != XmlPullParser.END_DOCUMENT) { "no such element" }
+            if (event == XmlPullParser.START_TAG && (name == null || parser.name == name)) return
+        }
+    }
+
+    /** The element the parser is at, with all it holds. */
+    fun tree(): Node {
+        val attributes = (0 until parser.attributeCount)
+            .associate { parser.getAttributeName(it) to parser.getAttributeValue(it) }
+        val node = Node(parser.name, attributes)
+        while (true) {
+            when (next()) {
+                XmlPullParser.START_TAG -> node.children += tree()
+                XmlPullParser.END_TAG -> return node
+                XmlPullParser.END_DOCUMENT -> error("cut short")
+                XmlPullParser.TEXT, XmlPullParser.CDSECT, XmlPullParser.ENTITY_REF ->
+                    if (node.name == "t" || node.name == "instrText") node.text.append(parser.text.orEmpty())
+            }
+        }
+    }
+}
+
+/** Counts list items the way Word does: lists of one definition share their counters. */
+private class Numbering(root: Node?) {
+    private val definitions = root?.children.orEmpty().filter { it.name == "abstractNum" }
+        .associateBy({ it.attrs["abstractNumId"] }, { it.levels("lvl") })
+    private val lists = root?.children.orEmpty().filter { it.name == "num" }.associateBy { it.attrs["numId"] }
+    private val counters = mutableMapOf<String?, Array<Int?>>()
+    private val restarted = mutableSetOf<Pair<String, Int>>()
+
+    private fun Node.levels(name: String) =
+        children.filter { it.name == name }.associateBy { it.attrs["ilvl"]?.toIntOrNull() }
+
+    /** The marker of the next item of list [id] at [level] (0 to 8); null when it has none. */
+    fun next(id: String, level: Int): String? {
+        val list = lists[id] ?: return null
+        val definition = list.child("abstractNumId")?.value
+        val overrides = list.levels("lvlOverride")
+        fun lvl(at: Int) = overrides[at]?.child("lvl") ?: definitions[definition]?.get(at)
+        fun start(at: Int) = (overrides[at]?.child("startOverride") ?: lvl(at)?.child("start"))
+            ?.value?.toIntOrNull()?.coerceIn(0, MAX_NUMBER) ?: 1
+        fun format(at: Int) = lvl(at)?.child("numFmt")?.value
+
+        val counter = counters.getOrPut(definition) { arrayOfNulls(9) }
+        if (overrides[level]?.child("startOverride") != null && restarted.add(id to level)) counter[level] = null
+        counter[level] = counter[level]?.let { minOf(it + 1, MAX_NUMBER) } ?: start(level)
+        counter.fill(null, level + 1)
+
+        // Word's bullets are characters of its symbol fonts, which a phone does not have.
+        if (format(level) == "bullet") return "•"
+        var marker = lvl(level)?.child("lvlText")?.value.orEmpty().take(50)
+        for (at in 0..level) marker = marker.replace("%${at + 1}", number(counter[at] ?: start(at), format(at)))
+        return marker.ifEmpty { null }
+    }
+
+    private fun number(n: Int, format: String?) = when (format) {
+        "none" -> ""
+        "decimalZero" -> n.toString().padStart(2, '0')
+        "lowerLetter" -> letters(n)
+        "upperLetter" -> letters(n).uppercase()
+        "lowerRoman" -> roman(n)
+        "upperRoman" -> roman(n).uppercase()
+        else -> n.toString()
+    }
+
+    /** a … z, aa, bb … */
+    private fun letters(n: Int) = if (n <= 0) "$n" else "${'a' + (n - 1) % 26}".repeat(minOf((n - 1) / 26 + 1, 8))
+
+    private fun roman(n: Int): String {
+        if (n !in 1..3999) return "$n"
+        var left = n
+        return buildString {
+            for ((worth, sign) in ROMAN) {
+                while (left >= worth) {
+                    append(sign)
+                    left -= worth
+                }
+            }
+        }
+    }
+}
+
+private val ROMAN = listOf(
+    1000 to "m", 900 to "cm", 500 to "d", 400 to "cd", 100 to "c", 90 to "xc",
+    50 to "l", 40 to "xl", 10 to "x", 9 to "ix", 5 to "v", 4 to "iv", 1 to "i",
+)
+private val OPENABLE = Regex("^(https?|mailto):", RegexOption.IGNORE_CASE)
+private val HYPERLINK = Regex("^\\s*HYPERLINK\\s+\"([^\"]*)\"")
+private val HEADING = Regex("heading ([1-9])", RegexOption.IGNORE_CASE)
+
+/** An address worth offering to open: a web page or a mail, never a file or another app's. */
+private fun address(text: String?) = text?.takeIf { it.length <= 2000 && OPENABLE.containsMatchIn(it) }
+
+/** A picture's name inside the file; null when its path would leave it. */
+private fun inside(target: String): String? {
+    val path = ArrayDeque<String>()
+    if (!target.startsWith('/')) path.add("word")
+    for (step in target.split('/')) {
+        when (step) {
+            "", "." -> {}
+            ".." -> if (path.removeLastOrNull() == null) return null
+            else -> path.add(step)
+        }
+    }
+    return path.joinToString("/")
+}
+
+private class Field {
+    val code = StringBuilder()
+    var link: String? = null
+}
+
+private class Reader(
+    private val rels: Map<String?, Node>,
+    private val styles: Map<String?, Node>,
+    private val numbering: Numbering,
+) {
+    private var tables = 0
+
+    // A field's start and end may be paragraphs apart.
+    private val fields = ArrayDeque<Field>()
+
+    fun block(node: Node, out: MutableList<DocxBlock>) {
+        when (node.name) {
+            "p" -> Paragraph(node, out).read()
+            "tbl" -> table(node, out)
+            "del", "moveFrom", "sectPr", "Fallback", "tcPr" -> {}
+            // Content controls, tracked insertions and the like: what they hold.
+            else -> node.children.forEach { block(it, out) }
+        }
+    }
+
+    // Styles build on one another; ten is more than any real chain, and ends a circular one.
+    private fun style(id: String?) = generateSequence(styles[id]) { styles[it.child("basedOn")?.value] }.take(10)
+
+    private fun found(node: Node, name: String): List<Node> = node.children.flatMap {
+        when (it.name) {
+            name -> listOf(it)
+            "sdt", "sdtContent", "customXml", "ins", "moveTo" -> found(it, name)
+            else -> emptyList()
+        }
+    }
+
+    private fun table(node: Node, out: MutableList<DocxBlock>) {
+        val id = tables++
+        val rows = found(node, "tr").filter { it.child("trPr")?.child("del") == null }.map { row ->
+            found(row, "tc").take(MAX_COLUMNS).map { cell ->
+                val blocks = mutableListOf<DocxBlock>()
+                cell.children.forEach { block(it, blocks) }
+                val span = cell.child("tcPr")?.child("gridSpan")?.value?.toIntOrNull() ?: 1
+                DocxCell(blocks, span.coerceIn(1, MAX_COLUMNS))
+            }
+        }
+        val grid = node.child("tblGrid")?.children?.count { it.name == "gridCol" } ?: 0
+        val columns = maxOf(grid, rows.maxOfOrNull { row -> row.sumOf { it.span } } ?: 0).coerceIn(1, MAX_COLUMNS)
+        for (cells in rows) {
+            // A page laid out as one big cell is listed as it is, so that it stays lazy.
+            val whole = cells.singleOrNull()?.blocks?.takeIf { it.size > 50 }
+            if (whole != null) out += whole else out += DocxBlock.Row(id, columns, cells)
+        }
+    }
+
+    private inner class Paragraph(private val node: Node, private val out: MutableList<DocxBlock>) {
+        private val properties = node.child("pPr")
+        private val styleId = properties?.child("pStyle")?.value
+        private val spans = mutableListOf<DocxSpan>()
+        private var length = 0
+        private var link: String? = null
+        private var format = DocxSpan("")
+        private var description = ""
+        private var counted = false
+        private var emitted = false
+
+        private val heading = run {
+            val level = properties?.child("outlineLvl")?.value?.toIntOrNull()
+                ?: style(styleId).firstNotNullOfOrNull { style ->
+                    // Word keeps these names in English whatever its language; the ids are translated.
+                    val name = style.child("name")?.value.orEmpty()
+                    HEADING.matchEntire(name)?.let { it.groupValues[1].toInt() - 1 }
+                        ?: 0.takeIf { name.equals("Title", ignoreCase = true) }
+                        ?: style.child("pPr")?.child("outlineLvl")?.value?.toIntOrNull()
+                }
+            if (level != null && level in 0..8) level + 1 else 0
+        }
+
+        private fun numberingOf(name: String) =
+            (sequenceOf(properties) + style(styleId).map { it.child("pPr") })
+                .firstNotNullOfOrNull { it?.child("numPr")?.child(name)?.value }
+
+        private val list = numberingOf("numId")
+        private val level = if (list == null) 0 else numberingOf("ilvl")?.toIntOrNull()?.coerceIn(0, 8) ?: 0
+
+        fun read() {
+            if (properties?.child("pageBreakBefore")?.on == true) out += DocxBlock.PageBreak
+            inline(node)
+            // A paragraph whose end was deleted, with nothing left, is not in the final text.
+            val gone = properties?.child("rPr")?.child("del") != null
+            if (spans.isNotEmpty() || (!emitted && !gone)) flush()
+        }
+
+        private fun flush() {
+            val marker = if (!counted && list != null) numbering.next(list, level) else null
+            counted = true
+            emitted = true
+            out += DocxBlock.Paragraph(spans.toList(), heading, marker, level)
+            spans.clear()
+            length = 0
+        }
+
+        /** What comes next is not part of the line of text: close the line first. */
+        private fun between(block: DocxBlock?) {
+            if (spans.isNotEmpty()) flush()
+            if (block != null) {
+                out += block
+                emitted = true
+            }
+        }
+
+        private fun inline(node: Node) {
+            for (child in node.children) {
+                when (child.name) {
+                    "r" -> run(child)
+                    "hyperlink" -> {
+                        val rel = rels[child.attrs["id"]]?.takeIf { it.attrs["TargetMode"] == "External" }
+                        linked(child, rel?.attrs?.get("Target"))
+                    }
+                    "fldSimple" -> linked(child, HYPERLINK.find(child.attrs["instr"].orEmpty())?.groupValues?.get(1))
+                    "pPr", "del", "moveFrom", "Fallback" -> {}
+                    else -> inline(child)
+                }
+            }
+        }
+
+        private fun linked(node: Node, target: String?) {
+            val outer = link
+            link = address(target) ?: outer
+            inline(node)
+            link = outer
+        }
+
+        private fun run(run: Node) {
+            val own = run.child("rPr")
+            val inherited = sequenceOf(own) +
+                style(own?.child("rStyle")?.value).map { it.child("rPr") } +
+                style(styleId).map { it.child("rPr") }
+            fun has(name: String) = inherited.firstNotNullOfOrNull { it?.child(name) }?.on == true
+            if (has("vanish")) return
+            format = DocxSpan("", has("b"), has("i"), has("u"), has("strike") || has("dstrike"))
+            content(run)
+        }
+
+        private fun content(node: Node) {
+            for (child in node.children) {
+                when (child.name) {
+                    "t" -> add(child.text.toString())
+                    "tab" -> add("\t")
+                    "cr" -> add("\n")
+                    "noBreakHyphen" -> add("\u2011")
+                    "br" -> if (child.attrs["type"] == "page") between(DocxBlock.PageBreak) else add("\n")
+                    "fldChar" -> field(child.attrs["fldCharType"])
+                    "instrText" -> fields.lastOrNull()?.code?.let { if (it.length < 4000) it.append(child.text.take(4000)) }
+                    "drawing", "pict", "object" -> {
+                        description = ""
+                        drawing(child)
+                    }
+                    "rPr", "del", "Fallback" -> {}
+                    else -> content(child)
+                }
+            }
+        }
+
+        private fun field(type: String?) {
+            when (type) {
+                "begin" -> if (fields.size < MAX_DEPTH) fields.add(Field())
+                "separate" -> fields.lastOrNull()?.let { it.link = address(HYPERLINK.find(it.code)?.groupValues?.get(1)) }
+                "end" -> fields.removeLastOrNull()
+            }
+        }
+
+        private fun drawing(node: Node) {
+            for (child in node.children) {
+                when (child.name) {
+                    "Fallback" -> continue
+                    "docPr" -> description = child.attrs["descr"].orEmpty()
+                    "blip", "imagedata" -> {
+                        val rel = rels[child.attrs["embed"] ?: child.attrs["link"] ?: child.attrs["id"]]
+                        val target = rel?.takeIf { it.attrs["TargetMode"] != "External" }?.attrs?.get("Target")
+                        between(DocxBlock.Picture(target?.let(::inside), description))
+                    }
+                    // A text box: its paragraphs follow the line it is anchored in.
+                    "txbxContent" -> {
+                        between(null)
+                        block(child, out)
+                        continue
+                    }
+                }
+                drawing(child)
+            }
+        }
+
+        private fun add(text: String) {
+            val style = format.copy(link = fields.lastOrNull { it.link != null }?.link ?: link)
+            for (piece in text.chunked(MAX_PIECE)) {
+                val last = spans.lastOrNull()
+                // Word splits a phrase into many runs that look the same.
+                if (last != null && last.copy(text = "") == style) {
+                    spans[spans.lastIndex] = last.copy(text = last.text + piece)
+                } else {
+                    spans += style.copy(text = piece)
+                }
+                length += piece.length
+                if (length >= MAX_PIECE) flush()
+            }
+        }
+    }
+}

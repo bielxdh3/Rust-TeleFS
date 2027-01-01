@@ -132,6 +132,14 @@ class DocxTest {
         assertEquals(listOf("left", "right"), rows[1].cells.flatMap { texts(it.blocks) })
     }
 
+    // A row is one item of the screen's list: an enormous one would be drawn all at once.
+    @Test
+    fun aRowTooBigForOneItemIsListedAsItsParagraphs() {
+        val many = p("x").repeat(150)
+        val blocks = read("<w:tbl><w:tr><w:tc>$many</w:tc><w:tc>$many</w:tc></w:tr></w:tbl>")
+        assertEquals(300, paragraphs(blocks).size)
+    }
+
     @Test
     fun lineAndPageBreaks() {
         val blocks = read(
