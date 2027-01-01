@@ -198,3 +198,29 @@ async fn a_late_timer_does_not_lower_the_rate() {
     assert!(taken >= Duration::from_millis(150), "{taken:?}");
     assert!(taken < Duration::from_millis(160), "{taken:?}");
 }
+
+/// The volume's attempt budget counts time without progress, not the wait for the person's limit:
+/// eight chunks, one every thousand seconds, take about two budgets.
+#[tokio::test(start_paused = true)]
+async fn a_file_held_back_past_the_attempt_budget_is_still_sent() {
+    use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
+    let rig = Rig::new();
+    let dir = tempfile::tempdir().unwrap();
+    let vol = Volume::open(
+        dir.path(),
+        Arc::new(rig.drive("a")),
+        VolumeConfig::default(),
+    )
+    .unwrap();
+    let h = vol.create("/slow.bin").unwrap();
+    vol.write(h, 0, &vec![7; 8 * CHUNK as usize]).await.unwrap();
+    vol.close(h).unwrap();
+    rig.limits.upload.set_bytes_per_sec(CHUNK / 1000);
+
+    let start = Instant::now();
+    let report = vol.process_next().await.unwrap().unwrap();
+
+    assert!(start.elapsed() > telefs_core::queue::ATTEMPT_BUDGET);
+    assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    assert_eq!(rig.t.calls("save_file_part"), 8);
+}

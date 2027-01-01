@@ -15,13 +15,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -188,6 +191,17 @@ private fun message(found: ProxyCheck) = when (found) {
     ProxyCheck.Refused -> R.string.proxy_refused
     ProxyCheck.NoAnswer -> R.string.proxy_no_answer
     ProxyCheck.NoLoopback -> R.string.proxy_no_loopback
+}
+
+/** Said wherever the person is by then: leaving the proxy screen saves too. */
+@Composable
+fun ProxyUnsaved(close: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = close,
+        shape = RoundedCornerShape(16.dp),
+        text = { Text(stringResource(R.string.proxy_unsaved)) },
+        confirmButton = { TextButton(close) { Text(stringResource(android.R.string.ok)) } },
+    )
 }
 
 /** Shown where Telegram does not answer. */

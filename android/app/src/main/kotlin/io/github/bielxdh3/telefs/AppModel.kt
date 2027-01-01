@@ -226,6 +226,8 @@ data class AppState(
     /** The player's queue, while a file plays in [viewer]. */
     val playback: Playback? = null,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
+    /** The last proxy change could not be saved. */
+    val proxyUnsaved: Boolean = false,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -293,6 +295,8 @@ class AppModel(
     private val io: CoroutineDispatcher = Dispatchers.Unconfined,
     /** Copying a file takes long: not on [io], where the queue would wait for it. */
     private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
+    /** Saving the proxy, one save at a time: never behind the network calls that hold [io]. */
+    private val proxyIo: CoroutineDispatcher = Dispatchers.Unconfined,
     /** The Telegram sign-in; null in the demonstration. */
     private val login: Login? = null,
     /** The free bytes where a picked file is copied to. */
@@ -1343,7 +1347,18 @@ class AppModel(
 
     val proxies get() = repository.proxies
 
-    fun saveProxy(proxy: Proxy) = storage { repository.proxies.save(proxy) }
+    fun saveProxy(proxy: Proxy) {
+        scope.launch {
+            val unsaved = withContext(proxyIo) {
+                val saving = runCatching { repository.proxies.save(proxy) }
+                // A proxy that was kept and cannot be used fails too: that one is not lost.
+                saving.isFailure && runCatching { repository.proxies.load() }.getOrNull() != proxy
+            }
+            set(state.copy(proxyUnsaved = unsaved))
+        }
+    }
+
+    fun proxyUnsavedRead() = set(state.copy(proxyUnsaved = false))
 
     /** Changing the cache deletes files: not on the main thread. */
     private fun storage(act: () -> Unit) {

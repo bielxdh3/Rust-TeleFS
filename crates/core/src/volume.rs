@@ -293,6 +293,7 @@ mod preview;
 mod reuse;
 pub(crate) use preview::PREVIEW_DIR;
 mod spill;
+mod stall;
 mod sync;
 mod sync_gate;
 mod sync_merge;
@@ -540,6 +541,8 @@ struct Inner<S> {
     write_blocked: AtomicBool,
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
+    /// Bytes every upload moved to or from the remote, see [`stall`].
+    moved: AtomicU64,
     verify_uploads: AtomicBool,
     /// See [`Volume::set_upload_check_off_file`].
     check_off_file: OnceLock<std::path::PathBuf>,
@@ -1011,6 +1014,7 @@ impl<S: RemoteStorage> Volume<S> {
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
+                moved: AtomicU64::new(0),
                 verify_uploads: AtomicBool::new(false),
                 check_off_file: OnceLock::new(),
                 trash_hidden_file: OnceLock::new(),
@@ -2568,11 +2572,11 @@ impl<S: RemoteStorage> Volume<S> {
         node: NodeId,
         token: &CancellationToken,
     ) -> Result<UploadReport> {
-        let result = match tokio::time::timeout(ATTEMPT_BUDGET, self.upload(node, token)).await {
-            Ok(result) => result,
+        let result = match self.unless_stalled(self.upload(node, token)).await {
+            Some(result) => result,
             // cut: the journal entry of the part in flight stays, and the job is rescheduled
-            Err(_) => Err(CoreError::Storage(StorageError::transient(
-                "upload attempt exceeded its time budget",
+            None => Err(CoreError::Storage(StorageError::transient(
+                "upload attempt exceeded its time budget without progress",
             ))),
         };
         self.finish_attempt(node, result)
@@ -2717,6 +2721,8 @@ impl<S: RemoteStorage> Volume<S> {
         reader: R,
         dispatched_before: bool,
     ) -> std::result::Result<RemoteRef, StorageError> {
+        // the lookup is on the wire as much as the send: hung, it is cut while others move
+        let _wire = self.on_wire();
         if dispatched_before {
             match self.inner.storage.settle_part_upload(upload_id).await {
                 Ok(Some(remote)) => {
@@ -2751,6 +2757,11 @@ impl<S: RemoteStorage> Volume<S> {
         reader: R,
     ) -> std::result::Result<RemoteRef, StorageError> {
         let storage = &self.inner.storage;
+        let wire = self.on_wire();
+        let reader = stall::Metered {
+            data: reader,
+            wire: &wire,
+        };
         if !self.verifying() {
             return storage
                 .put_part_with_id_to(namespace, upload_id, len, reader)
@@ -2802,6 +2813,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             hash.update(&data);
             at += want;
+            self.on_wire().moved(want);
         }
         if hash.finalize().as_bytes() != expected {
             self.inner.storage.delete(remote).await?;
@@ -3374,10 +3386,13 @@ impl<S: RemoteStorage> Volume<S> {
             self.inner.db.tx(|c| {
                 // the original of a copied part may have gone since it was matched
                 stale = stale || (is_copy && !reuse::still_live(c, &remote)?);
-                c.execute(
+                let replaced = c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
                     (id as i64, target as i64, idx),
                 )?;
+                if !stale && replaced == 0 {
+                    Queue::progressed_tx(c, id)?;
+                }
                 let state = if stale { "obsolete" } else { "staged" };
                 let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
                 c.execute(

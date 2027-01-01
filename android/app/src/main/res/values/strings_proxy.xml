@@ -16,5 +16,6 @@
     <string name="proxy_no_answer">Telegram does not answer through this proxy.</string>
     <string name="proxy_no_loopback">This phone cannot use a proxy.</string>
     <string name="proxy_link">Telegram proxy links are not supported. Only SOCKS5 proxies work.</string>
+    <string name="proxy_unsaved">The proxy change could not be saved. It will be undone when the app restarts.</string>
     <string name="proxy_hint">Telegram is not answering. A proxy may help.</string>
 </resources>
