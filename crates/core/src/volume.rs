@@ -899,7 +899,8 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.write_blocked.store(blocked, Ordering::SeqCst);
     }
 
-    pub(crate) fn require_writable(&self) -> Result<()> {
+    /// `Err(ReadOnly)` while changes are refused ([`Volume::set_write_blocked`]).
+    pub fn require_writable(&self) -> Result<()> {
         if self.inner.write_blocked.load(Ordering::SeqCst) {
             return Err(CoreError::ReadOnly);
         }
