@@ -58,7 +58,7 @@ private fun message(reason: Refusal) = when (reason) {
     Refusal.TooBig -> R.string.zip_too_big
     Refusal.NoSpace -> R.string.zip_no_space
     Refusal.Names -> R.string.zip_names
-    Refusal.Failed -> R.string.zip_failed
+    Refusal.Failed -> R.string.unzip_failed
 }
 
 /** What is in the ZIP [file], read through [open], with the way to extract all of it or what is marked. */
@@ -89,7 +89,7 @@ fun ZipList(model: AppModel, file: Entry?, open: () -> Archive, onExtract: () ->
                     }
                 }
                 if (zip.more) {
-                    Text(stringResource(R.string.zip_partial, MAX_ZIP_ENTRIES), Modifier.padding(16.dp, 8.dp))
+                    Text(stringResource(R.string.unzip_partial, MAX_ZIP_ENTRIES), Modifier.padding(16.dp, 8.dp))
                 }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     itemsIndexed(zip.items) { index, item ->
@@ -164,7 +164,7 @@ fun UnzipDialog(unzip: Unzipper) {
         onDismissRequest = unzip::close,
         title = { Text(state.name) },
         text = { Outcome(state) },
-        confirmButton = { TextButton(unzip::close) { Text(stringResource(R.string.zip_close)) } },
+        confirmButton = { TextButton(unzip::close) { Text(stringResource(R.string.unzip_close)) } },
     )
 }
 

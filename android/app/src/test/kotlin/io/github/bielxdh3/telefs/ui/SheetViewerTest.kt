@@ -125,4 +125,14 @@ class SheetViewerTest {
         rule.waitForIdle()
         assertEquals(listOf(copy), handedOut)
     }
+
+    @Test
+    fun hiddenRowsAreNotShownAndTheScreenSaysSo() {
+        val rows = """<row r="1"><c r="A1"><v>1</v></c></row><row r="2" hidden="1"><c r="A2"><v>2</v></c></row>
+            <row r="3"><c r="A3"><v>3</v></c></row>"""
+        open(xlsx(temp("book.xlsx"), listOf("S" to worksheet(rows))))
+        waitForCell("Row 3, column A: 3")
+        rule.onNodeWithContentDescription("Row 2, column A: 2").assertDoesNotExist()
+        rule.onNodeWithText("This sheet has hidden rows or columns.").assertExists()
+    }
 }

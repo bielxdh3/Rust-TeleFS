@@ -15,6 +15,9 @@ private const val MAX_ELEMENTS = 4_000_000
 internal const val SMALL_PART = 8L * 1024 * 1024
 internal const val LARGE_PART = 64L * 1024 * 1024
 
+/** The parser holds a whole text, comment or attribute in memory: the most it takes in at one step. */
+internal const val MAX_STEP = 4L * 1024 * 1024
+
 /** A part has more bytes or elements than the app reads. */
 class TooBig : IOException()
 
@@ -32,7 +35,18 @@ fun partName(from: String, target: String): String? {
     return names.joinToString("/")
 }
 
-private class Capped(input: InputStream, private var left: Long) : FilterInputStream(input) {
+internal class Capped(
+    input: InputStream,
+    private var left: Long,
+    private val atOnce: Long = Long.MAX_VALUE,
+) : FilterInputStream(input) {
+    private var taken = 0L
+
+    /** The parser is about to be asked for its next piece. */
+    fun step() {
+        taken = 0
+    }
+
     override fun read(): Int = super.read().also { if (it >= 0) count(1) }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
@@ -40,18 +54,20 @@ private class Capped(input: InputStream, private var left: Long) : FilterInputSt
 
     private fun count(bytes: Int) {
         left -= bytes
-        if (left < 0) throw TooBig()
+        taken += bytes
+        if (left < 0 || taken > atOnce) throw TooBig()
     }
 }
 
 /** One XML part, read forwards. */
-internal class Elements(private val parser: XmlPullParser) {
+internal class Elements(private val parser: XmlPullParser, private val input: Capped) {
     private var count = 0
 
     val name: String get() = parser.name
     val depth: Int get() = parser.depth
 
     fun next(): Int {
+        input.step()
         val event = parser.next()
         if (event == XmlPullParser.START_TAG) {
             if (parser.depth > MAX_DEPTH) throw IOException("nested too deep")
@@ -90,7 +106,10 @@ internal class Elements(private val parser: XmlPullParser) {
         ?.let(parser::getAttributeValue)
 
     /** The text of an element that has no elements of its own. */
-    fun text(): String = parser.nextText()
+    fun text(): String {
+        input.step()
+        return parser.nextText()
+    }
 }
 
 internal class Parts(file: File) : Closeable {
@@ -100,18 +119,19 @@ internal class Parts(file: File) : Closeable {
 
     fun <T> xml(name: String, most: Long = SMALL_PART, read: (Elements) -> T): T {
         val entry = zip.getEntry(name) ?: throw IOException("missing part")
-        return Capped(zip.getInputStream(entry), most).use { input ->
+        return Capped(zip.getInputStream(entry), most, MAX_STEP).use { input ->
             val parser = Xml.newPullParser()
             // Android turns it on: a document type further down would still define entities.
             parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
             parser.setInput(input, null)
             // A document type can define entities that grow without end: Office files have none.
             while (true) {
+                input.step()
                 val event = parser.nextToken()
                 if (event == XmlPullParser.DOCDECL) throw IOException("document type")
                 if (event == XmlPullParser.START_TAG || event == XmlPullParser.END_DOCUMENT) break
             }
-            read(Elements(parser))
+            read(Elements(parser, input))
         }
     }
 
