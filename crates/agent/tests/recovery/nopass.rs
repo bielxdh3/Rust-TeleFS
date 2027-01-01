@@ -153,6 +153,8 @@ async fn a_pc_that_had_the_drive_locked_opens_it_once_another_removes_the_passwo
     let channel = owner.channel(&id).id;
 
     // One was unlocked there once, one is only added.
+    let added = pc(&telegram).await;
+    let unopened = added.add(Some(channel)).await;
     let mut other = pc(&telegram).await;
     let theirs = other.add(Some(channel)).await;
     other.encrypt(&theirs, true).await;
@@ -166,6 +168,11 @@ async fn a_pc_that_had_the_drive_locked_opens_it_once_another_removes_the_passwo
     assert!(other.info(&theirs).await.password_removed);
     assert_eq!(read(&other.volume(), "/old.txt").await, b"from before");
     other.agent.shutdown().await;
+
+    added.mount(&unopened).await;
+    assert!(added.info(&unopened).await.password_removed);
+    assert_eq!(read(&added.volume(), "/old.txt").await, b"from before");
+    added.agent.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -266,7 +273,10 @@ async fn a_drive_without_a_password_refuses_what_needs_one() {
     let refused = pc.remove_password(&plain, OLD).await.unwrap_err();
     assert_eq!(refused.message, NO_PASSWORD);
 
-    let id = pc.encrypted_drive().await;
+    // the same drive from here on: a second one would want the same letter
+    let id = plain;
+    pc.encrypt(&id, true).await;
+    pc.mount(&id).await;
     write_file(&pc.volume(), "/old.txt", b"from before").await;
     settled(&pc, &id).await;
     pc.unmount(&id).await;
