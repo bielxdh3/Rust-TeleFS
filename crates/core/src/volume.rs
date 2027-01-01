@@ -289,6 +289,8 @@ impl<S: RemoteStorage> Drop for Claim<S> {
 
 mod bundle;
 mod direct;
+#[cfg(test)]
+mod direct_tests;
 mod dirty;
 #[cfg(test)]
 mod future_sizes;
@@ -497,6 +499,8 @@ struct Inner<S> {
     write_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
     upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Direct upload (see `direct.rs`).
+    direct: direct::DirectCopies,
     /// Parts a waiting writer sent out and that go on without it (see `spill.rs`).
     spill_windows: Mutex<HashMap<NodeId, Arc<spill::SpillWindow>>>,
     /// The parts writers left on the network (see [`Volume::stop_part_uploads`]).
@@ -904,13 +908,17 @@ impl<S: RemoteStorage> Volume<S> {
         if let Some(space) = &cfg.free_space {
             cache = cache.with_disk_reserve(cfg.disk_free_reserve_percent, space.clone());
         }
-        if cfg.memory_staging {
-            cache = cache.with_memory_staging(write_buffer_stats.clone(), cfg.ram_budget.clone());
-        }
+        cache = if cfg.memory_staging {
+            cache.with_memory_staging(write_buffer_stats.clone(), cfg.ram_budget.clone())
+        } else {
+            cache.with_direct_staging(write_buffer_stats.clone())
+        };
         if let Some(sparse) = &cfg.sparse {
             cache = cache.with_sparse_files(sparse.clone());
         }
         cache.upgrade_legacy_dirty(cfg.block_size)?;
+        // first: a direct copy left half way goes whole, it is not a file that lost its bytes
+        direct::recover(&db)?;
         cache.recover_volatile_entries()?;
         let queue = Queue::new(db.clone(), cfg.queue);
         // Every dirty cache entry must have a job (a crash may have hit between the two steps).
@@ -1042,6 +1050,7 @@ impl<S: RemoteStorage> Volume<S> {
                 guards: Mutex::default(),
                 write_locks: Mutex::default(),
                 upload_locks: Mutex::default(),
+                direct: Default::default(),
                 spill_windows: Mutex::default(),
                 spill_tasks: Mutex::default(),
                 node_cancels: Mutex::default(),
@@ -1336,6 +1345,9 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             false
         };
+        // a copy still arriving under that name is cancelled: there is no file to replace yet
+        let replacing_file = replacing_file
+            && !self.direct_cancel_node(self.inner.catalog.lookup(parent.id, name)?.id);
         let (moved, replaced) = if replacing_file {
             // A RAM-only source cannot replace a published file: the catalog would then name bytes
             // that a crash discards, and nothing is staged on disk in RAM mode. The replacement
@@ -1390,6 +1402,10 @@ impl<S: RemoteStorage> Volume<S> {
     fn delete_node(&self, id: NodeId, node: Node, within: Option<(NodeId, NodeId)>) -> Result<()> {
         let started = Instant::now();
         self.ensure_not_remote_view(&node)?;
+        // a copy under way is cancelled, not deleted: nothing of it goes to the trash
+        if self.direct_cancel_node(node.id) {
+            return Ok(());
+        }
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
         // one commit for the rows; the local copy goes only once it is in, or a failed commit
@@ -1554,6 +1570,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// marked unsynced, so recovery after a power loss never trusts it blindly.
     /// The handle is released even when queueing fails (the error is still returned).
     pub fn close(&self, h: Handle) -> Result<()> {
+        self.direct_release(h, true);
         let finished = self.finish_writes(h);
         let id = lock(&self.inner.handles)
             .remove(&h.0)
@@ -1590,6 +1607,9 @@ impl<S: RemoteStorage> Volume<S> {
         // no write can begin between this check and the promotion
         let guard = self.guard(id);
         let _lock = lock(&guard);
+        if self.direct_live(id).is_some() {
+            return Ok(()); // its own task sends it, never the queue
+        }
         if self.being_written(id, None) {
             return Ok(()); // its writer queues it when done
         }
@@ -1608,6 +1628,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Release a handle the application never closed (a forced unmount). If it changed the file,
     /// the content may be half copied: it stays here as `unverified` until the user decides.
     pub fn abandon(&self, h: Handle) -> Result<()> {
+        self.direct_release(h, false);
         let OpenHandle {
             node: id, wrote, ..
         } = lock(&self.inner.handles)
@@ -1694,7 +1715,7 @@ impl<S: RemoteStorage> Volume<S> {
             // the guard at each promotion, as one may begin at any time before
             if entry.volatile {
                 let _lock = lock(&guard);
-                if !self.being_written(id, Some(h)) {
+                if !self.being_written(id, Some(h)) && self.direct_live(id).is_none() {
                     self.inner.queue.promote(id)?;
                 }
                 if let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
@@ -1728,6 +1749,9 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// The last user handle of a file is closing: make what it changed durable and complete.
     pub fn settle_writes(&self, h: Handle) -> Result<()> {
+        if self.direct_release(h, true) {
+            return Ok(()); // the copy did not make it: nothing of it is left
+        }
         let owes = lock(&self.inner.handles)
             .get(&h.0)
             .map(|open| open.wrote || open.creating)
@@ -1833,6 +1857,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// already on the network are not stopped here (see [`Volume::stop_part_uploads`]). Calling
     /// it again has no further effect.
     pub fn quiesce(&self) {
+        self.interrupt_direct_copies();
         self.inner.quiesce.cancel();
     }
 
@@ -2009,6 +2034,10 @@ impl<S: RemoteStorage> Volume<S> {
         let write = self.write_until(h, offset, data, &stop, &mut applied, &mut partial);
         let result = stoppable(token, &stop, write).await;
         if token.is_cancelled() && result.is_err() {
+            // a direct copy given up is gone whole
+            if self.direct_cancel_node(*id.as_ref().map_err(|_| CoreError::Cancelled)?) {
+                return Err(CoreError::Cancelled);
+            }
             if applied > 0 {
                 self.hold_partial_write(id?)?;
             }
@@ -2053,8 +2082,34 @@ impl<S: RemoteStorage> Volume<S> {
             self.ensure_not_remote_view(&self.file(id)?)?;
             return Ok(()); // nothing to change: no download, no dirty data
         }
+        let direct = self.direct_write(id, offset, data.len() as u64)?;
+        let result = self
+            .write_chunks(h, id, offset, data, stop, applied, partial, direct.clone())
+            .await;
+        match (result, direct) {
+            (Err(error), Some(copy)) => Err(self.direct_write_failed(&copy, error)),
+            (result, _) => result,
+        }
+    }
+
+    /// The rest of [`Volume::write_until`], for the direct copy `direct` when it is one.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_chunks(
+        &self,
+        h: Handle,
+        id: NodeId,
+        offset: u64,
+        data: &[u8],
+        stop: &CancellationToken,
+        applied: &mut usize,
+        partial: &mut Option<PartialWrite<S>>,
+        mut direct: Option<Arc<direct::DirectCopy>>,
+    ) -> Result<()> {
+        // a direct copy lives in RAM on any drive; its writes are not serialised, as one waiting
+        // for a part slot must not hold up the write that completes an earlier part
+        let ram = self.inner.cfg.memory_staging;
         // a split write hands this to `partial`, which outlives this call
-        let mut writer = if self.inner.cfg.memory_staging {
+        let mut writer = if ram && direct.is_none() {
             Some(self.lock_writer(id, stop).await?)
         } else {
             None
@@ -2067,7 +2122,7 @@ impl<S: RemoteStorage> Volume<S> {
             ensure_running(stop)?;
             wait.reset();
             let write_offset = offset + written as u64;
-            let chunk_len = if self.inner.cfg.memory_staging {
+            let chunk_len = if ram || direct.is_some() {
                 let in_part = write_offset % part_size;
                 ((part_size - in_part).min((data.len() - written) as u64)) as usize
             } else {
@@ -2088,6 +2143,13 @@ impl<S: RemoteStorage> Volume<S> {
                 });
             }
             let chunk = &data[written..written + chunk_len];
+            if let Some(copy) = &direct
+                && !self
+                    .direct_slot(copy, write_offset / part_size, stop)
+                    .await?
+            {
+                direct = None;
+            }
             loop {
                 ensure_running(stop)?;
                 self.hook("write.step");
@@ -2106,7 +2168,9 @@ impl<S: RemoteStorage> Volume<S> {
                                 waiting_logged = true;
                             }
                             let started = Instant::now();
-                            let result = self.make_room(id, &mut wait, &keep, refusal, stop).await;
+                            let result = self
+                                .make_write_room(id, &mut wait, &keep, refusal, stop, &direct)
+                                .await;
                             self.inner
                                 .write_buffer_stats
                                 .add_buffer_wait(started.elapsed());
@@ -2119,7 +2183,9 @@ impl<S: RemoteStorage> Volume<S> {
                             waiting_logged = true;
                         }
                         let started = Instant::now();
-                        let result = self.make_room(id, &mut wait, &keep, refusal, stop).await;
+                        let result = self
+                            .make_write_room(id, &mut wait, &keep, refusal, stop, &direct)
+                            .await;
                         self.inner
                             .write_buffer_stats
                             .add_buffer_wait(started.elapsed());
@@ -2127,9 +2193,41 @@ impl<S: RemoteStorage> Volume<S> {
                     }
                 }
             }
+            if let Some(copy) = &direct {
+                copy.applied(write_offset, chunk_end);
+            }
             *applied += chunk_len;
         }
         Ok(())
+    }
+
+    /// [`Volume::make_room`], which a direct copy also stops waiting in once it has ended.
+    async fn make_write_room(
+        &self,
+        id: NodeId,
+        wait: &mut Backoff,
+        keep: &[u64],
+        refusal: dirty::Refusal,
+        stop: &CancellationToken,
+        direct: &Option<Arc<direct::DirectCopy>>,
+    ) -> Result<()> {
+        // pinned where it is: moved into the `select!` it would be held twice
+        let room = std::pin::pin!(self.make_room(id, wait, keep, refusal, stop));
+        let Some(copy) = direct else {
+            return room.await;
+        };
+        if !copy.live() {
+            copy.check()?;
+            return room.await; // an ordinary file from here on
+        }
+        copy.waiting(true); // what others free counts as progress meanwhile
+        let result = tokio::select! {
+            biased;
+            () = copy.stopped() => copy.check(),
+            r = room => r,
+        };
+        copy.waiting(false);
+        result
     }
 
     /// [`Volume::fetch_blocks`], which a writer stops waiting for once it is stopped: the
@@ -2192,6 +2290,10 @@ impl<S: RemoteStorage> Volume<S> {
         ensure_running(stop)?;
         if len > MAX_FILE_SIZE {
             return Err(CoreError::TooLarge);
+        }
+        // a size other than the declared one: not written from start to end after all
+        if !by_import && self.direct_live(id).is_some_and(|copy| !copy.declared(len)) {
+            self.direct_leave(id, true)?;
         }
         let _writer = if !by_import && self.inner.cfg.memory_staging {
             Some(self.lock_writer(id, stop).await?)
@@ -2861,7 +2963,7 @@ impl<S: RemoteStorage> Volume<S> {
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
         if token.is_cancelled() {
-            self.inner.queue.requeue(id)?;
+            self.requeue(id)?;
             return Ok(UploadOutcome::Cancelled);
         }
         let node_cancel = self.node_cancel(id);
@@ -2877,7 +2979,8 @@ impl<S: RemoteStorage> Volume<S> {
             }
             // mid split write the upload still runs, as the writer may need its RAM; it publishes
             // nothing while `partial_write` is set
-            if !st.partial_write && self.held_for_writer(id)? {
+            // a direct copy is sent while its writer waits for it
+            if !st.partial_write && self.direct_live(id).is_none() && self.held_for_writer(id)? {
                 return Ok(UploadOutcome::Cancelled);
             }
             match self.inner.catalog.get(id) {
@@ -3035,7 +3138,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
 
             if token.is_cancelled() {
-                self.inner.queue.requeue(id)?;
+                self.requeue(id)?;
                 return Ok(UploadOutcome::Cancelled);
             }
             let reader = || {
@@ -3075,7 +3178,7 @@ impl<S: RemoteStorage> Volume<S> {
                 {
                     Some(permit) => permit,
                     None => {
-                        self.inner.queue.requeue(id)?;
+                        self.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
                 };
@@ -3084,7 +3187,7 @@ impl<S: RemoteStorage> Volume<S> {
                     .add_permit_wait(permit_started.elapsed());
                 if token.is_cancelled() {
                     drop(permit);
-                    self.inner.queue.requeue(id)?;
+                    self.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
                 let (paused_now, _finishing) = self.pause_gate(id, attempt.len);
@@ -3177,7 +3280,7 @@ impl<S: RemoteStorage> Volume<S> {
             .collect();
         for idx in 0..nparts {
             if token.is_cancelled() {
-                self.inner.queue.requeue(id)?;
+                self.requeue(id)?;
                 return Ok(UploadOutcome::Cancelled);
             }
             if node_cancel.is_cancelled() {
@@ -3287,6 +3390,7 @@ impl<S: RemoteStorage> Volume<S> {
             let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
             drop(checking);
             let (remote, h, place) = if let Some(source) = reused {
+                self.direct_resumed(id, len);
                 (source.remote, source.hashes, source.place)
             } else {
                 let (reader, hashes) = match reader() {
@@ -3305,13 +3409,13 @@ impl<S: RemoteStorage> Volume<S> {
                 {
                     Some(permit) => permit,
                     None => {
-                        self.inner.queue.requeue(id)?;
+                        self.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
                 };
                 if token.is_cancelled() {
                     drop(permit);
-                    self.inner.queue.requeue(id)?;
+                    self.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
                 // held until the part is recorded, so the file shows "pausing" until then
@@ -3329,6 +3433,24 @@ impl<S: RemoteStorage> Volume<S> {
                         hashes: hashes.clone(),
                     },
                 );
+                let known = match self.direct_live(id) {
+                    Some(_) => match self.part_hashes(
+                        id,
+                        &node,
+                        &ent,
+                        &rv,
+                        &guard,
+                        epoch0,
+                        (offset, len, bs),
+                        upload_id,
+                        idx,
+                    ) {
+                        Ok(hashes) => Some(hashes),
+                        Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                        Err(e) => return Err(e),
+                    },
+                    None => None,
+                };
                 // Record the attempt as possibly dispatched in one durable commit before the
                 // call. If we crash in the gap before sending, recovery first settles this
                 // identity and safely sends it when the remote has no copy.
@@ -3352,6 +3474,9 @@ impl<S: RemoteStorage> Volume<S> {
                             overhead as i64,
                         ),
                     )?;
+                    if let Some(known) = &known {
+                        spill::note_hashes_tx(c, upload_id, known)?;
+                    }
                     Ok(())
                 })?;
                 // Only a deleted or replaced node cancels this future once started: the journal
@@ -3452,7 +3577,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
 
         if token.is_cancelled() {
-            self.inner.queue.requeue(id)?;
+            self.requeue(id)?;
             return Ok(UploadOutcome::Cancelled);
         }
 
@@ -3474,8 +3599,11 @@ impl<S: RemoteStorage> Volume<S> {
         // The cache copy is dropped right after the publish when no clean copy is kept, so the
         // publish must be on disk first (F10). Otherwise a lost publish leaves the bytes cached
         // and queued, and a plain commit is enough.
-        let discards_cache =
-            !self.inner.cache.read_cache_enabled() || self.inner.cache.memory_staging_enabled();
+        // a direct copy is durable once this returns, and keeps no copy here
+        let direct = self.direct_live(id).is_some();
+        let discards_cache = direct
+            || !self.inner.cache.read_cache_enabled()
+            || self.inner.cache.memory_staging_enabled();
         self.hook("upload.publish");
         self.inner.db.tx_as(discards_cache, |c| {
             // shorter than a previous attempt: parts past the end are garbage
@@ -3483,14 +3611,27 @@ impl<S: RemoteStorage> Volume<S> {
                 "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND state = 'staged' AND idx >= ?3",
                 (id as i64, target as i64, nparts as i64),
             )?;
-            publish(c, id, node.version, size, nparts as u32)
+            publish(c, id, node.version, size, nparts as u32)?;
+            if direct {
+                // the file is there: nothing left to complete, clean up or keep cached
+                Cache::forget_tx(c, id)?;
+                c.execute("DELETE FROM direct_copies WHERE node = ?1", [id as i64])?;
+                c.execute(
+                    "UPDATE nodes SET content_lost = 0 WHERE id = ?1",
+                    [id as i64],
+                )?;
+            }
+            Ok(())
         })?;
         self.hook("upload.published");
         self.unpin_part_size(id);
         st.staged = false;
         st.unsynced = false;
-        if !self.inner.cache.read_cache_enabled() || self.inner.cache.memory_staging_enabled() {
+        if discards_cache {
             self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
+        }
+        if direct {
+            self.direct_done(id);
         }
         Ok(UploadOutcome::Confirmed)
     }
@@ -3524,6 +3665,14 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(UploadOutcome::Dropped)
     }
 
+    /// Put a job back in the queue; a direct copy never was in it.
+    fn requeue(&self, id: NodeId) -> Result<()> {
+        if self.direct_live(id).is_some() {
+            return Ok(());
+        }
+        self.inner.queue.requeue(id)
+    }
+
     fn superseded(&self, id: NodeId) -> Result<UploadOutcome> {
         match self.inner.catalog.get(id) {
             Err(CoreError::NotFound) => self.drop_job(id),
@@ -3536,7 +3685,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.inner.cache.write_pending(id)? {
                     self.inner.queue.mark_unverified(id)?;
                 } else {
-                    self.inner.queue.requeue(id)?;
+                    self.requeue(id)?;
                 }
                 Ok(UploadOutcome::Superseded)
             }
@@ -3576,10 +3725,16 @@ impl<S: RemoteStorage> Volume<S> {
                     |r| r.get(0),
                 )?;
                 if !exists {
+                    // the attempt of a direct copy says how long it is kept, and what it holds
                     c.execute(
                         "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
-                                           block_size, block_hashes, overhead, obsolete_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, zeroblob(32), ?6, 'obsolete', ?7, X'', ?8, ?9)",
+                                           block_size, block_hashes, overhead, obsolete_at,
+                                           content_hash, keep_until)
+                         SELECT ?1, ?2, ?3, ?4, ?5, COALESCE(a.hash, zeroblob(32)), ?6, 'obsolete',
+                                ?7, COALESCE(a.block_hashes, X''), ?8,
+                                CASE WHEN a.keep_until > 0 THEN 0 ELSE ?9 END,
+                                a.content_hash, a.keep_until
+                         FROM upload_attempts a WHERE a.upload_id = ?10",
                         (
                             id as i64,
                             attempt.version as i64,
@@ -3590,6 +3745,7 @@ impl<S: RemoteStorage> Volume<S> {
                             attempt.block_size as i64,
                             attempt.overhead as i64,
                             now_ms(),
+                            attempt.upload_id.as_bytes().as_slice(),
                         ),
                     )?;
                 }
@@ -3725,9 +3881,10 @@ impl<S: RemoteStorage> Volume<S> {
             let mut st = c.prepare(
                 "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
                    AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)
+                   AND remote_ref NOT IN (SELECT remote_ref FROM parts WHERE keep_until > ?2)
                  GROUP BY remote_ref ORDER BY MIN(id) LIMIT ?1",
             )?;
-            let rows = st.query_map([limit as i64], |r| Ok(RemoteRef(r.get(0)?)))?;
+            let rows = st.query_map([limit as i64, now_ms()], |r| Ok(RemoteRef(r.get(0)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
         let mut deleted = 0;
@@ -3791,9 +3948,10 @@ impl<S: RemoteStorage> Volume<S> {
                            AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)",
                         [&remote.0],
                     )?,
+                    // what a direct copy sent is never given up on (`keep_until` marks it)
                     Err(_) => c.execute(
                         "UPDATE parts SET attempts = attempts + 1 WHERE remote_ref = ?1
-                           AND state = 'obsolete' AND attempts < 10
+                           AND state = 'obsolete' AND attempts < 10 AND keep_until = 0
                            AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)",
                         [&remote.0],
                     )?,

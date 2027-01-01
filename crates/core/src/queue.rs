@@ -335,7 +335,8 @@ impl Queue {
                 "SELECT COUNT(*),
                         COALESCE(SUM(j.paused = 1 OR j.state IN ('failed', 'unverified')), 0)
                  FROM upload_jobs j JOIN cache_entries e ON e.node = j.node
-                 WHERE e.dirty = 1 AND e.volatile = 1 AND j.state <> 'remote_confirmed'",
+                 WHERE e.dirty = 1 AND e.volatile = 1 AND j.state <> 'remote_confirmed'
+                   AND j.node NOT IN (SELECT node FROM direct_copies)",
                 [],
                 |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
             )?)

@@ -180,7 +180,11 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts; DELETE FROM bundle_members;
+            // a file still being copied in is no part of the drive: nothing of it is saved
+            "DELETE FROM parts WHERE node IN (SELECT node FROM direct_copies);
+             UPDATE nodes SET deleted = 1 WHERE id IN (SELECT node FROM direct_copies);
+             DELETE FROM direct_copies;
+             DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts; DELETE FROM bundle_members;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
@@ -571,6 +575,33 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS parts_node ON parts(node, version, idx);
          CREATE INDEX IF NOT EXISTS bundle_members_node ON bundle_members(node);
          CREATE INDEX IF NOT EXISTS parts_staged ON parts(len) WHERE state = 'staged';",
+    )?;
+    // Direct upload, all additive so that an older release ignores it. `direct_copies`: files
+    // still being copied in, removed whole if they never publish. `keep_until`: until when what
+    // such a copy sent is kept for a new one. The hashes say what an unanswered send holds.
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS direct_copies(node INTEGER PRIMARY KEY)")?;
+    for (table, column, kind) in [
+        ("parts", "keep_until", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "upload_attempts",
+            "keep_until",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("upload_attempts", "hash", "BLOB"),
+        ("upload_attempts", "block_hashes", "BLOB"),
+        ("upload_attempts", "content_hash", "BLOB"),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS parts_kept ON parts(remote_ref) WHERE keep_until > 0",
     )?;
     tx.commit()?;
     Ok(())
