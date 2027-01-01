@@ -96,13 +96,12 @@ fn direction(ui: &mut egui::Ui, limit: &mut SpeedLimit, switch: &str, field: &st
         let danger = Palette::current(ui.ctx()).danger;
         ui.label(egui::RichText::new(tr(why).into_owned()).color(danger));
     }
-    ui.data_mut(|data| match draft {
-        Some(draft) => {
+    ui.data_mut(|data| {
+        if let Some(draft) = draft {
             data.insert_temp(id, draft);
+        } else {
+            data.remove_temp::<(String, Option<&'static str>)>(id);
         }
-        None => data
-            .remove_temp::<(String, Option<&'static str>)>(id)
-            .map_or((), drop),
     });
 }
 
