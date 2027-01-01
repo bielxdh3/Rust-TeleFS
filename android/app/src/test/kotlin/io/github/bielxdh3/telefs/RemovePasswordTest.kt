@@ -21,7 +21,7 @@ private class Idle : Cancellation(NoHandle) {
 }
 
 /** Holds what is sent to it until [run]. */
-private class Held : CoroutineDispatcher() {
+private class RemovalQueue : CoroutineDispatcher() {
     private val waiting = ArrayDeque<Runnable>()
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
@@ -133,7 +133,7 @@ class RemovePasswordTest {
 
     @Test
     fun itCannotBeSentTwiceWhileItRuns() {
-        val held = Held()
+        val held = RemovalQueue()
         val model = AppModel(repository, copies = held)
         model.qrScanned()
         held.run()
