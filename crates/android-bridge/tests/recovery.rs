@@ -17,6 +17,9 @@ use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+#[path = "recovery/nopass.rs"]
+mod nopass;
+
 const HEAD: &str = "telefs:1 head ";
 const FIRST: &str = "first-password";
 const SECOND: &str = "second-password";
