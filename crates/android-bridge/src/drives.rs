@@ -463,6 +463,9 @@ impl<T: Transport> Registry<T> {
         let token = cancel.token();
         let gate = self.gate(id);
         let _turn = wait(cancellable(&token, gate.lock()))?;
+        if self.used_by_another(&record, &token)? {
+            return Err(ErrorCode::InUse.into());
+        }
         self.delete_channel(channel_of(&record), &token)?;
         self.drop_local(id, DELETED, forget)
     }
@@ -519,6 +522,27 @@ impl<T: Transport> Registry<T> {
             }
         }
         Err(error.into())
+    }
+
+    /// Whether another drive here keeps folder files in `record`'s channel, now or before: the PC
+    /// can set that up, and deleting the channel would take them. A drive's routes are here once it
+    /// was opened; before that its latest file list has them, unless it is encrypted.
+    fn used_by_another(&self, record: &DriveRecord, token: &CancellationToken) -> Result<bool> {
+        let uses = |routing: &RemoteRouting| {
+            (routing.folder_channels.values().map(|route| route.channel))
+                .chain(routing.known_channels.iter().copied())
+                .any(|channel| channel.id == record.channel_id)
+        };
+        for other in self.drives()?.iter().filter(|other| other.id != record.id) {
+            if uses(&load_routing(&self.folder(&other.id))?) {
+                return Ok(true);
+            }
+            let latest = self.head(channel_of(other), token)?;
+            if latest.is_some_and(|(_, head)| uses(&head.routing)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Stop the drive's uploads, close it and delete what is here. The caller holds its gate.

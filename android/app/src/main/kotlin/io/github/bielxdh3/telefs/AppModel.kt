@@ -64,7 +64,7 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 class DriveNotReady : Exception()
 
 /** Why the open drive was not removed or deleted. */
-enum class RemoveNote { Unsent, Unreachable, Busy, Failed }
+enum class RemoveNote { Unsent, Unreachable, Busy, InUse, Failed }
 
 enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed, Copied, CopyFailed }
 
@@ -1270,6 +1270,7 @@ class AppModel(
                     say(
                         when ((failure as? BridgeException.Failed)?.code) {
                             "unsent" -> RemoveNote.Unsent
+                            "in_use" -> RemoveNote.InUse
                             "network_timeout", "network_transient" -> RemoveNote.Unreachable
                             else -> RemoveNote.Failed
                         },
