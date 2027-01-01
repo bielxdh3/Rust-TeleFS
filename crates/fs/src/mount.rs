@@ -21,6 +21,7 @@ use winfsp_sys as w;
 use winfsp_sys::{Api, FspFileSystem};
 
 use crate::adapter::{self, Shared};
+use crate::probe::Probe;
 use crate::{security, translate};
 
 struct OwnedInterface(Box<w::FsInterface>);
@@ -64,6 +65,8 @@ pub struct MountOptions {
     /// gives up on a dead file system process. WinFsp enforces 60_000..=600_000; `None` keeps its
     /// default (5 min). Test hosts use the minimum so a hung server is released quickly.
     pub irp_timeout_ms: Option<u32>,
+    /// Test hosts only: watches callbacks and may answer them.
+    pub probe: Option<Probe>,
 }
 
 impl Default for MountOptions {
@@ -76,6 +79,7 @@ impl Default for MountOptions {
             drain_timeout: Duration::from_secs(10),
             debug_log: false,
             irp_timeout_ms: None,
+            probe: None,
         }
     }
 }
@@ -405,6 +409,7 @@ impl<S: RemoteStorage> Mount<S> {
             contexts: adapter::ContextRegistry::default(),
             append_locks: Default::default(),
             reads_stop: tokio::sync::watch::channel(false).0,
+            probe: opts.probe.clone(),
         });
 
         let mut vp = w::VolumeParams::zeroed();

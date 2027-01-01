@@ -34,6 +34,8 @@ pub enum Command {
     /// Refuse every change from now on, as a drive whose login is not confirmed yet does;
     /// answer `BLOCKED`.
     Block,
+    /// Drive the callback probe (see the host binary); the words of the line.
+    Probe(Vec<String>),
     /// Unmount and exit; answer `BYE drained=<bool> left=<n>`.
     Quit,
     Unknown(String),
@@ -46,7 +48,15 @@ pub fn parse_command(line: &str) -> Command {
         "listings" => Command::Listings,
         "block" => Command::Block,
         "quit" => Command::Quit,
-        other => Command::Unknown(other.to_owned()),
+        other => {
+            let words: Vec<String> = other.split_whitespace().map(str::to_owned).collect();
+            match words.first().map(String::as_str) {
+                Some("rule" | "release" | "held" | "clear" | "log" | "mark") => {
+                    Command::Probe(words)
+                }
+                _ => Command::Unknown(other.to_owned()),
+            }
+        }
     }
 }
 
