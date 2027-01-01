@@ -108,8 +108,15 @@ class UploadService : Service() {
                 override fun timedOut(unsent: Boolean) {
                     uploading = false
                     stopped(unsent)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    if (LiveJobs.jobs.isEmpty()) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    } else {
+                        // One begun while the sending was stopping: it keeps the service.
+                        front = 0
+                        showJobs()
+                        manager.cancel(PROGRESS_ID)
+                    }
                 }
             },
             UploadHost.io,
@@ -204,7 +211,12 @@ class UploadService : Service() {
     private fun stopJobs(how: JobEnd) {
         val stopping = LiveJobs.jobs.toList()
         if (stopping.isEmpty()) return
+        // Not shown one by one as each goes: the foreground may no longer be allowed.
+        LiveJobs.changed = {}
+        ticking?.cancel()
         stopping.forEach { it.stop(how) }
+        manager.cancel(JOB_ID)
+        LiveJobs.changed = ::showJobs
         val warning = jobBuilder().setContentTitle(text(R.string.zipjob_stopped))
             .setContentText(text(R.string.zipjob_stopped_text)).setAutoCancel(true)
         manager.notify(JOB_STOPPED_ID, warning.build())
@@ -407,6 +419,11 @@ class UploadService : Service() {
             context.startForegroundService(Intent(context, UploadService::class.java).setAction(JOB)) != null
         } catch (refused: IllegalStateException) {
             false
+        }
+
+        /** Removes a job's notification that a process which died left in the shade. */
+        fun clearJob(context: Context) {
+            if (LiveJobs.jobs.isEmpty()) context.getSystemService(NotificationManager::class.java).cancel(JOB_ID)
         }
 
         /** Removes what a paused, failed or waiting queue left in the shade. */

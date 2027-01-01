@@ -197,8 +197,9 @@ class MainActivity : ComponentActivity() {
         }
         viewModel.model.onEmptyQueue = { UploadService.clearProgress(this) }
         viewModel.model.onZipJob = {
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) askForUploadNotifications(0)
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) askForUploadNotifications(ASK_FOR_JOB)
         }
+        UploadService.clearJob(this)
         viewModel.model.reconcile()
         val lock = viewModel.lock(this)
         viewModel.model.onSave = { file ->
@@ -351,6 +352,8 @@ class MainActivity : ComponentActivity() {
     // A refused permission does not stop the service, only its notification.
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // A ZIP job asked: the service is up for it already, and nothing is said about the battery.
+        if (requestCode == ASK_FOR_JOB) return
         UploadService.start(this)
         askBatteryExemption()
     }
@@ -380,6 +383,9 @@ class MainActivity : ComponentActivity() {
         const val APP_LOCK = "app_lock"
         const val HIDE_NAME = "hide_name"
         private const val BATTERY_ASKED = "battery_asked"
+
+        /** The request code of a ZIP job's question about notifications; uploads ask with 0. */
+        private const val ASK_FOR_JOB = 1
         const val MOBILE_DATA = "mobile_data"
         const val BACKGROUND_BACKUP = "background_backup"
         const val THUMBNAILS = "thumbnails"
