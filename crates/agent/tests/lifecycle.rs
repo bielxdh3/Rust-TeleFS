@@ -12307,7 +12307,7 @@ async fn a_file_list_in_a_newer_format_refuses_the_deletion() {
     for older_list in [true, false] {
         let fx = fixture(fast(), true).await;
         let target = add(&fx.agent, "target", "X:").await;
-        let other = add(&fx.agent, "other", "Y:").await;
+        let other = add(&fx.agent, "borrower", "Y:").await;
         let channel = channel_of(&fx, &target.id);
         let theirs = channel_of(&fx, &other.id);
         if older_list {
@@ -12326,6 +12326,7 @@ async fn a_file_list_in_a_newer_format_refuses_the_deletion() {
 
         let message = answer.expect_err("a newer list was passed over").message;
         assert!(message.contains("newer"), "{message}");
+        assert!(message.contains("borrower"), "{message}");
         assert_eq!(fx.transport.calls("delete_channel"), 0);
         assert!(on_telegram(&fx, channel).await);
     }
