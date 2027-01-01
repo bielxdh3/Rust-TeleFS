@@ -16,7 +16,7 @@ import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NoHandle
 import uniffi.telefs_android_bridge.SyncState
 
-private class Store : AndroidSecretStore {
+private class RemovalStore : AndroidSecretStore {
     val entries = mutableMapOf<String, ByteArray>()
     override fun get(key: String) = entries[key]
     override fun put(key: String, value: ByteArray) {
@@ -91,8 +91,8 @@ private class OneDrive : DriveRegistry(NoHandle) {
 /** What the phone keeps to open a drive with, once its password is removed. */
 class RemovePasswordBridgeTest {
     private val registry = OneDrive()
-    private val secrets = Store()
-    private val remembered = Store()
+    private val secrets = RemovalStore()
+    private val remembered = RemovalStore()
     private val passwords = RememberedPasswords(remembered, { false }, {})
     private val repository =
         BridgeRepository(registry, NoDriveKeys, passwords, recoverySecrets = secrets, cancellations = { Quiet() })
