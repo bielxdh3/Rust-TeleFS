@@ -45,7 +45,7 @@ class ArchiveLaterTest {
 
     private fun folder(id: Int, name: String, parent: Int?) = Entry(id, name, parent, true, 0, LocalDate.EPOCH, false)
 
-    private val archive = listOf(folder(900, ARCHIVE_FOLDER, null), folder(901, ARCHIVE_MARK, 900))
+    private val archiveFolders = listOf(folder(900, ARCHIVE_FOLDER, null), folder(901, ARCHIVE_MARK, 900))
 
     /** A repository that does not call itself a demonstration, with the drive after a PC archived [gone]. */
     private inner class Real(private val data: FakeRepository = FakeRepository()) : Repository by data {
@@ -55,7 +55,7 @@ class ArchiveLaterTest {
         override fun opensAlone(drive: io.github.bielxdh3.telefs.Drive) = true
         override val entries: List<Entry>
             get() = if (gone.isEmpty()) data.entries else {
-                data.entries.map { if (it.id in gone) it.copy(parent = 900) else it } + archive
+                data.entries.map { if (it.id in gone) it.copy(parent = 900) else it } + archiveFolders
             }
     }
 
@@ -99,7 +99,7 @@ class ArchiveLaterTest {
     fun anArchivedFolderCanStopBeingKeptOffline() {
         val state = AppState(
             screen = Screen.Main,
-            entries = archive + folder(5, "Docs", 900),
+            entries = archiveFolders + folder(5, "Docs", 900),
             archive = ArchiveView(5),
             keptFolders = listOf(5),
         )
@@ -116,7 +116,7 @@ class ArchiveLaterTest {
         model.openDrive(1)
         var state by mutableStateOf(model.state)
         model.onChange = { state = it }
-        rule.setContent { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> } }
+        rule.setContent { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
         rule.runOnUiThread { model.select(Tab.Settings) }
         rule.onNode(isToggleable() and hasText("Keep earlier versions")).performScrollTo().performClick()
         rule.onNodeWithText("Turn on").performClick()
