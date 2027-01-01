@@ -1085,11 +1085,23 @@ impl GrammersTransport {
         url_of(&self.proxy.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// Whether connections are to go through a proxy, one that cannot be used included.
+    pub fn proxied(&self) -> bool {
+        self.proxy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Put every connection behind `settings`, or back to direct with `None` or a switched-off
     /// one, at once. On an error nothing connects until the proxy changes again. Must be called
     /// inside a Tokio runtime.
     pub fn set_proxy(&self, settings: Option<&ProxySettings>) -> Result<(), ProxyError> {
         let route = proxy_route(settings);
+        // Off and still off, as when the fields are typed with the switch off: nothing to cut.
+        if route.is_none() && !self.proxied() {
+            return Ok(());
+        }
         let result = match &route {
             Some(Err(error)) => Err(*error),
             _ => Ok(()),
