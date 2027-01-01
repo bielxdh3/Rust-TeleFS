@@ -608,3 +608,64 @@ async fn versions_reach_the_other_pc_before_the_content_that_replaced_them() {
     assert_eq!(a.storage.calls(Op::Delete), 0);
     assert_eq!(kept(&b, "/a.txt").await, [b"one".to_vec()]);
 }
+
+/// Both edit the same file before reading each other, and so both make the versions folder.
+#[tokio::test]
+async fn two_pcs_that_edit_at_once_keep_both_edits_and_share_one_versions_folder() {
+    let a = fx();
+    let dir = tempfile::tempdir().unwrap();
+    let b = Volume::open(&dir.path().join("vol"), a.storage.clone(), a.cfg.clone()).unwrap();
+    b.set_version_rules(&rules()).unwrap();
+    let pcs = [(&a.vol, "A"), (&b, "B")];
+    let mut log = Vec::new();
+    let mut read_to = [0, 0];
+    save(&a, "/a.txt", b"zero").await;
+    // first A alone, so that both start from one file; then both at once, twice to settle
+    for round in 0..4 {
+        if round == 1 {
+            save(&a, "/a.txt", b"from a").await;
+            write(&b, "/a.txt", b"from b").await;
+        }
+        for (pc, (vol, _)) in pcs.iter().enumerate() {
+            vol.run_uploads(2).await.unwrap();
+            loop {
+                let pending = vol.sync_pending().unwrap();
+                if pending.is_empty() {
+                    break;
+                }
+                for record in pending {
+                    let revision = log.len() as i64 + 1;
+                    vol.sync_sent(&record, revision).unwrap();
+                    log.push((pc, record));
+                }
+            }
+        }
+        for (pc, (vol, me)) in pcs.iter().enumerate() {
+            for (at, (from, record)) in log.iter().enumerate().skip(read_to[pc]) {
+                if *from != pc {
+                    vol.sync_merge(record, at as i64 + 1, pcs[*from].1, me)
+                        .unwrap();
+                }
+            }
+            read_to[pc] = log.len();
+        }
+    }
+
+    for (vol, me) in pcs {
+        collect(vol).await;
+        let mut contents = Vec::new();
+        for version in vol.all_versions().unwrap() {
+            contents.push(bytes(vol, version.id).await);
+        }
+        assert_eq!(contents, [b"zero".to_vec(), b"zero".to_vec()], "{me}");
+        let folders = vol.list("/").unwrap();
+        let folders = folders.iter().filter(|n| n.name.starts_with(".Versions"));
+        assert_eq!(folders.count(), 1, "{me}");
+        assert_eq!(read(vol, "/a.txt").await, b"from a", "{me}");
+        assert_eq!(
+            read(vol, "/a (conflict from B).txt").await,
+            b"from b",
+            "{me}"
+        );
+    }
+}
