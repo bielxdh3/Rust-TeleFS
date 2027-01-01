@@ -73,7 +73,7 @@ pub(crate) fn card(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) 
     let Some(saved) = &model.proxy else {
         return;
     };
-    let id = egui::Id::new("proxy-card");
+    let id = egui::Id::unique("proxy-card");
     let mut draft = ui
         .data(|data| data.get_temp::<Draft>(id))
         .filter(|draft| draft.base.as_ref() == Some(saved))
