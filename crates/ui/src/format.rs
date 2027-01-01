@@ -69,6 +69,13 @@ mod tests {
     }
 
     #[test]
+    fn a_date_is_written_the_way_the_language_writes_it() {
+        let parts = (2026, 3, 5, 14, 7);
+        assert_eq!(written(Lang::EnUs, parts), "2026-03-05 14:07");
+        assert_eq!(written(Lang::PtBr, parts), "05/03/2026 14:07");
+    }
+
+    #[test]
     fn durations_are_short() {
         assert_eq!(duration_secs(0), "0 s");
         assert_eq!(duration_secs(59), "59 s");

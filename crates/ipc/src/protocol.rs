@@ -2501,3 +2501,52 @@ mod upload_protocol_tests {
         assert_eq!(old.options, ChatImportOptions::default());
     }
 }
+
+#[cfg(test)]
+mod version_wire_tests {
+    use super::*;
+
+    #[test]
+    fn version_requests_cross_the_wire_with_the_owners_defaults() {
+        let settings = VersionSettings::default();
+        assert_eq!(
+            settings,
+            VersionSettings {
+                on: false,
+                per_file: 20,
+                minutes_apart: 5,
+                days: 30,
+                include_log: false,
+                include_temp: false,
+            }
+        );
+        let drive = || "d1".to_owned();
+        for body in [
+            RequestBody::GetVersionSettings { drive: drive() },
+            RequestBody::SetVersionSettings {
+                drive: drive(),
+                settings,
+            },
+            RequestBody::ListVersions {
+                drive: drive(),
+                offset: 100,
+            },
+            RequestBody::RestoreVersion {
+                drive: drive(),
+                id: 7,
+            },
+            RequestBody::DeleteVersion {
+                drive: drive(),
+                id: 7,
+            },
+        ] {
+            body.validate_for_wire().unwrap();
+            let sent = serde_json::to_string(&body).unwrap();
+            assert_eq!(serde_json::from_str::<RequestBody>(&sent).unwrap(), body);
+        }
+        let bad = RequestBody::GetVersionSettings {
+            drive: "../d1".into(),
+        };
+        assert!(bad.validate().is_err());
+    }
+}

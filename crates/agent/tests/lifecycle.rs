@@ -10027,6 +10027,95 @@ async fn the_trash_is_listed_restored_and_emptied_on_request() {
     assert!(list().await.is_empty());
 }
 
+#[tokio::test]
+async fn earlier_versions_are_set_listed_restored_and_deleted_on_request() {
+    let fx = fixture(fast(), true).await;
+    let id = add(&fx.agent, "d", "T:").await.id;
+    mount(&fx.agent, &id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let settings = || async {
+        let get = RequestBody::GetVersionSettings { drive: id.clone() };
+        match ok(&fx.agent, get).await {
+            ResponseBody::VersionSettings(settings) => settings,
+            other => panic!("{other:?}"),
+        }
+    };
+    let list = |offset: u64| {
+        let (agent, drive) = (&fx.agent, id.clone());
+        async move {
+            match ok(agent, RequestBody::ListVersions { drive, offset }).await {
+                ResponseBody::Versions { entries, total } => (entries, total),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(settings().await, VersionSettings::default());
+
+    // what only the phone sets stays as it was
+    let mut phone = vol.version_rules().unwrap();
+    phone.count_renames = true;
+    phone.max_bytes = Some(1 << 30);
+    phone.ignored.insert("bak".into());
+    vol.set_version_rules(&phone).unwrap();
+    let chosen = VersionSettings {
+        on: true,
+        minutes_apart: 0,
+        include_temp: true,
+        ..Default::default()
+    };
+    let set = RequestBody::SetVersionSettings {
+        drive: id.clone(),
+        settings: chosen,
+    };
+    assert!(matches!(ok(&fx.agent, set).await, ResponseBody::Ack));
+    assert_eq!(settings().await, chosen);
+    let rules = vol.version_rules().unwrap();
+    assert!(rules.count_renames);
+    assert_eq!(rules.max_bytes, Some(1 << 30));
+    assert_eq!(
+        rules.ignored.into_iter().collect::<Vec<_>>(),
+        ["bak", "log"]
+    );
+
+    write_file(&vol, "/a.txt", b"one").await;
+    settled(&fx.agent, &id).await;
+    overwrite(&vol, "/a.txt", b"second").await;
+    settled(&fx.agent, &id).await;
+    overwrite(&vol, "/a.txt", b"the third one!").await;
+    settled(&fx.agent, &id).await;
+
+    let (entries, total) = list(0).await;
+    assert_eq!(total, 2);
+    let seen: Vec<_> = entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.size, e.change))
+        .collect();
+    assert_eq!(seen, [("/a.txt", 6, Some(3)), ("/a.txt", 3, None)]);
+    assert_eq!(list(1).await.0, entries[1..]);
+    assert_eq!(list(5).await, (Vec::new(), 2));
+
+    let restore = RequestBody::RestoreVersion {
+        drive: id.clone(),
+        id: entries[1].id,
+    };
+    assert!(matches!(ok(&fx.agent, restore).await, ResponseBody::Ack));
+    assert_eq!(vol.stat("/a.txt").unwrap().size, 3);
+    assert_eq!(list(0).await.1, 3, "what it held became a version");
+
+    let delete = RequestBody::DeleteVersion {
+        drive: id.clone(),
+        id: entries[0].id,
+    };
+    assert!(matches!(
+        ok(&fx.agent, delete.clone()).await,
+        ResponseBody::Ack
+    ));
+    assert_eq!(list(0).await.1, 2);
+    let gone = fx.agent.handle(delete).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    fx.agent.shutdown().await;
+}
+
 /// Uploads are read back unless the person switched it off before the drive was mounted.
 #[tokio::test]
 async fn uploads_are_read_back_unless_switched_off() {
