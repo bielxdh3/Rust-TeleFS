@@ -42,6 +42,9 @@ interface Repository {
 
     fun create(name: String): Drive = throw UnsupportedOperationException()
 
+    /** What is in [file], from the start; [cancel] stops a read that waits on the network. */
+    fun contents(file: Entry, cancel: Cancellation): InputStream = throw IOException("Cannot read")
+
     /** The start of the picture [id], or all of a small one; null when there is none. */
     suspend fun thumbnail(id: Int): ByteArray? = null
 

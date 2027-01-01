@@ -213,6 +213,8 @@ data class AppState(
     /** The open file was tapped in the gallery: back leads there. */
     val fromGallery: Boolean = false,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
+    val zip: ZipWork? = null,
+    val zipNote: ZipNote? = null,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -703,6 +705,20 @@ class AppModel(
             onUploadAction(true)
         }
     }
+
+    /** Asks the system where to save a ZIP of this name. */
+    var onSaveZip: (String) -> Unit = {}
+
+    fun makeZip(ids: Set<Int>) = Unit
+
+    fun askZipDownload(ids: Set<Int>) = Unit
+
+    fun zipTo(document: String, save: suspend (suspend (java.io.OutputStream) -> Unit) -> Unit) = Unit
+
+    /** The phone's folder [tree] as one file "name.zip" in the open folder. */
+    fun zipFolder(tree: String, name: String) = Unit
+
+    fun cancelZip() = Unit
 
     /** A large file of a backup is on the drive now: with its proof kept, a move can delete it. */
     private fun sentByBackup(sent: SavedSend) {

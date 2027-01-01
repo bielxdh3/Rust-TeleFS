@@ -30,6 +30,9 @@ fun interface PhoneFolders {
     /** Deletes the file whose [PhoneFile.source] this is. */
     fun delete(source: String) = Unit
 
+    /** Every file and folder under [tree]; throws when one of them does not list. */
+    fun everything(tree: String): Pair<List<PhoneFile>, List<String>> = files(tree) to emptyList()
+
     /** The content of the file whose [PhoneFile.source] this is. */
     fun open(source: String): java.io.InputStream = throw java.io.IOException("The file did not open")
 }
