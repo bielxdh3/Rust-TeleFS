@@ -53,7 +53,7 @@ data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
-enum class DriveNote { SearchFailed, NotReady, AddFailed }
+enum class DriveNote { SearchFailed, NotReady, AddFailed, Newer }
 
 class DriveNotReady : Exception()
 
@@ -164,6 +164,8 @@ data class AppState(
     /** False when the sign-in code went to an e-mail, or waits for one. */
     val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
     val connectionFailed: Boolean = false,
+    /** The open drive's file list was saved by a newer TeleFS: nothing of it changes from here. */
+    val newerDrive: Boolean = false,
     val catalogError: Boolean = false,
     val fileId: Int? = null,
     // Saving and sharing run at once: each has its own note.
