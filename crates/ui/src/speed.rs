@@ -61,7 +61,7 @@ pub(crate) fn card(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) 
 /// Enter is pressed; one that cannot be used stays there with the reason under it.
 fn direction(ui: &mut egui::Ui, limit: &mut SpeedLimit, switch: &str, field: &str) {
     widgets::toggle(ui, &mut limit.on, switch, None);
-    let id = ui.id().with(field);
+    let id = ui.scope_id().with(field);
     // what is being typed, or was typed and refused
     let mut draft = ui.data(|data| data.get_temp::<(String, Option<&'static str>)>(id));
     let mut text = draft

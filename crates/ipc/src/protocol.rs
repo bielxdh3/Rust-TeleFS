@@ -1034,6 +1034,8 @@ impl RequestBody {
                 }
             }
             Status
+            | GetProxy
+            | CheckTelegram
             | GetSpeedLimits
             | CheckForUpdates
             | ListDrives

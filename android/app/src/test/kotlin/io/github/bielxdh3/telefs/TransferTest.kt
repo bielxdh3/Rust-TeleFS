@@ -23,6 +23,9 @@ import java.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.After
@@ -249,6 +252,37 @@ class TransferTest {
         assertThrows(IOException::class.java) { runBlocking { shareCopy(app, 1, "a.txt", other, from = "asked on") } }
 
         assertTrue(copies.isEmpty())
+    }
+
+    private fun leftCopies() = File(app.cacheDir, "shared").listFiles().orEmpty().toList()
+
+    @Test
+    fun aCopyAbandonedBeforeItStartsIsNotFetched() {
+        var fetched = false
+        ExportHost.exporter = FileExporter { _, _ -> fetched = true }
+
+        runBlocking {
+            launch {
+                cancel()
+                shareCopy(app, 1, "a.txt")
+            }.join()
+        }
+
+        assertFalse(fetched)
+        assertEquals(emptyList<File>(), leftCopies())
+    }
+
+    // As a kept copy is read: nothing suspends, so the cancel is not seen on the way.
+    @Test
+    fun aCopyAbandonedWhileItIsWrittenLeavesNothing() {
+        ExportHost.exporter = FileExporter { _, dest ->
+            currentCoroutineContext().cancel()
+            FileOutputStream(dest.fileDescriptor).write(bytes)
+        }
+
+        runBlocking { launch { shareCopy(app, 1, "a.txt") }.join() }
+
+        assertEquals(emptyList<File>(), leftCopies())
     }
 
     @Test
