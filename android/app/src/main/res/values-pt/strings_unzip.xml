@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="extract">Extrair</string>
+    <string name="extract_all">Extrair tudo</string>
+    <string name="extract_marked">Extrair selecionados (%1$d)</string>
+    <string name="extracting">Extraindo</string>
+    <string name="extract_folder">Pasta: %1$s</string>
+    <string name="extract_done">Extraídos: %1$d</string>
+    <string name="extract_left">Não extraídos: %1$d</string>
+    <string name="zip_close">Fechar</string>
+    <string name="zip_damaged">Este ZIP está danificado e não pode ser lido.</string>
+    <string name="zip_password">ZIP com senha não é suportado.</string>
+    <string name="zip_too_many">Este ZIP tem itens demais.</string>
+    <string name="zip_too_big">Este ZIP é grande demais para extrair.</string>
+    <string name="zip_no_space">Não há espaço livre suficiente neste telefone.</string>
+    <string name="zip_names">Este ZIP tem nomes que não podem ser lidos.</string>
+    <string name="zip_failed">A extração falhou.</string>
+</resources>

@@ -152,6 +152,8 @@ fun FileScreen(model: AppModel, state: AppState) {
     var deleting by rememberSaveable { mutableStateOf(false) }
     var moving by rememberSaveable { mutableStateOf(false) }
     var warning by rememberSaveable { mutableStateOf(false) }
+    var extracting by rememberSaveable { mutableStateOf(false) }
+    if (extracting) ZipChooser(model, file) { extracting = false }
     if (warning) {
         ConfirmDialog(
             stringResource(R.string.keep_offline),
@@ -217,6 +219,9 @@ fun FileScreen(model: AppModel, state: AppState) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     MainButton(stringResource(R.string.open_file), model::openWith, enabled = !state.opening)
                     if (state.opening) LinearProgressIndicator(Modifier.fillMaxWidth().testTag("opening"))
+                    if (!state.readOnly && file.name.endsWith(".zip", ignoreCase = true)) {
+                        OutlineButton(stringResource(R.string.extract), { extracting = true })
+                    }
                     Row(
                         Modifier.fillMaxWidth()
                             .toggleable(file.onPhone, enabled = file.onPhone || !state.offline, role = Role.Switch) {

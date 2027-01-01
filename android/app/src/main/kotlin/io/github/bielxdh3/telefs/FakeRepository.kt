@@ -87,6 +87,15 @@ interface Repository {
 
     suspend fun add(parent: Int?, name: String, source: InputStream) = destination().add(parent, name, source)
 
+    /** Makes the folder [name], which the caller knows to be free, and says its id. */
+    fun newFolder(parent: Int?, name: String): Int {
+        createFolder(parent, name)
+        return entries.first { it.parent == parent && it.isFolder && it.name == name }.id
+    }
+
+    /** The file [id] of the open drive, to be read by ranges. */
+    fun archive(id: Int): Archive = throw IOException("Cannot read")
+
     /**
      * Brings the open drive and its channel in step. True when the phone may only read it, as the
      * PC publishes it without sync.
