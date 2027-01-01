@@ -757,9 +757,8 @@ async fn unmount_does_not_sit_out_the_flood_wait_of_a_catalog_backup_in_ram_mode
     let calls = fx.transport.calls("send_document");
     flood_next_publication(&fx.transport, 1800);
     let (agent, id) = (fx.agent.clone(), drive.id.clone());
-    let backup = tokio::spawn(async move {
-        agent.handle(RequestBody::SnapshotNow { drive: id }).await
-    });
+    let backup =
+        tokio::spawn(async move { agent.handle(RequestBody::SnapshotNow { drive: id }).await });
     published(&fx.transport, calls + 1).await;
 
     let unmounted = tokio::time::timeout(
