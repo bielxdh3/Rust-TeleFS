@@ -219,6 +219,10 @@ class MainActivity : ComponentActivity() {
             viewModel.ready = null
             deleteShares(app, 0)
         }
+        viewModel.model.onDriveGone = {
+            viewModel.ready = null
+            deleteShares(app, 0)
+        }
         deleteShares(app, SHARE_KEPT_MS)
         val updater = viewModel.updater(this)
         setContent { App(viewModel.model, viewModel.state, lock, updater, ::ask) }

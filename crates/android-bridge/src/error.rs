@@ -47,6 +47,8 @@ pub enum ErrorCode {
     Telegram,
     SecretUnreadable,
     SecretIo,
+    /// This phone has files or changes that Telegram does not.
+    Unsent,
 }
 
 impl ErrorCode {
@@ -89,6 +91,7 @@ impl ErrorCode {
             Self::Telegram => "telegram",
             Self::SecretUnreadable => "secret_unreadable",
             Self::SecretIo => "secret_io",
+            Self::Unsent => "unsent",
         }
     }
 }

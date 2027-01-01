@@ -354,4 +354,20 @@
         <item quantity="many">%1$s (%2$s bytes)</item>
         <item quantity="other">%1$s (%2$s bytes)</item>
     </plurals>
+    <string name="drive_remove">Remover deste aparelho</string>
+    <string name="drive_remove_title">Remover deste aparelho?</string>
+    <string name="drive_remove_text">%1$s continua no Telegram e pode ser adicionado de novo.</string>
+    <string name="drive_remove_confirm">Remover</string>
+    <string name="drive_delete">Apagar do Telegram</string>
+    <string name="drive_delete_title">Apagar “%1$s”?</string>
+    <string name="drive_delete_text">Isto apaga o drive e todos os arquivos dele. Não dá para desfazer.</string>
+    <string name="drive_delete_shared">Isto apaga o drive e todos os arquivos dele em todos os aparelhos. Não dá para desfazer.</string>
+    <string name="drive_delete_name">Digite o nome do drive</string>
+    <string name="drive_delete_confirm">Apagar drive</string>
+    <string name="drive_delete_wait">Apagar drive (%1$d)</string>
+    <string name="drive_removing">Removendo…</string>
+    <string name="drive_remove_unsent">Alguns arquivos ainda não chegaram ao Telegram. Nada foi removido.</string>
+    <string name="drive_remove_offline">Não foi possível falar com o Telegram. Nada foi removido.</string>
+    <string name="drive_remove_busy">Espere os arquivos terminarem de copiar e tente de novo.</string>
+    <string name="drive_remove_failed">Não terminou. Tente de novo.</string>
 </resources>
