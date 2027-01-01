@@ -2,7 +2,7 @@
 //!
 //! Usage: `telefs-fs-host --mount <dir> --state <dir> [--part-size N] [--drain-ms N] [--staging N]`
 //! (`--staging` caps the write queue, so files larger than it stream out while they are copied in.)
-//! Stdout: `READY`, `UPLOADS <n>`, `LISTINGS <n>`, `BYE drained=<bool> left=<n>`. Stdin: `uploads`, `listings`, `quit`
+//! Stdout: `READY`, `UPLOADS <n>`, `LISTINGS <n>`, `BLOCKED`, `BYE drained=<bool> left=<n>`. Stdin: `uploads`, `listings`, `block`, `quit`
 //! (EOF counts as `quit`). The process always exits within `host::WATCHDOG`.
 //! This process never touches its own mount point.
 
@@ -160,6 +160,10 @@ mod host {
                         "PUTS {}",
                         storage.calls(telefs_core::storage::Op::Put)
                     ));
+                }
+                Ok(Command::Block) => {
+                    vol.set_write_blocked(true);
+                    say("BLOCKED");
                 }
                 Ok(Command::Listings) => say(&format!("LISTINGS {}", mount.listings_built())),
                 Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
