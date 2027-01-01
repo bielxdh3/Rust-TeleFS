@@ -67,7 +67,7 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 class DriveNotReady : Exception()
 
 /** Why the open drive was not removed or deleted. */
-enum class RemoveNote { Unsent, Unreachable, Busy, InUse, Wait, Failed }
+enum class RemoveNote { Unsent, Unreachable, Busy, InUse, Wait, Newer, Failed }
 
 enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed, Copied, CopyFailed }
 
@@ -1557,6 +1557,7 @@ class AppModel(
                             "unsent" -> RemoveNote.Unsent
                             "in_use" -> RemoveNote.InUse
                             "flood_wait" -> RemoveNote.Wait
+                            "unsupported_schema" -> RemoveNote.Newer
                             "network_timeout", "network_transient" -> RemoveNote.Unreachable
                             else -> RemoveNote.Failed
                         },

@@ -9,9 +9,11 @@ use telefs_android_bridge::error::{BridgeError, ErrorCode};
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::ROOT_ID;
 use telefs_telegram::error::TgError;
-use telefs_telegram::snapshot::RemoteRouting;
+use telefs_telegram::snapshot::{RemoteRouting, SnapshotStore};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::{ChannelRef, ChannelRoute, Transport};
+use tokio_util::sync::CancellationToken;
 
 type Done = Result<(), BridgeError>;
 
@@ -439,6 +441,60 @@ fn a_file_list_that_cannot_be_read_refuses_and_says_why() {
     );
     phone.assert_kept(&holder);
     assert_eq!(phone.fake.calls("delete_channel"), 0);
+}
+
+/// Post and pin `text` in the drive's channel, as another device does.
+async fn pin(fake: &FakeTransport, drive: &DriveRecord, text: &str) {
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    let sent = fake.send_text(channel, text).await.unwrap();
+    fake.pin_message(channel, sent.id).await.unwrap();
+}
+
+/// A list in a format this build cannot read may name the channel, whatever an older one says.
+#[tokio::test]
+async fn a_file_list_in_a_newer_format_refuses_the_deletion() {
+    for older_list in [true, false] {
+        let phone = phone();
+        let (holder, other) = (phone.make("Holder"), phone.make("Other"));
+        if older_list {
+            let channel = ChannelRef {
+                id: other.channel_id,
+                access_hash: other.access_hash,
+            };
+            let storage = TelegramStorage::new(
+                phone.fake.clone(),
+                channel,
+                StorageConfig::default(),
+                CancellationToken::new(),
+            );
+            let store = SnapshotStore::new(storage, None);
+            store.publish(b"catalog", 1).await.unwrap();
+        }
+        pin(&phone.fake, &other, r#"telefs:1 head {"v":3,"lists":{}}"#).await;
+
+        let refused = phone.delete(&holder);
+
+        let code = refused.map_err(|error| error.code);
+        assert_eq!(code, Err(ErrorCode::UnsupportedSchema), "{older_list}");
+        assert!(phone.registry.drives().unwrap().contains(&holder));
+        assert_eq!(phone.fake.calls("delete_channel"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_message_that_is_not_a_file_list_holds_nothing_back() {
+    let phone = phone();
+    let (holder, other) = (phone.make("Holder"), phone.make("Other"));
+    for text in ["hello", "telefs:1 head nonsense", "telefs:1 head {}"] {
+        pin(&phone.fake, &other, text).await;
+    }
+
+    phone.delete(&holder).unwrap();
+
+    phone.assert_gone(&holder);
 }
 
 /// The app died after the record's app data went, before the record did.

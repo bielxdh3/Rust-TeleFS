@@ -11,7 +11,7 @@
 
 use crate::error::TgError;
 use crate::storage::{CAPTION_TAG, SnapshotReadError, TelegramStorage};
-use crate::transport::{ChannelRef, ChannelRoute, Transport};
+use crate::transport::{ChannelRef, ChannelRoute, Message, Transport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -26,6 +26,8 @@ const VERSION: u8 = 1;
 const HEADER_LEN: usize = 48;
 const FLAG_ENCRYPTED: u8 = 1;
 const HEAD_PREFIX: &str = "telefs:1 head ";
+/// The newest head format this build reads and the one it writes.
+const HEAD_VERSION: u32 = 2;
 const ROUTING_MAGIC: &[u8; 4] = b"TFSP";
 const MAX_ROUTING_BYTES: usize = 1 << 20;
 
@@ -267,6 +269,16 @@ struct Posted {
 /// A head message, and the recovery envelope it carries.
 pub type HeadAndRecovery = ((i32, Head), Option<Vec<u8>>);
 
+/// The format a head message declares, whatever else it holds; `None`: not a head.
+fn head_version(text: &str) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct Declared {
+        v: u32,
+    }
+    let json = text.strip_prefix(HEAD_PREFIX)?;
+    serde_json::from_str::<Declared>(json).ok().map(|d| d.v)
+}
+
 pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
@@ -367,10 +379,34 @@ impl<T: Transport> SnapshotStore<T> {
         Ok(self.heads().await?.into_iter().next())
     }
 
-    async fn heads(&self) -> Result<Vec<(i32, Posted)>, SnapshotError> {
+    /// [`SnapshotStore::latest`] for whoever must not take a newer list for an older one, or for
+    /// none: when the newest head is in a format newer than this build's, which `latest` skips,
+    /// that is an error here.
+    pub async fn latest_unless_newer(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
+        let pinned = self.pinned().await?;
+        match pinned.iter().find_map(|m| head_version(&m.text)) {
+            Some(v) if v > HEAD_VERSION => Err(SnapshotError::UnsupportedVersion(
+                u8::try_from(v).unwrap_or(u8::MAX),
+            )),
+            _ => Ok(Self::heads_in(pinned)?
+                .into_iter()
+                .next()
+                .map(|(id, p)| (id, p.head))),
+        }
+    }
+
+    /// Newest first.
+    async fn pinned(&self) -> Result<Vec<Message>, SnapshotError> {
         let t = self.storage.transport();
+        Ok(t.pinned_messages(self.storage.channel()).await?)
+    }
+
+    async fn heads(&self) -> Result<Vec<(i32, Posted)>, SnapshotError> {
+        Self::heads_in(self.pinned().await?)
+    }
+
+    fn heads_in(pinned: Vec<Message>) -> Result<Vec<(i32, Posted)>, SnapshotError> {
         // Anyone may pin other messages afterwards: take the newest pinned message that is a head.
-        let pinned = t.pinned_messages(self.storage.channel()).await?;
         let heads: Vec<_> = pinned
             .into_iter()
             .filter_map(|m| {
@@ -378,7 +414,7 @@ impl<T: Transport> SnapshotStore<T> {
                     .text
                     .strip_prefix(HEAD_PREFIX)
                     .and_then(|j| serde_json::from_str::<Posted>(j).ok())
-                    .filter(|p| p.head.v == 1 || p.head.v == 2)?;
+                    .filter(|p| p.head.v == 1 || p.head.v == HEAD_VERSION)?;
                 Some((m.id, head))
             })
             .collect();
@@ -449,7 +485,7 @@ impl<T: Transport> SnapshotStore<T> {
             .or_else(|| current.as_ref()?.1.recovery.clone())
             .filter(|envelope| self.key.is_some() && !envelope.is_empty());
         let head = Head {
-            v: 2,
+            v: HEAD_VERSION,
             seq: current.as_ref().map_or(1, |(_, p)| p.head.seq + 1),
             time: (self.clock)(),
             snapshot: SnapshotRef {

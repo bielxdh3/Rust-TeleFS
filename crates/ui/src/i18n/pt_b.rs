@@ -227,6 +227,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Não foi possível verificar se outro drive guarda arquivos de pastas no canal deste drive. Nada foi apagado.",
     ),
     (
+        "Another drive on this PC, {}, was saved by a newer version of TeleFS, so it cannot be checked. Nothing was deleted; update TeleFS on this PC and try again.",
+        "Outro drive deste PC, {}, foi salvo por uma versão mais nova do TeleFS e não pode ser verificado. Nada foi apagado; atualize o TeleFS neste PC e tente de novo.",
+    ),
+    (
         "could not save the speed limits: {}",
         "não foi possível salvar os limites de velocidade: {}",
     ),
