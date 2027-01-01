@@ -1307,9 +1307,19 @@ mod tray_support {
 
 #[cfg(all(test, windows))]
 mod shutdown_block_tests {
+    use crate::model::{Connection, Effect, Model};
+    use crate::view::DesktopApp;
+    use crate::worker::WorkerBackend;
+    use eframe::App as _;
+    use std::sync::Arc;
+    use telefs_ipc::protocol::{AuthInfo, TransferInfo};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SendMessageW, WM_QUERYENDSESSION, WS_OVERLAPPED,
+        CreateWindowExW, DestroyWindow, EnumThreadWindows, IsWindow, IsWindowVisible, SendMessageW,
+        WM_CLOSE, WM_QUERYENDSESSION, WM_QUERYOPEN, WS_OVERLAPPED,
     };
+    use windows_sys::core::BOOL;
 
     #[test]
     fn a_shutdown_is_refused_only_while_files_are_only_in_memory() {
@@ -1343,5 +1353,97 @@ mod shutdown_block_tests {
         assert!(allows(), "nothing left in memory: the shutdown goes on");
         // SAFETY: the window made above.
         unsafe { DestroyWindow(window) };
+    }
+
+    /// Never answers, so no message from the agent changes the model under test.
+    struct NoAgent;
+
+    impl crate::worker::Connector for NoAgent {
+        type Stream = tokio::io::DuplexStream;
+
+        fn connect(&self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send {
+            std::future::pending()
+        }
+    }
+
+    /// This thread's windows that Windows would let cancel a shutdown: visible ones that refuse.
+    fn blockers() -> Vec<HWND> {
+        unsafe extern "system" fn collect(window: HWND, found: isize) -> BOOL {
+            // SAFETY: `found` is the vector below, borrowed only for the enumeration.
+            unsafe {
+                if IsWindowVisible(window) != 0
+                    && SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == 0
+                {
+                    (*(found as *mut Vec<HWND>)).push(window);
+                }
+            }
+            1
+        }
+        let mut found: Vec<HWND> = Vec::new();
+        // SAFETY: the callback and the vector outlive this synchronous call.
+        unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(collect), &raw mut found as isize) };
+        found
+    }
+
+    // Windows ignores a refusal from an app with no visible window, and eframe runs only
+    // `App::logic` for a minimized window.
+    #[test]
+    fn pending_files_are_guarded_by_a_visible_window_while_telefs_is_in_the_tray() {
+        let nonce = format!("telefs-block-test-{}", std::process::id());
+        let instance = super::claim_named_instance(
+            &format!(r"Local\{nonce}"),
+            &format!(r"Local\{nonce}.stop"),
+        )
+        .unwrap()
+        .unwrap();
+        let ctx = egui::Context::default();
+        let platform = super::PlatformRuntime::new(ctx.clone(), instance).unwrap();
+        let mut model = Model::new(
+            crate::settings::UiPrefs::default(),
+            Default::default(),
+            std::time::Instant::now(),
+            1_800_000_000,
+        );
+        model.connection = Connection::Online;
+        model.auth = Some(AuthInfo::LoggedIn);
+        model.set_window_visible(false);
+        let backend = WorkerBackend::spawn(NoAgent, Arc::new(|| {})).unwrap();
+        let mut app = DesktopApp::new(model, backend, platform, false);
+        let mut frame = eframe::Frame::_new_kittest();
+
+        app.logic(&ctx, &mut frame);
+        assert!(blockers().is_empty(), "nothing pending: nothing is shown");
+
+        app.controller.model.transfers.insert(
+            "drive-1".into(),
+            TransferInfo {
+                ram_only_files: 3,
+                ..TransferInfo::default()
+            },
+        );
+        app.logic(&ctx, &mut frame);
+        let shown = blockers();
+        assert_eq!(shown.len(), 1, "files only in memory need a visible window");
+
+        // Closing it must not drop the block; opening it opens TeleFS instead.
+        // SAFETY: a live window of this thread.
+        unsafe { SendMessageW(shown[0], WM_CLOSE, 0, 0) };
+        app.controller.model.take_effects();
+        // SAFETY: as above.
+        assert_eq!(unsafe { SendMessageW(shown[0], WM_QUERYOPEN, 0, 0) }, 0);
+        app.logic(&ctx, &mut frame);
+        assert!(
+            app.controller
+                .model
+                .take_effects()
+                .contains(&Effect::ShowWindow),
+            "opening it shows the TeleFS window"
+        );
+        assert_eq!(blockers(), shown);
+
+        app.controller.model.transfers.clear();
+        app.logic(&ctx, &mut frame);
+        // SAFETY: asking about a handle is allowed after the window is gone.
+        assert_eq!(unsafe { IsWindow(shown[0]) }, 0, "the window goes away");
     }
 }
