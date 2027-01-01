@@ -28,7 +28,7 @@ pub(super) struct SpillWindow {
     /// when the last of them finishes, whoever waits on it.
     lock: Mutex<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>,
     pub(super) state: Mutex<WindowState>,
-    done: tokio::sync::Notify,
+    pub(super) done: tokio::sync::Notify,
 }
 
 /// A finished part's result, with the epoch and byte range of the content it was cut from
@@ -465,7 +465,8 @@ impl<S: RemoteStorage> Volume<S> {
         let Ok(node) = self.file(id) else {
             return Ok(None);
         };
-        if node.size < ps {
+        let arrived = node.size.min(self.direct_prefix(id).unwrap_or(u64::MAX));
+        if arrived < ps {
             return Ok(None);
         }
         let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
@@ -496,7 +497,7 @@ impl<S: RemoteStorage> Volume<S> {
         let found: Vec<u64> = parts
             .into_iter()
             .filter(|&idx| {
-                (idx + 1) * ps <= node.size
+                (idx + 1) * ps <= arrived
                     && !held.contains(&u32::try_from(idx).unwrap_or(u32::MAX))
                     && !busy.contains(&idx)
                     && !done(idx)
@@ -602,7 +603,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Start ready parts until the backend's shared chunk window has no more part slots.
-    async fn top_up_window(
+    pub(super) async fn top_up_window(
         &self,
         id: NodeId,
         keep: &[u64],
@@ -840,6 +841,32 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// The hashes of a part as it will be stored, read once from what the writer handed over.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn part_hashes(
+        &self,
+        id: NodeId,
+        node: &Node,
+        ent: &CacheEntry,
+        rv: &super::dirty::RemoteView,
+        guard: &Arc<Mutex<NodeState>>,
+        epoch: u64,
+        (offset, len, bs): (u64, u64, u64),
+        upload_id: UploadId,
+        idx: u32,
+    ) -> Result<PartHashes> {
+        let crypt = self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+            cipher: cipher.clone(),
+            node: id,
+            version: node.version + 1,
+            part: idx,
+            upload_id,
+        });
+        let (reader, _) =
+            self.part_reader(id, node, ent, rv, guard, epoch, (offset, len, bs), crypt)?;
+        Ok(reader.watch_range(offset, offset + len).drain()?)
+    }
+
     /// Upload one complete part of the file and release its blocks.
     pub(super) async fn spill_part(
         &self,
@@ -894,6 +921,30 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get(0),
             )?)
         })?;
+        // The part of a direct copy is hashed before it leaves: should its answer be lost and the
+        // copy end, the row of the attempt still says what the remote holds.
+        let direct = self.direct_live(id).is_some();
+        let known = if direct {
+            match self.part_hashes(
+                id,
+                &node,
+                &ent,
+                &rv,
+                &guard,
+                epoch,
+                (offset, len, bs),
+                upload_id,
+                idx,
+            ) {
+                Ok(hashes) => Some(hashes),
+                Err(_) if lock(&guard).changed(epoch, offset, end) => {
+                    return Ok(Spilled::Superseded);
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         // A copy of a file already on the drive: point at its part instead of sending it.
         let reused = if !earlier_try
             && self.has_reuse_candidate(idx, offset, len, bs, overhead, false)?
@@ -928,6 +979,7 @@ impl<S: RemoteStorage> Volume<S> {
         };
         let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
         let (remote, h, place) = if let Some(source) = reused {
+            self.direct_resumed(id, len);
             (source.remote, source.hashes, source.place)
         } else {
             // only now: a part waiting for its copy check holds no upload slot
@@ -980,8 +1032,12 @@ impl<S: RemoteStorage> Volume<S> {
                     overhead as i64,
                 ),
             )?;
+            if let Some(known) = &known {
+                note_hashes_tx(c, upload_id, known)?;
+            }
             Ok(())
         })?;
+            self.hook("spill.journaled");
             // A deleted or replaced file stops its in-flight part at once; the journal row stays so
             // a part the remote committed anyway is settled by the reconciliation pass.
             tracing::info!("starting write-buffer part upload");
@@ -1055,10 +1111,11 @@ impl<S: RemoteStorage> Volume<S> {
                 crate::queue::Queue::progressed_tx(c, id)?;
             }
             let state = if stale { "obsolete" } else { "staged" };
-            let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
+            let keep_until = if stale { self.direct_keep_until(id) } else { 0 };
+            let at = if stale && keep_until == 0 { next_retention_timestamp_tx(c)? } else { 0 };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset, keep_until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 (
                     id as i64,
                     target as i64,
@@ -1076,6 +1133,7 @@ impl<S: RemoteStorage> Volume<S> {
                     place.0,
                     place.1,
                     place.2,
+                    keep_until,
                 ),
             )?;
             c.execute(
@@ -1094,6 +1152,22 @@ impl<S: RemoteStorage> Volume<S> {
         // released block between the database update and the staging removal.
         self.hook("spill.recorded");
         self.inner.cache.punch_released_blocks(id, &blocks, r)?;
+        self.direct_sent(id, u64::from(idx));
         Ok(Spilled::Uploaded)
     }
+}
+
+/// What the remote will hold under `upload_id`, kept with the attempt.
+pub(super) fn note_hashes_tx(c: &Connection, upload_id: UploadId, h: &PartHashes) -> Result<()> {
+    c.execute(
+        "UPDATE upload_attempts SET hash = ?2, block_hashes = ?3, content_hash = ?4
+         WHERE upload_id = ?1",
+        (
+            upload_id.as_bytes().as_slice(),
+            h.whole.as_slice(),
+            h.block_bytes(),
+            h.content.as_slice(),
+        ),
+    )?;
+    Ok(())
 }

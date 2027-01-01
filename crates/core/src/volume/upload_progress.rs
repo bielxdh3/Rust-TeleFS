@@ -489,6 +489,13 @@ impl<S: RemoteStorage> Volume<S> {
             };
             Ok((window, confirmed_today))
         })?;
+        for file in &mut window.files {
+            file.direct = self.direct_transfer(file.node);
+            // its job is never queued, so the journal would call it waiting
+            if file.direct.is_some() && file.state == UploadFileState::Queued {
+                file.state = UploadFileState::Sending;
+            }
+        }
         // the journal holds a part whole from the start: take off what is still to go
         for file in window
             .files
@@ -535,6 +542,11 @@ impl<S: RemoteStorage> Volume<S> {
         }
         if self.inner.queue.listed_id(node)? != expected {
             return Ok(false);
+        }
+        if self.direct_live(node).is_some() {
+            drop(state); // the copy takes the node guard itself
+            self.direct_cancel_node(node);
+            return Ok(true);
         }
         self.inner.catalog.delete(node)?;
         state.bump_all();
@@ -621,6 +633,14 @@ impl<S: RemoteStorage> Volume<S> {
         self.require_writable()?;
         // before looking, so nothing new slips in between
         self.refuse_arriving_copy();
+        let copies: Vec<u64> = lock(&self.inner.handles)
+            .values()
+            .map(|open| open.node)
+            .collect();
+        let direct = copies
+            .into_iter()
+            .filter(|&id| self.direct_cancel_node(id))
+            .count() as u64;
         let creating: HashSet<u64> = lock(&self.inner.handles)
             .values()
             .filter(|open| open.creating)
@@ -687,7 +707,7 @@ impl<S: RemoteStorage> Volume<S> {
             discarded = discarded.and(self.inner.cache.discard_file(ids[at]));
         }
         discarded?;
-        Ok(cancelled.len() as u64)
+        Ok(direct + cancelled.len() as u64)
     }
 
     /// Asked by the mounted drive before Windows creates or overwrites something.

@@ -329,6 +329,8 @@ pub struct Cache {
     wrote_read_cache: std::sync::atomic::AtomicU64,
     wrote_staging: std::sync::atomic::AtomicU64,
     memory_staging: Option<Arc<Mutex<MemoryStaging>>>,
+    /// Dirty data is staged in RAM. Otherwise `memory_staging` holds only direct copies.
+    ram_mode: bool,
     memory_peak_bytes: AtomicU64,
     #[cfg(test)]
     test_hook: Mutex<Option<CacheTestHook>>,
@@ -418,6 +420,7 @@ impl Cache {
             wrote_read_cache: Default::default(),
             wrote_staging: Default::default(),
             memory_staging: None,
+            ram_mode: false,
             memory_peak_bytes: Default::default(),
             #[cfg(test)]
             test_hook: Mutex::new(None),
@@ -506,7 +509,7 @@ impl Cache {
     /// Change the dirty staging cap of a mounted volume. Existing dirty bytes stay resident even
     /// if the new cap is lower; future reservations use the new value.
     pub fn set_staging_limit(&self, limit: u64) {
-        if let Some(staging) = &self.memory_staging {
+        if let Some(staging) = self.memory_staging.as_ref().filter(|_| self.ram_mode) {
             let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
             staging.limit = limit;
             self.staging_limit.store(limit, Ordering::Relaxed);
@@ -549,11 +552,39 @@ impl Cache {
             self.staging_limit(),
             budget,
         ))));
+        self.ram_mode = true;
         self
     }
 
+    /// For a drive that stages on disk: RAM for the blocks of direct copies alone. Their part
+    /// slots bound it, not the disk's staging limit nor the write buffer's budget.
+    pub(crate) fn with_direct_staging(mut self, stats: Arc<WriteBufferStats>) -> Self {
+        self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::new(
+            stats,
+            u64::MAX,
+            None,
+        ))));
+        self
+    }
+
+    /// Keep the blocks of the new dirty entry of `node` in RAM, on a drive that stages on disk.
+    /// Only before its first block is written.
+    pub(crate) fn hold_in_ram(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE cache_entries SET volatile = 1 WHERE node = ?1 AND dirty = 1",
+                [node as i64],
+            )?;
+            Ok(())
+        })?;
+        match std::fs::remove_file(self.dir.join(self.file_name(node))) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn memory_staging_enabled(&self) -> bool {
-        self.memory_staging.is_some()
+        self.ram_mode
     }
 
     /// Whether other volumes hold RAM that keeps `need` more bytes of this volume out of the
@@ -561,7 +592,7 @@ impl Cache {
     /// RAM, instead of failing. Not when this volume is at its own staging limit, since no other
     /// volume's uploads free that.
     pub(crate) fn ram_held_elsewhere(&self, need: u64) -> bool {
-        let Some(staging) = &self.memory_staging else {
+        let Some(staging) = self.memory_staging.as_ref().filter(|_| self.ram_mode) else {
             return false;
         };
         let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
@@ -575,7 +606,7 @@ impl Cache {
     /// Register for shared-budget releases before a refused write makes its final reservation
     /// retry. `watch` remembers a change until it is observed, closing the check/wait race.
     pub(crate) fn ram_release_listener(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
-        let staging = self.memory_staging.as_ref()?;
+        let staging = self.memory_staging.as_ref().filter(|_| self.ram_mode)?;
         staging
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -588,7 +619,7 @@ impl Cache {
     /// The caller retries the write step if room exists; the real reservation still happens
     /// there, under the staging lock.
     pub(crate) fn ram_reservation_fits(&self, need: u64) -> bool {
-        let Some(staging) = &self.memory_staging else {
+        let Some(staging) = self.memory_staging.as_ref().filter(|_| self.ram_mode) else {
             return false;
         };
         let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
@@ -962,7 +993,11 @@ impl Cache {
         // Dirty data on disk must leave the reserve free. With no size limit the reserve also
         // bounds clean data, and clean files make way for either before anyone has to wait.
         let unlimited = self.limit == u64::MAX;
-        let on_disk = !dirty || self.memory_staging.is_none();
+        let existing_volatile = entry(c, node)?
+            .filter(|entry| entry.dirty)
+            .map(|entry| entry.volatile);
+        let volatile = dirty && existing_volatile.unwrap_or(self.ram_mode);
+        let on_disk = !dirty || (!self.ram_mode && !volatile);
         let mut short_of_reserve = 0;
         if on_disk
             && (dirty || unlimited || pinned)
@@ -1027,10 +1062,6 @@ impl Cache {
                 self.drop_entry(c, v)?;
             }
         }
-        let existing_volatile = entry(c, node)?
-            .filter(|entry| entry.dirty)
-            .map(|entry| entry.volatile);
-        let volatile = dirty && existing_volatile.unwrap_or(self.memory_staging.is_some());
         c.execute(
             // New dirty data starts out unsynced (its bytes have not been fsynced yet).
             "INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced, volatile)
@@ -1703,7 +1734,8 @@ impl Cache {
         self.db.with(|c| {
             let mut rows = c.prepare(
                 "SELECT e.node FROM cache_entries e JOIN nodes n ON n.id = e.node
-                 WHERE e.dirty = 1 AND e.volatile = 1 AND n.deleted = 0 ORDER BY e.node",
+                 WHERE e.dirty = 1 AND e.volatile = 1 AND n.deleted = 0
+                   AND e.node NOT IN (SELECT node FROM direct_copies) ORDER BY e.node",
             )?;
             Ok(rows
                 .query_map([], |row| row.get::<_, i64>(0))?
