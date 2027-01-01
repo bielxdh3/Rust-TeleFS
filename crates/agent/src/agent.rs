@@ -27,6 +27,7 @@ use telefs_core::crypto::{
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
+use telefs_core::storage::RemoteStorage;
 use telefs_core::upgrade::{
     BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING, changed_by_older_release, not_upgraded,
     only_copy_elsewhere, upgrade_volume,
@@ -4700,7 +4701,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     /// Waits for `step` until `deadline`. Past `grace` it first calls `cut`, which ends the
-    /// Telegram waits that `step` may be sitting out.
+    /// Telegram flood wait that `step` may be sitting out.
     async fn past_flood_waits<F: Future + Unpin>(
         mut step: F,
         grace: Instant,
@@ -4738,17 +4739,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Some(stop) = run.remote.take() {
             stop.cancel();
         }
-        // A flood wait (up to an hour) keeps a publication from ending. After a short grace the
-        // drive's storage is cancelled: a publication Telegram accepted is found by its marker,
-        // any other stays journaled and is sent after the next mount.
+        // A flood wait (up to an hour) keeps a publication from ending. After a short grace, if the
+        // wait would outlast this attempt, the drive's storage is cancelled: a publication Telegram
+        // accepted is found by its marker, any other stays journaled and is sent after the next
+        // mount.
         let grace = Instant::now() + (budget / 2).min(FLOOD_GRACE);
         let storage_cancel = run.storage_cancel.clone();
+        let storage = run.storage.clone();
         let ram_volume = run.volume.clone().filter(|_| run.ram_buffer);
         let provisional = run.provisional.is_some();
         let cut = || {
             let Some(cancel) = storage_cancel.as_ref().filter(|_| !provisional) else {
                 return;
             };
+            // Only a flood wait is cut. A transfer that is merely slow is still waited for, and
+            // a refused stop leaves the drive sending.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wait = storage.as_ref().and_then(|s| s.wait_remaining());
+            if wait.is_none_or(|wait| wait <= left) {
+                return;
+            }
             // A cancelled storage sends nothing again, so never while an edit exists only in RAM.
             // Writes are refused first: none may arrive after the look.
             if let Some(vol) = &ram_volume {
