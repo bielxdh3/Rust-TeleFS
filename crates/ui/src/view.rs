@@ -3444,6 +3444,37 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
+    // Unlike `ui`, eframe also runs this while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = std::time::Instant::now();
+        let unix_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
+        self.controller.model.tick(now, unix_now);
+        self.controller.pump();
+
+        if self.platform.show_requested() {
+            self.controller
+                .act(Action::Tray(crate::model::TrayCommand::Show));
+            // `ui` carries that out, and is not run until the window is no longer minimized.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        let reason = self.controller.model.shutdown_block_reason();
+        if self.shutdown_reason != reason {
+            if let Err(error) = self.platform.sync_shutdown_block(reason.as_deref()) {
+                self.controller
+                    .model
+                    .effect_failed("ask Windows to wait", &error);
+            }
+            self.shutdown_reason = reason;
+        }
+
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // First, so that a show this pass asks for (a tray Show) is queued after the hide.
         self.first_frame.apply(ui.ctx());
@@ -3456,13 +3487,6 @@ impl eframe::App for DesktopApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.controller.act(Action::CloseRequested);
         }
-
-        let now = std::time::Instant::now();
-        let unix_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs() as i64);
-        self.controller.model.tick(now, unix_now);
-        self.controller.pump();
 
         for command in self.platform.tray_commands() {
             self.controller.act(Action::Tray(command));
@@ -3487,16 +3511,6 @@ impl eframe::App for DesktopApp {
                     .effect_failed("update the notification-area menu", &error);
             }
             self.tray_entries = entries;
-        }
-
-        let reason = self.controller.model.shutdown_block_reason();
-        if self.shutdown_reason != reason {
-            if let Err(error) = self.platform.sync_shutdown_block(reason.as_deref()) {
-                self.controller
-                    .model
-                    .effect_failed("ask Windows to wait", &error);
-            }
-            self.shutdown_reason = reason;
         }
 
         let effects = self.controller.model.take_effects();
@@ -3542,8 +3556,6 @@ impl eframe::App for DesktopApp {
                 }
             }
         }
-
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 }
 
