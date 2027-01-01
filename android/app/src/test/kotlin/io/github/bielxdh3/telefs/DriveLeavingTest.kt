@@ -5,6 +5,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -131,6 +132,8 @@ class DriveLeavingTest {
         copies.holding = true
         model.removeDrive()
         model.addFiles { picked("a.txt") }
+        // Refused there and then, and said: nothing is left waiting to be written.
+        assertTrue(model.state.catalogError)
         copies.releaseNewestFirst()
 
         assertEquals(listOf("remove a"), registry.takenOff)
@@ -147,6 +150,9 @@ class DriveLeavingTest {
 
         assertEquals(Screen.Drives, model.state.screen)
         assertEquals(emptyList<String>(), names())
+        // Not dropped either: it goes to the drive opened next.
+        model.openDrive(1)
+        assertEquals(listOf("shared.txt"), names())
     }
 
     @Test
