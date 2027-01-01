@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sheet_true">VERDADEIRO</string>
+    <string name="sheet_false">FALSO</string>
+    <string name="sheet_cell">Linha %1$d, coluna %2$s: %3$s</string>
+    <string name="sheet_empty">vazia</string>
+    <string name="sheet_cut">Só o início da planilha é mostrado.</string>
+</resources>

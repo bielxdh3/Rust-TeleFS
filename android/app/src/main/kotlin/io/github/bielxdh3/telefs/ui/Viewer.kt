@@ -85,6 +85,9 @@ fun ViewerScreen(model: AppModel, copy: File) {
                 "docx" -> Word(copy)
                 // The old format has no reader here.
                 "doc" -> Unreadable()
+                "xlsx" -> Spreadsheet(copy)
+                "pptx" -> Presentation(copy)
+                "xls", "ppt" -> Unreadable()
                 in TEXT -> Plain(copy)
                 in PLAYABLE -> Player(copy)
                 else -> Photo(copy)
