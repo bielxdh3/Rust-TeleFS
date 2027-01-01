@@ -47,10 +47,12 @@ pub(super) struct SourcePart {
 }
 
 /// The published part may have been dropped between the match and the record of the reference.
+/// A part a direct copy that failed left behind counts while it is kept.
 pub(super) fn still_live(c: &Connection, remote: &RemoteRef) -> Result<bool> {
     Ok(c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'live')",
-        [&remote.0],
+        "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1
+             AND (state = 'live' OR keep_until > ?2))",
+        (&remote.0, now_ms()),
         |r| r.get(0),
     )?)
 }
@@ -143,12 +145,13 @@ impl<S: RemoteStorage> Volume<S> {
 const SAME_PLACE: &str = "len = ?1 AND idx = ?2 AND offset = ?3
     AND block_size = ?4 AND overhead = ?5";
 
-/// A part a file uses, or also one left by an import that did not finish.
-fn states(abandoned: bool) -> &'static str {
+/// A part a file uses, or one a failed direct copy left and that is still kept; also, for an
+/// import, one left by an import that did not finish.
+fn states(abandoned: bool) -> String {
     if abandoned {
-        "state IN ('live', 'obsolete')"
+        "state IN ('live', 'obsolete')".into()
     } else {
-        "state = 'live'"
+        format!("(state = 'live' OR keep_until > {})", now_ms())
     }
 }
 

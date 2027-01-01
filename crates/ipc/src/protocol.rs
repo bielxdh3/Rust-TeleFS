@@ -15,6 +15,10 @@ pub const UPDATE_PREPARE_BUDGET: std::time::Duration = std::time::Duration::from
 pub const MAX_STRING: usize = 4096;
 /// Why a backup of a synced drive was not made; the window knows its notice by this text.
 pub const BACKUP_POSTPONED: &str = "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files";
+/// Notice, followed by the file's name: a direct copy that was not written from start to end
+/// goes on as an ordinary one, so Windows said done before Telegram had it.
+pub const DIRECT_LEFT: &str =
+    "not written from start to end, so it is sent in the background instead of directly: ";
 /// Longest accepted secret (phone, code, password).
 pub const MAX_SECRET: usize = 256;
 /// Most entries in any list.
@@ -1871,6 +1875,22 @@ mod tests {
                 .validate()
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn a_peer_without_direct_upload_is_read_as_off() {
+        let options: DriveOptions = serde_json::from_str(
+            r#"{"mount_point":"X:","label":"a","cache_limit":1000000000,"auto_mount":false}"#,
+        )
+        .unwrap();
+        assert!(!options.direct_upload);
+        let row: UploadFileProgress = serde_json::from_str(
+            r#"{"node":1,"path":"/a","name":"a","size":1,"part_size_bytes":1,"total_parts":1,
+                "confirmed_parts":0,"in_flight_parts":0,"started_at_ms":null,
+                "finished_at_ms":null,"bytes_sent":0,"state":"queued","retries":0}"#,
+        )
+        .unwrap();
+        assert_eq!(row.direct, None);
     }
 
     #[test]

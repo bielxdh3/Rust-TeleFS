@@ -66,6 +66,13 @@ use tokio_util::sync::CancellationToken;
 
 type Vol<T> = Volume<TelegramStorage<T>>;
 
+/// A direct copy is refused while its drive could not send it: the file list in Telegram was
+/// saved by a newer TeleFS.
+fn gate_direct_copies<T: Transport>(volume: &Vol<T>, storage: &TelegramStorage<T>) {
+    let storage = storage.clone();
+    volume.set_direct_gate(move || storage.newer_list() != Some(true));
+}
+
 #[derive(Serialize, Deserialize)]
 struct ImportedChatsFile {
     version: u32,
@@ -3178,6 +3185,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             };
             snap.volume.set_write_blocked(false);
             snap.storage.set_held(false);
+            gate_direct_copies(&snap.volume, &snap.storage);
             probe_premium(snap.storage.clone());
             let id = lock(&d.rec).id.clone();
             run.tasks = self.spawn_background(
@@ -4402,6 +4410,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume.set_write_blocked(local_startup_mount && ram_buffer);
         // nothing is asked of Telegram for a drive until its login is confirmed
         storage.set_held(local_startup_mount);
+        volume.set_direct_upload(rec.options.direct_upload);
+        if local_startup_mount {
+            volume.set_direct_gate(|| false); // until the login is confirmed
+        } else {
+            gate_direct_copies(&volume, &storage);
+        }
         let premium_probe = (!local_startup_mount).then(|| storage.clone());
         let mounter = self.mounter.clone();
         let (vol2, opts) = (volume.clone(), rec.options.clone());
@@ -4537,6 +4551,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             stats: t,
                         }));
                     }
+                }
+            }
+        });
+        // apart from the uploader, whose pass can run for hours
+        let (direct, direct_cancel, direct_id) = (volume.clone(), cancel.clone(), id.to_owned());
+        let direct_events = self.events.clone();
+        let tell_direct = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = direct_cancel.cancelled() => return,
+                    () = tokio::time::sleep(tick) => {}
+                }
+                for name in direct.take_direct_left() {
+                    let _ = direct_events.send(Event::Notice {
+                        drive: Some(direct_id.clone()),
+                        message: format!("{DIRECT_LEFT}{name}"),
+                    });
                 }
             }
         });
@@ -5103,6 +5134,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             imported_views,
             previews,
             keep_offline,
+            tell_direct,
         ]
     }
 
@@ -5141,6 +5173,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let message = "Paused or failed uploads exist only in memory. Resume or cancel the paused ones and copy failed files elsewhere, then retry unmount.".to_owned();
             run.last_error = Some(message.clone());
             return Stop::Blocked(message);
+        }
+        // A direct copy under way is interrupted before anything is torn down: its writer gets
+        // an error, no file appears and what it sent is kept for a new copy.
+        if let Some(vol) = run.volume.as_ref() {
+            vol.interrupt_direct_copies();
         }
         if let Some(stop) = run.remote.take() {
             stop.cancel();
@@ -7740,10 +7777,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Ack)
             }
-            SetDirectUpload { .. } => Err(err(
-                ErrorCode::Unsupported,
-                "direct upload is not ready yet",
-            )),
+            SetDirectUpload { drive, on } => {
+                let d = self.need_drive(&drive)?;
+                {
+                    // held so that a mount under way reads the new value or is told of it
+                    let run = d.run.lock().await;
+                    let old = std::mem::replace(&mut lock(&d.rec).options.direct_upload, on);
+                    if let Err(error) = self.save() {
+                        lock(&d.rec).options.direct_upload = old;
+                        return Err(error);
+                    }
+                    if let Some(volume) = &run.volume {
+                        volume.set_direct_upload(on);
+                    }
+                }
+                self.emit_drive(&d).await;
+                Ok(ResponseBody::Ack)
+            }
             UnlockDrive { drive, password } => {
                 let d = self.need_drive(&drive)?;
                 let mut run = d.run.lock().await;

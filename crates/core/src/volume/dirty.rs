@@ -175,10 +175,14 @@ impl<S: RemoteStorage> Volume<S> {
         let was_dirty = cache.entry(node.id)?.is_some_and(|e| e.dirty);
         if was_dirty {
             // Rotate before changing bytes so a previous accepted document can never be
-            // mistaken for the new content generation.
-            self.inner
-                .db
-                .tx(|c| Queue::rotate_upload_id_tx(c, node.id))?;
+            // mistaken for the new content generation. A direct copy only adds bytes that were
+            // not there: its parts stay what they were, and keeping the identity lets a part
+            // whose answer was lost be found instead of sent again.
+            if self.direct_live(node.id).is_none() {
+                self.inner
+                    .db
+                    .tx(|c| Queue::rotate_upload_id_tx(c, node.id))?;
+            }
         } else {
             cache.begin_dirty(node.id, node.version, node.size, self.inner.cfg.block_size)?;
             st.staged = false;
