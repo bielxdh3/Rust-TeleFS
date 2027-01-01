@@ -6,7 +6,7 @@
 use crate::i18n::{tr, trf};
 use crate::model::{
     Action, Busy, Connection, Controller, Dialog, ImportPeriod, LoginMethod, LoginStep, Model,
-    Page, Screen, ToastKind, TrayEntry, WinFsp,
+    Page, Screen, ToastKind, TrayEntry, WinFsp, has_password,
 };
 use crate::tf;
 use crate::{
@@ -739,9 +739,13 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
     });
 }
 
+/// Its own string: it is the part of the removal's warning that may change.
+const PASSWORD_GONE_FOR_GOOD: &str = "A password cannot be set on this drive again.";
+
 /// The hint the person wrote for this drive's password, where the password is asked.
 fn saved_hint(ui: &mut egui::Ui, drives: &[telefs_ipc::protocol::DriveInfo], id: &str) {
-    if let Some(hint) = (drives.iter().find(|d| d.id == id)).and_then(|d| d.password_hint.as_ref())
+    if let Some(hint) = (drives.iter().find(|d| d.id == id && !d.password_removed))
+        .and_then(|d| d.password_hint.as_ref())
     {
         widgets::small_muted(ui, tf!("Password hint: {}", hint));
     }
@@ -1410,7 +1414,7 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 ui.horizontal(|ui| {
                     widgets::title(ui, &drive.name, 19.0);
                     widgets::badge(ui, state, tone);
-                    if drive.encrypted {
+                    if has_password(drive) {
                         widgets::badge(ui, "Encrypted", widgets::Tone::Accent);
                     }
                 });
@@ -1566,7 +1570,9 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                     }
                 }
             }
-            if drive.encrypted {
+            if drive.password_removed {
+                // no password here, and none can be set again
+            } else if drive.encrypted {
                 if widgets::button(
                     ui,
                     widgets::Kind::Secondary,
@@ -1577,6 +1583,17 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 .clicked()
                 {
                     actions.push(Action::AskChangePassword(id.clone()));
+                }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::UNLOCK),
+                    "Remove password",
+                    !busy,
+                )
+                .clicked()
+                {
+                    actions.push(Action::AskRemovePassword(id.clone()));
                 }
                 // set up on a mounted drive: this PC publishes it with the drive's file list
                 if drive.state == DriveState::Mounted
@@ -2676,19 +2693,23 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             for drive in &model.drives {
                 ui.horizontal(|ui| {
                     ui.label(&drive.name);
-                    widgets::badge(
-                        ui,
-                        if drive.encrypted {
-                            "Encrypted"
-                        } else {
-                            "Not encrypted"
-                        },
-                        if drive.encrypted {
-                            widgets::Tone::Accent
-                        } else {
-                            widgets::Tone::Neutral
-                        },
-                    );
+                    // removed: its old files are still sealed, yet anyone with the channel opens
+                    // them, so neither word is true
+                    if !drive.password_removed {
+                        widgets::badge(
+                            ui,
+                            if drive.encrypted {
+                                "Encrypted"
+                            } else {
+                                "Not encrypted"
+                            },
+                            if drive.encrypted {
+                                widgets::Tone::Accent
+                            } else {
+                                widgets::Tone::Neutral
+                            },
+                        );
+                    }
                     if widgets::button(
                         ui,
                         widgets::Kind::Ghost,
@@ -3101,9 +3122,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         _ => None,
     };
     let encrypted = match &model.dialog {
-        Some(Dialog::DriveSettings { drive, .. }) => {
-            model.drives.iter().any(|d| d.id == *drive && d.encrypted)
-        }
+        Some(Dialog::DriveSettings { drive, .. }) => model
+            .drives
+            .iter()
+            .any(|d| d.id == *drive && has_password(d)),
         _ => false,
     };
     let in_memory = model.total_transfers().ram_only_files;
@@ -3425,7 +3447,15 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
-                    Dialog::RemovePassword { .. } => {}
+                    Dialog::RemovePassword { password, error, .. } => {
+                        widgets::muted(ui, "Whoever can read the drive's channel will be able to read all its files, old and new. Nothing is uploaded again.");
+                        ui.add_space(theme::space::S);
+                        widgets::muted(ui, PASSWORD_GONE_FOR_GOOD);
+                        ui.add_space(theme::space::M);
+                        widgets::field(ui, "Current password", &mut password.0, "Current password", true, 256);
+                        if let Some(error) = error { error_message(ui, error); }
+                        dialog_buttons(ui, actions, Action::SubmitRemovePassword, "Yes, remove the password", busy, true);
+                    }
                     Dialog::Recovery { info, password, ask_both, error, .. } => {
                         match info {
                             Some(info) => recovery_settings(ui, *info, &mut password.0, *ask_both, busy, actions),

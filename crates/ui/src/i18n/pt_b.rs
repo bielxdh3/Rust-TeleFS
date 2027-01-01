@@ -1773,4 +1773,32 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Limited", "Limitado"),
     ("Limit: {} MB/s", "Limite: {} MB/s"),
+    ("Remove password", "Remover a senha"),
+    ("Remove password?", "Remover a senha?"),
+    ("Yes, remove the password", "Sim, remover a senha"),
+    (
+        "Whoever can read the drive's channel will be able to read all its files, old and new. Nothing is uploaded again.",
+        "Quem puder ler o canal do drive poderá ler todos os arquivos dele, antigos e novos. Nada é enviado novamente.",
+    ),
+    (
+        "A password cannot be set on this drive again.",
+        "Não será possível colocar senha neste drive de novo.",
+    ),
+    (
+        "This drive has no password to remove. Close this window to see the drive as it is now.",
+        "Este drive não tem senha para remover. Feche esta janela para ver como o drive está agora.",
+    ),
+    (
+        "No answer came back, and {} still has its password. Wait a moment, then try again.",
+        "Não veio resposta, e {} continua com a senha. Espere um pouco e tente de novo.",
+    ),
+    (
+        "The password of {} was removed.",
+        "A senha de {} foi removida.",
+    ),
+    ("the drive has no password", "o drive não tem senha"),
+    (
+        "this drive's password was removed and cannot be set again",
+        "a senha deste drive foi removida e não pode ser definida de novo",
+    ),
 ];

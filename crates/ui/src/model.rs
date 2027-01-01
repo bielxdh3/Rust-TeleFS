@@ -21,9 +21,10 @@ use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
     CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
-    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RecoveryChange,
-    RecoveryInfo, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo,
-    TrashItem, UploadFileState, VERSIONS_PAGE, VersionItem, VersionSettings, WriteMode,
+    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, NO_PASSWORD,
+    RecoveryChange, RecoveryInfo, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
+    TransferInfo, TrashItem, UploadFileState, VERSIONS_PAGE, VersionItem, VersionSettings,
+    WriteMode,
 };
 use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
 
@@ -759,6 +760,7 @@ enum Pending {
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
     Restore(DriveId),
+    RemovePassword(DriveId),
     Logs,
     LogsPoll,
     Logout,
@@ -787,6 +789,7 @@ impl Pending {
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
+                | Self::RemovePassword(_)
                 | Self::SetRecovery(_)
                 | Self::Recover(_)
                 | Self::Resolve(_, _, _)
@@ -961,6 +964,8 @@ pub struct Model {
     pub restore_uncertain: BTreeSet<DriveId>,
     /// Last error of an action on a drive, shown on its card until the next action on it.
     pub card_errors: BTreeMap<DriveId, String>,
+    /// Drives whose password removal got no answer: the next list read says how they are.
+    removal_unanswered: BTreeSet<DriveId>,
     /// What the key still protects, shown by the dialog that was refused turning encryption off.
     pub encrypted_files_note: Option<String>,
     /// The card error that came from a backup, so a published one clears it and nothing else.
@@ -1024,6 +1029,11 @@ fn as_shown(mut d: DriveInfo) -> DriveInfo {
         d.state = DriveState::Error;
     }
     d
+}
+
+/// Whether anything of this drive is protected by a password: a removed one stays `encrypted`.
+pub(crate) fn has_password(d: &DriveInfo) -> bool {
+    d.encrypted && !d.password_removed
 }
 
 /// The agent's words in the window's language, including the sentences that carry a value.
@@ -1194,6 +1204,7 @@ impl Model {
             restore_uncertain: BTreeSet::new(),
             card_errors: BTreeMap::new(),
             encrypted_files_note: None,
+            removal_unanswered: BTreeSet::new(),
             backup_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
             trash: BTreeMap::new(),
@@ -2104,7 +2115,7 @@ impl Model {
             Action::AskRemove(id) => {
                 if let Some(name) = self.stopped_drive_name(&id, "removing it") {
                     // Removing forgets this PC's half of a required pair: asked, to warn first.
-                    if self.drive(&id).is_some_and(|d| d.encrypted) {
+                    if self.drive(&id).is_some_and(has_password) {
                         self.recovery_offer = None;
                         self.request(
                             RequestBody::RecoveryHeld { drive: id.clone() },
@@ -2319,7 +2330,7 @@ impl Model {
                 }
             }
             Action::AskUnlock(id) => {
-                if self.drive(&id).is_some() {
+                if self.drive(&id).is_some_and(|d| !d.password_removed) {
                     self.dialog = Some(Dialog::Unlock {
                         drive: id.clone(),
                         password: SecretText::default(),
@@ -2330,7 +2341,7 @@ impl Model {
                 }
             }
             Action::AskRecovery(id) => {
-                if self.drive(&id).is_some() {
+                if self.drive(&id).is_some_and(|d| !d.password_removed) {
                     self.dialog = Some(Dialog::Recovery {
                         drive: id.clone(),
                         info: None,
@@ -2449,7 +2460,7 @@ impl Model {
                 }
             }
             Action::AskEnableEncryption(id) => {
-                if self.drive(&id).is_some() {
+                if self.drive(&id).is_some_and(|d| !d.password_removed) {
                     self.dialog = Some(Dialog::EnableEncryption {
                         drive: id,
                         password: SecretText::default(),
@@ -2503,7 +2514,7 @@ impl Model {
                 }
             }
             Action::AskDisableEncryption(id) => {
-                if self.drive(&id).is_some() {
+                if self.drive(&id).is_some_and(|d| !d.password_removed) {
                     self.encrypted_files_note = None;
                     self.dialog = Some(Dialog::DisableEncryption { drive: id });
                 }
@@ -2534,7 +2545,7 @@ impl Model {
                 }
             }
             Action::AskChangePassword(id) => {
-                if self.drive(&id).is_some() {
+                if self.drive(&id).is_some_and(|d| !d.password_removed) {
                     self.dialog = Some(Dialog::ChangePassword {
                         drive: id,
                         old: SecretText::default(),
@@ -2584,7 +2595,42 @@ impl Model {
                     );
                 }
             }
-            Action::AskRemovePassword(_) | Action::SubmitRemovePassword => {}
+            Action::AskRemovePassword(id) => {
+                if self.drive(&id).is_some_and(has_password) {
+                    self.dialog = Some(Dialog::RemovePassword {
+                        drive: id,
+                        password: SecretText::default(),
+                        error: None,
+                    });
+                }
+            }
+            Action::SubmitRemovePassword => {
+                // an emptied field must not answer a second press with "enter the password"
+                if self.dialog_busy() {
+                    return;
+                }
+                if let Some(Dialog::RemovePassword {
+                    drive,
+                    password,
+                    error,
+                }) = &mut self.dialog
+                {
+                    if password.is_empty() {
+                        *error = Some(tr("Enter the current password.").into_owned());
+                        return;
+                    }
+                    *error = None;
+                    let (id, password) = (drive.clone(), password.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::RemovePassword {
+                            drive: id.clone(),
+                            password,
+                        },
+                        Pending::RemovePassword(id.clone()),
+                    );
+                }
+            }
             Action::CloseDialog => {
                 // A dialog with a request in flight stays until the answer arrives.
                 if !self.dialog_busy() {
@@ -3577,7 +3623,8 @@ impl Model {
     /// What "Forgot the password?" can use; `None` while nothing of the drive's is set up.
     pub fn offered_recovery(&self, drive: &str) -> Option<RecoveryInfo> {
         let (of, info) = self.recovery_offer.as_ref()?;
-        (of == drive && (info.key || info.this_pc)).then_some(*info)
+        let removed = self.drive(drive).is_some_and(|d| d.password_removed);
+        (of == drive && !removed && (info.key || info.this_pc)).then_some(*info)
     }
 
     fn on_recovery_status(&mut self, id: DriveId, r: Result<ResponseBody, ReplyError>) {
@@ -3644,6 +3691,60 @@ impl Model {
         }
     }
 
+    fn on_password_removal(&mut self, id: DriveId, r: Result<ResponseBody, ReplyError>) {
+        self.busy.remove(&Busy::Drive(id.clone()));
+        let error = match r {
+            Ok(_) => {
+                // the drive's event follows; until it does, the answer is enough
+                if let Some(mut d) = self.drive(&id).cloned() {
+                    d.password_removed = true;
+                    d.password_hint = None;
+                    if d.state == DriveState::Locked {
+                        d.state = DriveState::Stopped;
+                    }
+                    self.upsert(d);
+                }
+                return;
+            }
+            Err(ReplyError::Transport(_)) => {
+                // it may have gone through: read the drive instead of calling it a failure
+                self.removal_unanswered.insert(id);
+                self.request(RequestBody::ListDrives, Pending::ListDrives);
+                return;
+            }
+            Err(e) => e,
+        };
+        let code = match &error {
+            ReplyError::Server(b) => Some(b.code),
+            ReplyError::Transport(_) => None,
+        };
+        let text = match code {
+            Some(ErrorCode::Locked) => tr("Wrong password. Try again.").into_owned(),
+            Some(ErrorCode::Conflict) if error.message() == NO_PASSWORD => tr(
+                "This drive has no password to remove. Close this window to see the drive as it is now.",
+            )
+            .into_owned(),
+            // an older agent does not know the request
+            Some(ErrorCode::BadRequest) => tr(
+                "The running TeleFS is older than this window. Restart TeleFS and try again.",
+            )
+            .into_owned(),
+            _ => localized_message(error.message()),
+        };
+        match &mut self.dialog {
+            Some(Dialog::RemovePassword {
+                drive,
+                error: shown,
+                ..
+            }) if *drive == id => *shown = Some(text),
+            _ => self.fail(&id, &error),
+        }
+        // anything but a wrong password may mean this window's picture is out of date
+        if code != Some(ErrorCode::Locked) {
+            self.request(RequestBody::ListDrives, Pending::ListDrives);
+        }
+    }
+
     fn drive_request(&mut self, id: &str, body: RequestBody, p: Pending) {
         if !self.busy.insert(Busy::Drive(id.to_owned())) {
             return;
@@ -3664,6 +3765,7 @@ impl Model {
                 | Dialog::EnableEncryption { drive, .. }
                 | Dialog::DisableEncryption { drive }
                 | Dialog::ChangePassword { drive, .. }
+                | Dialog::RemovePassword { drive, .. }
                 | Dialog::Recovery { drive, .. }
                 | Dialog::Recover { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
@@ -3684,8 +3786,64 @@ impl Model {
         }
     }
 
+    /// A drive this window knew with a password came back without one: removed here or on
+    /// another device. Every question about that password goes away, and it is said once.
+    fn password_gone(&mut self, id: &str) {
+        let asking = match &self.dialog {
+            Some(
+                Dialog::Unlock { drive, .. }
+                | Dialog::EnableEncryption { drive, .. }
+                | Dialog::DisableEncryption { drive }
+                | Dialog::ChangePassword { drive, .. }
+                | Dialog::RemovePassword { drive, .. }
+                | Dialog::Recovery { drive, .. }
+                | Dialog::Recover { drive, .. },
+            ) => drive == id,
+            // the key opens nothing any more
+            Some(Dialog::RecoveryKey { drive, .. }) if drive == id => {
+                self.effects.push(Effect::ClearSecretCopy);
+                true
+            }
+            _ => false,
+        };
+        if asking {
+            self.dialog = None;
+        }
+        self.removal_unanswered.remove(id);
+        let text = tf!("The password of {} was removed.", self.drive_name(id));
+        self.toast(ToastKind::Success, text);
+    }
+
+    fn lost_its_password(&self, new: &DriveInfo) -> bool {
+        new.password_removed
+            && self
+                .drives
+                .iter()
+                .any(|d| d.id == new.id && !d.password_removed)
+    }
+
+    /// The list read after a removal that got no answer: the drive still has its password.
+    fn report_unanswered_removals(&mut self) {
+        for id in std::mem::take(&mut self.removal_unanswered) {
+            if self.drive(&id).is_none() {
+                continue;
+            }
+            let text = tf!(
+                "No answer came back, and {} still has its password. Wait a moment, then try again.",
+                self.drive_name(&id)
+            );
+            match &mut self.dialog {
+                Some(Dialog::RemovePassword { drive, error, .. }) if *drive == id => {
+                    *error = Some(text);
+                }
+                _ => self.toast(ToastKind::Error, text),
+            }
+        }
+    }
+
     fn upsert(&mut self, d: DriveInfo) {
         let d = as_shown(d);
+        let gone = self.lost_its_password(&d).then(|| d.id.clone());
         match self.drives.iter_mut().find(|x| x.id == d.id) {
             Some(x) => *x = d,
             None => self.drives.push(d),
@@ -3693,6 +3851,9 @@ impl Model {
         self.forget_stopped_sync();
         if self.mark_first_drive_created_if_needed() {
             self.save_prefs();
+        }
+        if let Some(id) = gone {
+            self.password_gone(&id);
         }
     }
 
@@ -3976,8 +4137,18 @@ impl Model {
                 }
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
-                self.drives = drives.into_iter().map(as_shown).collect();
+                let drives: Vec<_> = drives.into_iter().map(as_shown).collect();
+                let gone: Vec<_> = drives
+                    .iter()
+                    .filter(|d| self.lost_its_password(d))
+                    .map(|d| d.id.clone())
+                    .collect();
+                self.drives = drives;
                 self.forget_stopped_sync();
+                for id in gone {
+                    self.password_gone(&id);
+                }
+                self.report_unanswered_removals();
                 if self.mark_first_drive_created_if_needed() {
                     self.save_prefs();
                 }
@@ -4130,6 +4301,7 @@ impl Model {
                 | Pending::Recover(_)),
                 r,
             ) => self.on_drive_reply(p, r),
+            (Pending::RemovePassword(id), r) => self.on_password_removal(id, r),
             (Pending::RecoveryStatus(id), r) => self.on_recovery_status(id, r),
             (Pending::SetRecovery(id), r) => self.on_recovery_change(id, r),
             (Pending::KeyConfirmed, _) => {}
@@ -4797,6 +4969,7 @@ impl Model {
                 | Dialog::EnableEncryption { drive, .. }
                 | Dialog::DisableEncryption { drive }
                 | Dialog::ChangePassword { drive, .. }
+                | Dialog::RemovePassword { drive, .. }
                 | Dialog::Recover { drive, .. },
             ) => drive == id,
             Some(Dialog::Versions(view)) => view.drive == id,

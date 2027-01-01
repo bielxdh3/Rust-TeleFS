@@ -230,6 +230,14 @@ impl FakeAgent {
             .ok_or_else(|| err(ErrorCode::NotFound, "no such drive"))
     }
 
+    /// What a drive whose password was removed refuses, each with the contract's message.
+    fn keeps_password(d: &DriveInfo, refusal: &str) -> Result<(), ErrorBody> {
+        if d.password_removed {
+            return Err(err(ErrorCode::Conflict, refusal));
+        }
+        Ok(())
+    }
+
     fn changed(&self, d: &DriveInfo) -> ResponseBody {
         self.emit(Event::Drive(d.clone()));
         ResponseBody::Drive(d.clone())
@@ -645,6 +653,7 @@ impl FakeAgent {
             SetWriteMode { .. } => Ok(ResponseBody::Ack),
             RemoveEncryptedFiles { drive } => {
                 let i = Self::find(&mut s, &drive)?;
+                Self::keeps_password(&s.drives[i], PASSWORD_REMOVED)?;
                 s.drives[i].encrypted = false;
                 Ok(ResponseBody::Drive(s.drives[i].clone()))
             }
@@ -655,6 +664,7 @@ impl FakeAgent {
                 hint,
             } => {
                 let i = Self::find(&mut s, &drive)?;
+                Self::keeps_password(&s.drives[i], PASSWORD_REMOVED)?;
                 if enabled {
                     if password.expose().is_empty() {
                         return Err(err(ErrorCode::BadRequest, "a password is required"));
@@ -682,6 +692,7 @@ impl FakeAgent {
                 hint,
             } => {
                 let i = Self::find(&mut s, &drive)?;
+                Self::keeps_password(&s.drives[i], NO_PASSWORD)?;
                 if s.passwords.get(&drive).map(String::as_str) != Some(old.expose()) {
                     return Err(err(ErrorCode::Locked, "wrong password"));
                 }
@@ -703,8 +714,26 @@ impl FakeAgent {
                 let d = s.drives[i].clone();
                 Ok(self.changed(&d))
             }
-            RemovePassword { .. } => {
-                Err(err(ErrorCode::Conflict, telefs_ipc::protocol::NO_PASSWORD))
+            RemovePassword { drive, password } => {
+                let i = Self::find(&mut s, &drive)?;
+                if !s.drives[i].encrypted || s.drives[i].password_removed {
+                    return Err(err(ErrorCode::Conflict, NO_PASSWORD));
+                }
+                if s.passwords.get(&drive).map(String::as_str) != Some(password.expose()) {
+                    return Err(err(ErrorCode::Locked, "wrong password"));
+                }
+                s.passwords.remove(&drive);
+                s.recovery.remove(&drive);
+                let d = &mut s.drives[i];
+                d.password_removed = true;
+                d.password_hint = None;
+                d.options.remember_password = false;
+                if d.state == DriveState::Locked {
+                    d.state = DriveState::Stopped;
+                }
+                let d = d.clone();
+                self.changed(&d);
+                Ok(ResponseBody::Ack)
             }
             ConfirmRecoveryKey { .. } => Ok(ResponseBody::Ack),
             GetRecovery { drive } | RecoveryHeld { drive } => {
@@ -717,7 +746,8 @@ impl FakeAgent {
                 password,
                 change,
             } => {
-                Self::find(&mut s, &drive)?;
+                let i = Self::find(&mut s, &drive)?;
+                Self::keeps_password(&s.drives[i], NO_PASSWORD)?;
                 if s.passwords.get(&drive).map(String::as_str) != Some(password.expose()) {
                     return Err(err(ErrorCode::Locked, "wrong password"));
                 }
@@ -736,6 +766,7 @@ impl FakeAgent {
             }
             RecoverDrive { drive, key, new } => {
                 let i = Self::find(&mut s, &drive)?;
+                Self::keeps_password(&s.drives[i], NO_PASSWORD)?;
                 let info = s.recovery.get(&drive).copied().unwrap_or_default();
                 let opens = match key {
                     Some(_) => info.key,

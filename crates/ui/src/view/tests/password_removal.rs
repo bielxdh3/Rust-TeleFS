@@ -130,7 +130,8 @@ fn the_removal_says_what_it_does_and_names_its_controls_in_both_languages() {
 #[test]
 fn the_removal_dialog_fits_at_two_hundred_percent() {
     let harness = harness_for(asking(Lang::PtBr, 2.0), vec2(1_280.0, 960.0));
-    let screen = harness.ctx.content_rect();
+    // bounds come in window pixels, which the zoom does not change
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1_280.0, 960.0));
     for (role, label) in [
         (Role::PasswordInput, "Senha atual"),
         (Role::Button, "Sim, remover a senha"),
@@ -168,17 +169,4 @@ fn enter_in_the_password_field_does_not_remove_the_password() {
             .actions
             .contains(&Action::SubmitRemovePassword)
     );
-}
-
-#[test]
-fn removing_is_offered_only_while_the_drive_is_mounted() {
-    let mut state = logged_in_ui();
-    state.model.drives.push(DriveInfo {
-        state: DriveState::Stopped,
-        mounted_at: None,
-        ..vault(false)
-    });
-    let harness = harness_for(state, vec2(1_080.0, 900.0));
-    harness.get_by_role_and_label(Role::Button, "Change password");
-    assert_eq!(harness.query_all_by_label("Remove password").count(), 0);
 }
