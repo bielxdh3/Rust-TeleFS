@@ -996,13 +996,9 @@ class AppModel(
         }
         // Not allowed to run: the empty document goes, as for any save that fails.
         val refused: suspend (java.io.OutputStream) -> Unit = { throw java.io.IOException("Not allowed") }
-        saving(-1, document, download.plan.name to total) {
-            try {
-                save(if (ticket == null) refused else write)
-            } finally {
-                if (ticket != null) endJob(ticket, JobEnd.Closed.takeUnless { scope.isActive })
-            }
-        }
+        val saved = saving(-1, document, download.plan.name to total) { save(if (ticket == null) refused else write) }
+        // Told on the screen's thread, not the copy's, and also for one cancelled before it began.
+        if (ticket != null) saved.invokeOnCompletion { endJob(ticket, JobEnd.Closed.takeUnless { scope.isActive }) }
     }
 
     /** A large file of a backup is on the drive now: with its proof kept, a move can delete it. */
@@ -1740,7 +1736,7 @@ class AppModel(
         document: String = "",
         listing: Pair<String, Long>? = state.entries.find { it.id == id }?.let { it.name to it.size },
         write: suspend () -> Unit,
-    ) {
+    ): Job {
         val mine = session0
         val drive = listedDrive
         val key = nextDownload++
@@ -1769,6 +1765,7 @@ class AppModel(
             set(state.copy(entries = entries, saveNote = if (state.fileId == id && !hides) note else state.saveNote))
         }
         if (job.isActive) downloading[key] = control to job
+        return job
     }
 
     /** The downloads still running, to pause them or to stop them on sign out. */

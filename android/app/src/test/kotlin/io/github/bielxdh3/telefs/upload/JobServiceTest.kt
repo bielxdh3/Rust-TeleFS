@@ -237,4 +237,36 @@ class JobServiceTest {
         assertEquals("ZIP not finished", notification(JOB_STOPPED)!!.title)
         assertEquals(listOf(JobEnd.NotAllowed), watch.ended().map(EndedJob::how))
     }
+
+    @Test
+    fun aRefusedStartStopsEveryJobWithoutAskingForTheForegroundAgain() {
+        begin()
+        begin("b.zip")
+        val service = create()
+        shadowOf(service).setThrowInStartForeground(ForegroundServiceStartNotAllowedException("no"))
+
+        service.command(1, "job")
+
+        assertEquals(2, cancelled)
+        assertNull(notification(JOB))
+        assertEquals(listOf(JobEnd.NotAllowed, JobEnd.NotAllowed), watch.ended().map(EndedJob::how))
+    }
+
+    @Test
+    fun aJobBegunWhileTheSendingIsStoppingKeepsTheService() {
+        executor.add("a.mp4", 100)
+        val service = create()
+        service.command(1)
+
+        service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        // The person is back before the sending has stopped, and begins a ZIP.
+        begin()
+        service.command(2, "job")
+        idle(5)
+
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        assertEquals(JOB, shadowOf(service).lastForegroundNotificationId)
+        assertNotNull(notification(JOB))
+        assertNull(notification(PROGRESS))
+    }
 }

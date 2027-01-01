@@ -2,20 +2,31 @@ package io.github.bielxdh3.telefs
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 private class Watch : JobWatch {
     class Held(val kind: JobKind, var name: () -> String, val cancel: () -> Unit) : JobTicket {
+        @Volatile
         var over = false
         var named = ""
+
+        @Volatile
+        var endedOn = ""
 
         override fun named(name: String) {
             named = name
         }
 
         override fun end(how: JobEnd?) {
+            endedOn = Thread.currentThread().name
             over = true
         }
     }
@@ -97,6 +108,44 @@ class BackgroundJobsModelTest {
 
         val job = watch.jobs.single()
         assertEquals(Triple(JobKind.Download, "b.zip", true), Triple(job.kind, job.name(), job.over))
+    }
+
+    /** The model as on a phone: its screen's thread, and another one for copies. */
+    private fun onThreads(test: suspend (AppModel) -> Unit) {
+        val main = Executors.newSingleThreadExecutor { Thread(it, "main") }.asCoroutineDispatcher()
+        val copies = Executors.newSingleThreadExecutor { Thread(it, "copies") }.asCoroutineDispatcher()
+        try {
+            runBlocking(main) {
+                val model = AppModel(repository = drive, jobs = watch, scope = CoroutineScope(main), copies = copies)
+                model.qrScanned()
+                model.openDrive(1)
+                model.askZipDownload(setOf(1))
+                withTimeout(5_000) { while (!model.zipAsked) delay(10) }
+                test(model)
+            }
+        } finally {
+            main.close()
+            copies.close()
+        }
+    }
+
+    @Test
+    fun theEndOfAZipDownloadIsToldOnTheScreensThread() {
+        onThreads { model ->
+            model.zipTo("content://saved/1") { write -> write(ByteArrayOutputStream()) }
+            withTimeout(5_000) { while (!watch.jobs.single().over) delay(10) }
+        }
+        // Coroutines may add their own mark to a thread's name.
+        assertEquals("main", watch.jobs.single().endedOn.substringBefore(' '))
+    }
+
+    @Test
+    fun aZipDownloadCancelledBeforeItBeganStillEndsItsJob() {
+        onThreads { model ->
+            model.zipTo("content://saved/1") { write -> write(ByteArrayOutputStream()) }
+            model.cancelDownload(model.state.downloads.single().key)
+            withTimeout(5_000) { while (!watch.jobs.single().over) delay(10) }
+        }
     }
 
     @Test
