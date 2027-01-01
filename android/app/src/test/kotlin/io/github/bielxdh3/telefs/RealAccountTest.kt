@@ -250,7 +250,14 @@ internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     var synced = SyncState.UP_TO_DATE
     var syncs = 0
 
-    override fun sync(id: String, cancel: Cancellation) = synced.also { syncs++ }
+    /** The code the next syncs fail with. */
+    var syncFails: String? = null
+
+    override fun sync(id: String, cancel: Cancellation): SyncState {
+        syncs++
+        syncFails?.let { throw BridgeException.Failed(it, null) }
+        return synced
+    }
 
     override fun create(name: String, cancel: Cancellation) =
         DriveRecord("new", name, 1L, 2L, false).also { records += it }
@@ -1092,6 +1099,40 @@ class RealAccountTest {
         onTheDrive()
 
         assertEquals(true, state.readOnly)
+    }
+
+    @Test
+    fun aDriveSavedByANewerTeleFsSaysSoAndStaysOpen() {
+        registry.syncFails = "unsupported_schema"
+        onTheDrive()
+
+        assertEquals(Screen.Main, state.screen)
+        assertEquals(true, state.newerDrive)
+        // What is made meanwhile is on the phone, and the line stays.
+        model.createFolder("Fotos")
+        assertEquals(setOf("Fotos"), names().toSet())
+        assertEquals(true, state.newerDrive)
+
+        // Out of reach says nothing new about the list.
+        registry.syncFails = "network_transient"
+        model.createFolder("Notas")
+        assertEquals(true, state.newerDrive)
+
+        registry.syncFails = null
+        model.createFolder("Fim")
+        assertEquals(false, state.newerDrive)
+    }
+
+    @Test
+    fun aDriveThatCannotBeRestoredFromANewerListSaysToUpdate() {
+        login.stored = LoginState.LoggedIn
+        registry.records += DriveRecord("a", "a", 1L, 2L, false)
+        registry.opening = { throw BridgeException.Failed("unsupported_schema", null) }
+        model.start()
+        model.openDrive(state.drives.single().id)
+
+        assertEquals(Screen.Drives, state.screen)
+        assertEquals(DriveNote.Newer, state.driveNote)
     }
 
     /** An encrypted drive, and the app as a new process finds it. */

@@ -148,6 +148,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                     PasswordNote.Done -> R.string.password_done
                     PasswordNote.Wrong -> R.string.password_wrong
                     PasswordNote.OnPc -> R.string.password_on_pc
+                    PasswordNote.Newer -> R.string.drive_newer
                     PasswordNote.Failed -> R.string.password_failed
                 }
                 Text(
