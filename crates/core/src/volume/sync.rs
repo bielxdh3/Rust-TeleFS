@@ -697,7 +697,10 @@ impl<S: RemoteStorage> Volume<S> {
                 level
             };
             let mut order: Vec<&Row> = rows.iter().collect();
-            order.sort_by_key(|r| (depth(r.id), r.id));
+            // versions go first: the other PC holds its reference before it lets the content go
+            let versions = crate::catalog::version_roots(c)?;
+            let later = |r: &Row| !versions.contains(&r.id) && !versions.contains(&r.parent_id);
+            order.sort_by_key(|r| (later(r), depth(r.id), r.id));
             let (mut records, dirs) = deletions(c)?;
             for row in order {
                 records.extend(change(c, row)?);

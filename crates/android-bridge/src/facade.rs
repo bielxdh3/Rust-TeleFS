@@ -44,7 +44,7 @@ impl<S: RemoteStorage> Drive<S> {
         self
     }
 
-    fn writable(&self) -> Result<()> {
+    pub(crate) fn writable(&self) -> Result<()> {
         writable(self.read_only)
     }
 
@@ -79,8 +79,14 @@ impl<S: RemoteStorage> Drive<S> {
 
     /// At most `limit` children from position `offset`, in name order. A short page is the last.
     pub fn list_children(&self, id: NodeId, offset: u32, limit: u32) -> Result<Vec<Node>> {
-        let children = self.volume.list_id(id)?.into_iter();
+        let mut children = self.volume.list_id(id)?;
+        if id == ROOT_ID {
+            // the app shows versions in a screen of their own
+            let versions = self.volume.version_folders()?;
+            children.retain(|child| !versions.contains(&child.id));
+        }
         Ok(children
+            .into_iter()
             .skip(offset as usize)
             .take(limit as usize)
             .collect())

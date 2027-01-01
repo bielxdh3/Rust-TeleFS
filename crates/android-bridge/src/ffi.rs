@@ -7,8 +7,10 @@
 
 mod recovery;
 mod transfer;
+mod versions;
 
 pub use transfer::{LocalFile, TransferProgress};
+pub use versions::{VersionItem, VersionSettings};
 
 use crate::{drives, error, facade, login, runtime, uploads};
 use std::future::Future;
@@ -194,7 +196,7 @@ fn publication(id: &[u8]) -> [u8; 16] {
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-trait DriveOps: transfer::TransferOps {
+trait DriveOps: transfer::TransferOps + versions::VersionOps {
     fn stat(&self, id: u64) -> Result<Node>;
     fn uid(&self, id: u64) -> Result<String>;
     fn by_uid(&self, uid: &str) -> Result<Node>;
