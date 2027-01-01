@@ -116,7 +116,7 @@ class ArchiveLaterTest {
         model.openDrive(1)
         var state by mutableStateOf(model.state)
         model.onChange = { state = it }
-        rule.setContent { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> } }
+        rule.setContent { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
         rule.runOnUiThread { model.select(Tab.Settings) }
         rule.onNode(isToggleable() and hasText("Keep earlier versions")).performScrollTo().performClick()
         rule.onNodeWithText("Turn on").performClick()
