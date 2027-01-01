@@ -101,6 +101,9 @@ interface Repository {
 
     fun clearReadCache() = Unit
 
+    /** Bytes per second each way for all drives together; 0 is no limit. */
+    fun setSpeedLimits(upload: Long, download: Long) = Unit
+
     /** Whether an encrypted drive's password is asked again after the app restarts. */
     var asksDrivePassword: Boolean
         get() = true

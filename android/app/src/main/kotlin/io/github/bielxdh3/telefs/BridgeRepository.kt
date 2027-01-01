@@ -22,6 +22,7 @@ import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.StoreException
 import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.TransferProgress
+import uniffi.telefs_android_bridge.setSpeedLimits as limitSpeed
 
 /** The id of a drive's top folder. */
 private const val ROOT = 1uL
@@ -311,6 +312,8 @@ class BridgeRepository(
     override fun setVerifyUploads(on: Boolean) = registry.setVerifyUploads(on)
 
     override fun setReadCacheLimit(bytes: Long) = registry.setReadCacheLimit(bytes.toULong())
+
+    override fun setSpeedLimits(upload: Long, download: Long) = limitSpeed(upload.toULong(), download.toULong())
 
     override fun clearReadCache() {
         registry.clearReadCache()

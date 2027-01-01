@@ -200,6 +200,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 PrefRow(prefs, MainActivity.COMPRESS_OFFLINE, false, R.string.compress_offline)
             }
         }
+        if (!state.demo) SpeedLimits(prefs) { model.applySpeedLimits(prefs) }
         // Nothing can be sent to a drive that only reads.
         if (!state.demo && !state.readOnly) {
             val unnamed = stringResource(R.string.phone_folder)

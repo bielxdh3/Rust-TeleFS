@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs
 
+import android.content.SharedPreferences
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Semaphore
 import android.graphics.Bitmap
@@ -1188,6 +1189,8 @@ class AppModel(
     fun setReadCacheSize(gigabytes: Int) = storage { repository.setReadCacheLimit(cacheBytes(gigabytes)) }
 
     fun clearReadCache() = storage { repository.clearReadCache() }
+
+    fun applySpeedLimits(prefs: SharedPreferences) = storage { repository.applySpeedLimits(prefs) }
 
     /** Changing the cache deletes files: not on the main thread. */
     private fun storage(act: () -> Unit) {

@@ -103,6 +103,7 @@ object Backend {
         }
         drives.setVerifyUploads(prefs.getBoolean(MainActivity.VERIFY_UPLOADS, true))
         drives.setReadCacheLimit(cacheBytes(prefs.getInt(MainActivity.CACHE_GB, DEFAULT_CACHE_GB)))
+        drives.applySpeedLimits(prefs)
         ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
         ExportHost.openDrive = { drives.openDrive }
         ExportHost.hold = {
