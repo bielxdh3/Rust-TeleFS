@@ -29,6 +29,8 @@ pub struct Drive<S> {
     pub(crate) volume: Volume<S>,
     /// A drive the PC publishes without sync: what changed here would never reach it.
     read_only: bool,
+    /// While it answers true, what waits to be sent is left as it is.
+    held: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl<S: RemoteStorage> Drive<S> {
@@ -36,7 +38,17 @@ impl<S: RemoteStorage> Drive<S> {
         Self {
             volume,
             read_only: false,
+            held: None,
         }
+    }
+
+    pub(crate) fn held_while(mut self, held: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.held = Some(Box::new(held));
+        self
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.held.as_ref().is_some_and(|held| held())
     }
 
     pub(crate) fn read_only(mut self, read_only: bool) -> Self {

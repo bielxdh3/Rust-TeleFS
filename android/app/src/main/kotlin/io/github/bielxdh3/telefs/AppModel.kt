@@ -53,13 +53,13 @@ data class Account(val name: String, val phone: String)
 enum class Duplicate { Replace, KeepBoth, Skip }
 
 /** How the last change of a drive's password ended. [OnPc]: the computer's drive, changed there. */
-enum class PasswordNote { Done, Wrong, OnPc, Failed }
+enum class PasswordNote { Done, Wrong, OnPc, Newer, Failed }
 
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
-enum class DriveNote { SearchFailed, NotReady, AddFailed }
+enum class DriveNote { SearchFailed, NotReady, AddFailed, Newer }
 
 class DriveNotReady : Exception()
 
@@ -176,6 +176,8 @@ data class AppState(
     /** False when the sign-in code went to an e-mail, or waits for one. */
     val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
     val connectionFailed: Boolean = false,
+    /** The open drive's file list was saved by a newer TeleFS: nothing of it changes from here. */
+    val newerDrive: Boolean = false,
     val catalogError: Boolean = false,
     val fileId: Int? = null,
     // Saving and sharing run at once: each has its own note.
@@ -1098,7 +1100,11 @@ class AppModel(
                     if (state.screen == Screen.Drives && opening === wanted) openDrive(drive.id)
                 },
                 {
-                    val note = if (it is DriveNotReady) DriveNote.NotReady else DriveNote.AddFailed
+                    val note = when {
+                        it is DriveNotReady -> DriveNote.NotReady
+                        savedByNewer(it) -> DriveNote.Newer
+                        else -> DriveNote.AddFailed
+                    }
                     set(state.copy(adding = null, addNote = note))
                 },
             )
@@ -1182,6 +1188,7 @@ class AppModel(
                     val note = when ((it as? BridgeException.Failed)?.code) {
                         "bad_password" -> PasswordNote.Wrong
                         "read_only" -> PasswordNote.OnPc
+                        "unsupported_schema" -> PasswordNote.Newer
                         else -> PasswordNote.Failed
                     }
                     set(state.copy(passwordNote = note))
@@ -1451,7 +1458,8 @@ class AppModel(
                     if ((it as? BridgeException.Failed)?.code == "bad_password") {
                         set(state.copy(screen = Screen.DrivePassword, drive = drive, error = SignInError.DrivePasswordWrong))
                     } else {
-                        set(state.copy(screen = Screen.Drives, addNote = DriveNote.AddFailed))
+                        val note = if (savedByNewer(it)) DriveNote.Newer else DriveNote.AddFailed
+                        set(state.copy(screen = Screen.Drives, addNote = note))
                     }
                 },
             )
@@ -1484,7 +1492,8 @@ class AppModel(
                 // Another drive's list is not to be shown as this one's.
                 if (!onScreen()) return@launch if (done.isFailure) refuse() else reclaim()
                 // Out of reach, it is tried again after the next change.
-                val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
+                val synced = attempt { repository.sync() }
+                val readOnly = synced.getOrDefault(state.readOnly)
                 val read = attempt { repository.entries }
                 val bin = if (state.trash == null) null else attempt { repository.trash() }
                 if (session0 !== mine || state.drive != drive) return@launch
@@ -1497,7 +1506,9 @@ class AppModel(
                 // The open folder may be gone: hidden by a setting, or removed on another device.
                 val away = archived(entries)
                 val folderId = state.folderId?.takeIf { id -> id !in away && entries.any { it.id == id } }
-                set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
+                // Out of reach says nothing new about the drive's file list.
+                val newerDrive = savedByNewer(synced.exceptionOrNull()) || synced.isFailure && state.newerDrive
+                set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, newerDrive = newerDrive, catalogError = failed, trash = trash, trashRead = trashRead))
                 dropMovedOut()
                 // On its own only off mobile data.
                 if (!metered()) keepMarked()
@@ -1525,6 +1536,7 @@ class AppModel(
                 cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
                 screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = entries,
                 readOnly = false,
+                newerDrive = false,
                 trash = null,
                 emptyingTrash = false,
                 archive = null,
