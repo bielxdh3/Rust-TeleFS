@@ -3543,7 +3543,13 @@ fn limited_is_said_only_while_the_limit_is_what_holds_a_transfer() {
     // nothing is being sent: the limit holds nothing back
     for idle in [UploadFileState::Queued, UploadFileState::Unverified] {
         let mut state = limited_state(500_000, 0);
-        state.files.insert(("d1".into(), 7), file(idle));
+        // with a part on the wire a queued file counts as sending: this one is still waiting
+        let waiting = UploadFileProgress {
+            confirmed_parts: 0,
+            in_flight_parts: 0,
+            ..file(idle)
+        };
+        state.files.insert(("d1".into(), 7), waiting);
         let harness = harness_with(1_280.0, state);
         assert!(harness.query_by_label("Limited").is_none(), "{idle:?}");
         harness.get_by_label("Idle");
