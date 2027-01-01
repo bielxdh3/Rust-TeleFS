@@ -56,7 +56,11 @@ async fn assert_reads(fx: &Fx, dir: &str, count: u32) {
     fx.vol.clear_read_cache().unwrap();
     for i in 0..count {
         let h = fx.vol.open_file(&format!("{dir}/f{i}")).unwrap();
-        assert_eq!(fx.vol.read(h, 0, 3000).await.unwrap(), content(i), "{dir}/f{i}");
+        assert_eq!(
+            fx.vol.read(h, 0, 3000).await.unwrap(),
+            content(i),
+            "{dir}/f{i}"
+        );
         fx.vol.close(h).unwrap();
     }
 }

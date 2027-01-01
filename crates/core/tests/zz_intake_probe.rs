@@ -81,7 +81,13 @@ async fn copy(vol: &Vol, phase: &str, dir: &str, seed: usize) {
     let mut t = Times::default();
     let started = Instant::now();
     for i in 0..BATCH {
-        put(vol, &format!("{dir}/f{i:05}.bin"), &content(seed + i), &mut t).await;
+        put(
+            vol,
+            &format!("{dir}/f{i:05}.bin"),
+            &content(seed + i),
+            &mut t,
+        )
+        .await;
     }
     t.print(phase, BATCH, started.elapsed());
 }
