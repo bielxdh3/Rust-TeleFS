@@ -4619,6 +4619,77 @@ mod tests {
     }
 
     #[test]
+    fn password_recovery_dialogs_name_their_controls_and_warn_at_the_choice() {
+        use egui::accesskit::Role;
+        let info = telefs_ipc::protocol::RecoveryInfo {
+            key: true,
+            this_pc: true,
+            both: false,
+        };
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::Recovery {
+            drive: "drive-1".into(),
+            info: Some(info),
+            password: Default::default(),
+            ask_both: true,
+            error: None,
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        harness.get_by_role_and_label(Role::PasswordInput, "Current password");
+        harness.get_by_role_and_label(Role::Button, "Replace recovery key");
+        harness.get_by_role_and_label(Role::Button, "Remove recovery key");
+        harness.get_by_role_and_label(Role::Switch, "This PC can set a new password");
+        harness.get_by_role_and_label(Role::Switch, "Require the key and this PC together");
+        harness.get_by_role_and_label(Role::Button, "Require both");
+
+        harness.state_mut().model.dialog = Some(Dialog::RecoveryKey {
+            drive: "drive-1".into(),
+            key: telefs_ipc::protocol::Secret::new("AAAA-BBBB"),
+            written: false,
+        });
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Copy");
+        harness.get_by_role_and_label(Role::CheckBox, "I wrote it down");
+
+        harness.state_mut().model.dialog = Some(Dialog::Unlock {
+            drive: "drive-1".into(),
+            password: Default::default(),
+            error: None,
+        });
+        harness.state_mut().model.recovery_offer = Some(("drive-1".into(), info));
+        harness.run();
+        harness.get_by_role_and_label(Role::Link, "Forgot the password?");
+
+        harness.state_mut().model.dialog = Some(Dialog::Recover {
+            drive: "drive-1".into(),
+            info,
+            key: Default::default(),
+            new: Default::default(),
+            confirm: Default::default(),
+            error: None,
+        });
+        harness.run();
+        harness.get_by_role_and_label(Role::TextInput, "Recovery key");
+        harness.get_by_role_and_label(Role::PasswordInput, "New password");
+        harness.get_by_role_and_label(Role::Button, "Set a new password");
+    }
+
+    #[test]
     fn sync_screen_exposes_accessible_import_schedule_and_folder_route_actions() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
