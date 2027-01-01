@@ -85,7 +85,8 @@ impl<T: Transport> Registry<T> {
         // `None` without a usable envelope.
         let shape = needs_phone(&posted).ok();
         let both = shape == Some(true);
-        let this_phone = match phone_secret(secrets, id)? {
+        // An entry that cannot be read is no reason to hide the recovery key.
+        let this_phone = match phone_secret(secrets, id).ok().flatten() {
             Some(PhoneSecret::Master(_)) => !both,
             Some(PhoneSecret::Half(_)) => both && kept(&self.folder(id))? == Some(posted),
             None => false,
@@ -109,10 +110,13 @@ impl<T: Transport> Registry<T> {
     ) -> Result<Zeroizing<String>> {
         let (record, master) = self.master(id, store, password, cancel)?;
         let current = self.publisher(&record, cancel)?;
-        let half = match (is_both(&current), phone_secret(secrets, id)?) {
-            (false, _) => None,
-            (true, Some(PhoneSecret::Half(half))) => Some(half),
-            (true, _) => return Err(ErrorCode::KeyUnavailable.into()),
+        let half = if is_both(&current) {
+            match phone_secret(secrets, id)? {
+                Some(PhoneSecret::Half(half)) => Some(half),
+                _ => return Err(ErrorCode::KeyUnavailable.into()),
+            }
+        } else {
+            None
         };
         let key = RecoveryKey::new()?;
         let envelope = seal(&master, &key, half.as_ref(), record.channel_id)?;
@@ -145,8 +149,11 @@ impl<T: Transport> Registry<T> {
             return Ok(());
         }
         // Taking a secret away needs no head of this phone's; a damaged one goes too.
+        // The copy kept here counts too: it opens with the half, and the next sync puts it back
+        // in a head that lost it.
         if matches!(phone_secret(secrets, id), Ok(Some(PhoneSecret::Half(_))))
-            && is_both(&self.posted_recovery(&record, &cancel.token())?)
+            && (kept(&self.folder(id))?.is_some_and(|envelope| is_both(&envelope))
+                || is_both(&self.posted_recovery(&record, &cancel.token())?))
         {
             return Err(ErrorCode::WrongState.into());
         }
@@ -192,8 +199,10 @@ impl<T: Transport> Registry<T> {
             }
             None => {
                 self.publish_recovery(&record, &current, &envelope, cancel)?;
-                // After: until the channel has the new key, this phone alone is not enough.
-                secrets.put(&entry(id), &PhoneSecret::Master(master).to_bytes())?;
+                // After: until the channel has the new key, this phone alone is not enough. An
+                // error now would lose the new key unshown, with the old pair already over: the
+                // phone is then just not trusted, as `recovery` reports.
+                let _ = secrets.put(&entry(id), &PhoneSecret::Master(master).to_bytes());
             }
         }
         Ok(Some(key.text()))
@@ -312,8 +321,24 @@ impl<T: Transport> Registry<T> {
         self.posted_recovery(record, &cancel.token())
     }
 
-    /// Publish `envelope` in place of `previous`, and keep it once the channel has it.
+    /// [`Registry::replace_recovery`], with other syncs of the drive held off meanwhile.
     fn publish_recovery(
+        &self,
+        record: &DriveRecord,
+        previous: &[u8],
+        envelope: &[u8],
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        if !lock(&self.setting_up).insert(record.id.clone()) {
+            return Err(ErrorCode::WrongState.into());
+        }
+        let replaced = self.replace_recovery(record, previous, envelope, cancel);
+        lock(&self.setting_up).remove(&record.id);
+        replaced
+    }
+
+    /// Publish `envelope` in place of `previous`, and keep it once the channel has it.
+    fn replace_recovery(
         &self,
         record: &DriveRecord,
         previous: &[u8],
