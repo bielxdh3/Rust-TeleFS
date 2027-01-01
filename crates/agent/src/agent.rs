@@ -52,7 +52,7 @@ use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{
-    Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
+    Head, NEWER_DRIVE, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
 };
 use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
 use telefs_telegram::sync_log::{SyncError, SyncLog};
@@ -1135,8 +1135,46 @@ impl<T: Transport> SnapCtx<T> {
         })
     }
 
+    /// Whether this drive may send: not while its file list is a newer TeleFS's. Until a read
+    /// has said, an upload that is due asks first. A read that failed is not repeated at once:
+    /// not before the wait Telegram asked for, else after a delay that grows up to `cap`.
+    /// `retry`: the reads that failed, and when the next one may be made.
+    async fn may_send(
+        &self,
+        retry: &mut (u32, Option<Instant>),
+        tick: Duration,
+        cap: Duration,
+    ) -> bool {
+        if let Some(newer) = self.storage.newer_list() {
+            return !newer;
+        }
+        let due =
+            matches!(self.volume.next_upload_due(), Ok(Some(at)) if at <= snapshots::now_ms());
+        let early = retry.1.is_some_and(|at| Instant::now() < at);
+        if !due || early || self.storage.looks_held() {
+            return false;
+        }
+        let store = SnapshotStore::new(self.storage.clone(), None);
+        let read = tokio::select! {
+            () = self.cancel.cancelled() => return false,
+            read = store.latest() => read,
+        };
+        if let Err(SnapshotError::Transport(error)) = read
+            && !self.storage.hold_looks(&error)
+        {
+            retry.0 = retry.0.saturating_add(1);
+            let delay = tick.saturating_mul(1 << (retry.0 - 1).min(16));
+            retry.1 = Some(Instant::now() + delay.min(cap));
+        }
+        self.storage.newer_list() == Some(false)
+    }
+
     /// Apply what the other PCs posted and post what changed here.
     async fn sync(&self) -> Result<SyncPassState, String> {
+        // a pass that says nothing: nothing is asked, applied, posted or deleted after it
+        if self.storage.newer_list() == Some(true) || self.storage.looks_held() {
+            return Ok(SyncPassState::Interrupted);
+        }
         let generation = self.sync_send_gate.generation();
         let enabled_at_start = self.sync_device()?.is_some();
         let result = SyncLog::new(
@@ -1151,7 +1189,12 @@ impl<T: Transport> SnapCtx<T> {
             &self.cancel,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if let SyncError::Log(SnapshotError::Transport(error)) = &e {
+                self.storage.hold_looks(error);
+            }
+            e.to_string()
+        })?;
         Ok(match result {
             Some(_) if generation == self.sync_send_gate.generation() => SyncPassState::Completed,
             None if !enabled_at_start
@@ -4371,7 +4414,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let (events, id_s) = (self.events.clone(), id.to_owned());
         let (vol, c) = (volume.clone(), cancel.clone());
         let clock = self.timings.clock.clone();
+        let sender = snap.clone();
         let work = tokio::spawn(async move {
+            let mut said_newer = false;
+            let mut retry = (0, None);
             let mut last: Option<TransferInfo> = None;
             let mut last_purge = Instant::now();
             if let Err(e) = vol.expire_read_cache() {
@@ -4382,8 +4428,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     () = c.cancelled() => return,
                     () = tokio::time::sleep(tick) => {}
                 }
-                if let Err(e) = vol.run_uploads_cancellable(UPLOAD_JOBS, &c).await {
+                // held files stay queued, and their attempts are not spent
+                if sender.may_send(&mut retry, tick, remote_check_every).await
+                    && let Err(e) = vol.run_uploads_cancellable(UPLOAD_JOBS, &c).await
+                {
                     tracing::warn!("uploads on {id_s}: {e}");
+                }
+                let newer = sender.storage.newer_list() == Some(true);
+                if newer != said_newer {
+                    said_newer = newer;
+                    let (drive, message) = (id_s.clone(), NEWER_DRIVE.to_owned());
+                    let _ = events.send(match newer {
+                        true => Event::Notice {
+                            drive: Some(drive),
+                            message,
+                        },
+                        false => Event::NoticeCleared { drive, message },
+                    });
                 }
                 if last_purge.elapsed() >= purge_every {
                     last_purge = Instant::now();
@@ -4463,6 +4524,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     Err(e) => tracing::warn!("sync status of {sync_id}: {e}"),
                 }
                 let deletions = match sync_pass {
+                    // nothing is deleted before the file list was looked at, and read
+                    _ if synced.storage.newer_list() != Some(false) => None,
                     Some(SyncPassState::Completed) => {
                         synced
                             .sync_send_gate
@@ -4554,6 +4617,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             });
                             false
                         }
+                        // said once, by the upload loop
+                        Err(_) if snap_publish.storage.newer_list() == Some(true) => false,
                         Err(e) => {
                             tracing::warn!("snapshot of {id_s} failed: {e}");
                             let _ = events.send(Event::Notice {
@@ -4578,6 +4643,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         biased;
                         () = cancel.cancelled() => return,
                         () = tokio::time::sleep(remote_check_every) => {}
+                    }
+                    if snap.storage.looks_held() {
+                        continue;
                     }
                     match snap.check_remote().await {
                         Ok(Some(conflict)) => {
@@ -4914,6 +4982,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     state = folder_watch::Watching::default();
                     continue;
                 };
+                // its files wait in the folder, and are not reported one by one
+                if watched.storage.newer_list() == Some(true) {
+                    continue;
+                }
                 for problem in state
                     .look(&watch_volume, &folder, &drive_dir, &watch_cancel)
                     .await
@@ -5130,8 +5202,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // A drive whose login was never confirmed may hold nothing but queued data that is
             // already on disk: it stops like a disk-backed one, without sending anything.
             // A cut storage means the RAM held nothing to send.
+            // Under a newer list nothing can be sent: edits held in RAM go to disk, or the
+            // update that sends them could not be installed without losing them.
+            let held = storage.as_ref().and_then(|s| s.newer_list()) == Some(true);
             let on_disk_only =
-                cut_off() || run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
+                held || cut_off() || run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
             if run.ram_buffer && !on_disk_only {
                 // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
                 // stop waits for the uploads within its budget and otherwise is refused. A drain still

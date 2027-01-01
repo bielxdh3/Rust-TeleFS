@@ -11849,3 +11849,371 @@ async fn the_transfers_count_the_files_that_are_only_in_memory() {
     release_uploads(&fx.transport);
     fx.agent.shutdown().await;
 }
+
+/// What the person is told when a later TeleFS saved the drive.
+const NEWER_DRIVE: &str =
+    "This drive was saved by a newer version of TeleFS. Update TeleFS on this device";
+
+fn drive_channel(paths: &Paths, drive: &str) -> ChannelRef {
+    // the saved list is in no particular order
+    let records = load_drives(&paths.drives_file()).unwrap();
+    let record = records.iter().find(|record| record.id == drive).unwrap();
+    ChannelRef {
+        id: record.channel_id,
+        access_hash: record.access_hash,
+    }
+}
+
+/// Pin a file list as a later TeleFS might write it: only its `v` is sure to be there.
+async fn pin_newer(transport: &FakeTransport, channel: ChannelRef) -> i32 {
+    let message = transport
+        .send_text(channel, "telefs:1 head {\"v\":3}")
+        .await
+        .unwrap();
+    transport.pin_message(channel, message.id).await.unwrap();
+    message.id
+}
+
+/// How many times the person was told since the last look.
+fn newer_notices(events: &mut tokio::sync::broadcast::Receiver<Event>) -> usize {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut said = 0;
+    loop {
+        match events.try_recv() {
+            Ok(Event::Notice { message, .. }) => said += usize::from(message == NEWER_DRIVE),
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => return said,
+        }
+    }
+}
+
+async fn told_to_update(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message == NEWER_DRIVE
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the window is told to update");
+}
+
+#[tokio::test]
+async fn a_pc_neither_publishes_over_nor_restores_past_a_newer_file_list() {
+    for older in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        write_file(&volume, "/a.txt", b"content").await;
+        settled(&fx.agent, &drive.id).await;
+        drop(volume);
+        let backup = || RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        };
+        if older {
+            ok(&fx.agent, backup()).await;
+        }
+        let channel = drive_channel(&fx.paths, &drive.id);
+        pin_newer(&fx.transport, channel).await;
+        let before = (
+            fx.transport.message_ids(channel.id),
+            fx.transport.calls("pin_message"),
+        );
+
+        let refused = fx.agent.handle(backup()).await.unwrap_err();
+        assert_eq!(refused.message, NEWER_DRIVE, "older list: {older}");
+
+        ok(
+            &fx.agent,
+            RequestBody::Unmount {
+                drive: drive.id.clone(),
+            },
+        )
+        .await;
+        fx.mounter.mounted.lock().unwrap().clear();
+        let restore = RequestBody::RestoreCatalog {
+            drive: drive.id.clone(),
+        };
+        let refused = fx.agent.handle(restore).await.unwrap_err();
+        assert_eq!(refused.message, NEWER_DRIVE, "older list: {older}");
+
+        // another PC, with nothing of the drive yet
+        let other = tempfile::tempdir().unwrap();
+        let paths = Paths::new(other.path().join("agent"));
+        let (second, _mounter) = build(&paths, &fx.transport, fast());
+        second.start().await;
+        let request = RequestBody::AddDrive(AddDrive {
+            name: "v".into(),
+            channel: Some(channel.id),
+            options: opts("Y:"),
+        });
+        let ResponseBody::Drive(adopted) = ok(&second, request).await else {
+            panic!()
+        };
+        let mounting = RequestBody::Mount {
+            drive: adopted.id.clone(),
+        };
+        let refused = second.handle(mounting).await.unwrap_err();
+        assert_eq!(refused.message, NEWER_DRIVE, "older list: {older}");
+        assert!(!paths.volume_dir(&adopted.id).join("catalog.db").exists());
+        assert_eq!(
+            (
+                fx.transport.message_ids(channel.id),
+                fx.transport.calls("pin_message"),
+            ),
+            before
+        );
+        second.shutdown().await;
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pc_keeps_unsent_files_under_a_newer_list_and_sends_them_once_it_can_be_read() {
+    for synced in [false, true] {
+        let mut timings = fast();
+        timings.remote_check_every = Duration::from_millis(100);
+        let fx = fixture(timings, true).await;
+        let drive = add(&fx.agent, "v", "X:").await;
+        let other = add(&fx.agent, "other", "Y:").await;
+        mount(&fx.agent, &drive.id).await;
+        mount(&fx.agent, &other.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        let mut events = fx.agent.subscribe();
+        if synced {
+            let request = RequestBody::SetDriveSync {
+                drive: drive.id.clone(),
+                enabled: true,
+            };
+            ok(&fx.agent, request).await;
+            // in the change log before the newer list is there
+            loop {
+                if let Ok(Event::Sync(status)) = events.recv().await
+                    && status.on
+                    && status.remote_check_succeeded
+                {
+                    break;
+                }
+            }
+        }
+        let channel = drive_channel(&fx.paths, &drive.id);
+        let newer = pin_newer(&fx.transport, channel).await;
+        told_to_update(&mut events).await;
+        let messages = fx.transport.message_ids(channel.id);
+
+        write_file(&volume, "/later.txt", b"made while held").await;
+        volume.mkdir("/later").unwrap();
+        // several looks at the channel and many upload passes
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert_eq!(fx.transport.message_ids(channel.id), messages, "{synced}");
+        assert!(volume.stats().unwrap().queue.pending_bytes > 0);
+        if synced {
+            assert!(!volume.sync_pending().unwrap().is_empty());
+        }
+        assert_eq!(newer_notices(&mut events), 0, "said once");
+        // the other drive of the account is not held
+        let request = RequestBody::SnapshotNow {
+            drive: other.id.clone(),
+        };
+        ok(&fx.agent, request).await;
+
+        fx.transport.unpin_for_test(channel.id, newer);
+        settled(&fx.agent, &drive.id).await;
+        assert!(fx.transport.message_ids(channel.id).len() > messages.len());
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pc_deletes_no_remote_part_while_the_list_is_newer() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let channel = drive_channel(&fx.paths, &drive.id);
+    let empty = fx.transport.message_ids(channel.id);
+    write_file(&volume, "/a.txt", b"first").await;
+    settled(&fx.agent, &drive.id).await;
+    let mut first = fx.transport.message_ids(channel.id);
+    first.retain(|id| !empty.contains(id));
+    assert_eq!(first.len(), 1);
+    drop(volume);
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    fx.mounter.mounted.lock().unwrap().clear();
+    // replaced while nothing was collecting: the first part now waits to be deleted
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let local = Volume::open(
+        &fx.paths.volume_dir(&drive.id),
+        Arc::new(storage),
+        VolumeConfig::default(),
+    )
+    .unwrap();
+    overwrite(&local, "/a.txt", b"second").await;
+    local.run_uploads(1).await.unwrap();
+    assert!(local.stats().unwrap().queue.obsolete_parts > 0);
+    drop(local);
+    let newer = pin_newer(&fx.transport, channel).await;
+    let mut events = fx.agent.subscribe();
+
+    mount(&fx.agent, &drive.id).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    assert!(fx.transport.message_ids(channel.id).contains(&first[0]));
+    assert_eq!(newer_notices(&mut events), 1);
+    fx.transport.unpin_for_test(channel.id, newer);
+    eventually("the replaced part to be deleted", || async {
+        !fx.transport.message_ids(channel.id).contains(&first[0])
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+/// With the RAM write buffer, what cannot be sent is kept on disk when the drive stops: the
+/// update that sends it closes TeleFS.
+#[tokio::test]
+async fn a_ram_buffer_drive_stops_under_a_newer_list_and_keeps_its_unsent_file() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let mode = RequestBody::SetWriteMode {
+        mode: WriteMode::SaveSsd,
+        buffer_limit_mb: 8,
+        upload_part_size_mb: None,
+    };
+    ok(&fx.agent, mode).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let channel = drive_channel(&fx.paths, &drive.id);
+    let mut events = fx.agent.subscribe();
+    let newer = pin_newer(&fx.transport, channel).await;
+    told_to_update(&mut events).await;
+    write_file(&volume, "/later.txt", b"made while held").await;
+    drop(volume);
+    let messages = fx.transport.message_ids(channel.id);
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(fx.transport.message_ids(channel.id), messages);
+
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.transport.unpin_for_test(channel.id, newer);
+    mount(&fx.agent, &drive.id).await;
+    settled(&fx.agent, &drive.id).await;
+    assert!(fx.transport.message_ids(channel.id).len() > messages.len());
+    fx.agent.shutdown().await;
+}
+
+/// A drive with its catalog on disk, to be mounted again: nothing has read its file list then.
+async fn unmounted_drive(fx: &Fx, synced: bool) -> DriveInfo {
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    if synced {
+        let mut events = fx.agent.subscribe();
+        let request = RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        };
+        ok(&fx.agent, request).await;
+        loop {
+            if let Ok(Event::Sync(status)) = events.recv().await
+                && status.on
+                && status.remote_check_succeeded
+            {
+                break;
+            }
+        }
+    }
+    let request = RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    ok(&fx.agent, request).await;
+    fx.mounter.mounted.lock().unwrap().clear();
+    drive
+}
+
+#[tokio::test]
+async fn a_drive_with_nothing_to_send_does_not_ask_for_the_file_list() {
+    let fx = fixture(fast(), true).await;
+    let drive = unmounted_drive(&fx, false).await;
+    let reads = fx.transport.calls("pinned_messages");
+
+    mount(&fx.agent, &drive.id).await;
+    // many upload passes
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(fx.transport.calls("pinned_messages"), reads);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_flood_wait_on_the_first_read_of_the_file_list_is_waited_out() {
+    for synced in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = unmounted_drive(&fx, synced).await;
+        let flood = TgError::rpc(420, "FLOOD_WAIT", Some(2));
+        fx.transport.fail_next("pinned_messages", 1, flood);
+        let reads = fx.transport.calls("pinned_messages");
+
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        // a change for the log, and a file to send
+        volume.mkdir("/new").unwrap();
+        write_file(&volume, "/a.txt", b"waits").await;
+        eventually("the file list to be asked for", || async {
+            fx.transport.calls("pinned_messages") > reads
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(fx.transport.calls("pinned_messages"), reads + 1, "{synced}");
+        let queue = volume.stats().unwrap().queue;
+        assert_eq!((queue.queued, queue.retries), (1, 0), "{synced}");
+        settled(&fx.agent, &drive.id).await;
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_queued_file_goes_once_the_file_list_can_be_read() {
+    let fx = fixture(fast(), true).await;
+    let drive = unmounted_drive(&fx, false).await;
+    let offline = TgError::Io("offline".into());
+    fx.transport.fail_next("pinned_messages", 6, offline);
+    let reads = fx.transport.calls("pinned_messages");
+
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"waits").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // each failed read waits longer than the one before
+    assert!(fx.transport.calls("pinned_messages") - reads <= 5);
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(fx.transport.calls("pinned_messages"), reads + 7);
+    assert_eq!(volume.stats().unwrap().queue.retries, 0);
+    fx.agent.shutdown().await;
+}

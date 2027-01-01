@@ -225,7 +225,11 @@ private fun Found(model: AppModel, state: AppState) {
         Text(stringResource(R.string.drive_searching), said, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     state.addNote?.let {
-        val text = if (it == DriveNote.NotReady) R.string.drive_not_ready else R.string.drive_add_failed
+        val text = when (it) {
+            DriveNote.NotReady -> R.string.drive_not_ready
+            DriveNote.Newer -> R.string.drive_newer
+            else -> R.string.drive_add_failed
+        }
         Text(stringResource(text), said, color = MaterialTheme.colorScheme.error)
     }
     if (state.searchFailed) {
