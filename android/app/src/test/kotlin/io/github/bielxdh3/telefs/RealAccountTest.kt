@@ -306,7 +306,8 @@ private class FakePhone : PhoneFolders {
     override fun files(tree: String): List<PhoneFile> {
         looked++
         if (gone) throw java.io.IOException("The card is out")
-        return names.map { PhoneFile(it, 1, modified, "$tree/$it") }
+        // As on a phone, a deleted file is not listed again.
+        return names.map { PhoneFile(it, 1, modified, "$tree/$it") }.filterNot { it.source in deleted }
     }
 
     override fun open(source: String): ByteArrayInputStream {
