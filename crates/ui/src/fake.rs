@@ -645,7 +645,8 @@ impl FakeAgent {
                 let d = s.drives[i].clone();
                 Ok(self.changed(&d))
             }
-            GetRecovery { drive } => {
+            ConfirmRecoveryKey { .. } => Ok(ResponseBody::Ack),
+            GetRecovery { drive } | RecoveryHeld { drive } => {
                 Self::find(&mut s, &drive)?;
                 let info = s.recovery.get(&drive).copied().unwrap_or_default();
                 Ok(ResponseBody::Recovery { info, key: None })

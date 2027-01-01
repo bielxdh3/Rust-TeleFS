@@ -1456,6 +1456,23 @@ pub static PT_B: &[(&str, &str)] = &[
     ("It is shown only this once.", "Ela aparece só desta vez."),
     ("I wrote it down", "Anotei a chave"),
     ("copy the recovery key", "copiar a chave de recuperação"),
+    ("clear the clipboard", "limpar a área de transferência"),
+    (
+        "This PC holds half of the password recovery",
+        "Este PC guarda metade da recuperação da senha",
+    ),
+    (
+        "Removing the drive destroys it, and a forgotten password can no longer be recovered.",
+        "Remover o drive apaga essa metade, e uma senha esquecida não poderá mais ser recuperada.",
+    ),
+    (
+        "The recovery key was never confirmed as written down",
+        "Ninguém confirmou que anotou a chave de recuperação",
+    ),
+    (
+        "If you do not have it, replace it.",
+        "Se você não a tem, troque-a.",
+    ),
     ("Forgot the password?", "Esqueceu a senha?"),
     ("Set a new password", "Definir uma nova senha"),
     (

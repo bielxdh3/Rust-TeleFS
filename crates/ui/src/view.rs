@@ -3051,6 +3051,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         &model.dialog,
         Some(Dialog::Versions(view)) if model.prefs.versions_show_change.contains(&view.drive)
     );
+    // removing the drive forgets this PC's half of a required pair
+    let holds_half = match &model.dialog {
+        Some(Dialog::RemoveDrive { drive, .. }) => model
+            .offered_recovery(drive)
+            .is_some_and(|info| info.both && info.this_pc),
+        _ => false,
+    };
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3095,6 +3102,17 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, tf!("Remove {} from this computer?", name));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.");
+                        if holds_half {
+                            ui.add_space(theme::space::S);
+                            widgets::banner(
+                                ui,
+                                widgets::Tone::Danger,
+                                widgets::icon::WARNING,
+                                "This PC holds half of the password recovery",
+                                "Removing the drive destroys it, and a forgotten password can no longer be recovered.",
+                                |_| {},
+                            );
+                        }
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
                     }
                     Dialog::ClearCache { name, .. } => {
@@ -3558,6 +3576,16 @@ fn recovery_settings(
             "No recovery key."
         },
     );
+    if info.unconfirmed {
+        widgets::banner(
+            ui,
+            widgets::Tone::Warning,
+            widgets::icon::WARNING,
+            "The recovery key was never confirmed as written down",
+            "If you do not have it, replace it.",
+            |_| {},
+        );
+    }
     ui.horizontal_wrapped(|ui| {
         let label = if info.key {
             "Replace recovery key"
@@ -4048,6 +4076,7 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::PickMountFolder => "choose the mount folder",
         crate::model::Effect::CopyText(_) => "copy the diagnostics",
         crate::model::Effect::CopySecret(_) => "copy the recovery key",
+        crate::model::Effect::ClearSecretCopy => "clear the clipboard",
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
         crate::model::Effect::DisableAutostart => "turn off starting with Windows",
         crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",
@@ -4815,12 +4844,55 @@ mod tests {
     }
 
     #[test]
+    fn recovery_warns_before_a_half_is_destroyed_and_about_an_unconfirmed_key() {
+        use telefs_ipc::protocol::RecoveryInfo;
+        let info = RecoveryInfo {
+            key: true,
+            this_pc: true,
+            both: true,
+            unconfirmed: true,
+        };
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::RemoveDrive {
+            drive: "drive-1".into(),
+            name: "TeleFS".into(),
+        });
+        state.model.recovery_offer = Some(("drive-1".into(), info));
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    for action in render(ui, &mut state.model, &mut state.cache) {
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        harness.get_by_label("This PC holds half of the password recovery");
+
+        harness.state_mut().model.dialog = Some(Dialog::Recovery {
+            drive: "drive-1".into(),
+            info: Some(info),
+            password: Default::default(),
+            ask_both: false,
+            error: None,
+        });
+        harness.run();
+        harness.get_by_label("The recovery key was never confirmed as written down");
+    }
+
+    #[test]
     fn password_recovery_dialogs_name_their_controls_and_warn_at_the_choice() {
         use egui::accesskit::Role;
         let info = telefs_ipc::protocol::RecoveryInfo {
             key: true,
             this_pc: true,
             both: false,
+            unconfirmed: false,
         };
         let mut state = logged_in_ui();
         state.model.dialog = Some(Dialog::Recovery {

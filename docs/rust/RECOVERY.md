@@ -93,12 +93,21 @@ card of a mounted drive, and "Forgot the password?" is where a password is asked
   from another device (a PC that syncs the drive follows it first).
 - The PC's copy is published again only over a head this PC posted (an older release on the same
   PC drops the field). Over a head it only followed through sync, the copy follows that head, so
-  a key removed on another PC stays removed.
+  a key removed on another PC stays removed. Such a head's key also decides what opens here: the
+  copy is not tried against it, except for a key this PC made and was cut short on.
+- What a change may do is decided by what the next backup will publish, not by a head that lost
+  the field meanwhile.
+- The PC remembers (as hashes) which envelopes were sealed with its half. A half that another
+  device has replaced is not reported as this PC's, and is not used to make a new key.
+- A new key is reported as unconfirmed until the window says it was written down, so that an
+  answer lost on the way does not read as a key somebody has. The window takes the key off the
+  clipboard when done, and keeps it out of Windows' clipboard history and cloud.
 - Restoring the drive's list from the channel, or turning encryption off, drops the copy.
 - The new password is in use at once; the channel gets it with the drive's next backup. A drive
   added from another device can be recovered too, before it was ever unlocked there.
-- Signing out forgets a PC that is trusted alone. A half stays: it opens nothing by itself.
-  Removing the drive from the PC forgets either one, so with both required, recovery is lost.
+- Signing out and turning encryption off forget a PC that is trusted alone. A half stays: it
+  opens nothing by itself. Removing the drive from the PC forgets either one, so with both
+  required, recovery is lost: the window warns before it.
 
 ## Errors
 

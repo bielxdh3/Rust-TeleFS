@@ -35,12 +35,37 @@ mod clipboard_writer_tests {
 
         assert_eq!(writer.0, ["one\ntwo"]);
     }
+
+    #[test]
+    fn a_recovery_key_is_written_as_a_secret() {
+        #[derive(Default)]
+        struct Kinds(Vec<&'static str>);
+        impl ClipboardWriter for Kinds {
+            fn write_text(&mut self, _: &str) -> Result<(), String> {
+                self.0.push("text");
+                Ok(())
+            }
+
+            fn write_secret(&mut self, _: &str) -> Result<(), String> {
+                self.0.push("secret");
+                Ok(())
+            }
+        }
+        let mut writer = Kinds::default();
+        let secret = telefs_ipc::protocol::Secret::new("AAAA-BBBB");
+
+        copy_text_effect(Effect::CopySecret(secret), &mut writer).unwrap();
+
+        assert_eq!(writer.0, ["secret"]);
+    }
 }
 
 #[cfg(all(test, windows))]
 mod windows_clipboard_tests {
     use super::*;
-    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, EnumClipboardFormats};
+    use windows_sys::Win32::System::DataExchange::{
+        EmptyClipboard, EnumClipboardFormats, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
     struct ClearClipboardOnDrop {
@@ -86,17 +111,45 @@ mod windows_clipboard_tests {
         writer.write_text(text).unwrap();
 
         assert_eq!(read_clipboard_text(owner).unwrap(), text);
+
+        // A secret is kept out of the clipboard's history and cloud, and taken back.
+        writer.write_secret("AAAA-BBBB").unwrap();
+        assert_eq!(read_clipboard_text(owner).unwrap(), "AAAA-BBBB");
+        for name in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ] {
+            let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: the name is NUL-terminated, and both calls only read.
+            let there =
+                unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(name.as_ptr())) };
+            assert_ne!(there, 0);
+        }
+        writer.clear_secret().unwrap();
+        assert!(read_clipboard_text(owner).is_err());
     }
 }
 
 trait ClipboardWriter {
     fn write_text(&mut self, text: &str) -> Result<(), String>;
+
+    /// [`ClipboardWriter::write_text`] of a secret.
+    fn write_secret(&mut self, text: &str) -> Result<(), String> {
+        self.write_text(text)
+    }
+
+    /// Take back what [`ClipboardWriter::write_secret`] put there, if it is still there.
+    fn clear_secret(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn copy_text_effect(effect: Effect, clipboard: &mut impl ClipboardWriter) -> Result<(), String> {
     match effect {
         Effect::CopyText(text) => clipboard.write_text(&text),
-        Effect::CopySecret(secret) => clipboard.write_text(secret.expose()),
+        Effect::CopySecret(secret) => clipboard.write_secret(secret.expose()),
+        Effect::ClearSecretCopy => clipboard.clear_secret(),
         _ => Err("Only copy-text effects can be written to the clipboard.".into()),
     }
 }
@@ -175,9 +228,86 @@ struct WindowsClipboardWriter {
     owner: windows_sys::Win32::Foundation::HWND,
 }
 
+/// The clipboard's change counter after the last secret was put there; 0 for none.
+#[cfg(windows)]
+static SECRET_COPY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Beside a secret on the open clipboard: a zero under a format Windows reads as "keep this out of
+/// the history and the cloud".
+#[cfg(windows)]
+fn keep_off_the_record(name: &str) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, GlobalFree},
+        System::{
+            DataExchange::{RegisterClipboardFormatW, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc},
+        },
+    };
+
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the name is NUL-terminated and only read.
+    let format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+    // SAFETY: four zeroed bytes; released below unless SetClipboardData takes them.
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4) };
+    if format == 0 || memory.is_null() {
+        // SAFETY: read the thread-local error of whichever call failed last.
+        let error = unsafe { GetLastError() };
+        if !memory.is_null() {
+            // SAFETY: never handed to the clipboard.
+            unsafe { GlobalFree(memory) };
+        }
+        return Err(clipboard_error(error));
+    }
+    // SAFETY: the clipboard is open, and ownership transfers only if the call succeeds.
+    if unsafe { SetClipboardData(format, memory) }.is_null() {
+        let error = unsafe { GetLastError() };
+        // SAFETY: the failed call did not transfer memory ownership.
+        unsafe { GlobalFree(memory) };
+        return Err(clipboard_error(error));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 impl ClipboardWriter for WindowsClipboardWriter {
     fn write_text(&mut self, text: &str) -> Result<(), String> {
+        self.write(text, false)
+    }
+
+    fn write_secret(&mut self, text: &str) -> Result<(), String> {
+        self.write(text, true)?;
+        // SAFETY: only reads a counter.
+        let copied =
+            unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        SECRET_COPY.store(copied, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn clear_secret(&mut self) -> Result<(), String> {
+        use windows_sys::Win32::{
+            Foundation::GetLastError,
+            System::DataExchange::{EmptyClipboard, GetClipboardSequenceNumber},
+        };
+
+        let copied = SECRET_COPY.swap(0, std::sync::atomic::Ordering::SeqCst);
+        // Something else was copied since: it stays.
+        // SAFETY: only reads a counter.
+        if copied == 0 || unsafe { GetClipboardSequenceNumber() } != copied {
+            return Ok(());
+        }
+        let _clipboard = open_clipboard(self.owner)?;
+        // SAFETY: the clipboard is open with a non-null owner window on this UI thread.
+        if unsafe { EmptyClipboard() } == 0 {
+            // SAFETY: read the thread-local error immediately after the failure.
+            return Err(clipboard_error(unsafe { GetLastError() }));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl WindowsClipboardWriter {
+    fn write(&mut self, text: &str, secret: bool) -> Result<(), String> {
         use windows_sys::Win32::{
             Foundation::{GetLastError, GlobalFree},
             System::{
@@ -237,6 +367,20 @@ impl ClipboardWriter for WindowsClipboardWriter {
             // SAFETY: the failed call did not transfer memory ownership.
             unsafe { GlobalFree(memory) };
             return Err(clipboard_error(error));
+        }
+        if secret {
+            for name in [
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard",
+            ] {
+                if let Err(error) = keep_off_the_record(name) {
+                    // rather no copy than one that is kept
+                    // SAFETY: the clipboard is still open.
+                    unsafe { EmptyClipboard() };
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -703,7 +847,7 @@ impl PlatformRuntime {
             Effect::PickMountFolder => {
                 pick_mount_folder().map(|path| path.map(PlatformOutput::MountFolder))
             }
-            effect @ (Effect::CopyText(_) | Effect::CopySecret(_)) => {
+            effect @ (Effect::CopyText(_) | Effect::CopySecret(_) | Effect::ClearSecretCopy) => {
                 #[cfg(windows)]
                 let mut clipboard = WindowsClipboardWriter {
                     // SAFETY: perform runs on the UI thread while its TeleFS window is active.
