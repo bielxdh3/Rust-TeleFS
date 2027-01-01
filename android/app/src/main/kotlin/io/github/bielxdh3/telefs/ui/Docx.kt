@@ -46,10 +46,13 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import io.github.bielxdh3.telefs.DocxBlock
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.docxPicture
@@ -59,7 +62,7 @@ import java.io.File
 /** A Word document, read only. */
 @Composable
 internal fun Word(file: File) {
-    val parsed = read(file) { readDocx(file) } ?: return
+    val parsed = read(file) { readDocx(file) } ?: return Loading()
     val blocks = parsed.getOrNull() ?: return Unreadable()
     // The address of a tapped link, shown before anything opens it.
     var asking by rememberSaveable(file.path) { mutableStateOf<String?>(null) }
@@ -127,6 +130,12 @@ private fun Paragraph(paragraph: DocxBlock.Paragraph, ask: (String) -> Unit) {
                 fontWeight = FontWeight.Bold.takeIf { span.bold },
                 fontStyle = FontStyle.Italic.takeIf { span.italic },
                 textDecoration = if (lines.isEmpty()) null else TextDecoration.combine(lines),
+                baselineShift = when (span.script) {
+                    1 -> BaselineShift.Superscript
+                    -1 -> BaselineShift.Subscript
+                    else -> null
+                },
+                fontSize = if (span.script == 0) TextUnit.Unspecified else 0.75.em,
             )
             val link = span.link
             if (link == null) {

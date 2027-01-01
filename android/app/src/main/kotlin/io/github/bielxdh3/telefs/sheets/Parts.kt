@@ -102,6 +102,8 @@ internal class Parts(file: File) : Closeable {
         val entry = zip.getEntry(name) ?: throw IOException("missing part")
         return Capped(zip.getInputStream(entry), most).use { input ->
             val parser = Xml.newPullParser()
+            // Android turns it on: a document type further down would still define entities.
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
             parser.setInput(input, null)
             // A document type can define entities that grow without end: Office files have none.
             while (true) {

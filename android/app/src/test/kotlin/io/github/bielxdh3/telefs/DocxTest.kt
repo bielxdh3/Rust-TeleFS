@@ -236,4 +236,95 @@ class DocxTest {
         assertEquals(25_000, texts(blocks).sumOf { it.length })
         assertTrue(texts(blocks).size > 1)
     }
+
+    private fun level(at: Int, format: String, text: String, more: String = "") =
+        """<w:lvl w:ilvl="$at"><w:start w:val="1"/><w:numFmt w:val="$format"/><w:lvlText w:val="$text"/>$more</w:lvl>"""
+
+    private fun list(levels: String) =
+        """<w:abstractNum w:abstractNumId="0">$levels</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"""
+
+    @Test
+    fun legalNumberingShowsEveryLevelInDigits() {
+        val blocks = read(
+            numbered("a", 1) + numbered("b", 1, 1),
+            numbering = list(level(0, "upperRoman", "%1.") + level(1, "decimal", "%1.%2", "<w:isLgl/>")),
+        )
+        assertEquals(listOf("I.", "1.1"), paragraphs(blocks).map { it.marker })
+    }
+
+    @Test
+    fun aLevelThatNeverRestartsGoesOnCounting() {
+        val blocks = read(
+            numbered("a", 1) + numbered("b", 1, 1) + numbered("c", 1) + numbered("d", 1, 1),
+            numbering = list(level(0, "decimal", "%1.") + level(1, "decimal", "%2)", """<w:lvlRestart w:val="0"/>""")),
+        )
+        assertEquals(listOf("1.", "1)", "2.", "2)"), paragraphs(blocks).map { it.marker })
+    }
+
+    // Word writes a list made from a list style like this: the levels are in the style's definition.
+    @Test
+    fun aListOfAListStyleKeepsItsNumbers() {
+        val blocks = read(
+            numbered("a", 1) + numbered("b", 1),
+            numbering = """<w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="Mine"/></w:abstractNum>
+                <w:abstractNum w:abstractNumId="1"><w:styleLink w:val="Mine"/>${level(0, "decimal", "%1.")}</w:abstractNum>
+                <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+                <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>""",
+        )
+        assertEquals(listOf("1.", "2."), paragraphs(blocks).map { it.marker })
+    }
+
+    @Test
+    fun aRowThatStartsLaterKeepsItsCellsUnderTheRightColumns() {
+        val blocks = read(
+            """<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>
+            <w:tr><w:trPr><w:gridBefore w:val="1"/></w:trPr><w:tc>${p("second")}</w:tc></w:tr></w:tbl>""",
+        )
+        val row = blocks.single() as DocxBlock.Row
+        assertEquals(listOf("", "second"), row.cells.map { texts(it.blocks).joinToString("") })
+    }
+
+    // "m2" is not "m²": the raised text must stay apart from the rest.
+    @Test
+    fun raisedAndLoweredTextIsNotMergedWithTheRest() {
+        val blocks = read(
+            """<w:p><w:r><w:t>10</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>6</w:t></w:r></w:p>""",
+        )
+        assertEquals(listOf("10", "6"), paragraphs(blocks).single().spans.map { it.text })
+    }
+
+    @Test
+    fun aSymbolThatCannotBeDrawnLeavesAMark() {
+        val blocks = read(
+            """<w:p><w:r><w:t xml:space="preserve">x </w:t><w:sym w:font="Symbol" w:char="F0B3"/><w:t xml:space="preserve"> 5</w:t></w:r></w:p>""",
+        )
+        assertEquals(listOf("x \u25A1 5"), texts(blocks))
+    }
+
+    @Test
+    fun aRowHoldingALongInnerTableIsListedInPieces() {
+        val inner = "<w:tbl>" + ("<w:tr><w:tc>" + p("x").repeat(3) + "</w:tc></w:tr>").repeat(50) + "</w:tbl>"
+        assertEquals(50, read("<w:tbl><w:tr><w:tc>$inner</w:tc></w:tr></w:tbl>").size)
+    }
+
+    // Each picture is a decoded bitmap: many in one item of the list would all be held at once.
+    @Test
+    fun aRowOfManyPicturesIsListedOneByOne() {
+        val picture = """<w:r><w:drawing xmlns:a="a"><a:blip r:embed="x"/></w:drawing></w:r>"""
+        val blocks = read("<w:tbl><w:tr><w:tc><w:p>${picture.repeat(30)}</w:p></w:tc></w:tr></w:tbl>")
+        assertEquals(30, blocks.filterIsInstance<DocxBlock.Picture>().size)
+    }
+
+    // A style or a list with a huge number of children must not be searched again for every paragraph.
+    @Test
+    fun aHugeStyleDoesNotStallTheReader() {
+        val file = writeDocx(
+            folder.newFile(),
+            p("x", """<w:pStyle w:val="S"/>""").repeat(10_000),
+            styles = """<w:style w:styleId="S">${"<w:x/>".repeat(200_000)}</w:style>""",
+        )
+        val from = System.nanoTime()
+        assertEquals(10_000, readDocx(file).size)
+        assertTrue("too slow", System.nanoTime() - from < 20_000_000_000)
+    }
 }

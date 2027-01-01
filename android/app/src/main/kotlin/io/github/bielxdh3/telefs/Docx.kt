@@ -25,6 +25,8 @@ data class DocxSpan(
     val underline: Boolean = false,
     val strike: Boolean = false,
     val link: String? = null,
+    /** 1 for raised text, as the 2 of m², -1 for lowered. */
+    val script: Int = 0,
 )
 
 data class DocxCell(val blocks: List<DocxBlock>, val span: Int)
@@ -90,7 +92,9 @@ private class Node(val name: String, val attrs: Map<String, String>) {
     val children = mutableListOf<Node>()
     val text = StringBuilder()
     val value get() = attrs["val"]
-    fun child(name: String) = children.firstOrNull { it.name == name }
+    // Asked again for every paragraph: a scan each time would stall on a huge style.
+    private val named by lazy(LazyThreadSafetyMode.NONE) { children.asReversed().associateBy { it.name } }
+    fun child(name: String) = named[name]
 
     /** A property such as bold: there, and not turned off. */
     val on get() = value !in setOf("0", "false", "off", "none")
@@ -142,8 +146,15 @@ private class Markup(bytes: ByteArray) {
 
 /** Counts list items the way Word does: lists of one definition share their counters. */
 private class Numbering(root: Node?) {
-    private val definitions = root?.children.orEmpty().filter { it.name == "abstractNum" }
-        .associateBy({ it.attrs["abstractNumId"] }, { it.levels("lvl") })
+    private val definitions = root?.children.orEmpty().filter { it.name == "abstractNum" }.let { all ->
+        // A list made from a list style has its levels in the definition that the style names.
+        val styled = all.filter { it.child("styleLink") != null }.associateBy { it.child("styleLink")?.value }
+        all.associateBy(
+            { it.attrs["abstractNumId"] },
+            { (it.child("numStyleLink")?.value?.let(styled::get) ?: it).levels("lvl") },
+        )
+    }
+    private val overridden = mutableMapOf<String, Map<Int?, Node>>()
     private val lists = root?.children.orEmpty().filter { it.name == "num" }.associateBy { it.attrs["numId"] }
     private val counters = mutableMapOf<String?, Array<Int?>>()
     private val restarted = mutableSetOf<Pair<String, Int>>()
@@ -155,7 +166,7 @@ private class Numbering(root: Node?) {
     fun next(id: String, level: Int): String? {
         val list = lists[id] ?: return null
         val definition = list.child("abstractNumId")?.value
-        val overrides = list.levels("lvlOverride")
+        val overrides = overridden.getOrPut(id) { list.levels("lvlOverride") }
         fun lvl(at: Int) = overrides[at]?.child("lvl") ?: definitions[definition]?.get(at)
         fun start(at: Int) = (overrides[at]?.child("startOverride") ?: lvl(at)?.child("start"))
             ?.value?.toIntOrNull()?.coerceIn(0, MAX_NUMBER) ?: 1
@@ -164,12 +175,19 @@ private class Numbering(root: Node?) {
         val counter = counters.getOrPut(definition) { arrayOfNulls(9) }
         if (overrides[level]?.child("startOverride") != null && restarted.add(id to level)) counter[level] = null
         counter[level] = counter[level]?.let { minOf(it + 1, MAX_NUMBER) } ?: start(level)
-        counter.fill(null, level + 1)
+        for (deeper in level + 1 until counter.size) {
+            if (lvl(deeper)?.child("lvlRestart")?.value != "0") counter[deeper] = null
+        }
 
         // Word's bullets are characters of its symbol fonts, which a phone does not have.
         if (format(level) == "bullet") return "•"
         var marker = lvl(level)?.child("lvlText")?.value.orEmpty().take(50)
-        for (at in 0..level) marker = marker.replace("%${at + 1}", number(counter[at] ?: start(at), format(at)))
+        // "Legal" numbering writes the levels above in digits too.
+        val legal = lvl(level)?.child("isLgl")?.on == true
+        for (at in 0..level) {
+            val shape = format(at).takeUnless { legal && it != "decimalZero" }
+            marker = marker.replace("%${at + 1}", number(counter[at] ?: start(at), shape))
+        }
         return marker.ifEmpty { null }
     }
 
@@ -183,18 +201,19 @@ private class Numbering(root: Node?) {
         else -> n.toString()
     }
 
-    /** a … z, aa, bb … */
-    private fun letters(n: Int) = if (n <= 0) "$n" else "${'a' + (n - 1) % 26}".repeat(minOf((n - 1) / 26 + 1, 8))
+}
 
-    private fun roman(n: Int): String {
-        if (n !in 1..3999) return "$n"
-        var left = n
-        return buildString {
-            for ((worth, sign) in ROMAN) {
-                while (left >= worth) {
-                    append(sign)
-                    left -= worth
-                }
+/** a … z, aa, bb … */
+internal fun letters(n: Int) = if (n <= 0) "$n" else "${'a' + (n - 1) % 26}".repeat(minOf((n - 1) / 26 + 1, 8))
+
+internal fun roman(n: Int): String {
+    if (n !in 1..3999) return "$n"
+    var left = n
+    return buildString {
+        for ((worth, sign) in ROMAN) {
+            while (left >= worth) {
+                append(sign)
+                left -= worth
             }
         }
     }
@@ -264,7 +283,10 @@ private class Reader(
     private fun table(node: Node, out: MutableList<DocxBlock>) {
         val id = tables++
         val rows = found(node, "tr").filter { it.child("trPr")?.child("del") == null }.map { row ->
-            found(row, "tc").take(MAX_COLUMNS).map { cell ->
+            // Columns the row leaves empty at its start, so that its cells stay under their own.
+            val skipped = row.child("trPr")?.child("gridBefore")?.value?.toIntOrNull() ?: 0
+            val before = if (skipped > 0) listOf(DocxCell(emptyList(), minOf(skipped, MAX_COLUMNS))) else emptyList()
+            before + found(row, "tc").take(MAX_COLUMNS).map { cell ->
                 val blocks = mutableListOf<DocxBlock>()
                 cell.children.forEach { block(it, blocks) }
                 val span = cell.child("tcPr")?.child("gridSpan")?.value?.toIntOrNull() ?: 1
@@ -276,12 +298,19 @@ private class Reader(
         for (cells in rows) {
             // A row is one item of the screen's list. One that holds a whole page layout is listed
             // as its paragraphs instead, so that it stays lazy.
-            if (cells.sumOf { it.blocks.size } > MAX_ROW) {
+            if (cells.sumOf { cell -> cell.blocks.sumOf(::weight) } > MAX_ROW) {
                 cells.forEach { out += it.blocks }
             } else {
                 out += DocxBlock.Row(id, columns, cells)
             }
         }
+    }
+
+    /** What a block costs to draw at once: an inner table all it holds, a picture its bitmap. */
+    private fun weight(block: DocxBlock): Int = when (block) {
+        is DocxBlock.Row -> block.cells.sumOf { cell -> cell.blocks.sumOf(::weight) }
+        is DocxBlock.Picture -> MAX_ROW / 10
+        else -> 1
     }
 
     private inner class Paragraph(private val node: Node, private val out: MutableList<DocxBlock>) {
@@ -369,7 +398,12 @@ private class Reader(
                 style(styleId).map { it.child("rPr") }
             fun has(name: String) = inherited.firstNotNullOfOrNull { it?.child(name) }?.on == true
             if (has("vanish")) return
-            format = DocxSpan("", has("b"), has("i"), has("u"), has("strike") || has("dstrike"))
+            val script = when (inherited.firstNotNullOfOrNull { it?.child("vertAlign") }?.value) {
+                "superscript" -> 1
+                "subscript" -> -1
+                else -> 0
+            }
+            format = DocxSpan("", has("b"), has("i"), has("u"), has("strike") || has("dstrike"), script = script)
             content(run)
         }
 
@@ -380,6 +414,8 @@ private class Reader(
                     "tab" -> add("\t")
                     "cr" -> add("\n")
                     "noBreakHyphen" -> add("\u2011")
+                    // A character of a symbol font, which a phone does not have: its place is marked.
+                    "sym" -> add("\u25A1")
                     "br" -> if (child.attrs["type"] == "page") between(DocxBlock.PageBreak) else add("\n")
                     "fldChar" -> field(child.attrs["fldCharType"])
                     "instrText" -> fields.lastOrNull()?.code?.let { if (it.length < 4000) it.append(child.text.take(4000)) }

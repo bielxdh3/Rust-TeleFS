@@ -94,18 +94,57 @@ fun formatNumber(value: Double, code: String, from1904: Boolean, locale: Locale)
         return format(moment, if (code == SHORT_DATE) date else "$date H:mm", locale)
     }
     val sections = sections(code)
-    val negative = value < 0 && sections.size >= 2
-    val section = when {
-        negative -> sections[1]
-        value == 0.0 && sections.size >= 3 -> sections[2]
-        else -> sections[0]
+    val conditions = CONDITION.findAll(code).toList()
+    var negative = value < 0 && sections.size >= 2
+    val section = if (conditions.isNotEmpty()) {
+        // shortcut: a negative number under conditions is shown plain; Excel's sign rules for it are
+        // many, take them on when a file needs them.
+        if (value < 0) return general(value, locale)
+        negative = false
+        conditional(value, code, sections) ?: return general(value, locale)
+    } else {
+        when {
+            negative -> sections[1]
+            value == 0.0 && sections.size >= 3 -> sections[2]
+            else -> sections[0]
+        }
     }
     val bare = section.filter { !it.literal }.joinToString("") { it.char.toString() }.trim()
+    val word = (0..section.size - 7).firstOrNull { from ->
+        (0 until 7).all { !section[from + it].literal && section[from + it].char.lowercaseChar() == "general"[it] }
+    }
     return when {
-        bare.equals("General", ignoreCase = true) || bare == "@" -> general(value, locale)
+        // The words around "General" are a unit or brackets: kept.
+        word != null -> section.take(word).text() + general(if (negative) abs(value) else value, locale) +
+            section.drop(word + 7).text()
+        bare == "@" -> general(value, locale)
         section.any { !it.literal && it.char.lowercaseChar() in "ymdhs" } -> date(value, section, from1904, locale)
         else -> number(if (negative) abs(value) else value, section, locale) ?: general(value, locale)
     }
+}
+
+private val CONDITION = Regex("\\[(<=|>=|<>|<|>|=)\\s*(-?[0-9.]+)\\]")
+
+private fun List<Piece>.text() = joinToString("") { it.char.toString() }
+
+/** The first section whose condition the number meets, else the first without one. */
+private fun conditional(value: Double, code: String, sections: List<List<Piece>>): List<Piece>? {
+    // A semicolon inside quotes would shift the sections: none is guessed then.
+    val written = code.split(';')
+    if (written.size != sections.size) return null
+    val conditions = written.take(3).map { CONDITION.find(it) }
+    val met = conditions.indexOfFirst { condition ->
+        val limit = condition?.groupValues?.get(2)?.toDoubleOrNull() ?: return@indexOfFirst false
+        when (condition.groupValues[1]) {
+            "<" -> value < limit
+            "<=" -> value <= limit
+            ">" -> value > limit
+            ">=" -> value >= limit
+            "=" -> value == limit
+            else -> value != limit
+        }
+    }
+    return sections.getOrNull(if (met >= 0) met else conditions.indexOf(null))
 }
 
 /** As a cell with no format shows it: no noise of binary fractions, powers of ten when very large. */
@@ -129,12 +168,16 @@ private fun number(value: Double, section: List<Piece>, locale: Locale): String?
     fun Piece.digit() = !literal && char in "0#?"
     val first = section.indexOfFirst { it.digit() }
     // Text alone, as a zero shown as a dash.
-    if (first < 0) return section.joinToString("") { it.char.toString() }
+    if (first < 0) return section.text()
     val start = if (first > 0 && !section[first - 1].literal && section[first - 1].char == '.') first - 1 else first
     var end = section.indexOfLast { it.digit() } + 1
     while (end < section.size && !section[end].literal && section[end].char in ",.") end++
     val middle = section.subList(start, end)
     if (section.any { !it.literal && it.char == '/' }) return null
+    // Marks between the digits of a whole number, as in a phone or a tax number.
+    val marked = middle.any { it.literal || it.char in "- ()" } &&
+        section.none { !it.literal && it.char in ".,%Ee" }
+    if (marked) return between(value, section)
     if (middle.any { it.literal || it.char !in "0#?,.Ee+-" }) return null
 
     var body = middle.joinToString("") { it.char.toString() }
@@ -148,7 +191,12 @@ private fun number(value: Double, section: List<Piece>, locale: Locale): String?
     val percents = section.count { !it.literal && it.char == '%' }
     scaled = scaled.movePointRight(2 * percents)
 
-    val whole = body.substringBefore('.')
+    var whole = body.substringBefore('.')
+    // Commas just before the decimal point scale too, as in "0,,.0".
+    while (whole.endsWith(",")) {
+        whole = whole.dropLast(1)
+        scaled = scaled.movePointLeft(3)
+    }
     val decimals = body.substringAfter('.', "")
     val format = DecimalFormat("0", DecimalFormatSymbols.getInstance(locale)).apply {
         roundingMode = RoundingMode.HALF_UP
@@ -158,7 +206,12 @@ private fun number(value: Double, section: List<Piece>, locale: Locale): String?
         maximumFractionDigits = decimals.count { it in "0#?" }
         minimumFractionDigits = decimals.count { it in "0?" }
     }
-    val digits = if (power == null) {
+    // "??" of a zero is blank, as in the accounting formats' dash; Java would write a 0.
+    val blank = format.minimumIntegerDigits == 0 && format.maximumFractionDigits == 0 &&
+        scaled.setScale(0, RoundingMode.HALF_UP).signum() == 0
+    val digits = if (blank) {
+        ""
+    } else if (power == null) {
         format.format(scaled)
     } else {
         var exponent = if (scaled.signum() == 0) 0 else scaled.precision() - scaled.scale() - 1
@@ -170,9 +223,29 @@ private fun number(value: Double, section: List<Piece>, locale: Locale): String?
         val sign = if (exponent < 0) "-" else "+"
         format.format(mantissa) + "E" + sign + abs(exponent).toString().padStart(power.groupValues[1].length, '0')
     }
-    fun text(pieces: List<Piece>) = pieces.joinToString("") { it.char.toString() }
     val minus = if (value < 0 && digits.any { it in '1'..'9' }) "-" else ""
-    return minus + text(section.subList(0, start)) + digits + text(section.subList(end, section.size))
+    return minus + section.subList(0, start).text() + digits + section.subList(end, section.size).text()
+}
+
+/** A whole number's digits laid from the right into the places of [section]. */
+private fun between(value: Double, section: List<Piece>): String {
+    var left = BigDecimal.valueOf(abs(value)).setScale(0, RoundingMode.HALF_UP).toPlainString()
+    val first = section.indexOfFirst { !it.literal && it.char in "0#?" }
+    val out = StringBuilder()
+    for (at in section.indices.reversed()) {
+        val piece = section[at]
+        if (piece.literal || piece.char !in "0#?") {
+            out.insert(0, piece.char)
+            continue
+        }
+        // The first place takes all the digits that are left.
+        val take = if (at == first) left.length else minOf(1, left.length)
+        val digit = left.takeLast(take)
+        left = left.dropLast(take)
+        out.insert(0, digit.ifEmpty { if (piece.char == '0') "0" else if (piece.char == '?') " " else "" })
+    }
+    val sign = if (value < 0 && out.any { it in '1'..'9' }) "-" else ""
+    return sign + out
 }
 
 /** The moment a serial number counts to; null outside the years 1900 to 9999. */

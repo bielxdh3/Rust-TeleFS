@@ -137,4 +137,53 @@ class XlsxTest {
         file.writeBytes(byteArrayOf(0xD0.toByte(), 0xCF.toByte(), 0x11, 0xE0.toByte()) + ByteArray(600))
         assertThrows(Exception::class.java) { openWorkbook(file) }
     }
+
+    // Conditional formatting carries formats of its own, with ids that may be the cells' ids.
+    @Test
+    fun aConditionalFormatDoesNotChangeTheCellsFormat() {
+        val styles = """<numFmts><numFmt numFmtId="164" formatCode="0.00"/></numFmts>
+            <cellXfs><xf numFmtId="164"/></cellXfs>
+            <dxfs><dxf><numFmt numFmtId="164" formatCode="0%"/></dxf></dxfs>"""
+        xlsx(file, listOf("S" to worksheet("""<row><c s="0"><v>2</v></c></row>""")), styles = styles)
+        assertEquals("2.00", first(file).text(0, 0))
+    }
+
+    @Test
+    fun escapedCharactersAreShownAsThemselves() {
+        val row = """<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="str"><v>c_x0009_d</v></c></row>"""
+        xlsx(file, listOf("S" to worksheet(row)), "<si><t>a_x0009_b</t></si><si><t>_x005F_x0041_</t></si>")
+        val sheet = first(file)
+        assertEquals(listOf("a\tb", "_x0041_", "c\td"), (0..2).map { sheet.text(0, it) })
+    }
+
+    // The parts are found by what the workbook says of them, not by their usual names.
+    @Test
+    fun stringsAndStylesAreFoundUnderAnyName() {
+        val type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        fun rel(id: String, kind: String, target: String) =
+            """<Relationship Id="$id" Type="$type/$kind" Target="$target"/>"""
+        zipOf(
+            file,
+            mapOf(
+                "xl/workbook.xml" to """<workbook xmlns:r="$type"><sheets><sheet name="S" r:id="a"/></sheets></workbook>""",
+                "xl/_rels/workbook.xml.rels" to "<Relationships>" + rel("a", "worksheet", "worksheets/s.xml") +
+                    rel("b", "sharedStrings", "SharedStrings.xml") + rel("c", "styles", "Styles.xml") + "</Relationships>",
+                "xl/worksheets/s.xml" to worksheet("""<row><c t="s"><v>0</v></c><c s="0"><v>0.5</v></c></row>"""),
+                "xl/SharedStrings.xml" to "<sst><si><t>name</t></si></sst>",
+                "xl/Styles.xml" to """<styleSheet><cellXfs><xf numFmtId="9"/></cellXfs></styleSheet>""",
+            ),
+        )
+        val sheet = first(file)
+        assertEquals(listOf("name", "50%"), listOf(sheet.text(0, 0), sheet.text(0, 1)))
+    }
+
+    // A document type after the root element could still define entities that grow.
+    @Test
+    fun aDocumentTypeInTheMiddleOfAPartDefinesNothing() {
+        val hostile = worksheet("""<row><c t="str"><v>&a;</v></c></row>""")
+            .replace("<sheetData>", """<!DOCTYPE x [<!ENTITY a "aaaaaaaa">]><sheetData>""")
+        xlsx(file, listOf("S" to hostile))
+        val book = openWorkbook(file)
+        assertThrows(Exception::class.java) { readSheet(file, book, 0, words) }
+    }
 }

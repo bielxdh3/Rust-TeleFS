@@ -20,12 +20,17 @@ private const val MAX_TEXT = 8_000_000
 
 private const val WORKBOOK = "xl/workbook.xml"
 
+/** How a string holds a character XML cannot, or that Excel will not write as it is. */
+private val ESCAPE = Regex("_x([0-9A-Fa-f]{4})_")
+
+private fun unescaped(text: String) = ESCAPE.replace(text) { it.groupValues[1].toInt(16).toChar().toString() }
+
 class Words(val yes: String, val no: String, val locale: Locale)
 
 data class SheetName(val name: String, val part: String)
 
 /** [formats] is the number format of each cell style, by the style's index. */
-class Workbook(val sheets: List<SheetName>, val from1904: Boolean, val formats: List<String>)
+class Workbook(val sheets: List<SheetName>, val from1904: Boolean, val formats: List<String>, val strings: String)
 
 data class Merge(val top: Int, val left: Int, val bottom: Int, val right: Int)
 
@@ -81,21 +86,26 @@ fun openWorkbook(file: File): Workbook = Parts(file).use { parts ->
             }
         }
     }
-    Workbook(sheets, from1904, formats(parts))
+    // The parts are the ones the workbook links to, whatever their names.
+    fun linked(type: String, usual: String) = links.values.firstOrNull { it.second.endsWith("/$type") }?.first ?: usual
+    val formats = formats(parts, linked("styles", "xl/styles.xml"))
+    Workbook(sheets, from1904, formats, linked("sharedStrings", "xl/sharedStrings.xml"))
 }
 
-private fun formats(parts: Parts): List<String> {
-    val styles = "xl/styles.xml"
+private fun formats(parts: Parts, styles: String): List<String> {
     if (!parts.has(styles)) return emptyList()
     val codes = HashMap<Int, String>()
     val used = ArrayList<Int>()
     parts.xml(styles) { xml ->
         xml.each {
             when (it) {
-                "numFmt" -> {
+                // Only these: conditional formats have a "numFmt" of their own, with the same ids.
+                "numFmts" -> xml.inside { child ->
                     val id = xml.attribute("numFmtId")?.toIntOrNull()
                     val code = xml.attribute("formatCode")
-                    if (id != null && code != null && code.length <= 255 && codes.size < MAX_STYLES) codes[id] = code
+                    if (child == "numFmt" && id != null && code != null && code.length <= 255 && codes.size < MAX_STYLES) {
+                        codes[id] = code
+                    }
                 }
                 "cellXfs" -> xml.inside { child ->
                     if (child == "xf" && used.size < MAX_STYLES) used += xml.attribute("numFmtId")?.toIntOrNull() ?: 0
@@ -115,7 +125,7 @@ private fun richText(xml: Elements): String {
         if (guide > 0 && xml.depth <= guide && it != "rPh") guide = 0
         if (it == "t" && guide == 0 && text.length < MAX_CELL_TEXT) text.append(xml.text())
     }
-    return text.take(MAX_CELL_TEXT).toString()
+    return unescaped(text.take(MAX_CELL_TEXT).toString())
 }
 
 fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Parts(file).use { parts ->
@@ -186,7 +196,7 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
         cut = true
     }
     if (shared.isNotEmpty()) {
-        val strings = sharedStrings(parts, shared.values.toHashSet())
+        val strings = sharedStrings(parts, book.strings, shared.values.toHashSet())
         for ((cell, string) in shared) {
             val text = strings[string]
             if (text == null) cut = true else cells[cell] = text
@@ -213,20 +223,21 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
 
 private fun show(value: String, type: String?, style: Int, book: Workbook, words: Words): String = when (type) {
     "b" -> if (value == "1") words.yes else words.no
-    "e", "str", "d", "inlineStr" -> value
+    "str" -> unescaped(value)
+    "e", "d", "inlineStr" -> value
     else -> value.toDoubleOrNull()
         ?.let { formatNumber(it, book.formats.getOrElse(style) { "General" }, book.from1904, words.locale) }
         ?: value
 }
 
 /** Only the strings the sheet uses are kept. */
-private fun sharedStrings(parts: Parts, wanted: Set<Int>): Map<Int, String> {
+private fun sharedStrings(parts: Parts, part: String, wanted: Set<Int>): Map<Int, String> {
     val found = HashMap<Int, String>()
     val last = wanted.max()
     var index = -1
     var characters = 0
     try {
-        parts.xml("xl/sharedStrings.xml", LARGE_PART) { xml ->
+        parts.xml(part, LARGE_PART) { xml ->
             xml.each {
                 if (it != "si") return@each
                 index++
