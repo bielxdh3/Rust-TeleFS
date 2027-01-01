@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="drive_newer">Este drive foi salvo por uma versão mais nova do TeleFS. Atualize o TeleFS neste aparelho.</string>
+</resources>

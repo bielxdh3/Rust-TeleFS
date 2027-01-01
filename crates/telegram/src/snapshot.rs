@@ -28,6 +28,9 @@ const FLAG_ENCRYPTED: u8 = 1;
 const HEAD_PREFIX: &str = "telefs:1 head ";
 /// The newest head format this build reads and the one it writes.
 const HEAD_VERSION: u32 = 2;
+/// What the person is told when a later TeleFS saved the drive.
+pub const NEWER_DRIVE: &str =
+    "This drive was saved by a newer version of TeleFS. Update TeleFS on this device";
 const ROUTING_MAGIC: &[u8; 4] = b"TFSP";
 const MAX_ROUTING_BYTES: usize = 1 << 20;
 
@@ -35,7 +38,7 @@ const MAX_ROUTING_BYTES: usize = 1 << 20;
 pub enum SnapshotError {
     #[error("not a TeleFS snapshot")]
     BadFormat,
-    #[error("snapshot format version {0} is newer than this build understands")]
+    #[error("{}", NEWER_DRIVE)]
     UnsupportedVersion(u8),
     #[error("the snapshot is encrypted and no key was given")]
     KeyRequired,
@@ -343,32 +346,34 @@ impl<T: Transport> SnapshotStore<T> {
         Err(SnapshotError::UntrustedLegacyRouting)
     }
 
-    /// The head message the channel currently points at, with its message id.
+    /// The head message the channel currently points at, with its message id. Never an older
+    /// list, or none, for a newer one: see [`SnapshotStore::latest_unless_newer`].
     pub async fn latest(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
-        Ok(self.heads().await?.into_iter().next())
+        self.latest_unless_newer().await
     }
 
-    /// [`SnapshotStore::latest`] for whoever must not take a newer list for an older one, or for
-    /// none: when the newest head is in a format newer than this build's, which `latest` skips,
-    /// that is an error here.
+    /// An error when the newest head is in a format newer than this build's. The drive's storage
+    /// then sends and deletes nothing, until a look here finds a list this build reads.
     pub async fn latest_unless_newer(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
         let pinned = self.pinned().await?;
         match pinned.iter().find_map(|m| head_version(&m.text)) {
-            Some(v) if v > HEAD_VERSION => Err(SnapshotError::UnsupportedVersion(
-                u8::try_from(v).unwrap_or(u8::MAX),
-            )),
-            _ => Ok(Self::heads_in(pinned)?.into_iter().next()),
+            Some(v) if v > HEAD_VERSION => Err(self.refused(v)),
+            _ => {
+                self.storage.set_newer_list(false);
+                Ok(Self::heads_in(pinned)?.into_iter().next())
+            }
         }
+    }
+
+    fn refused(&self, v: u32) -> SnapshotError {
+        self.storage.set_newer_list(true);
+        SnapshotError::UnsupportedVersion(u8::try_from(v).unwrap_or(u8::MAX))
     }
 
     /// Newest first.
     async fn pinned(&self) -> Result<Vec<Message>, SnapshotError> {
         let t = self.storage.transport();
         Ok(t.pinned_messages(self.storage.channel()).await?)
-    }
-
-    async fn heads(&self) -> Result<Vec<(i32, Head)>, SnapshotError> {
-        Self::heads_in(self.pinned().await?)
     }
 
     fn heads_in(pinned: Vec<Message>) -> Result<Vec<(i32, Head)>, SnapshotError> {
@@ -481,8 +486,23 @@ impl<T: Transport> SnapshotStore<T> {
         let t = self.storage.transport();
         let ch = self.storage.channel();
         let head_msg = t.send_text(ch, &text).await?;
+        // A newer list can have arrived meanwhile: nothing is pinned over it.
+        self.latest().await?;
         t.pin_message(ch, head_msg.id).await?;
-        let pinned_heads = self.heads().await.map_err(|error| match error {
+        let pinned = self.pinned().await?;
+        let since = current.as_ref().map_or(0, |(id, _)| *id);
+        let theirs = pinned.iter().enumerate().find_map(|(at, m)| {
+            let v = head_version(&m.text).filter(|v| m.id > since && *v > HEAD_VERSION)?;
+            Some((at, v))
+        });
+        if let Some((at, v)) = theirs {
+            // Pinned on top of it, ours is taken back: theirs stays the latest.
+            if pinned[..at].iter().any(|m| m.id == head_msg.id) {
+                let _ = self.storage.delete_message(head_msg.id).await;
+            }
+            return Err(self.refused(v));
+        }
+        let pinned_heads = Self::heads_in(pinned).map_err(|error| match error {
             SnapshotError::HeadChanged => SnapshotError::HeadChangedAfterPin,
             other => other,
         })?;
