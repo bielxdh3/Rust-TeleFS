@@ -14,7 +14,8 @@ const val ARCHIVE_FOLDER = ".Archive"
 /** An empty folder in it, which tells the app's archive from a folder the person named the same. */
 const val ARCHIVE_MARK = ".telefs-archive"
 
-private fun Entry.named(other: String) = name.equals(other, ignoreCase = true)
+/** As the drive compares them: two it keeps apart are never merged. */
+internal fun Entry.named(other: String) = nameKey(name) == nameKey(other)
 
 /** The ids of [tops] and of all inside them. */
 fun under(entries: List<Entry>, tops: Set<Int>): Set<Int> {

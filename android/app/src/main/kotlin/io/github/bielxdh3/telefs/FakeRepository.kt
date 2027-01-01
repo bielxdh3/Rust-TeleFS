@@ -59,6 +59,9 @@ interface Repository {
      */
     fun removeDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
 
+    /** Whether this phone holds half of drive [drive]'s recovery, which removing it destroys. */
+    fun holdsRecoveryHalf(drive: Int): Boolean = false
+
     /** The same, deleting it from Telegram first. There is no undo. */
     fun deleteDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
 
@@ -227,6 +230,7 @@ class FakeRepository(
 
     private val recovering = FakeRecovery()
     override val recoversPasswords = true
+    override fun holdsRecoveryHalf(drive: Int) = recovering.of(drive).let { it.both && it.thisPhone }
     override fun recovery(drive: Int) = recovering.of(drive)
     override fun newRecoveryKey(drive: Int, password: String) = recovering.newKey(drive, password)
     override fun trustThisPhone(drive: Int, password: String, on: Boolean) = recovering.trust(drive, password, on)

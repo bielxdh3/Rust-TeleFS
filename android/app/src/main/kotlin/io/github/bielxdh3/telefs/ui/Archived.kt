@@ -38,6 +38,7 @@ import io.github.bielxdh3.telefs.folded
 import io.github.bielxdh3.telefs.formatSize
 import io.github.bielxdh3.telefs.itemsQuantity
 import io.github.bielxdh3.telefs.keepArchiveNote
+import io.github.bielxdh3.telefs.named
 import io.github.bielxdh3.telefs.openArchive
 import io.github.bielxdh3.telefs.putBack
 
@@ -49,7 +50,7 @@ fun ArchivedScreen(model: AppModel, state: AppState) {
     val folder = state.entries.find { it.isFolder && it.id == state.archive?.folder }
     val at = folder?.id ?: root
     val rows = if (root == null) emptyList() else state.entries
-        .filter { it.parent == at && !(at == root && it.isFolder && it.name.equals(ARCHIVE_MARK, true)) }
+        .filter { it.parent == at && !(at == root && it.isFolder && it.named(ARCHIVE_MARK)) }
         .sortedWith(compareByDescending<Entry> { it.isFolder }.thenBy { folded(it.name) })
     val locale = LocalConfiguration.current.locales[0]
     var deleting by rememberSaveable { mutableStateOf<Int?>(null) }
