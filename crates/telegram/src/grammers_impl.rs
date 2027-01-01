@@ -2,6 +2,7 @@
 //! without an explicit opt-in (see `tests/live_smoke.rs`).
 
 use crate::error::TgError;
+use crate::proxy::{ProxyError, ProxySettings};
 use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
 use grammers_client::client::PasswordToken;
@@ -1025,6 +1026,16 @@ impl GrammersTransport {
             password: Default::default(),
             login_update,
         }
+    }
+
+    /// Put every connection behind `settings`, or back to direct with `None`, at once.
+    pub fn set_proxy(&self, _settings: Option<&ProxySettings>) -> Result<(), ProxyError> {
+        Ok(())
+    }
+
+    /// Whether Telegram answers through `settings`, on a connection of its own.
+    pub async fn test_proxy(&self, _settings: &ProxySettings) -> Result<(), ProxyError> {
+        Err(ProxyError::NoAnswer)
     }
 
     /// The main connection's client, through its current pool.
@@ -2541,6 +2552,8 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    mod proxy;
 
     #[test]
     fn an_emailed_code_and_a_required_email_are_told_apart() {
