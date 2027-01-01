@@ -106,6 +106,8 @@ class ZipReviewTest {
         val name = freeName("a" + "😀".repeat(127), setOf("a" + "😀".repeat(127)))
 
         assertEquals("a" + "😀".repeat(125) + " (2)", name)
+        // Here the limit falls inside a pair; with the "a" before it, it falls between two.
+        assertEquals("😀".repeat(125) + " (2)", freeName("😀".repeat(127), setOf("😀".repeat(127))))
     }
 
     @Test
