@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="docx_link">Abrir este link?</string>
+    <string name="docx_page_break">Quebra de página</string>
+    <string name="docx_picture">Imagem</string>
+    <string name="docx_picture_missing">Imagem que não pode ser mostrada.</string>
+</resources>
