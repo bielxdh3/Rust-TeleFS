@@ -841,7 +841,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Upload one complete part of the file and release its blocks.
-    async fn spill_part(
+    pub(super) async fn spill_part(
         &self,
         id: NodeId,
         node: Node,
