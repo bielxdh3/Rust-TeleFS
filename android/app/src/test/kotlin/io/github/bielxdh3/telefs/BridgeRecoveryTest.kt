@@ -208,6 +208,21 @@ class BridgeRecoveryTest {
         assertEquals("novasenha", passwords.get("one"))
     }
 
+    // On a drive a PC publishes, opening with the old one would take the channel's key back over the
+    // new one. The app may die, or the engine fail, after the new one was saved.
+    @Test
+    fun theOldRememberedPasswordIsGoneBeforeTheEngineIsAsked() {
+        passwords.put("one", "antiga")
+        var held: String? = "not asked"
+        registry.during = { held = passwords.get("one") }
+        registry.fails = "internal"
+
+        assertThrows(BridgeException.Failed::class.java) { repository.recover(1, null, "novasenha") }
+
+        assertEquals(null, held)
+        assertEquals(null, passwords.get("one"))
+    }
+
     @Test
     fun aPasswordRecoveredAfterSigningOutIsNotRemembered() {
         registry.during = repository::forget
