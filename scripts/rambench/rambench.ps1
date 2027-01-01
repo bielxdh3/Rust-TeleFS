@@ -16,7 +16,7 @@ $apps = @{
 $a = $apps[$App]
 $out = New-Item -ItemType Directory -Force "rambench-out"
 $summary = [ordered]@{ app = $App; version = $a.tag; run = $Run; asset = $a.asset; sha256 = ''; status = ''
-    windows = ''; processes = ''; private_ws_bytes = ''; private_bytes = '' }
+    windows = ''; new_services = ''; processes = ''; private_ws_bytes = ''; private_bytes = '' }
 function Save-Summary($status) {
     $summary.status = $status
     [pscustomobject]$summary | Export-Csv "$out\summary-$App-$Run.csv" -NoTypeInformation
@@ -85,6 +85,19 @@ function Save-Screen($name) {
 # The installed program is whatever the new Start menu shortcut points to.
 $menus = [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms')
 $before = @(Get-ChildItem $menus -Recurse -Filter *.lnk | ForEach-Object FullName)
+# Services registered from here on belong to the install: counted the same way for every app.
+$servicesBefore = @(Get-CimInstance Win32_Service | ForEach-Object Name)
+
+# TeleFS 1.0.1 hangs when it has to install WinFsp itself (hidden msiexec started with no arguments),
+# so install the exact MSI the release pins; its setup then skips that step.
+if ($App -eq 'telefs') {
+    $msi = Join-Path $env:RUNNER_TEMP 'winfsp-2.1.25156.msi'
+    Invoke-WebRequest 'https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi' -OutFile $msi
+    if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne '073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A') { throw 'WinFsp SHA256 mismatch' }
+    $m = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart' -PassThru -Wait
+    if ($m.ExitCode -notin 0, 3010) { throw "WinFsp MSI failed with exit code $($m.ExitCode)" }
+}
+
 $installer = Start-Process $setup -ArgumentList '/S' -PassThru
 $null = $installer.Handle
 if (-not $installer.WaitForExit(240000)) {
@@ -123,6 +136,11 @@ while ($clock.Elapsed.TotalSeconds -lt $WaitSeconds) {
     Start-Sleep -Seconds 2
 }
 $processes = Get-CimInstance Win32_Process
+$services = @(Get-CimInstance Win32_Service | Where-Object { $servicesBefore -notcontains $_.Name })
+$summary.new_services = ($services | ForEach-Object { "$($_.Name)=$($_.State)" }) -join '; '
+foreach ($p in $processes | Where-Object { @($services.ProcessId) -contains $_.ProcessId -and $_.ProcessId -ne 0 }) {
+    $seen[[int]$p.ProcessId] = $p.CreationDate
+}
 Update-Tree $seen $processes $dir
 
 Save-Screen 'screen'

@@ -15,8 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [telefs]
-        run: [1]
+        app: [telefs, telegramdrive, tele2drive]
+        run: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
       - run: ./scripts/rambench/tree.test.ps1
