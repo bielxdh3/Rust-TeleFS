@@ -4267,10 +4267,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         // The password may have been removed on another device, which the head says.
-        if run.key.is_none()
-            && !local_startup_mount
-            && (rec.encrypted || !root.join("catalog.db").is_file())
-        {
+        if run.key.is_none() && !local_startup_mount && rec.encrypted {
             let (relocked, found) = self.off_lock(d, run, self.clear_key(d)).await?;
             run = relocked;
             run.key = found.or(run.key.take());
@@ -4354,18 +4351,33 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             let staged = tmp.join(format!("restore-{}.db", rec.id));
             let _ = std::fs::remove_file(&staged);
-            let store = SnapshotStore::new(storage.clone(), run.key.clone())
-                .with_trusted_legacy_routing(RemoteRouting {
-                    folder_channels: rec.folder_channels.clone(),
-                    known_channels: rec.known_channels.clone(),
-                });
-            let (relocked, restored) = self
+            let routing = RemoteRouting {
+                folder_channels: rec.folder_channels.clone(),
+                known_channels: rec.known_channels.clone(),
+            };
+            let lists = |key| {
+                SnapshotStore::new(storage.clone(), key)
+                    .with_trusted_legacy_routing(routing.clone())
+            };
+            let store = lists(run.key.clone());
+            let (relocked, mut restored) = self
                 .off_lock(d, run, store.restore_to_with_routing(&staged))
                 .await
                 .inspect_err(|_| {
                     let _ = std::fs::remove_file(&staged);
                 })?;
             run = relocked;
+            // A drive added here and never unlocked may have had its password removed since.
+            if matches!(restored, Err(SnapshotError::KeyRequired)) {
+                let (relocked, found) = self.off_lock(d, run, self.clear_key(d)).await?;
+                run = relocked;
+                if let Some(key) = found {
+                    run.key = Some(key.clone());
+                    let store = lists(Some(key));
+                    let again = store.restore_to_with_routing(&staged);
+                    (run, restored) = self.off_lock(d, run, again).await?;
+                }
+            }
             // settings may have changed while the lock was free
             rec = lock(&d.rec).clone();
             match restored {
