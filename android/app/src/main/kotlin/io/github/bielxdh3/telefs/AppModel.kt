@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.Job
 import kotlin.coroutines.ContinuationInterceptor
@@ -218,6 +219,8 @@ data class AppState(
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
     val zip: ZipWork? = null,
     val zipNote: ZipNote? = null,
+    /** Jobs cut off before their end, until dismissed. */
+    val zipEnded: List<EndedJob> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -304,6 +307,7 @@ class AppModel(
     /** Milliseconds, to time a send. */
     private val clock: () -> Long = System::currentTimeMillis,
     private val newCancellation: () -> Cancellation = { Cancellation() },
+    private val jobs: JobWatch = NoJobWatch,
 ) {
     var state = signedOut()
         private set
@@ -316,6 +320,7 @@ class AppModel(
             askPassword = repository.asksDrivePassword,
             resumeOnAdd = sends.resumeOnAdd,
             downloads = marks.downloads.mapIndexedNotNull(::savedDownload),
+            zipEnded = jobs.ended(),
         )
 
     private class Sending(var saved: SavedSend) {
@@ -701,13 +706,24 @@ class AppModel(
         // Held: switching drives meanwhile does not send the rest to another one.
         val held = repository.held()
         val mine = session0
+        val job = beginJob(
+            JobKind.Extract,
+            { file.name },
+            { unzip.state?.let { percent(it.done, it.total) } ?: 0 },
+            unzip::stop,
+        ) ?: return
         val extraction = unzip.start(file.name)
         scope.launch {
-            attempt { unzip.run(extraction, { open?.invoke(held) ?: held.archive(file.id) }, held, file.parent, chosen, room) }
-            if (session0 !== mine) return@launch
-            change()
-            queue()
-            onUploadAction(true)
+            try {
+                attempt { unzip.run(extraction, { open?.invoke(held) ?: held.archive(file.id) }, held, file.parent, chosen, room) }
+                if (session0 !== mine) return@launch
+                change()
+                queue()
+                onUploadAction(true)
+            } finally {
+                // Last, so that the service is still there when the upload of what came out starts.
+                endJob(job, JobEnd.Closed.takeUnless { scope.isActive })
+            }
         }
     }
 
@@ -799,6 +815,12 @@ class AppModel(
         val drive = state.drive
         val cancel = newCancellation()
         fun here() = session0 === mine
+        val ticket = beginJob(
+            JobKind.Make,
+            { state.zip?.name.orEmpty() },
+            { state.zip?.let { percent(it.done, it.total) } ?: 0 },
+            ::cancelZip,
+        ) ?: return
         set(state.copy(zip = ZipWork("", 0, 0), zipNote = null))
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var note: ZipNote? = null
@@ -824,6 +846,7 @@ class AppModel(
                 }
                 val total = planned.items.sumOf { it.size }
                 if (here()) set(state.copy(zip = ZipWork(name, 0, total)))
+                ticket.named(name)
                 var percent = 0L
                 fun report(done: Long) {
                     val now = if (total == 0L) 100 else done * 100 / total
@@ -850,6 +873,7 @@ class AppModel(
                         onUploadAction(true)
                     }
                 }
+                endJob(ticket, JobEnd.Closed.takeUnless { scope.isActive })
             }
         }
         zipping = Zipping(job, cancel)
@@ -882,6 +906,36 @@ class AppModel(
     }
 
     fun dismissZipNote() = set(state.copy(zipNote = null))
+
+    /** A ZIP job began: where Android asks before showing its notification. */
+    var onZipJob: () -> Unit = {}
+
+    private fun beginJob(kind: JobKind, name: () -> String, percent: () -> Int, cancel: () -> Unit): JobTicket? {
+        val ticket = jobs.begin(kind, name, percent, cancel)
+        if (ticket == null) showEnded() else onZipJob()
+        return ticket
+    }
+
+    /** [how]: why it was cut off, when the job itself knows. */
+    private fun endJob(ticket: JobTicket, how: JobEnd? = null) {
+        ticket.end(how)
+        showEnded()
+    }
+
+    private fun showEnded() = set(state.copy(zipEnded = jobs.ended()))
+
+    fun dismissZipEnded() {
+        jobs.dismiss()
+        showEnded()
+    }
+
+    /** A tap on the notification of a job, [kind] of [JobKind]. */
+    fun showJob(kind: String) {
+        if (state.screen != Screen.Main) return
+        select(if (kind == JobKind.Download.name) Tab.Uploads else Tab.Files)
+    }
+
+    private fun percent(done: Long, total: Long) = if (total <= 0) 0 else (done * 100 / total).toInt().coerceIn(0, 100)
 
     /** Asks the system where to save a ZIP of this name. */
     var onSaveZip: (String) -> Unit = {}
@@ -916,8 +970,10 @@ class AppModel(
         asked = null
         val mine = session0
         val total = zipEstimate(download.plan.items)
-        saving(-1, document, download.plan.name to total) {
-            save { out ->
+        val key = nextDownload
+        fun done() = state.downloads.find { it.key == key }?.done ?: 0
+        val ticket = beginJob(JobKind.Download, { download.plan.name }, { percent(done(), total) }) { cancelDownload(key) }
+        val write: suspend (java.io.OutputStream) -> Unit = { out ->
                 val control = currentCoroutineContext()[SaveControl]
                 try {
                     // Already off the main thread, as every save is.
@@ -937,6 +993,14 @@ class AppModel(
                 } finally {
                     download.cancel.close()
                 }
+        }
+        // Not allowed to run: the empty document goes, as for any save that fails.
+        val refused: suspend (java.io.OutputStream) -> Unit = { throw java.io.IOException("Not allowed") }
+        saving(-1, document, download.plan.name to total) {
+            try {
+                save(if (ticket == null) refused else write)
+            } finally {
+                if (ticket != null) endJob(ticket, JobEnd.Closed.takeUnless { scope.isActive })
             }
         }
     }
@@ -1924,6 +1988,7 @@ class AppModel(
     fun signOut() {
         unzip.close()
         cancelZip()
+        jobs.dismiss()
         asked = null
         dropAccountCopies()
         place = null

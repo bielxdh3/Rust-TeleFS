@@ -46,6 +46,7 @@ class BridgeRepository(
     /** Whether the recycle bin's folder shows among the files; the bin itself is there either way. */
     private val showsTrashFolder: () -> Boolean = { true },
     private val kept: KeptStore? = null,
+    private val halfCopies: HalfCopies = NoHalfCopies,
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
@@ -136,6 +137,8 @@ class BridgeRepository(
             openId = id
             onOpen(opened)
         }
+        // Outside the lock: it reads the queue, and claim() is asked on the main thread.
+        halfCopies.remove(opened, id)
     }
 
     override fun claim(): String? = synchronized(asked) {
@@ -147,7 +150,7 @@ class BridgeRepository(
 
     // Read together: an opening landing in between would leave one drive's volume under the other's name.
     override fun held(): Repository = synchronized(asked) {
-        BridgeRepository(registry, keys, passwords, showsTrashFolder, kept).also {
+        BridgeRepository(registry, keys, passwords, showsTrashFolder, kept, halfCopies).also {
             it.open = open
             it.openId = openId
         }
@@ -259,7 +262,10 @@ class BridgeRepository(
     private suspend fun copy(drive: RemoteDrive, parent: Int?, name: String, source: InputStream) {
         val file = drive.createFile(node(parent), name)
         var complete = false
+        val key = openId.orEmpty()
+        var noted: Long? = null
         try {
+            noted = file.stat().id.toLong().also { halfCopies.begin(key, it) }
             Cancellation().use { cancel ->
                 val buffer = ByteArray(CHUNK)
                 var offset = 0uL
@@ -272,11 +278,13 @@ class BridgeRepository(
             }
             file.closeFile()
             complete = true
+            noted?.let { halfCopies.end(key, it) }
         } finally {
             // Half a copy is not the file the user picked.
             if (!complete) {
                 runCatching { file.closeFile() }
-                runCatching { drive.purge(file.stat().id) }
+                // Not removed: it stays noted, for the next opening.
+                if (runCatching { drive.purge(file.stat().id) }.isSuccess) noted?.let { halfCopies.end(key, it) }
             }
             file.close()
         }

@@ -14,19 +14,30 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import io.github.bielxdh3.telefs.JobEnd
+import io.github.bielxdh3.telefs.LiveJobs
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.RunningJob
 import io.github.bielxdh3.telefs.Upload
+import io.github.bielxdh3.telefs.ui.jobTitle
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private const val CHANNEL = "uploads"
 private const val PROGRESS_ID = 1
 private const val STOPPED_ID = 2
 private const val BATTERY_ID = 3
+private const val JOB_ID = 4
+private const val JOB_STOPPED_ID = 5
+private const val JOB_CHANNEL = "zip"
+private const val JOB = "job"
+private const val CANCEL_JOB = "cancel_job"
 
 /** What the service works with. The bridge replaces the fake here. */
 object UploadHost {
@@ -53,6 +64,8 @@ fun Activity.askForUploadNotifications(code: Int): Boolean {
 }
 
 /**
+ * Also keeps the process alive while a ZIP job runs, see [LiveJobs]: the two do not stop each other.
+ *
  * Sends the queue in the foreground. Start it with [start], only from a visible activity. It is not
  * restarted by the system: after the process dies, the queue resumes when the user opens the app.
  */
@@ -61,11 +74,22 @@ class UploadService : Service() {
     private lateinit var runner: UploadRunner
     private val manager get() = getSystemService(NotificationManager::class.java)
 
+    /** The queue is being sent; else the service is here for a ZIP job alone, if at all. */
+    private var uploading = false
+        set(value) {
+            field = value
+            running = value
+        }
+    private var lastStart = 0
+
+    /** Which of the two notifications holds the service in the foreground. */
+    private var front = 0
+    private var ticking: Job? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        running = true
         createChannel()
         runner = UploadRunner(
             UploadHost.executor,
@@ -82,6 +106,7 @@ class UploadService : Service() {
                 override fun end(notice: Notice?, startId: Int) = finish(notice, startId)
 
                 override fun timedOut(unsent: Boolean) {
+                    uploading = false
                     stopped(unsent)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -89,6 +114,7 @@ class UploadService : Service() {
             },
             UploadHost.io,
         )
+        LiveJobs.changed = ::showJobs
     }
 
     private val rules by lazy { PhoneRules(this, UploadHost.policy) }
@@ -105,46 +131,169 @@ class UploadService : Service() {
     /** In the app's language, not the phone's; read each time, as Settings can change it. */
     private fun text(id: Int, vararg args: Any) = MainActivity.localized(this).resources.getString(id, *args)
 
-    /** Creating it again only renames it. */
-    private fun createChannel() = manager.createNotificationChannel(
-        NotificationChannel(CHANNEL, text(R.string.upload_channel), NotificationManager.IMPORTANCE_LOW),
-    )
+    /** Creating them again only renames them. */
+    private fun createChannel() {
+        for ((id, name) in listOf(CHANNEL to R.string.upload_channel, JOB_CHANNEL to R.string.zipjob_channel)) {
+            manager.createNotificationChannel(NotificationChannel(id, text(name), NotificationManager.IMPORTANCE_LOW))
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannel()
+        lastStart = startId
+        val action = intent?.action
+        if (action == CANCEL_JOB) LiveJobs.jobs.find { it.id == intent.getStringExtra(JOB) }?.cancel()
+        val sends = action != JOB && action != CANCEL_JOB
         try {
             // Every start has to do this, including the ones from the notification's buttons.
-            startForeground(PROGRESS_ID, progress(runner.last, true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            if (sends || uploading) {
+                foreground(PROGRESS_ID, progress(runner.last, true))
+            } else {
+                val job = LiveJobs.jobs.firstOrNull()
+                foreground(JOB_ID, job?.let(::jobProgress) ?: jobBuilder().setContentTitle(text(R.string.zipjob_stopped)).build())
+            }
         } catch (refused: IllegalStateException) {
             // Android 15: today's time for dataSync is used up until the user opens the app.
-            stopped()
+            stopJobs(JobEnd.NotAllowed)
+            if (sends) stopped()
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        manager.cancel(STOPPED_ID)
-        runner.start(startId, intent?.action)
+        if (sends) {
+            manager.cancel(STOPPED_ID)
+            uploading = true
+            runner.start(startId, action)
+        }
+        showJobs()
         return START_NOT_STICKY
     }
 
+    private fun foreground(id: Int, notification: Notification) {
+        startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        front = id
+    }
+
+    /** Puts the oldest job in the shade, and leaves the foreground when nothing is left to do. */
+    private fun showJobs() {
+        val job = LiveJobs.jobs.firstOrNull()
+        if (job == null) {
+            ticking?.cancel()
+            manager.cancel(JOB_ID)
+            if (!uploading) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(lastStart)
+            }
+            return
+        }
+        if (ticking?.isActive != true) {
+            ticking = scope.launch {
+                while (true) {
+                    delay(1_000)
+                    showJobs()
+                }
+            }
+        }
+        if (uploading || front == JOB_ID) {
+            manager.notify(JOB_ID, jobProgress(job))
+        } else {
+            foreground(JOB_ID, jobProgress(job))
+        }
+    }
+
+    /** Android ends the jobs: each cleans up after itself, and says why at the next opening. */
+    private fun stopJobs(how: JobEnd) {
+        val stopping = LiveJobs.jobs.toList()
+        if (stopping.isEmpty()) return
+        stopping.forEach { it.stop(how) }
+        val warning = jobBuilder().setContentTitle(text(R.string.zipjob_stopped))
+            .setContentText(text(R.string.zipjob_stopped_text)).setAutoCancel(true)
+        manager.notify(JOB_STOPPED_ID, warning.build())
+    }
+
     private fun finish(end: Notice?, startId: Int) {
+        uploading = false
         if (end == null) stopped()
-        if (end == null || end.phase == Phase.Done) {
+        val done = end == null || end.phase == Phase.Done
+        if (LiveJobs.jobs.isNotEmpty()) {
+            // The job takes the foreground; what is left of the uploads is an ordinary notification.
+            front = 0
+            showJobs()
+            if (done) manager.cancel(PROGRESS_ID) else manager.notify(PROGRESS_ID, progress(end!!, false))
+            return
+        }
+        if (done) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
             // Paused, failed or waiting uses none of the day's time: leave an ordinary notification.
             stopForeground(STOP_FOREGROUND_DETACH)
-            manager.notify(PROGRESS_ID, progress(end, false))
+            manager.notify(PROGRESS_ID, progress(end!!, false))
         }
-        stopSelf(startId)
+        stopSelf(maxOf(startId, lastStart))
     }
 
     /** Android 15 and later, after 6 hours of dataSync in a day: stop within seconds or crash. */
-    override fun onTimeout(startId: Int, fgsType: Int) = runner.timeout()
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Read first: with the jobs gone and nothing to send, the service stops by itself.
+        val sending = uploading
+        stopJobs(JobEnd.TimeUp)
+        if (sending) {
+            runner.timeout()
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
 
     override fun onDestroy() {
-        running = false
+        uploading = false
+        LiveJobs.changed = {}
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun jobBuilder() = Notification.Builder(this, JOB_CHANNEL)
+        .setSmallIcon(R.drawable.ic_upload_notification)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(open(null))
+
+    /** The app, at the job [kind] when there is one. */
+    private fun open(kind: String?) = PendingIntent.getActivity(
+        this,
+        if (kind == null) 0 else 1,
+        Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .apply { if (kind != null) putExtra(JOB_EXTRA, kind) },
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun jobProgress(job: RunningJob): Notification {
+        val title = text(jobTitle(job.kind))
+        val percent = job.percent()
+        val shown = text(R.string.zipjob_percent, percent)
+        val cancel = Intent(this, UploadService::class.java).setAction(CANCEL_JOB).putExtra(JOB, job.id)
+        val button = Notification.Action.Builder(
+            null,
+            text(R.string.zipjob_cancel),
+            PendingIntent.getForegroundService(this, 1, cancel, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),
+        ).build()
+        fun notification(heading: String, detail: String) = jobBuilder()
+            .setContentTitle(heading)
+            .setContentText(detail)
+            .setContentIntent(open(job.kind.name))
+            .setProgress(100, percent, false)
+            .setOngoing(true)
+            .addAction(button)
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                }
+            }
+        val name = job.name().takeIf { it.isNotEmpty() && !hidesName() }
+            ?: return notification(title, shown).build()
+        return notification(name, "$title · $shown")
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(notification(title, shown).build())
+            .build()
     }
 
     private fun builder() = Notification.Builder(this, CHANNEL)
@@ -246,8 +395,19 @@ class UploadService : Service() {
     }
 
     companion object {
+        /** The queue is being sent. */
         @Volatile var running = false
             private set
+
+        /** In the intent that opens the app from a job's notification: its kind. */
+        const val JOB_EXTRA = "zip_job"
+
+        /** For a ZIP job that began. Call while an activity is visible. False: Android refused. */
+        fun startJob(context: Context): Boolean = try {
+            context.startForegroundService(Intent(context, UploadService::class.java).setAction(JOB)) != null
+        } catch (refused: IllegalStateException) {
+            false
+        }
 
         /** Removes what a paused, failed or waiting queue left in the shade. */
         fun clearProgress(context: Context) =

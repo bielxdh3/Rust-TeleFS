@@ -204,6 +204,7 @@ private fun Main(
             // With the keyboard open the space goes to what is being typed about.
             if (!keyboardOpen()) Column {
                 ZipBar(model, state)
+                EndedJobsBar(model, state)
                 HorizontalDivider()
                 NavigationBar {
                     for (tab in Tab.entries) {

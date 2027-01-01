@@ -82,6 +82,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         metered = Backend.metered,
         kept = Backend.kept,
         dropPartial = Backend.dropPartial,
+        jobs = Backend.jobs,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -195,6 +196,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         viewModel.model.onEmptyQueue = { UploadService.clearProgress(this) }
+        viewModel.model.onZipJob = {
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) askForUploadNotifications(0)
+        }
         viewModel.model.reconcile()
         val lock = viewModel.lock(this)
         viewModel.model.onSave = { file ->
@@ -248,12 +252,20 @@ class MainActivity : ComponentActivity() {
         setContent { App(viewModel.model, viewModel.state, lock, updater, ::ask) }
         // Once: not again when the activity is recreated or reopened from the recent apps.
         val old = savedInstanceState != null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
-        if (!old) takeShared(intent)
+        if (!old) {
+            takeShared(intent)
+            showJob(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         takeShared(intent)
+        showJob(intent)
+    }
+
+    private fun showJob(intent: Intent) {
+        viewModel.model.showJob(intent.getStringExtra(UploadService.JOB_EXTRA) ?: return)
     }
 
     private fun takeShared(intent: Intent) {
