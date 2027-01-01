@@ -223,6 +223,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "O canal do drive não está nesta conta do Telegram: ele já foi apagado ou é de outra conta. Há arquivos que só estão neste PC. Nada foi apagado; apague de novo para perdê-los junto com a cópia deste PC.",
     ),
     (
+        "Could not check whether another drive keeps folder files in this drive's channel. Nothing was deleted.",
+        "Não foi possível verificar se outro drive guarda arquivos de pastas no canal deste drive. Nada foi apagado.",
+    ),
+    (
         "could not save the speed limits: {}",
         "não foi possível salvar os limites de velocidade: {}",
     ),

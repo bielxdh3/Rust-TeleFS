@@ -1,12 +1,16 @@
-// Stub for the RED run: what the code does today.
-#![allow(dead_code)]
+//! Whether another drive keeps folder files in a channel that is about to be deleted. The phone
+//! and the PC decide alike: `crates/android-bridge/src/shared_channel.rs` and
+//! `crates/agent/src/agent/shared_channel.rs` hold the same rules.
 
+use telefs_telegram::error::TgError;
 use telefs_telegram::snapshot::{Head, RemoteRouting};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OtherUse {
+    /// With the other drive's name.
     Used(String),
     Unused,
+    /// Its list is encrypted and this device never opened it: nothing says either way.
     Unknown,
 }
 
@@ -16,17 +20,30 @@ pub(crate) fn routed_into(routing: &RemoteRouting, channel: i64) -> bool {
         .any(|used| used.id == channel)
 }
 
+/// What the latest list of another drive says. `opened`: this device has had that drive open, so
+/// its own record of the routes counts too. An encrypted list publishes no routes in clear.
 pub(crate) fn published_use(
     head: Option<&Head>,
-    _opened: bool,
+    opened: bool,
     channel: i64,
     name: &str,
 ) -> OtherUse {
-    if head.is_some_and(|head| routed_into(&head.routing, channel)) {
-        OtherUse::Used(name.to_owned())
-    } else {
-        OtherUse::Unused
+    match head {
+        Some(head) if routed_into(&head.routing, channel) => OtherUse::Used(name.to_owned()),
+        Some(head) if head.encrypted && !opened && head.routing == RemoteRouting::default() => {
+            OtherUse::Unknown
+        }
+        _ => OtherUse::Unused,
     }
+}
+
+/// An answer a deleted channel gives, and so can one this account merely cannot reach: it is gone
+/// only if the account's own channels no longer have it.
+pub(crate) fn may_be_gone(error: &TgError) -> bool {
+    matches!(
+        error.name(),
+        Some("CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_FORBIDDEN")
+    )
 }
 
 #[cfg(test)]

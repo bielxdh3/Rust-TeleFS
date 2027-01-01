@@ -1240,6 +1240,7 @@ class AppModel(
                         when ((failure as? BridgeException.Failed)?.code) {
                             "unsent" -> RemoveNote.Unsent
                             "in_use" -> RemoveNote.InUse
+                            "flood_wait" -> RemoveNote.Wait
                             "network_timeout", "network_transient" -> RemoveNote.Unreachable
                             else -> RemoveNote.Failed
                         },
