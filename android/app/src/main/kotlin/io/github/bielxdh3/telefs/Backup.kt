@@ -149,7 +149,7 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                     store.mark(folder, file.path, stamp)
                     continue
                 }
-                val name = freeName(parts.last(), there.map { it.name.lowercase() }.toSet())
+                val name = freeName(parts.last(), there.map { nameKey(it.name) }.toSet())
                 // With no record kept there is no proof to keep, so the file is read only to be sent.
                 if (hash == null && store !== NoBackups) hash = hash(file.source)
                 drive.add(parent, name, file.copy(hash = hash.orEmpty()))
@@ -208,8 +208,8 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
     /** The folder [name] in [parent], made if it is not there. A file of that name is left alone. */
     private fun BackupDrive.folder(parent: Int?, name: String): Int {
         val there = entries.filter { it.parent == parent }
-        there.find { it.isFolder && it.name.equals(name, ignoreCase = true) }?.let { return it.id }
-        val free = freeName(name, there.map { it.name.lowercase() }.toSet())
+        there.find { it.isFolder && nameKey(it.name) == nameKey(name) }?.let { return it.id }
+        val free = freeName(name, there.map { nameKey(it.name) }.toSet())
         createFolder(parent, free)
         return entries.first { it.parent == parent && it.isFolder && it.name == free }.id
     }

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.IOException
 import java.io.InputStream
+import java.util.Locale
 
 /** A file chosen in the system picker. Only its name and size: the fake drive never reads it. */
 data class PickedFile(val name: String, val size: Long) {
@@ -46,12 +47,27 @@ fun pickedFiles(resolver: ContentResolver, uris: List<Uri>): List<PickedFile> = 
     }
 }
 
-/** [name], or what the PC would call a second one: "name (2).ext". Names differing only in case clash. */
+/** [name], or what the PC would call a second one: "name (2).ext". [taken] holds the [nameKey] of each. */
 fun freeName(name: String, taken: Set<String>): String {
     val dot = name.lastIndexOf('.')
     val split = if (dot > 0 && dot < name.length - 1) dot else name.length
     return generateSequence(2) { it + 1 }
         .map { "${name.substring(0, split)} ($it)${name.substring(split)}" }
         .let { sequenceOf(name) + it }
-        .first { it.lowercase() !in taken }
+        .first { nameKey(it) !in taken }
+}
+
+/**
+ * Two names are one to a drive when these are equal: each code point in upper case, unless that takes
+ * more than one, as `name_key` in crates/core/src/path.rs does. lowercase() is not the same: it keeps
+ * the two Greek sigmas, the dotless i and the micro sign apart.
+ */
+internal fun nameKey(name: String) = buildString {
+    var at = 0
+    while (at < name.length) {
+        val point = name.codePointAt(at)
+        val up = String(Character.toChars(point)).uppercase(Locale.ROOT)
+        if (up.codePointCount(0, up.length) == 1) append(up) else appendCodePoint(point)
+        at += Character.charCount(point)
+    }
 }

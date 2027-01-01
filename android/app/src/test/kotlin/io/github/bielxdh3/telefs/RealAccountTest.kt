@@ -486,6 +486,22 @@ class RealAccountTest {
     }
 
     @Test
+    fun aNameTheDriveTakesForOneInTheFolderAsksToo() {
+        onTheDrive()
+        fun send(name: String) = model.addFiles {
+            listOf(PickedFile(name, 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } })
+        }
+        // One name to the drive, two to lowercase(): Greek final sigma and sigma.
+        send("\u03c2")
+
+        send("\u03c3")
+
+        assertEquals(listOf("\u03c3"), state.duplicates)
+        model.answerDuplicates(Duplicate.Replace)
+        assertEquals(listOf("\u03c2"), names())
+    }
+
+    @Test
     fun aReplacementThatDoesNotCopyLeavesTheOldFile() {
         onTheDrive()
         model.addFiles {
