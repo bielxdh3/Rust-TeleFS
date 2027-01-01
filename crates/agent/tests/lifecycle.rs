@@ -8785,16 +8785,18 @@ async fn a_busy_sync_pass_is_not_a_conflict() {
         },
     )
     .await;
-    // While a lone file is on its way, the upload pass takes no other small file, so the three
-    // written meanwhile are queued together and make one grouped send. The holds match the
-    // bytes: the first PC sends in the background too, and must not be the one held.
+    // While a lone file is on its way, the upload pass may already take the first of the three
+    // written meanwhile, and that one waits for the others, so they still make one grouped send.
+    // The holds match the bytes: the first PC sends in the background too, and must not be held.
     let (lone, release_lone) = first.transport.hold_upload_of(b"alone");
     write_file(&b, "/b0.txt", b"alone").await;
     lone.notified().await;
     for path in ["/b1.txt", "/b2.txt", "/b3.txt"] {
         write_file(&b, path, b"from b").await;
     }
-    assert_eq!(b.stats().unwrap().queue.queued, 3);
+    // the lone one and the three, none confirmed; which of them are claimed is a matter of time
+    let queue = b.stats().unwrap().queue;
+    assert_eq!(queue.queued + queue.uploading, 4);
     let (reached, release) = first.transport.hold_upload_of(b"from bfrom bfrom b");
     release_lone.send_replace(true);
     reached.notified().await;
