@@ -2548,14 +2548,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// The largest file a drive should group, 0 while grouping is off.
     fn wanted_bundle_limit(&self) -> u64 {
         let limit = self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst);
-        let setting = self
+        let off = self
             .paths
             .root()
-            .join(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE);
-        if setting.is_file() {
-            limit.max(BUNDLE_MAX_FILE)
-        } else {
+            .join(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE);
+        if off.is_file() {
             limit
+        } else {
+            limit.max(BUNDLE_MAX_FILE)
         }
     }
 
@@ -2728,8 +2728,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         });
     }
 
-    /// Upload files of up to `limit` bytes together, many in one document. Off (0) unless set:
-    /// see `docs/small-file-bundling.md`.
+    /// Group files of up to `limit` bytes even with the setting turned off, or larger ones than
+    /// it groups: see `docs/small-file-bundling.md`.
     pub fn set_bundle_limit(&self, limit: u64) {
         self.bundle_limit
             .store(limit, std::sync::atomic::Ordering::SeqCst);

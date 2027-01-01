@@ -252,6 +252,12 @@ async fn eventually<F: Fn() -> Fut, Fut: std::future::Future<Output = bool>>(wha
     panic!("timed out waiting for {what}");
 }
 
+/// What the window saves when "Group small files into one upload" is switched off.
+fn turn_grouping_off(paths: &Paths) {
+    std::fs::create_dir_all(paths.root()).unwrap();
+    std::fs::write(paths.root().join("group-small-files-off"), []).unwrap();
+}
+
 async fn write_file(vol: &Vol, path: &str, data: &[u8]) {
     let h = vol.create(path).unwrap();
     vol.write(h, 0, data).await.unwrap();
@@ -7005,6 +7011,7 @@ async fn a_daily_run_of_the_old_time_does_not_overwrite_the_new_times_marker() {
 #[tokio::test]
 async fn many_small_files_upload_side_by_side_with_telegram_limits() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "small files", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7041,6 +7048,7 @@ async fn many_small_files_upload_side_by_side_with_telegram_limits() {
 #[tokio::test]
 async fn large_files_upload_two_at_a_time_and_let_small_files_pass() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "mixed files", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();

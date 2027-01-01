@@ -166,14 +166,14 @@ impl PrefsFile {
         &self.path
     }
 
-    /// Whether the experimental grouping of small files is on (off unless chosen).
+    /// Whether small files are grouped into one upload (on unless turned off).
     pub fn group_small_files(&self) -> bool {
-        self.group_small_files_file().is_file()
+        !self.group_small_files_off_file().is_file()
     }
 
     pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
-        let file = self.group_small_files_file();
-        if on {
+        let file = self.group_small_files_off_file();
+        if !on {
             if let Some(folder) = file.parent() {
                 std::fs::create_dir_all(folder)?;
             }
@@ -185,9 +185,9 @@ impl PrefsFile {
         }
     }
 
-    fn group_small_files_file(&self) -> PathBuf {
+    fn group_small_files_off_file(&self) -> PathBuf {
         self.path
-            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
+            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE)
     }
 
     /// Store installer choices under the same keys as the UI while preserving other preferences.

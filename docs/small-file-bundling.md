@@ -114,10 +114,12 @@ The document name and size reveal how much was bundled, not the file names or bo
   (one part, at most an eighth of the buffer), which also caps a bundle's size.
 - Sync records must carry `ref_offset` before the sync branch and bundling are combined.
 
+## Setting
+
+The app has an experimental setting, 'Group small files into one upload', on unless turned off.
+A change reaches mounted drives, and the files waiting, at once.
+
 ## Not done yet
 
-- On by default: the app has an experimental setting, 'Group small files into one upload', off
-  unless chosen; a change reaches mounted drives, and the files waiting, at once. Making it the default needs a decision about two agent
-  tests that expect eight small files to be published at once.
 - Speed on a real account has not been measured.
 
