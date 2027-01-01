@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.FileArchive
+import io.github.bielxdh3.telefs.MAX_ZIP_ENTRIES
 import io.github.bielxdh3.telefs.Raw
 import io.github.bielxdh3.telefs.TreeDrive
 import io.github.bielxdh3.telefs.zipFile
@@ -49,5 +50,15 @@ class UnzipScreenTest {
         assertEquals(mapOf("notes/b.txt" to "b.txt"), drive.files())
         rule.onNodeWithText("Close").performClick()
         rule.onNodeWithText("Extracted: 1").assertDoesNotExist()
+    }
+
+    @Test
+    fun aListThatStopsPartWaySaysSo() {
+        val zip = zipFile(*Array(MAX_ZIP_ENTRIES + 1) { Raw("f$it", "") })
+        val file = drive.put("notes.zip", null, false)
+        model.qrScanned()
+        model.openDrive(1)
+        rule.setContent { TeleFsTheme(false) { ZipList(model, file, { FileArchive(zip) }) } }
+        waitFor("Only the first 10000 items are listed.")
     }
 }
