@@ -16,13 +16,13 @@ import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -42,10 +42,29 @@ private class HeldReads : CoroutineDispatcher() {
 }
 
 /** A photo or a ZIP asked to be opened is shown by the app itself. */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(org.robolectric.ParameterizedRobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w360dp-h640dp")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-class ViewerTest {
+class ViewerTest(private val round: Int) {
+    companion object {
+        @JvmStatic
+        @org.robolectric.ParameterizedRobolectricTestRunner.Parameters(name = "round {0}")
+        fun rounds() = (1..100).map { arrayOf<Any>(it) }
+    }
+
+    private val release = java.util.concurrent.CountDownLatch(1)
+
+    @org.junit.Before
+    fun holdIo() {
+        if (round % 2 == 0) return
+        repeat(maxOf(64, Runtime.getRuntime().availableProcessors())) {
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { release.await() }
+        }
+    }
+
+    @org.junit.After
+    fun freeIo() = release.countDown()
+
     @get:Rule
     val rule = createAndroidComposeRule<ComponentActivity>()
 
