@@ -22,6 +22,18 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.all_versions()
     }
 
+    /// Up to `limit` of all the versions, newest first: those after the entry `after` names (when it
+    /// was kept, and its id), or else from the one `skip` places down. With the count of all of
+    /// them, and whether older ones follow.
+    pub fn version_page(
+        &self,
+        after: Option<(i64, NodeId)>,
+        skip: u64,
+        limit: usize,
+    ) -> Result<(Vec<VersionEntry>, u64, bool)> {
+        self.inner.catalog.version_page(after, skip, limit)
+    }
+
     /// Delete one version for good. Its messages go once nothing else uses them.
     pub fn delete_version(&self, id: NodeId) -> Result<()> {
         self.require_writable()?;

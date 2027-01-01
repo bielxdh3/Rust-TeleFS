@@ -1950,6 +1950,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     /// See [`transfer_since`].
     transfers: Mutex<BTreeMap<String, i64>>,
     cancelled_uploads: Mutex<BTreeMap<(String, u64), UploadFileProgress>>,
+    /// See [`versions::Walk`].
+    version_walks: Mutex<BTreeMap<String, versions::Walk>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2606,6 +2608,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             upload_rates: Mutex::new(BTreeMap::new()),
             transfers: Mutex::new(BTreeMap::new()),
             cancelled_uploads: Mutex::new(BTreeMap::new()),
+            version_walks: Mutex::new(BTreeMap::new()),
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
@@ -6854,8 +6857,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             ListVersions { drive, offset } => {
                 let (_, vol) = self.volume_of(&drive).await?;
-                let entries = vol.all_versions().map_err(core_err)?;
-                Ok(versions::page(entries, offset))
+                versions::list(vol, &self.version_walks, drive, offset).await
             }
             RestoreVersion { drive, id } => {
                 let (_, vol) = self.volume_of(&drive).await?;

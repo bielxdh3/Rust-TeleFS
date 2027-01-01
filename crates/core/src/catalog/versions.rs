@@ -341,6 +341,28 @@ fn query(from: &str, condition: &str) -> String {
     )
 }
 
+/// One row of [`query`]; `None` when it is not a version.
+fn read_row(r: &rusqlite::Row, roots: &[NodeId]) -> rusqlite::Result<Option<Found>> {
+    let id = r.get::<_, i64>(0)? as u64;
+    let parent = r.get::<_, i64>(1)? as u64;
+    let uid = r.get::<_, String>(2)?;
+    let size = r.get::<_, i64>(3)? as u64;
+    let made = r.get::<_, i64>(4)?;
+    #[cfg(test)]
+    tests::READ.set(tests::READ.get() + 1);
+    let mut fields = uid.splitn(5, ':').skip(3);
+    Ok(match (fields.next(), fields.next()) {
+        (Some(path), Some(owner)) if roots.contains(&parent) => Some(Found {
+            id,
+            path: path.to_owned(),
+            owner: owner.to_owned(),
+            size,
+            made,
+        }),
+        _ => None,
+    })
+}
+
 /// The versions that match `condition`, newest first.
 fn select(
     c: &Connection,
@@ -354,31 +376,8 @@ fn select(
         return Ok(out);
     }
     let mut st = c.prepare(&query(from, condition))?;
-    let rows = st.query_map(params, |r| {
-        Ok((
-            r.get::<_, i64>(0)? as u64,
-            r.get::<_, i64>(1)? as u64,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)? as u64,
-            r.get::<_, i64>(4)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, parent, uid, size, made) = row?;
-        #[cfg(test)]
-        tests::READ.set(tests::READ.get() + 1);
-        let mut fields = uid.splitn(5, ':').skip(3);
-        if roots.contains(&parent)
-            && let (Some(path), Some(owner)) = (fields.next(), fields.next())
-        {
-            out.push(Found {
-                id,
-                path: path.to_owned(),
-                owner: owner.to_owned(),
-                size,
-                made,
-            });
-        }
+    for row in st.query_map(params, |r| read_row(r, &roots))? {
+        out.extend(row?);
     }
     out.sort_by_key(|v| std::cmp::Reverse((v.made, v.id)));
     Ok(out)
@@ -893,11 +892,10 @@ fn fit(c: &Connection, max: u64, protect: Option<NodeId>) -> Result<u64> {
         return Ok(0);
     }
     let max = i64::try_from(max).unwrap_or(i64::MAX);
-    let roots: Vec<String> = roots.iter().map(u64::to_string).collect();
     let counted = format!(
-        "{BY_AGE} WHERE {} AND parent IN ({}) AND size <= ?1",
+        "{BY_AGE} WHERE {} AND {} AND size <= ?1",
         a_version!(),
-        roots.join(",")
+        in_roots(&roots)
     );
     let mut total: i64 = c.query_row(
         &format!("SELECT COALESCE(SUM(size), 0) FROM {counted}"),
@@ -929,11 +927,20 @@ fn entries(c: &Connection, of: Option<NodeId>) -> Result<Vec<VersionEntry>> {
         Some(file) => versions_of(c, file)?,
         None => all(c)?,
     };
+    listed(c, versions, false)
+}
+
+/// `versions`, newest first, as the list shows them. In a part of the list, the oldest of each file
+/// is measured against one further down, which is looked up.
+fn listed(c: &Connection, versions: Vec<Found>, part: bool) -> Result<Vec<VersionEntry>> {
     let mut before: HashMap<String, u64> = HashMap::new();
     let mut seen = HashMap::new();
     let mut out = Vec::new();
     for version in versions.into_iter().rev() {
-        let older = before.insert(group(c, &version, &mut seen)?, version.size);
+        let older = match before.insert(group(c, &version, &mut seen)?, version.size) {
+            None if part => size_before(c, &version, &mut seen)?,
+            older => older,
+        };
         out.push(VersionEntry {
             id: version.id,
             name: version.path.rsplit('/').next().unwrap_or_default().into(),
@@ -945,6 +952,107 @@ fn entries(c: &Connection, of: Option<NodeId>) -> Result<Vec<VersionEntry>> {
     }
     out.reverse();
     Ok(out)
+}
+
+/// The size of the version before `version` in what [`group`] counts it with, read from the newest
+/// end of the older ones only until one is found.
+fn size_before(
+    c: &Connection,
+    version: &Found,
+    seen: &mut HashMap<(String, String), String>,
+) -> Result<Option<u64>> {
+    let mine = group(c, version, seen)?;
+    let roots = roots(c)?;
+    // where `versions_of` looks: at the file's uid and its path of today; without a file, the path
+    let mut sources = Vec::new();
+    let path = match file_of(c, version)? {
+        Some(file) => {
+            sources.push((BY_OWNER, owner!(), uid(c, file)?));
+            path_of(c, file)?
+        }
+        None => version.path.clone(),
+    };
+    sources.push((BY_KEY, key!(), name_key(&path)));
+    let mut newest: Option<Found> = None;
+    for (from, column, value) in sources {
+        let sql = query(
+            from,
+            &format!("{column} = ?1 AND {}", older_than(&in_roots(&roots), 2)),
+        );
+        let mut st = c.prepare(&sql)?;
+        let made_and_id = (value, version.made, version.id as i64);
+        for row in st.query_map(made_and_id, |r| read_row(r, &roots))? {
+            let Some(found) = row? else {
+                continue;
+            };
+            if group(c, &found, seen)? == mine {
+                if newest
+                    .as_ref()
+                    .is_none_or(|n| (n.made, n.id) < (found.made, found.id))
+                {
+                    newest = Some(found);
+                }
+                break;
+            }
+        }
+    }
+    Ok(newest.map(|v| v.size))
+}
+
+/// A page of the list, the count of all versions, and whether older ones follow the page.
+type Page = (Vec<VersionEntry>, u64, bool);
+
+fn in_roots(roots: &[NodeId]) -> String {
+    let roots: Vec<String> = roots.iter().map(u64::to_string).collect();
+    format!("parent IN ({})", roots.join(","))
+}
+
+/// Versions `within` the folders that come after the one kept at `?first` with the id that follows,
+/// in the order of the list: newest first, then by id.
+fn older_than(within: &str, first: usize) -> String {
+    format!(
+        "{within} AND (mtime, id) < (?{first}, ?{}) ORDER BY mtime DESC, id DESC",
+        first + 1
+    )
+}
+
+fn page_condition(within: &str) -> String {
+    format!("{} LIMIT ?3 OFFSET ?4", older_than(within, 1))
+}
+
+/// Up to `limit` of all the versions: those after the entry `after` names (when it was kept, and
+/// its id), or else from the one `skip` places down.
+fn page(c: &Connection, after: Option<(i64, NodeId)>, skip: u64, limit: usize) -> Result<Page> {
+    let roots = roots(c)?;
+    if roots.is_empty() {
+        return Ok((Vec::new(), 0, false));
+    }
+    let within = in_roots(&roots);
+    // from the index alone; no row of the table is read
+    let total: i64 = c.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM {BY_AGE} WHERE {} AND {within}",
+            a_version!()
+        ),
+        [],
+        |r| r.get(0),
+    )?;
+    let (made, id) = after.map_or((i64::MAX, i64::MAX), |(made, id)| (made, id as i64));
+    // one more than asked tells whether anything is older
+    let mut versions = select(
+        c,
+        BY_AGE,
+        &page_condition(&within),
+        (
+            made,
+            id,
+            limit as i64 + 1,
+            i64::try_from(skip).unwrap_or(i64::MAX),
+        ),
+    )?;
+    let older = versions.len() > limit;
+    versions.truncate(limit);
+    Ok((listed(c, versions, true)?, total as u64, older))
 }
 
 /// The file restoring the version `id` would change; `None`: it has to be made again.
@@ -1035,6 +1143,15 @@ impl Catalog {
         self.db.read(|c| entries(c, None))
     }
 
+    pub(crate) fn version_page(
+        &self,
+        after: Option<(i64, NodeId)>,
+        skip: u64,
+        limit: usize,
+    ) -> Result<Page> {
+        self.db.read(|c| page(c, after, skip, limit))
+    }
+
     pub(crate) fn delete_version(&self, id: NodeId) -> Result<()> {
         self.db.tx(|c| {
             found(c, id)?;
@@ -1080,15 +1197,19 @@ mod tests {
 
     /// Give the file another content and keep it as a version, past any limit.
     fn add_version(c: &Connection, file: NodeId) -> Result<()> {
+        add_sized(c, file, 3)
+    }
+
+    fn add_sized(c: &Connection, file: NodeId, size: i64) -> Result<()> {
         let id = file as i64;
         c.execute("DELETE FROM parts WHERE node = ?1", [id])?;
         c.execute(
-            "UPDATE nodes SET version = version + 1, size = 3 WHERE id = ?1",
-            [id],
+            "UPDATE nodes SET version = version + 1, size = ?2 WHERE id = ?1",
+            [id, size],
         )?;
         c.execute(
             "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state)
-             SELECT id, version, 0, 0, 3, randomblob(32), hex(randomblob(8)), 'live'
+             SELECT id, version, 0, 0, size, randomblob(32), hex(randomblob(8)), 'live'
              FROM nodes WHERE id = ?1",
             [id],
         )?;
@@ -1202,6 +1323,121 @@ mod tests {
         db.tx(|c| tombstone(c, file)).unwrap();
 
         assert_eq!(pass(&db).0, 1);
+    }
+
+    fn ids(entries: &[VersionEntry]) -> Vec<NodeId> {
+        entries.iter().map(|e| e.id).collect()
+    }
+
+    fn page_of(db: &Db, after: Option<(i64, NodeId)>, skip: u64, limit: usize) -> Page {
+        db.with(|c| page(c, after, skip, limit)).unwrap()
+    }
+
+    fn last_of(entries: &[VersionEntry]) -> Option<(i64, NodeId)> {
+        entries.last().map(|e| (e.saved_ms, e.id))
+    }
+
+    /// One page costs its own rows and a look back for each file on it, however long the list is.
+    #[test]
+    fn a_page_of_the_list_reads_the_page_and_not_the_list() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 0);
+        for i in 0..50 {
+            file_with(&db, &format!("f{i}"), 4);
+        }
+        file_with(&db, "long", 100);
+
+        READ.set(0);
+        let (first, total, older) = page_of(&db, None, 0, 10);
+        assert_eq!((first.len(), total, older), (10, 300, true));
+        assert!(READ.get() <= 13, "{}", READ.get());
+
+        // past the long file: two files of four versions each
+        let (long, ..) = page_of(&db, None, 0, 100);
+        READ.set(0);
+        let (next, ..) = page_of(&db, last_of(&long), 0, 8);
+        assert_eq!(next.len(), 8);
+        assert!(READ.get() <= 13, "{}", READ.get());
+    }
+
+    /// Walked page by page, the list is the whole one, each entry with the same difference.
+    #[test]
+    fn the_pages_together_are_the_whole_list() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 0);
+        let kept = file_with(&db, "a", 0);
+        let gone = file_with(&db, "gone", 0);
+        let renamed = file_with(&db, "b", 0);
+        db.tx(|c| {
+            for size in [3, 7, 5] {
+                add_sized(c, kept, size)?;
+                add_sized(c, gone, size + 1)?;
+                add_sized(c, renamed, size * 2)?;
+            }
+            tombstone(c, gone)?;
+            c.execute(
+                "UPDATE nodes SET name = 'c', name_key = ?2 WHERE id = ?1",
+                (renamed as i64, name_key("c")),
+            )?;
+            add_sized(c, renamed, 1)
+        })
+        .unwrap();
+        let whole = db.with(|c| entries(c, None)).unwrap();
+        assert_eq!(whole.len(), 10);
+
+        for limit in [1, 2, 4, 100] {
+            let mut walked = Vec::new();
+            for _ in 0..whole.len() {
+                let (entries, total, older) = page_of(&db, last_of(&walked), 0, limit);
+                assert_eq!(total, 10);
+                walked.extend(entries);
+                if !older {
+                    break;
+                }
+            }
+            assert_eq!(walked, whole, "{limit} a page");
+        }
+        assert_eq!(page_of(&db, None, 4, 2).0, whole[4..6]);
+    }
+
+    /// Deleted or added between two pages, an entry moves none of the others between them.
+    #[test]
+    fn the_next_page_starts_after_the_last_entry_shown() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 0);
+        let file = file_with(&db, "a", 6);
+        let whole = db.with(|c| entries(c, None)).unwrap();
+        let (first, ..) = page_of(&db, None, 0, 3);
+
+        db.tx(|c| {
+            tombstone(c, first[0].id)?;
+            add_version(c, file)
+        })
+        .unwrap();
+
+        let (next, total, older) = page_of(&db, last_of(&first), 0, 3);
+        assert_eq!(ids(&next), ids(&whole[3..]));
+        assert_eq!((total, older), (6, false));
+    }
+
+    /// A page is a search of the index in its own order: nothing is sorted on the way.
+    #[test]
+    fn a_page_of_the_list_is_searched_in_order() {
+        let (_dir, db) = open();
+        db.with(|c| {
+            let sql = query(BY_AGE, &page_condition("parent IN (2)"));
+            let plan = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map((1, 1, 1, 0), |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                plan.len() == 1
+                    && plan[0].starts_with("SEARCH nodes USING INDEX nodes_version_age ("),
+                "{plan:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// What a publication asks about versions is answered by a search of an index, not a scan.

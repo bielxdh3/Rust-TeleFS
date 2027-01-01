@@ -69,6 +69,9 @@ encrypted by the Keystore key.
 - An older release drops it. The app reads the head to say what is on, so it reports it as off.
   The phone keeps a copy of the envelope and publishes it again when the head is its own. A head
   somebody else published is never replaced.
+- A recovery key is tried on the head's envelope, then on the phone's copy. Over another device's
+  head the copy is not used, so a key removed or replaced there stays so. With the channel out of
+  reach the copy is all there is, and it is used.
 - Setting up publishes before it records anything as done. If it is cut short, the next sync
   publishes what was there before, so a key that was never shown does not stay on.
 

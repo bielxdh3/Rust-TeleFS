@@ -10116,6 +10116,51 @@ async fn earlier_versions_are_set_listed_restored_and_deleted_on_request() {
     fx.agent.shutdown().await;
 }
 
+/// Deleted between two pages, an entry makes none of the others go unseen.
+#[tokio::test]
+async fn the_next_page_of_versions_goes_on_where_the_last_one_ended() {
+    let fx = fixture(fast(), true).await;
+    let id = add(&fx.agent, "d", "T:").await.id;
+    mount(&fx.agent, &id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let mut rules = vol.version_rules().unwrap();
+    rules.on = true;
+    rules.minutes_apart = 0;
+    vol.set_version_rules(&rules).unwrap();
+    write_file(&vol, "/a.txt", b"one").await;
+    settled(&fx.agent, &id).await;
+    overwrite(&vol, "/a.txt", b"second").await;
+    settled(&fx.agent, &id).await;
+    // each restore of the newest keeps what the file held: one more version, nothing sent
+    for _ in 0..104 {
+        let newest = vol.all_versions().unwrap()[0].id;
+        vol.restore_version(newest).unwrap();
+    }
+    let all: Vec<u64> = vol.all_versions().unwrap().iter().map(|e| e.id).collect();
+    assert_eq!(all.len(), 105);
+    let list = |offset: u64| {
+        let (agent, drive) = (&fx.agent, id.clone());
+        async move {
+            match ok(agent, RequestBody::ListVersions { drive, offset }).await {
+                ResponseBody::Versions { entries, total } => {
+                    (entries.iter().map(|e| e.id).collect::<Vec<_>>(), total)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(list(0).await, (all[..100].to_vec(), 105));
+
+    let delete = RequestBody::DeleteVersion {
+        drive: id.clone(),
+        id: all[3],
+    };
+    assert!(matches!(ok(&fx.agent, delete).await, ResponseBody::Ack));
+
+    assert_eq!(list(100).await, (all[100..].to_vec(), 104));
+    fx.agent.shutdown().await;
+}
+
 /// Uploads are read back unless the person switched it off before the drive was mounted.
 #[tokio::test]
 async fn uploads_are_read_back_unless_switched_off() {
