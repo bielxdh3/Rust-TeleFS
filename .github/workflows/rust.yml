@@ -63,12 +63,6 @@ jobs:
           $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object { $_.name -eq 'telefs-agent' }).version
           .\distribution\package-release.ps1 -Version $version
-      - name: Probe string pointers
-        shell: pwsh
-        run: |
-          makensis.exe scripts\probe.nsi
-          Start-Process scripts\probe.exe -Wait
-          Get-Content scripts\probe.txt
       - uses: actions/upload-artifact@v7
         with:
           name: installer-under-test

@@ -27,7 +27,8 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination $payl
 Copy-Item -LiteralPath (Join-Path $root 'vendor/LICENSE-winfsp.txt') -Destination (Join-Path $payload 'LICENSE-winfsp.txt')
 
 $installer = Join-Path $PSScriptRoot 'installer.nsi'
-& makensis.exe "/DVERSION=$Version" "/DPAYLOAD_DIR=$payload" "/DWINFSP_MSI=$winFspMsi" "/DOUTPUT_DIR=$artifacts" $installer
+# /WX: a warning here once shipped a truncated msiexec command line.
+& makensis.exe /WX "/DVERSION=$Version" "/DPAYLOAD_DIR=$payload" "/DWINFSP_MSI=$winFspMsi" "/DOUTPUT_DIR=$artifacts" $installer
 if ($LASTEXITCODE -ne 0) {
     throw "makensis failed with exit code $LASTEXITCODE"
 }
