@@ -233,7 +233,14 @@ impl<T: Transport> Registry<T> {
         if list.version != LIST_VERSION {
             return Err(ErrorCode::UnsupportedSchema.into());
         }
-        Ok(list.drives)
+        let mut drives = list.drives;
+        for drive in &mut drives {
+            drive.password_removed = self
+                .folder(&drive.id)
+                .join(removal::OPEN_KEY_FILE)
+                .is_file();
+        }
+        Ok(drives)
     }
 
     pub fn add(&self, record: DriveRecord) -> Result<()> {
@@ -315,6 +322,9 @@ impl<T: Transport> Registry<T> {
         cancel: &Cancellation,
     ) -> Result<()> {
         let record = self.record(id)?;
+        if record.password_removed {
+            return Err(ErrorCode::PasswordRemoved.into());
+        }
         if record.encrypted {
             return Err(ErrorCode::AlreadyExists.into());
         }
@@ -327,6 +337,10 @@ impl<T: Transport> Registry<T> {
         self.open(id, None, cancel)?;
         if self.sync(id, cancel)? != SyncState::UpToDate {
             return Err(ErrorCode::WrongState.into());
+        }
+        // The sync may have found one removed on another device.
+        if self.record(id)?.password_removed {
+            return Err(ErrorCode::PasswordRemoved.into());
         }
         self.require_ours(&record, cancel)?;
         store.save(&held.load()?.ok_or(ErrorCode::KeyUnavailable)?)?;
@@ -349,11 +363,14 @@ impl<T: Transport> Registry<T> {
         cancel: &Cancellation,
     ) -> Result<()> {
         let record = self.record(id)?;
-        if !record.encrypted {
+        if !record.encrypted || record.password_removed {
             return Err(ErrorCode::WrongState.into());
         }
         // Also fetches the wrapped key, and checks the old password.
         self.open(id, Some((store, old)), cancel)?;
+        if self.record(id)?.password_removed {
+            return Err(ErrorCode::WrongState.into());
+        }
         self.require_ours(&record, cancel)?;
         {
             let _one = lock(&self.deriving);
@@ -381,6 +398,9 @@ impl<T: Transport> Registry<T> {
     /// The channel's, when somebody else posted its list; else what was chosen here.
     pub fn password_hint(&self, id: &str, cancel: &Cancellation) -> Result<Option<String>> {
         let record = self.record(id)?;
+        if record.password_removed {
+            return Ok(None);
+        }
         let channel = ChannelRef {
             id: record.channel_id,
             access_hash: record.access_hash,
@@ -410,7 +430,7 @@ impl<T: Transport> Registry<T> {
         cancel: &Cancellation,
     ) -> Result<()> {
         let record = self.record(id)?;
-        if !record.encrypted {
+        if !record.encrypted || record.password_removed {
             return Err(ErrorCode::WrongState.into());
         }
         let hint = hint.trim();
@@ -749,11 +769,11 @@ impl<T: Transport> Registry<T> {
             return Err(ErrorCode::AlreadyExists.into());
         }
         let channel = volume.channel.channel;
-        let head = self
-            .head(channel, &cancel.token())?
-            .ok_or(ErrorCode::NotFound)?
-            .1;
-        let record = DriveRecord {
+        let token = cancel.token();
+        let storage = self.storage(channel, &self.volume_config(), CancellationToken::new());
+        let (latest, clear) = head_through(storage.clone(), &token)?;
+        let head = latest.ok_or(ErrorCode::NotFound)?.1;
+        let mut record = DriveRecord {
             id: volume.marker.volume_id,
             name: volume.channel.title,
             channel_id,
@@ -761,6 +781,10 @@ impl<T: Transport> Registry<T> {
             encrypted: head.encrypted,
             password_removed: false,
         };
+        if let Some(clear) = clear {
+            let learned = self.learn_removal(&record.id, &storage, &head, clear, None, &token)?;
+            record.password_removed = learned.is_some();
+        }
         self.add(record.clone())?;
         Ok(record)
     }
@@ -905,16 +929,6 @@ impl<T: Transport> Registry<T> {
             id: record.channel_id,
             access_hash: record.access_hash,
         };
-        let key = if record.encrypted {
-            let (store, password) = unlock.ok_or(ErrorCode::KeyUnavailable)?;
-            Some(self.unlock(id, channel, store, password, &token)?)
-        } else {
-            None
-        };
-        let envelope = match unlock {
-            Some((store, _)) if record.encrypted => store.load()?,
-            _ => None,
-        };
         let config = self.drive_config();
         let stop = CancellationToken::new();
         let storage = self.storage(channel, &config, stop.clone());
@@ -922,10 +936,39 @@ impl<T: Transport> Registry<T> {
         let root = folder.join("vol");
         let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
         let mirror = folder.join(MIRROR_FILE);
-        // Out of reach, or saved by a newer TeleFS, the drive opens as it was left. Asked
-        // through the drive's own storage, which then knows whether it may send.
-        let latest = match head_through(storage.clone(), &token) {
-            Ok(latest) => Some(latest),
+        // Asked through the drive's own storage, which then knows whether it may send. Read
+        // first, as the head may say that the password is gone; a failure is dealt with below.
+        let read = head_through(storage.clone(), &token);
+        let mut clear = removal::open_key(&folder)?;
+        if clear.is_none()
+            && let Ok((Some((_, head)), Some(open))) = &read
+        {
+            let routing = load_routing(&folder)?;
+            storage.configure_routes(&routing.folder_channels, &routing.known_channels);
+            // The drive's key, when the password given opens it.
+            let known = unlock.and_then(|(store, password)| {
+                self.unlock(id, channel, store, password, &token).ok()
+            });
+            let open = open.clone();
+            clear = self.learn_removal(id, &storage, head, open, known.as_ref(), &token)?;
+        }
+        let removed = clear.is_some();
+        let key = match clear {
+            Some(key) => Some(key),
+            None if record.encrypted => {
+                let (store, password) = unlock.ok_or(ErrorCode::KeyUnavailable)?;
+                Some(self.unlock(id, channel, store, password, &token)?)
+            }
+            None => None,
+        };
+        // Without the password's envelope here, the head's is published again as it is.
+        let envelope = match unlock {
+            Some((store, _)) if record.encrypted && !removed => store.load()?,
+            _ => None,
+        };
+        // Out of reach, or saved by a newer TeleFS, the drive opens as it was left.
+        let latest = match read {
+            Ok((latest, _)) => Some(latest),
             Err(_) if try_holds_a_catalog(&root).map_err(io)? => None,
             Err(error) => return Err(error),
         };
@@ -965,6 +1008,9 @@ impl<T: Transport> Registry<T> {
         // This phone publishes no snapshot, so it cannot tell which remote parts the ones in the
         // channel still refer to: none may be deleted.
         drive.volume.set_snapshot_floor(Some(0))?;
+        if removed {
+            drive.volume.set_sealing(false);
+        }
         if !read_only {
             // Before anything is changed here: what a restored list holds is not this phone's.
             drive.volume.sync_enroll(&device_name(&folder)?)?;
@@ -993,15 +1039,17 @@ impl<T: Transport> Registry<T> {
     /// phone's also gets a new one, so that the files are found after a reinstall. A head
     /// somebody else posted is never replaced.
     pub fn sync(&self, id: &str, cancel: &Cancellation) -> Result<SyncState> {
-        self.sync_with(id, None, cancel)
+        self.sync_with(id, None, false, cancel)
     }
 
     /// [`Registry::sync`]; `replacement` is a recovery envelope to publish in place of the one
-    /// kept here (empty for none), whether or not anything else changed.
+    /// kept here (empty for none), whether or not anything else changed. `removing` publishes
+    /// the drive's key in the clear, which takes its password off.
     fn sync_with(
         &self,
         id: &str,
         replacement: Option<&[u8]>,
+        removing: bool,
         cancel: &Cancellation,
     ) -> Result<SyncState> {
         let (volume, storage, key, envelope, read_only) = {
@@ -1017,10 +1065,20 @@ impl<T: Transport> Registry<T> {
         };
         let token = cancel.token();
         let store = SnapshotStore::new(storage.clone(), key.clone());
+        let folder = self.folder(id);
+        let mut removed = removing || removal::open_key(&folder)?.is_some();
         if read_only {
             // Found to be newer, the list is looked at again: to say so, or to let the drive go.
             if storage.newer_list() == Some(true) {
                 wait(cancellable(&token, store.latest()))?.map_err(restore_error)?;
+            } else if !removed && key.is_some() {
+                // The computer may have removed the password meanwhile.
+                let latest = wait(cancellable(&token, store.latest()))?;
+                if let Ok(Some((_, head))) = latest
+                    && let Some(open) = store.open_key_seen()
+                {
+                    self.learn_removal(id, &storage, &head, open, key.as_ref(), &token)?;
+                }
             }
             return Ok(SyncState::ReadOnly);
         }
@@ -1028,13 +1086,22 @@ impl<T: Transport> Registry<T> {
         let _turn = wait(cancellable(&token, gate.lock()))?;
         self.record(id)?;
         // It would put back the envelope that the set-up is replacing.
-        if replacement.is_none() && lock(&self.setting_up).contains(id) {
+        if replacement.is_none() && !removing && lock(&self.setting_up).contains(id) {
             return Ok(SyncState::Waiting);
         }
-        let folder = self.folder(id);
         let latest = wait(cancellable(&token, store.latest_with_recovery()))?;
         let (latest, posted) = (latest.map_err(restore_error)?)
             .map_or((None, None), |(head, envelope)| (Some(head), envelope));
+        // A release that does not know the field dropped it: put it back, as below.
+        let lost = removed && store.open_key_seen().is_none();
+        if !removed
+            && key.is_some()
+            && let Some((_, head)) = &latest
+            && let Some(open) = store.open_key_seen()
+        {
+            let learned = self.learn_removal(id, &storage, head, open, key.as_ref(), &token)?;
+            removed = learned.is_some();
+        }
         if !may_change(&folder, latest.as_ref()) {
             return Ok(SyncState::ReadOnly);
         }
@@ -1088,9 +1155,10 @@ impl<T: Transport> Registry<T> {
             None => recovery::kept(&folder)?,
         };
         // A release that does not know the field dropped it: put it back.
-        let dropped = (wanted.as_ref()).is_some_and(|wanted| *wanted != posted.unwrap_or_default());
+        let dropped =
+            lost || (wanted.as_ref()).is_some_and(|wanted| *wanted != posted.unwrap_or_default());
         let unchanged = latest.is_some() && last.as_deref() == Some(&fingerprint);
-        if unchanged && !dropped && replacement.is_none() {
+        if unchanged && !dropped && !removing && replacement.is_none() {
             return Ok(SyncState::UpToDate);
         }
         let routing = RemoteRouting {
@@ -1101,6 +1169,7 @@ impl<T: Transport> Registry<T> {
             .with_key_envelope(envelope)
             .with_password_hint(chosen)
             .with_recovery(wanted)
+            .with_password_removed(removed)
             .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
         // The head there is this phone's: say so by its id before the note moves to the next.
@@ -1143,9 +1212,10 @@ impl<T: Transport> Registry<T> {
 fn head_through<T: Transport>(
     storage: TelegramStorage<T>,
     cancel: &CancellationToken,
-) -> Result<Option<(i32, Head)>> {
+) -> Result<(Option<(i32, Head)>, Option<MasterKey>)> {
     let store = SnapshotStore::new(storage, None);
-    wait(cancellable(cancel, store.latest()))?.map_err(restore_error)
+    let latest = wait(cancellable(cancel, store.latest()))?.map_err(restore_error)?;
+    Ok((latest, store.open_key_seen()))
 }
 
 /// Made once per installation: a reinstalled phone reads its old records as another's.

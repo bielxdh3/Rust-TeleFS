@@ -15,6 +15,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use std::sync::{Mutex, PoisonError};
 use zeroize::Zeroizing;
 
+mod clear;
 pub mod recovery;
 
 const NONCE_LEN: usize = 24;
