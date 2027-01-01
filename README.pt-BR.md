@@ -50,6 +50,8 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 
 ## Por que o TeleFS
 
+**Um drive de verdade no Explorador: leve, sem anúncios e que não gasta seu SSD.**
+
 | | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Telegram Drive](https://github.com/caamer20/Telegram-Drive) |
 |---|---|---|---|
 | **Anúncios** | **Nenhum** | Nenhum encontrado | **Sim:** anúncios de patrocinador na versão gratuita; uma licença de US$ 5 os remove |

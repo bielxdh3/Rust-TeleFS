@@ -50,6 +50,8 @@ It is an independent rewrite, written entirely in Rust, including the native int
 
 ## Why TeleFS
 
+**A real drive in File Explorer: light, ad-free, and it doesn't wear out your SSD.**
+
 | | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Telegram Drive](https://github.com/caamer20/Telegram-Drive) |
 |---|---|---|---|
 | **Ads** | **None** | None found | **Yes:** sponsor ads in the free version; a US$ 5 license removes them |
