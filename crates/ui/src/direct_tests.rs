@@ -539,6 +539,12 @@ fn the_errors_of_a_direct_copy_are_said_in_both_languages() {
         localized_message("the drive is read-only until the login is confirmed"),
         "O drive fica somente para leitura até o login ser confirmado"
     );
+    assert_eq!(
+        localized_message(
+            "transient storage error: no progress for five minutes: try the copy again"
+        ),
+        "Cinco minutos sem avançar. Copie de novo."
+    );
 }
 
 #[test]
