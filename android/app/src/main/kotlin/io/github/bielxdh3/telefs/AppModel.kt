@@ -1224,8 +1224,7 @@ class AppModel(
         if (key != null) sending.values.removeAll { it.saved.drive == key }
         picked.removeAll { it.startsWith("$key/") }
         // A drive's number is its place in the list, which the later ones now take over.
-        thumbnails.evictAll()
-        pictureless.evictAll()
+        numbering = Any()
         catalogs.clear()
         listed.clear()
         watched.clear()
@@ -1246,6 +1245,9 @@ class AppModel(
         discover()
     }
 
+    /** Which drive each number means: new once one is removed. */
+    private var numbering = Any()
+
     private val thumbnails = object : android.util.LruCache<List<Any?>, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: List<Any?>, value: Bitmap) = value.byteCount
     }
@@ -1262,7 +1264,7 @@ class AppModel(
         val mine = session0
         val entry = state.entries.find { it.id == id }
         // With its size and time of change: a file written again has another picture.
-        val key = listOf(mine, drive, id, entry?.size, entry?.changedMs)
+        val key = listOf(mine, numbering, drive, id, entry?.size, entry?.changedMs)
         val mode = thumbnailMode()
         if (mode == Thumbnails.OFF) return null
         thumbnails.get(key)?.let { return it }
