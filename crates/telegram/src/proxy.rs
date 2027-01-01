@@ -16,7 +16,10 @@ pub const KEY_PROXY: &str = "proxy";
 pub const MAX_WAITING: usize = 64;
 /// How long a connection has to sign in to the relay.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the real proxy has to connect to Telegram.
+/// How long the real proxy has to take the connection and the login. Shorter than the Test
+/// button waits, so that a proxy that never answers is told apart from a silent Telegram.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the real proxy has to connect to Telegram, its own sign-in included.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +36,8 @@ impl std::fmt::Debug for ProxySettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxySettings")
             .field("enabled", &self.enabled)
-            .field("host", &self.host)
+            // a whole address pasted into the field would carry the login with it
+            .field("host", &self.host.rsplit('@').next().unwrap_or_default())
             .field("port", &self.port)
             .finish_non_exhaustive()
     }
@@ -94,11 +98,8 @@ async fn read_address(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(address)
 }
 
-/// A connection through the proxy to `target`: a SOCKS5 address type, address and port.
-pub async fn connect_through(
-    settings: &ProxySettings,
-    target: &[u8],
-) -> Result<TcpStream, ProxyError> {
+/// A connection to the proxy, signed in.
+async fn sign_in(settings: &ProxySettings) -> Result<TcpStream, ProxyError> {
     let (user, password) = (settings.user.as_bytes(), settings.password.as_bytes());
     let (Ok(user_len), Ok(password_len)) = (u8::try_from(user.len()), u8::try_from(password.len()))
     else {
@@ -131,6 +132,17 @@ pub async fn connect_through(
         [5, _] => return Err(ProxyError::Login),
         _ => return Err(ProxyError::Unreachable),
     }
+    Ok(stream)
+}
+
+/// A connection through the proxy to `target`: a SOCKS5 address type, address and port.
+pub async fn connect_through(
+    settings: &ProxySettings,
+    target: &[u8],
+) -> Result<TcpStream, ProxyError> {
+    let mut stream = tokio::time::timeout(SIGN_IN_TIMEOUT, sign_in(settings))
+        .await
+        .unwrap_or(Err(ProxyError::Unreachable))?;
     let request = [&[5, 1, 0][..], target].concat();
     stream.write_all(&request).await.map_err(unreachable)?;
     let mut head = [0; 3];
@@ -292,7 +304,8 @@ async fn serve(mut client: TcpStream, place: OwnedSemaphorePermit, shared: Arc<S
     drop(place);
     let server = tokio::time::timeout(UPSTREAM_TIMEOUT, connect_through(&shared.settings, &target))
         .await
-        .unwrap_or(Err(ProxyError::Unreachable));
+        // signed in by then: it is the way on to Telegram that hangs
+        .unwrap_or(Err(ProxyError::Refused));
     *shared.failure() = server.as_ref().err().copied();
     // success, or a general failure: never a connection of our own
     let code = u8::from(server.is_err());

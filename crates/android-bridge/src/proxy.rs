@@ -16,7 +16,8 @@ pub struct ProxyConfig {
 
 impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ProxyConfig")
+        // also Kotlin's toString: the server and port, never the login
+        std::fmt::Debug::fmt(&ProxySettings::from(self.clone()), f)
     }
 }
 
