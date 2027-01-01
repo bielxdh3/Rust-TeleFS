@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs
 
+import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
