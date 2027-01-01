@@ -854,3 +854,36 @@ async fn published_heads_remember_when_the_catalog_was_taken() {
         "the oldest generation is gone"
     );
 }
+
+#[tokio::test]
+async fn the_recovery_envelope_stays_in_the_head_until_it_is_taken_away() {
+    let (_, plain, _) = store(Some(key()));
+    let rows = catalog(1);
+    let recovery = |head: &Head| head.recovery.clone();
+    let first = plain.publish(&rows, 1).await.unwrap();
+    assert_eq!(recovery(&first), None);
+
+    let setter =
+        SnapshotStore::new(plain.storage.clone(), Some(key())).with_recovery(Some(vec![7, 8, 9]));
+    let set = setter.publish(&rows, 2).await.unwrap();
+    assert_eq!(recovery(&set), Some(vec![7, 8, 9]));
+    // A publisher that knows nothing of it, as the computer's, keeps it.
+    let kept = plain.publish(&rows, 3).await.unwrap();
+    assert_eq!(recovery(&kept), Some(vec![7, 8, 9]));
+    let (_, latest) = plain.latest().await.unwrap().unwrap();
+    assert_eq!(recovery(&latest), Some(vec![7, 8, 9]));
+
+    let taken = SnapshotStore::new(plain.storage.clone(), Some(key())).with_recovery(Some(vec![]));
+    assert_eq!(recovery(&taken.publish(&rows, 4).await.unwrap()), None);
+    assert_eq!(recovery(&plain.publish(&rows, 5).await.unwrap()), None);
+}
+
+#[tokio::test]
+async fn a_head_without_encryption_never_carries_a_recovery_envelope() {
+    let (_, plain, _) = store(None);
+    let setter = SnapshotStore::new(plain.storage.clone(), None).with_recovery(Some(vec![1]));
+    let head = setter.publish(&catalog(1), 1).await.unwrap();
+    assert_eq!(head.recovery, None);
+    // Nothing for an older release to trip over.
+    assert!(!serde_json::to_string(&head).unwrap().contains("recovery"));
+}
