@@ -50,14 +50,14 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 
 ## Por que o TeleFS
 
-| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Xerife TeleDisco](https://github.com/XerifeTech-code/xerife-teledisco) |
-|---|---|---|---|
-| Poupa o SSD (TBW) ao enviar | **Sim, por padrão:** a cópia vai para a RAM. É rápida enquanto o arquivo cabe no buffer (1 GB, menos em PCs com pouca RAM); acima disso, anda na velocidade do envio. Até o Telegram confirmar, deixe o PC ligado | Envio direto, sem disco, mas a cópia é mais lenta; a cópia rápida usa cache em disco | Envio direto, sem disco, mas a cópia é mais lenta; a cópia rápida usa cache em disco |
-| Download do instalador | **cerca de 13 MB** | cerca de 138 MB | cerca de 139 MB |
-| Feito com | Rust, interface nativa | JavaScript, Electron, rclone | JavaScript, Electron, rclone |
-| Criptografia opcional | XChaCha20-Poly1305: arquivo adulterado é detectado | AES-256-CTR: o conteúdo não é autenticado | AES-256-CTR: o conteúdo não é autenticado |
-| Idioma da interface | Português e inglês | Inglês | Português |
-| Sistemas | Windows | Windows; macOS e Linux compilando o código | Windows |
+| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) |
+|---|---|---|
+| Poupa o SSD (TBW) ao enviar | **Sim, por padrão:** a cópia vai para a RAM. É rápida enquanto o arquivo cabe no buffer (1 GB, menos em PCs com pouca RAM); acima disso, anda na velocidade do envio. Até o Telegram confirmar, deixe o PC ligado | Envio direto, sem disco, mas a cópia é mais lenta; a cópia rápida usa cache em disco |
+| Download do instalador | **cerca de 13 MB** | cerca de 138 MB |
+| Feito com | Rust, interface nativa | JavaScript, Electron, rclone |
+| Criptografia opcional | XChaCha20-Poly1305: arquivo adulterado é detectado | AES-256-CTR: o conteúdo não é autenticado |
+| Idioma da interface | Português e inglês | Inglês |
+| Sistemas | Windows | Windows; macOS e Linux compilando o código |
 
 Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada.
 

@@ -50,14 +50,14 @@ It is an independent rewrite, written entirely in Rust, including the native int
 
 ## Why TeleFS
 
-| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Xerife TeleDisco](https://github.com/XerifeTech-code/xerife-teledisco) |
-|---|---|---|---|
-| Saves your SSD (TBW) while uploading | **Yes, by default:** the copy goes into RAM. It is fast while the file fits the buffer (1 GB, less on PCs with little RAM); beyond that it runs at upload speed. Until Telegram confirms, keep the PC on | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache |
-| Installer download | **about 13 MB** | about 138 MB | about 139 MB |
-| Built with | Rust, native interface | JavaScript, Electron, rclone | JavaScript, Electron, rclone |
-| Optional encryption | XChaCha20-Poly1305: a tampered file is detected | AES-256-CTR: file contents are not authenticated | AES-256-CTR: file contents are not authenticated |
-| Interface language | English and Portuguese | English | Portuguese |
-| Systems | Windows | Windows; macOS and Linux built from source | Windows |
+| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) |
+|---|---|---|
+| Saves your SSD (TBW) while uploading | **Yes, by default:** the copy goes into RAM. It is fast while the file fits the buffer (1 GB, less on PCs with little RAM); beyond that it runs at upload speed. Until Telegram confirms, keep the PC on | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache |
+| Installer download | **about 13 MB** | about 138 MB |
+| Built with | Rust, native interface | JavaScript, Electron, rclone |
+| Optional encryption | XChaCha20-Poly1305: a tampered file is detected | AES-256-CTR: file contents are not authenticated |
+| Interface language | English and Portuguese | English |
+| Systems | Windows | Windows; macOS and Linux built from source |
 
 Based on the public pages and source code of each project on 31 December 2026. Speed was not compared.
 
