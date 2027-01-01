@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
+import android.os.Looper
 import android.webkit.MimeTypeMap
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasAnyAncestor
@@ -67,9 +68,16 @@ class ImageActionsTest {
         rule.waitForIdle()
     }
 
+    /** The copy is made in a coroutine on the main looper, which Compose does not wait for. */
+    private fun settle() {
+        rule.waitForIdle()
+        shadowOf(Looper.getMainLooper()).idle()
+        rule.waitForIdle()
+    }
+
     private fun press(description: String) {
         rule.onNodeWithContentDescription(description).performClick()
-        rule.waitForIdle()
+        settle()
     }
 
     private fun assertImageOnClipboard() {
@@ -112,7 +120,7 @@ class ImageActionsTest {
     fun theViewerCopiesTheImageItShowsAndKeepsItForTheHour() {
         openFile("IMG_2041.jpg")
         rule.runOnUiThread { model.openWith() }
-        rule.waitForIdle()
+        settle()
         // The viewer was left open for longer than a copy is kept.
         folder.setLastModified(System.currentTimeMillis() - 2 * SHARE_KEPT_MS)
         press("Copy image")
