@@ -11,15 +11,11 @@ const NOT_A_NUMBER: &str = "Type a number of MB/s.";
 
 /// The typed MB/s as bytes per second, or why it cannot be used.
 pub fn parse_speed(typed: &str) -> Result<u64, &'static str> {
-    let megabytes: f64 = typed
-        .trim()
-        .replace(',', ".")
-        .parse()
-        .map_err(|_| NOT_A_NUMBER)?;
+    let megabytes: f64 = typed.trim().parse().map_err(|_| NOT_A_NUMBER)?;
     let bytes = (megabytes * 1e6).round();
     if bytes.is_nan() {
         Err(NOT_A_NUMBER)
-    } else if bytes < MIN_SPEED_LIMIT as f64 {
+    } else if bytes < (MIN_SPEED_LIMIT / 1_000_000) as f64 {
         Err("The lowest limit is 0.1 MB/s.")
     } else if bytes > MAX_SPEED_LIMIT as f64 {
         Err("The highest limit is 10000 MB/s.")
@@ -35,9 +31,7 @@ pub(crate) fn megabytes(bytes_per_sec: u64) -> String {
 
 /// A switch and a number for each direction; nothing while the agent has not said what they are.
 pub(crate) fn card(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    let Some(speed) = model.speed else {
-        return;
-    };
+    let speed = model.speed.unwrap_or_default();
     widgets::card(ui, |ui| {
         widgets::title(ui, "Speed limit", 18.0);
         ui.add_space(theme::space::M);
@@ -50,7 +44,9 @@ pub(crate) fn card(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) 
             "Limit download speed",
             "Download limit",
         );
-        if new != speed {
+        if (new.upload.bytes_per_sec, new.download.bytes_per_sec)
+            != (speed.upload.bytes_per_sec, speed.download.bytes_per_sec)
+        {
             actions.push(Action::SetSpeedLimits(new));
         }
     });
@@ -77,7 +73,6 @@ fn direction(ui: &mut egui::Ui, limit: &mut SpeedLimit, switch: &str, field: &st
                         .desired_width(72.0),
                 )
                 .labelled_by(label.id);
-            ui.label("MB/s");
             if response.changed() {
                 draft = Some((text.clone(), None));
             }

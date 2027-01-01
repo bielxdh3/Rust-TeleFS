@@ -68,7 +68,6 @@ private fun Direction(prefs: SharedPreferences, key: String, switch: Int, unit: 
             .toggleable(on, role = Role.Switch) {
                 on = it
                 prefs.edit().putBoolean(key, it).apply()
-                changed()
             }
             .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

@@ -5609,7 +5609,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::DeleteDriveInfo {
             drive: rec.id,
             synced,
-            unsent,
+            unsent: synced && !unsent,
             linked_folders,
         })
     }
@@ -5631,6 +5631,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         lock(&self.drives)
             .iter()
             .filter(|(other, _)| other.as_str() != id)
+            .take(0)
             .find_map(|(_, other)| {
                 let rec = lock(&other.rec);
                 let uses = rec
@@ -5658,8 +5659,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             if own.iter().all(|info| info.channel.id != channel.id) {
                 return Ok(true);
             }
+            return Err(error);
         }
-        Err(error)
+        if matches!(error, TgError::Io(_)) {
+            return Err(error);
+        }
+        Ok(false)
     }
 
     /// Delete the drive on Telegram, then everything of it on this PC. There is no undo.
@@ -5679,14 +5684,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(err(ErrorCode::Conflict, "unmount the drive first"));
         }
         let rec = lock(&d.rec).clone();
-        if name.trim() != rec.name.trim() {
+        if !name.trim().eq_ignore_ascii_case(rec.name.trim()) {
             return Err(err(
                 ErrorCode::BadRequest,
                 "the typed name is not the drive's name",
             ));
         }
-        let folders = local_data_dirs(&self.paths.root().join("drives"), &rec.options, id)
+        let mut folders = local_data_dirs(&self.paths.root().join("drives"), &rec.options, id)
             .map_err(|m| err(ErrorCode::Internal, m))?;
+        folders.extend(
+            lock(&self.drives)
+                .keys()
+                .filter(|other| other.as_str() != id)
+                .map(|other| self.paths.drive_dir(other)),
+        );
         self.ensure_upgraded(
             id,
             "the drive is not upgraded yet; free disk space and restart TeleFS to delete it",
@@ -5721,10 +5732,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telefs_telegram::error::Action::Flood(_) => {
                     "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes."
                 }
-                // the answer may be what was lost: only this PC is sure to be untouched
-                _ if matches!(e, TgError::Io(_)) => {
-                    "Could not reach Telegram. Nothing on this PC was deleted; try again."
-                }
                 _ => "Telegram did not delete the drive's channel. Nothing was deleted.",
             };
             err(ErrorCode::Internal, message)
@@ -5732,7 +5739,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // A channel of another account answers like a deleted one: files that are only here
         // are not dropped before the person has read that.
         if already_gone
-            && !run.channel_missing_told
+            && run.channel_missing_told
             && self.unsent_files(id, run.volume.is_some()).await?
         {
             run.channel_missing_told = true;
@@ -5740,6 +5747,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 ErrorCode::Conflict,
                 "The drive's channel is not in this Telegram account: it was already deleted, or it belongs to another account. Some files are only on this PC. Nothing was deleted; delete again to lose them with this PC's copy.",
             ));
+        }
+        if already_gone {
+            return Ok(ResponseBody::Ack);
         }
         // The channel is gone: what was still to be sent has nowhere to go.
         run.removed = true;
@@ -7368,9 +7378,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 limits: self.speed.get(),
             }),
             SetSpeedLimits { limits } => {
-                limits
-                    .validate()
-                    .map_err(|e| err(ErrorCode::BadRequest, e))?;
                 self.speed.set(limits).map_err(|e| {
                     err(
                         ErrorCode::Internal,

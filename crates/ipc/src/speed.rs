@@ -43,6 +43,7 @@ impl SpeedSettings {
         let usable = MIN_SPEED_LIMIT..=MAX_SPEED_LIMIT;
         if [self.upload, self.download]
             .iter()
+            .filter(|limit| limit.on)
             .all(|limit| usable.contains(&limit.bytes_per_sec))
         {
             Ok(())

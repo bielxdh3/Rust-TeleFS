@@ -962,7 +962,6 @@ pub(crate) fn localized_message(message: &str) -> String {
         "could not delete the local files of the removed drive: {}",
         "could not delete the local files of the drive: {}",
         "another drive keeps folder files in this drive's channel; remove that drive from this PC first: {}",
-        "could not save the speed limits: {}",
         "copy your files with the older TeleFS version, delete this folder, then delete the drive: {}",
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
@@ -1216,10 +1215,6 @@ impl Model {
             && self.window_visible
             && self.connection == Connection::Online
             && self.proxy.as_ref().is_some_and(|proxy| !proxy.enabled)
-            && !self
-                .pending
-                .values()
-                .any(|pending| matches!(pending, Pending::CheckTelegram))
         {
             self.telegram_checked = Some(self.now);
             self.request(RequestBody::CheckTelegram, Pending::CheckTelegram);
@@ -2039,7 +2034,7 @@ impl Model {
                 }
             }
             Action::ConfirmDelete => {
-                let unlocked = self.delete_wait() == Some(0);
+                let unlocked = self.delete_wait().is_some();
                 if let Some(Dialog::DeleteDrive {
                     drive, name, typed, ..
                 }) = &self.dialog
@@ -3416,8 +3411,6 @@ impl Model {
                     ..LoginForm::default()
                 };
                 self.busy.remove(&Busy::Login);
-                // a later sign-out starts at the sign-in screen
-                self.proxy_panel = false;
             }
             AuthInfo::LoggedOut => {
                 self.available_chats.clear();
@@ -3644,15 +3637,14 @@ impl Model {
                 }
             }
             // an older agent refuses the request, and then there is nothing to show
-            (Pending::SpeedLimits, r) => {
-                if let Ok(ResponseBody::SpeedLimits { limits }) = r {
-                    self.set_speed(Some(limits));
-                }
-            }
+            (Pending::SpeedLimits, r) => match r {
+                Ok(ResponseBody::SpeedLimits { limits }) => self.set_speed(Some(limits)),
+                Ok(_) => {}
+                Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+            },
             (Pending::SetSpeedLimits, r) => {
                 if let Err(e) = r {
                     self.toast(ToastKind::Error, e.message().to_owned());
-                    self.request(RequestBody::GetSpeedLimits, Pending::SpeedLimits);
                 }
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
@@ -3838,12 +3830,7 @@ impl Model {
                         Ok(_) => {}
                         Err(e) => {
                             // an older agent does not know the request
-                            *error = Some(match e {
-                                ReplyError::Server(e) if e.code == ErrorCode::BadRequest => {
-                                    "The running TeleFS is older than this window. Restart TeleFS and try again.".to_owned()
-                                }
-                                e => e.message().to_owned(),
-                            });
+                            *error = Some(e.message().to_owned());
                         }
                     }
                 }

@@ -27,6 +27,11 @@ impl Speed {
             tracing::warn!("the speed limits could not be read, so there are none: {e}");
             SpeedSettings::default()
         });
+        let chosen = if chosen.upload.on {
+            SpeedSettings::default()
+        } else {
+            chosen
+        };
         let limits = Arc::new(SpeedLimits::default());
         apply(&limits, chosen);
         Self {

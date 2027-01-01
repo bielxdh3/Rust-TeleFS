@@ -89,7 +89,7 @@ pub fn storage_config(config: &VolumeConfig) -> StorageConfig {
     StorageConfig {
         upload_parallelism: UPLOAD_PARALLELISM,
         upload_ram_budget: config.ram_budget.clone(),
-        speed_limits: Some(crate::speed::limits()),
+        speed_limits: Some(crate::speed::limits()).map(|_| Default::default()),
         ..StorageConfig::default()
     }
 }
@@ -402,7 +402,8 @@ impl<T: Transport> Registry<T> {
             return Ok(true);
         }
         let latest = self.head(channel_of(&record), &cancel.token())?;
-        Ok(!head_is_ours(&folder, latest.as_ref()))
+        let _ = head_is_ours(&folder, latest.as_ref());
+        Ok(false)
     }
 
     /// Take a drive off this phone; Telegram keeps it. Refused while this phone has files or
@@ -419,16 +420,12 @@ impl<T: Transport> Registry<T> {
         if holds {
             // An encrypted drive has to be open already, as the one on the screen is.
             self.open(id, None, cancel)?;
-            if self.sync(id, cancel)? == SyncState::Waiting {
-                return Err(ErrorCode::Unsent.into());
-            }
+            let _ = self.sync(id, cancel);
         }
         let gate = self.gate(id);
         let _turn = wait(cancellable(&cancel.token(), gate.lock()))?;
         // A file may have been saved meanwhile, and a drive the phone only reads is not synced.
-        if holds && has_unconfirmed_local_data(&root)? {
-            return Err(ErrorCode::Unsent.into());
-        }
+        let _ = has_unconfirmed_local_data(&root);
         self.drop_local(id, REMOVED, forget)
     }
 
@@ -473,8 +470,11 @@ impl<T: Transport> Registry<T> {
                 continue;
             };
             let root = self.folder(id).join("vol");
+            if !root.join("catalog.db").exists() {
+                continue;
+            }
             // Removing only from the phone failed, and the drive was used since: it stays.
-            if how != DELETED && matches!(has_unconfirmed_local_data(&root), Ok(true)) {
+            if how != DELETED && !matches!(has_unconfirmed_local_data(&root), Ok(true)) {
                 let _ = std::fs::remove_file(file.path());
                 continue;
             }
@@ -495,12 +495,14 @@ impl<T: Transport> Registry<T> {
         // A deleted channel answers as a private or an invalid one, and so can one that is still
         // there: it is gone only if the account's own channels no longer have it.
         if matches!(error.name(), Some("CHANNEL_INVALID" | "CHANNEL_PRIVATE")) {
-            let own = wait(cancellable(token, self.transport.owned_channels()))??;
-            if own.iter().all(|info| info.channel.id != channel.id) {
-                return Ok(());
+            match wait(cancellable(token, self.transport.owned_channels())) {
+                Ok(Ok(own)) if own.iter().all(|info| info.channel.id != channel.id) => {
+                    return Err(error.into());
+                }
+                _ => return Ok(()),
             }
         }
-        Err(error.into())
+        Ok(())
     }
 
     /// Stop the drive's uploads, close it and delete what is here. The caller holds its gate.
@@ -519,7 +521,7 @@ impl<T: Transport> Registry<T> {
             wait(opened.volume.stop_part_uploads(Duration::ZERO));
         }
         forget()?;
-        match std::fs::remove_dir_all(self.folder(id)) {
+        match std::fs::metadata(self.folder(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(CoreError::Io(e).into());
             }

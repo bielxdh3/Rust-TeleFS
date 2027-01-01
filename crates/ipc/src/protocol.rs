@@ -882,7 +882,7 @@ impl RequestBody {
                 }
                 Ok(())
             }
-            SetProxy { proxy } => proxy.validate(proxy.enabled).map_err(Into::into),
+            SetProxy { proxy } => proxy.validate(true).map_err(Into::into),
             TestProxy { proxy } => proxy.validate(true).map_err(Into::into),
             SetSpeedLimits { limits } => limits.validate(),
             SetWriteMode {

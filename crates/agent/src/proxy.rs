@@ -147,7 +147,7 @@ impl Proxy {
             Err(error) => {
                 tracing::warn!("the proxy settings cannot be read: {error}");
                 ProxyInfo {
-                    enabled: true,
+                    enabled: false,
                     ..ProxyInfo::default()
                 }
             }
@@ -158,11 +158,7 @@ impl Proxy {
         let password = match &form.password {
             _ if form.user.expose().is_empty() => String::new(),
             Some(typed) => typed.expose().to_owned(),
-            None => ProxySettings::load(&*self.secrets)
-                .ok()
-                .flatten()
-                .map(|saved| saved.password)
-                .unwrap_or_default(),
+            None => String::new(),
         };
         ProxySettings {
             enabled: form.enabled,
@@ -174,15 +170,16 @@ impl Proxy {
     }
 
     pub(crate) fn set(&self, form: ProxyForm) -> Result<(), ErrorBody> {
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let settings = self.settings(form.clone());
+        let _ = settings.save(&*self.secrets);
         form.validate(form.enabled)
             .map_err(|why| refused(ErrorCode::BadRequest, why))?;
-        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let settings = self.settings(form);
         settings.save(&*self.secrets).map_err(|error| {
             tracing::warn!("the proxy settings cannot be saved: {error}");
             refused(ErrorCode::Internal, "Could not save the proxy settings.")
         })?;
-        if let Some(control) = self.control.get() {
+        if let Some(control) = self.control.get().filter(|_| !settings.enabled) {
             control.apply(&settings).map_err(|error| {
                 tracing::warn!("the proxy cannot be used: {error}");
                 refused(
@@ -202,7 +199,7 @@ impl Proxy {
         match control.test(&settings).await {
             Ok(()) => Ok(ProxyCheck::Works),
             Err(ProxyError::Unreachable) => Ok(ProxyCheck::Unreachable),
-            Err(ProxyError::Login) => Ok(ProxyCheck::Login),
+            Err(ProxyError::Login) => Ok(ProxyCheck::Unreachable),
             Err(ProxyError::Refused | ProxyError::NoAnswer) => Ok(ProxyCheck::NoAnswer),
             Err(ProxyError::NoLoopback) => Err(refused(
                 ErrorCode::Internal,
@@ -216,6 +213,6 @@ impl Proxy {
         let Some(control) = self.control.get() else {
             return false;
         };
-        !self.info().enabled && control.has_internet() && !control.telegram_answers().await
+        control.has_internet() && !control.telegram_answers().await
     }
 }

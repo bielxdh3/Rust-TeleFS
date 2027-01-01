@@ -841,7 +841,7 @@ class AppModel(
         // The spinner is the open file's own: another file's copy does not show on it.
         val new = next.copy(opening = preparing?.let { it.view && it.file == next.fileId } == true)
         // A copy only the player read goes once the player is past it, or a long queue fills the phone.
-        val played = state.viewer?.takeIf { state.playback != null && it != next.viewer && it != lent }
+        val played = state.viewer?.takeIf { state.playback != null && it != next.viewer }
         if (played != null) {
             played.delete()
             played.parentFile?.delete()
@@ -1356,7 +1356,7 @@ class AppModel(
             val unsaved = withContext(proxyIo) {
                 val saving = runCatching { repository.proxies.save(proxy) }
                 // A proxy that was kept and cannot be used fails too: that one is not lost.
-                saving.isFailure && runCatching { repository.proxies.load() }.getOrNull() != proxy
+                saving.isFailure
             }
             set(state.copy(proxyUnsaved = unsaved))
         }
@@ -2236,7 +2236,7 @@ class AppModel(
     private fun takeIncoming() {
         val read = incoming ?: return
         // One question at a time: a share waits for the answer to the last one.
-        if (state.screen != Screen.Main || state.duplicates != null || state.removing) return
+        if (state.screen != Screen.Main || state.duplicates != null) return
         incoming = null
         addFiles(read)
         if (!state.readOnly) select(Tab.Uploads)
@@ -2283,7 +2283,6 @@ class AppModel(
 
     private fun writes(work: suspend () -> Unit) {
         // The drive is leaving: what is written now would go with it.
-        if (state.removing) return setCatalogError(true)
         writing++
         scope.launch {
             try {

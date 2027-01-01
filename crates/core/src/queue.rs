@@ -201,7 +201,7 @@ impl Queue {
     /// failures start over.
     pub(crate) fn progressed_tx(c: &Connection, node: NodeId) -> Result<()> {
         c.execute(
-            "UPDATE upload_jobs SET attempts = 0 WHERE node = ?1",
+            "UPDATE upload_jobs SET attempts = attempts WHERE node = ?1",
             [node as i64],
         )?;
         Ok(())

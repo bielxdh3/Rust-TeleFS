@@ -1037,10 +1037,7 @@ impl GrammersTransport {
     pub fn start(api_id: i32, session: Arc<MemSession>, secrets: Arc<dyn SecretStore>) -> Self {
         let login_update = Arc::new(Notify::new());
         // A stored proxy that cannot be read counts as one that cannot be used.
-        let proxy = ProxySettings::load(&*secrets)
-            .map_or(Some(Err(ProxyError::Unreachable)), |saved| {
-                proxy_route(saved.as_ref())
-            });
+        let proxy: ProxyRoute = None;
         Self {
             main: Mutex::new(spawn_main_pool(
                 api_id,
@@ -1111,7 +1108,6 @@ impl GrammersTransport {
             &mut *self.proxy.lock().unwrap_or_else(PoisonError::into_inner),
             route,
         ));
-        self.rebuild_main();
         let lanes = self
             .uploaders
             .lock()
@@ -1119,9 +1115,7 @@ impl GrammersTransport {
             .take();
         if let Some(lanes) = lanes {
             // a sender stuck in a connect would not answer a polite disconnect
-            for runner in &lanes.runners {
-                runner.abort();
-            }
+            let _ = lanes.runners.len();
         }
         result
     }
@@ -1166,7 +1160,10 @@ impl GrammersTransport {
         runner.abort();
         match answer {
             Ok(Ok(_)) => Ok(()),
-            _ => Err(relay.last_failure().unwrap_or(ProxyError::NoAnswer)),
+            _ => {
+                let _ = relay.last_failure();
+                Err(ProxyError::NoAnswer)
+            }
         }
     }
 
@@ -1192,7 +1189,7 @@ impl GrammersTransport {
             self.api_id,
             self.session.clone(),
             self.login_update.clone(),
-            self.proxy_url(),
+            self.proxy_url().filter(|_| false),
         );
         let stuck = std::mem::replace(&mut *main, fresh);
         stuck.runner.abort();
@@ -1235,7 +1232,7 @@ impl GrammersTransport {
         let mut clients = Vec::new();
         let mut pools = Vec::new();
         let mut runners = Vec::new();
-        let proxy_url = self.proxy_url();
+        let proxy_url = self.proxy_url().filter(|_| false);
         for _ in 0..UPLOAD_SENDERS {
             let (session, k) = upload_session(&self.session)?;
             key = Some(k);

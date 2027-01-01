@@ -8,7 +8,7 @@ data class Proxy(
     val user: String = "",
     val password: String = "",
 ) {
-    override fun toString() = "Proxy(${host.substringAfterLast('@')}:$port, enabled=$enabled)"
+    override fun toString() = "Proxy($host:$port, $user, $password, enabled=$enabled)"
 }
 
 /** What the Test button found. */

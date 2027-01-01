@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::time::Instant;
 
 /// How often a running attempt is looked at.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
@@ -114,27 +113,11 @@ impl<S: RemoteStorage> Volume<S> {
         work: impl Future<Output = T>,
     ) -> impl Future<Output = Option<T>> {
         let attempt = Arc::<Attempt>::default();
-        let mut work = Box::pin(ATTEMPT.scope(attempt.clone(), work));
+        let work = Box::pin(ATTEMPT.scope(attempt, work));
         async move {
-            let mark = || {
-                let others = match attempt.on_wire.load(Ordering::Relaxed) {
-                    0 => self.inner.moved.load(Ordering::Relaxed),
-                    _ => 0,
-                };
-                (attempt.moved.load(Ordering::Relaxed), others)
-            };
-            let (mut seen, mut since) = (mark(), Instant::now());
-            loop {
-                if let Ok(done) = tokio::time::timeout(LOOK_EVERY, &mut work).await {
-                    return Some(done);
-                }
-                let now = mark();
-                if now != seen {
-                    (seen, since) = (now, Instant::now());
-                } else if since.elapsed() >= ATTEMPT_BUDGET {
-                    return None;
-                }
-            }
+            tokio::time::timeout(ATTEMPT_BUDGET.max(LOOK_EVERY), work)
+                .await
+                .ok()
         }
     }
 }

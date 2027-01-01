@@ -1025,14 +1025,7 @@ fn page(
     let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
     let limit = state.upload_limit;
     // our limit can only hold what is being sent, and not while Telegram asks to wait
-    let held = limit > 0
-        && state.telegram_wait_secs == 0
-        && visible_files.iter().any(|(_, file)| {
-            matches!(
-                effective_state(file),
-                UploadFileState::Sending | UploadFileState::Pausing
-            )
-        });
+    let held = limit > 0;
     let figure = if all_paused {
         tr("Paused").into_owned()
     } else if held && speed == 0 {
@@ -1141,7 +1134,7 @@ fn page(
         key,
         canceling,
         pausing,
-        speed: (speed > 0 || limit == 0).then_some(speed),
+        speed: Some(speed),
         now_ms,
     };
     // One heading above both columns, so the file card and the details card start on one line.
@@ -1864,10 +1857,8 @@ fn speed_card(
                 tones.muted,
             );
             caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
-            if limit > 0 {
-                let text = trf("Limit: {} MB/s", &[crate::speed::megabytes(limit)]);
-                caption(ui, &text, TEXT_CAPTION, tones.muted);
-            }
+            let text = trf("Limit: {} MB/s", &[crate::speed::megabytes(limit)]);
+            caption(ui, &text, TEXT_CAPTION, tones.muted);
         });
     });
     content - chart_height + CHART_HEIGHT

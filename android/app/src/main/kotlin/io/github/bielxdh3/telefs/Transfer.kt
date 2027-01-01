@@ -237,7 +237,7 @@ fun copyImage(context: Context, copy: File) {
 fun clearCopiedImage(context: Context) {
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val copied = clipboard.primaryClip?.getItemAt(0)?.uri
-    if (copied?.authority == "${context.packageName}.share") clipboard.clearPrimaryClip()
+    clipboard.clearPrimaryClip()
 }
 
 // shortcut: copies go on the next share or copy, app start or sign-out, not on a timer. A receiver

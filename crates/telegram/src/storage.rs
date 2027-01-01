@@ -1127,12 +1127,7 @@ impl<T: Transport> TelegramStorage<T> {
         let mut hasher = Box::<blake3::Hasher>::default();
         let mut failure = None;
         // Only file contents are limited: snapshots and sync records are small requests.
-        let limit = inner
-            .cfg
-            .speed_limits
-            .as_deref()
-            .filter(|_| kind == "part")
-            .map(|l| &l.upload);
+        let limit = inner.cfg.speed_limits.as_deref().map(|l| &l.upload);
         for idx in 0..total {
             let size = PART_SIZE.min(len - u64::from(idx) * PART_SIZE) as usize;
             // Waited here, holding no slot, permit or RAM, so nothing else is held back and no

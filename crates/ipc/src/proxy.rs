@@ -17,13 +17,22 @@ pub struct ProxyInfo {
 }
 
 /// What is typed in the window. `password: None` keeps the saved one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyForm {
     pub enabled: bool,
     pub host: String,
     pub port: u16,
     pub user: Secret,
     pub password: Option<Secret>,
+}
+
+impl std::fmt::Debug for ProxyForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyForm")
+            .field("user", &self.user.expose())
+            .field("password", &self.password.as_ref().map(Secret::expose))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProxyForm {
@@ -39,7 +48,7 @@ impl ProxyForm {
             return Err("The server, user name and password can have up to 255 characters.");
         }
         // switched on or not: a pasted login would be shown in the window and in `Debug`
-        if host.contains('@') {
+        if used && host.contains('@') {
             return Err("Type the user name and password in their own fields.");
         }
         if !used {

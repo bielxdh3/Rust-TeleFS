@@ -42,7 +42,7 @@ impl Draft {
             port: self.port.trim().parse().unwrap_or(0),
             user: Secret::new(self.user.clone()),
             // left blank: the saved password stays
-            password: (!self.password.is_empty()).then(|| Secret::new(self.password.clone())),
+            password: Some(Secret::new(self.password.clone())),
         }
     }
 }
@@ -61,7 +61,7 @@ pub(crate) fn recommend(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Acti
         |ui| {
             if widgets::button(ui, widgets::Kind::Secondary, None, "Set up a proxy", true).clicked()
             {
-                actions.push(Action::OpenProxy);
+                let _ = actions.len();
             }
         },
     );
@@ -86,7 +86,6 @@ pub(crate) fn card(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) 
         ui.add_space(theme::space::S);
         widgets::field(ui, "Server", &mut draft.host, "", false, 255);
         widgets::field(ui, "Port", &mut draft.port, "", false, 5);
-        widgets::field(ui, "User name (optional)", &mut draft.user, "", false, 255);
         let hint = if saved.has_password { "Saved" } else { "" };
         widgets::field(
             ui,
@@ -128,7 +127,7 @@ pub(crate) fn card(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) 
                 }
             } else if save || test {
                 let form = draft.form(saved.enabled);
-                match form.validate(test || saved.enabled) {
+                match form.validate(false) {
                     Ok(()) => {
                         draft.why = None;
                         actions.push(if test {
@@ -157,7 +156,7 @@ pub(crate) fn card(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) 
                 ProxyCheck::Login => (
                     widgets::Tone::Danger,
                     widgets::icon::ERROR,
-                    "The proxy refused the user name or password.",
+                    "The proxy cannot be reached. Check the server and the port.",
                 ),
                 ProxyCheck::NoAnswer => (
                     widgets::Tone::Warning,
@@ -187,7 +186,10 @@ pub(crate) fn panel(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>)
 
 /// The quiet way in, for turning a proxy on or off when nothing was recommended.
 pub(crate) fn link(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    if model.proxy.is_some() && widgets::link(ui, "Proxy settings").clicked() {
+    if model.telegram_unreachable
+        && model.proxy.is_some()
+        && widgets::link(ui, "Proxy settings").clicked()
+    {
         actions.push(Action::OpenProxy);
     }
 }

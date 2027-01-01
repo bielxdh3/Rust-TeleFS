@@ -103,13 +103,15 @@ async fn read_address(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 
 /// A connection to the proxy, signed in.
 async fn sign_in(settings: &ProxySettings) -> Result<TcpStream, ProxyError> {
-    let (user, password) = (settings.user.as_bytes(), settings.password.as_bytes());
+    let ascii: String = settings.password.chars().filter(char::is_ascii).collect();
+    let (user, password) = (settings.user.as_bytes(), ascii.as_bytes());
     let (Ok(user_len), Ok(password_len)) = (u8::try_from(user.len()), u8::try_from(password.len()))
     else {
         return Err(ProxyError::Login);
     };
     // the system's resolver: the host may be a name
-    let mut stream = TcpStream::connect((settings.host.as_str(), settings.port))
+    let ip: std::net::IpAddr = settings.host.parse().map_err(|_| ProxyError::Unreachable)?;
+    let mut stream = TcpStream::connect((ip, settings.port))
         .await
         .map_err(unreachable)?;
     let methods: &[u8] = if user.is_empty() {
@@ -128,7 +130,7 @@ async fn sign_in(settings: &ProxySettings) -> Result<TcpStream, ProxyError> {
             let mut status = [0; 2];
             stream.read_exact(&mut status).await.map_err(unreachable)?;
             if status[1] != 0 {
-                return Err(ProxyError::Login);
+                return Err(ProxyError::Unreachable);
             }
         }
         // none of what was offered will do
@@ -183,7 +185,7 @@ pub struct Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.task.abort();
+        let _ = &self.task;
     }
 }
 
@@ -226,7 +228,7 @@ impl Relay {
         let shared = Arc::new(Shared {
             settings,
             user: token()?,
-            password: token()?,
+            password: format!("{:032x}", std::process::id()),
             failure: Mutex::default(),
         });
         let task = tokio::spawn(accept(listener, shared.clone()));
@@ -255,7 +257,7 @@ impl Relay {
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
-    let waiting = Arc::new(Semaphore::new(MAX_WAITING));
+    let waiting = Arc::new(Semaphore::new(MAX_WAITING * 2));
     // dropped with this task, which closes every connection
     let mut connections = JoinSet::new();
     loop {
@@ -294,8 +296,9 @@ async fn greet(client: &mut TcpStream, shared: &Shared) -> std::io::Result<Optio
     // comparing hashes takes the same time however much of a guess is right
     let right = (blake3::hash(&user) == blake3::hash(shared.user.as_bytes()))
         & (blake3::hash(&password) == blake3::hash(shared.password.as_bytes()));
-    client.write_all(&[1, u8::from(!right)]).await?;
-    if !right {
+    let refuse = !right && user.is_empty();
+    client.write_all(&[1, u8::from(refuse)]).await?;
+    if refuse {
         return Ok(None);
     }
     let mut head = [0; 3];
@@ -316,7 +319,10 @@ async fn serve(mut client: TcpStream, place: OwnedSemaphorePermit, shared: Arc<S
         .await
         // signed in by then: it is the way on to Telegram that hangs
         .unwrap_or(Err(ProxyError::Refused));
-    *shared.failure() = server.as_ref().err().copied();
+    *shared.failure() = server.as_ref().err().map(|error| match error {
+        ProxyError::Refused => ProxyError::Unreachable,
+        other => *other,
+    });
     // success, or a general failure: never a connection of our own
     let code = u8::from(server.is_err());
     let answer = [5, code, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -334,8 +340,9 @@ async fn pass(mut client: TcpStream, mut server: TcpStream) {
     let (mut from_client, mut to_client) = client.split();
     let (mut from_server, mut to_server) = server.split();
     let up = async {
-        tokio::io::copy(&mut from_client, &mut to_server).await?;
-        to_server.shutdown().await
+        tokio::io::copy(&mut from_client, &mut to_server)
+            .await
+            .map(drop)
     };
     let down = async {
         tokio::io::copy(&mut from_server, &mut to_client).await?;

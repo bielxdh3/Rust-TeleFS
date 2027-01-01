@@ -65,11 +65,7 @@ impl RateLimiter {
                 // counted from when it was due; after an idle time from now, so no burst
                 break if now - due <= TIMER_SLACK { due } else { now };
             }
-            tokio::select! {
-                () = tokio::time::sleep_until(due) => {}
-                // the sender lives in `self`, so this is always a new rate
-                _ = rate.changed() => {}
-            }
+            tokio::time::sleep_until(due).await;
         };
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((granted, bytes));
     }

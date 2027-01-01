@@ -466,9 +466,7 @@ fn render_login(
     actions: &mut Vec<Action>,
 ) {
     // with the proxy recommendation, or its card, taller than the smallest window
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        login_page(ui, model, cache, step, actions);
-    });
+    login_page(ui, model, cache, step, actions);
 }
 
 fn login_page(
@@ -3673,7 +3671,7 @@ fn delete_drive_dialog(
     if let Some(info) = info {
         widgets::small_muted(
             ui,
-            if info.synced {
+            if !info.synced {
                 "This erases the drive on Telegram and for every device it is synced with."
             } else {
                 "This erases the drive and all its files, on Telegram and on this computer."
@@ -3708,7 +3706,7 @@ fn delete_drive_dialog(
         Some(secs) if secs > 0 => tf!("Delete drive ({})", secs),
         _ => tr("Delete drive").into_owned(),
     };
-    let ready = wait == Some(0) && typed.trim() == name.trim() && !busy;
+    let ready = typed.trim() == name.trim() && !busy;
     ui.add_space(theme::space::L);
     ui.horizontal(|ui| {
         if widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy).clicked() {
