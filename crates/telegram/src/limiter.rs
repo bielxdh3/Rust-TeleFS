@@ -35,6 +35,10 @@ impl RateLimiter {
         self.rate.send_replace(rate);
     }
 
+    pub fn bytes_per_sec(&self) -> u64 {
+        *self.rate.borrow()
+    }
+
     /// Wait until `bytes` may be moved. Dropping the future gives the place in line up and
     /// charges nothing, which is how a cancel ends the wait.
     pub async fn take(&self, bytes: u64) {
