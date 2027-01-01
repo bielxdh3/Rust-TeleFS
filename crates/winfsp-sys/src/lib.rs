@@ -148,6 +148,38 @@ pub struct FspFileSystem {
 type Fs = *mut FspFileSystem;
 type Slot = Option<unsafe extern "C" fn()>;
 
+/// The head of FSP_FSCTL_TRANSACT_REQ: what a response sent later has to echo.
+#[repr(C)]
+pub struct TransactRequestHead {
+    pub Version: u16,
+    pub Size: u16,
+    pub Kind: u32,
+    pub Hint: u64,
+}
+
+/// FSP_FSCTL_TRANSACT_RSP (128 bytes) for the calls whose answer is a file information: write,
+/// flush and set information. `Rest` is the part of its union those do not use.
+#[repr(C)]
+pub struct TransactResponse {
+    pub Version: u16,
+    pub Size: u16,
+    pub Kind: u32,
+    pub Hint: u64,
+    /// IoStatus: the bytes a write wrote, then the status.
+    pub Information: u32,
+    pub Status: u32,
+    pub FileInfo: FileInfo,
+    pub Rest: [u64; 4],
+}
+
+/// FSP_FILE_SYSTEM_OPERATION_CONTEXT: the request and response of the callback running on this
+/// thread.
+#[repr(C)]
+pub struct OperationContext {
+    pub Request: *const TransactRequestHead,
+    pub Response: *mut c_void,
+}
+
 /// FSP_FILE_SYSTEM_INTERFACE: exactly 64 pointer slots in header order. `None` slots are
 /// answered by WinFsp with STATUS_INVALID_DEVICE_REQUEST.
 #[repr(C)]
@@ -245,6 +277,9 @@ const _: () = assert!(std::mem::size_of::<VolumeInfo>() == 88);
 const _: () = assert!(std::mem::size_of::<FileInfo>() == 72);
 const _: () = assert!(std::mem::size_of::<DirInfoHeader>() == 104);
 const _: () = assert!(std::mem::offset_of!(FspFileSystem, UserContext) == 8);
+const _: () = assert!(std::mem::size_of::<TransactResponse>() == 128);
+const _: () = assert!(std::mem::offset_of!(TransactResponse, FileInfo) == 24);
+const _: () = assert!(std::mem::offset_of!(TransactRequestHead, Hint) == 8);
 // Slot positions that the header fixes (a reorder would silently break the ABI).
 const _: () = assert!(std::mem::offset_of!(FsInterface, GetSecurityByName) == 2 * 8);
 const _: () = assert!(std::mem::offset_of!(FsInterface, Read) == 8 * 8);
@@ -387,6 +422,8 @@ api! {
     FspFileSystemDeleteDirectoryBuffer: unsafe extern "C" fn(*mut *mut c_void),
     FspFileSystemSetDebugLogF: unsafe extern "C" fn(Fs, u32),
     FspDebugLogSetHandle: unsafe extern "C" fn(*mut c_void),
+    FspFileSystemSendResponse: unsafe extern "C" fn(Fs, *mut TransactResponse),
+    FspFileSystemGetOperationContext: unsafe extern "C" fn() -> *const OperationContext,
 }
 
 static API_CACHE: OnceLock<Mutex<Option<Api>>> = OnceLock::new();
