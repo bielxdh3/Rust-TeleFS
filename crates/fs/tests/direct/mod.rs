@@ -7,9 +7,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_COPY_ALLOWED, MoveFileExW};
+use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, MOVEFILE_COPY_ALLOWED, MoveFileExW};
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 /// Several parts of the 1 MiB the host cuts files into.
@@ -36,6 +38,10 @@ fn start<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiv
         let _ = tx.send(work());
     });
     rx
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 /// `CopyFileExW`, as `std::fs::copy` calls it.
@@ -107,7 +113,6 @@ fn a_direct_move_keeps_its_source_when_the_upload_fails() {
     };
     let (_dir, from) = source(SIZE);
     fx.ask("fail", "FAILING");
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
     let (src, dst) = (wide(&from), wide(&fx.p("big.bin")));
     // SAFETY: both paths are NUL-terminated and outlive the call.
     let moved = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_COPY_ALLOWED) };
@@ -130,6 +135,69 @@ fn cancelling_a_direct_copy_in_the_app_ends_it_with_no_file_and_no_handle() {
     fx.ask("remove /big.bin", "REMOVED true");
     done(&copied).expect_err("a cancelled copy was reported done");
     assert!(!fx.p("big.bin").exists());
+    assert!(fx.finish().0, "a handle stayed open");
+}
+
+#[test]
+fn cancelling_a_direct_copy_from_windows_leaves_no_file_and_no_handle() {
+    let Some(mut fx) = direct_host(&[]) else {
+        return;
+    };
+    let (_dir, from) = source(SIZE);
+    let (src, dst) = (wide(&from), wide(&fx.p("big.bin")));
+    let cancel = Arc::new(AtomicI32::new(0));
+    let flag = cancel.clone();
+    fx.ask("gate", "GATED");
+    let copied = start(move || {
+        // SAFETY: both paths are NUL-terminated and the flag outlives the call.
+        let ok = unsafe {
+            CopyFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                None,
+                std::ptr::null(),
+                flag.as_ptr(),
+                0,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    });
+    settle(&mut fx);
+    assert!(running(&copied), "the copy was not held");
+    cancel.store(1, Ordering::SeqCst);
+    // Windows tells the drive only once the held write is answered
+    fx.ask("ungate", "OPEN");
+    let error = done(&copied).expect_err("a cancelled copy was reported done");
+    assert_eq!(error.raw_os_error(), Some(1235), "{error}");
+    assert!(!fx.p("big.bin").exists());
+    assert!(fx.finish().0, "a handle stayed open");
+}
+
+#[test]
+fn a_direct_copy_closed_half_way_leaves_no_file() {
+    let Some(mut fx) = direct_host(&[]) else {
+        return;
+    };
+    let path = fx.p("half.bin");
+    let written = start({
+        let path = path.clone();
+        move || -> io::Result<()> {
+            let mut file = fs::File::create(path)?;
+            file.set_len(SIZE as u64)?;
+            file.write_all(&pattern(1 << 20))
+        }
+    });
+    done(&written).unwrap();
+    // the drive hears of the close after the program does
+    let end = Instant::now() + Duration::from_secs(10);
+    while path.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!path.exists(), "half a copy is in the drive");
     assert!(fx.finish().0, "a handle stayed open");
 }
 
@@ -241,19 +309,21 @@ fn a_write_answered_long_after_and_after_a_cancel_completes_once() {
         let path = path.clone();
         move || {
             let mut file = fs::File::create(path).unwrap();
-            let began = Instant::now();
-            let _ = tx.send((file.write_all(b"held"), began.elapsed()));
+            let _ = tx.send(file.write_all(b"held"));
         }
     });
     wait_held(&mut fx, 1);
-    // SAFETY: the thread handle is valid until the handle is dropped.
-    let cancelled = unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
+    // it returns only with the write, as the request cannot be cancelled: its own thread
+    let thread = writer.as_raw_handle() as usize;
+    // SAFETY: the writer is joined after this thread.
+    let canceller = std::thread::spawn(move || unsafe { CancelSynchronousIo(thread as _) });
     std::thread::sleep(Duration::from_secs(75));
-    if let Ok((ended, after)) = written.try_recv() {
-        panic!("ended with no answer: {ended:?} after {after:?}, CancelSynchronousIo={cancelled}");
+    if let Ok(ended) = written.try_recv() {
+        panic!("the write ended with no answer: {ended:?}");
     }
     fx.ask("release 0", "RELEASED");
-    done(&written).0.unwrap();
+    done(&written).unwrap();
+    canceller.join().unwrap();
     writer.join().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"held");
     assert!(fx.finish().0);

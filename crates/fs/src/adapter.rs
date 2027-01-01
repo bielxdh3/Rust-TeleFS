@@ -151,6 +151,10 @@ fn st_on_open_file(e: &CoreError) -> NTSTATUS {
     logged(e, status::status_of_open_file(e.kind()))
 }
 
+fn st_direct(e: &CoreError) -> NTSTATUS {
+    logged(e, status::status_of_direct(e.kind()))
+}
+
 fn st_for_create(e: &CoreError) -> NTSTATUS {
     logged(e, status::status_of_for_create(e.kind()))
 }
@@ -343,7 +347,7 @@ fn answer_later<S: RemoteStorage>(
                 pending.carry(written, info_of(&vol, &node));
                 pending.send(w::STATUS_SUCCESS);
             }
-            Err(e) => pending.send(st_on_open_file(&e)),
+            Err(e) => pending.send(st_direct(&e)),
         }
     });
     w::STATUS_PENDING
@@ -774,7 +778,7 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
         if c.direct.load(Ordering::Acquire)
             && let Err(e) = sh.rt.block_on(finish_direct(&sh.vol, c.handle))
         {
-            return st_on_open_file(&e);
+            return st_direct(&e);
         }
         if !c.is_dir()
             && let Err(e) = sh.vol.flush(c.handle)
@@ -909,7 +913,7 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
             && c.direct.load(Ordering::Acquire)
             && let Err(e) = sh.rt.block_on(finish_direct(&sh.vol, c.handle))
         {
-            return st_on_open_file(&e);
+            return st_direct(&e);
         }
         match current_info(sh, c) {
             Ok(i) => {

@@ -27,6 +27,7 @@ pub const NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 pub const WRONG_PASSWORD: NtStatus = 0xC000_006Au32 as i32;
 pub const FILE_TOO_LARGE: NtStatus = 0xC000_0904u32 as i32;
 pub const REQUEST_ABORTED: NtStatus = 0xC000_0240u32 as i32;
+pub const CONNECTION_DISCONNECTED: NtStatus = 0xC000_020Cu32 as i32;
 
 /// Every `ErrorKind`, so tests can prove the table is total.
 pub const ALL_KINDS: [ErrorKind; 22] = [
@@ -96,6 +97,14 @@ pub fn status_of_open_file(kind: ErrorKind) -> NtStatus {
     }
 }
 
+/// Like [`status_of_open_file`] for a direct copy, whose writer waits on the network.
+pub fn status_of_direct(kind: ErrorKind) -> NtStatus {
+    match kind {
+        ErrorKind::StorageTransient => CONNECTION_DISCONNECTED,
+        other => status_of_open_file(other),
+    }
+}
+
 /// Failures of the drive itself (not ordinary answers like "not found"): each one Windows gets
 /// is logged with its reason, or an "I/O device error" in Explorer cannot be traced.
 pub fn is_fault(kind: ErrorKind) -> bool {
@@ -130,6 +139,17 @@ mod tests {
             let s = status_of(k);
             assert_ne!(s, SUCCESS, "{k:?}");
         }
+    }
+
+    /// Explorer words this status as a network error with "Try Again"; "not ready" it words as
+    /// a destination that does not exist.
+    #[test]
+    fn a_direct_copy_that_ran_out_of_time_is_a_network_error() {
+        assert_eq!(
+            status_of_direct(ErrorKind::StorageTransient),
+            0xC000_020Cu32 as i32
+        );
+        assert_eq!(status_of_direct(ErrorKind::NotFound), REQUEST_ABORTED);
     }
 
     /// A file deleted under an open copy (cancelled in the app) must end that copy.

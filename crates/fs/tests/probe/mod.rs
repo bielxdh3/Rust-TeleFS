@@ -385,7 +385,7 @@ fn windows_of(pid: u32) -> Vec<String> {
            'WINDOW ' + $w.Current.ClassName + ' [' + $w.Current.Name + ']'\n\
            $items = $w.FindAll($below, $all)\n\
            foreach ($i in $items) {{ if ($i.Current.Name) {{ '  ' + $i.Current.ControlType.ProgrammaticName + ' [' + $i.Current.Name + ']' }} }}\n\
-           foreach ($i in $items) {{ if ($i.Current.Name -eq 'Cancel') {{\n\
+           foreach ($i in $items) {{ if ($i.Current.Name -in 'Cancel','Cancel tile') {{\n\
              try {{ $i.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); '  pressed Cancel' }} catch {{ '  cannot press: ' + $_ }}\n\
              break }} }}\n\
          }}",
