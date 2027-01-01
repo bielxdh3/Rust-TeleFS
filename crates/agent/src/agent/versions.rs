@@ -2,7 +2,7 @@
 
 use super::*;
 use telefs_core::storage::RemoteStorage;
-use telefs_core::volume::VersionEntry;
+use telefs_core::volume::{VersionEntry, VersionRules};
 
 const LOG: &str = "log";
 const TEMP: [&str; 2] = ["tmp", "temp"];
@@ -25,6 +25,12 @@ pub(super) fn set_settings<S: RemoteStorage>(
     new: VersionSettings,
 ) -> Result<ResponseBody, ErrorBody> {
     let mut rules = vol.version_rules().map_err(core_err)?;
+    apply(&mut rules, new);
+    vol.set_version_rules(&rules).map_err(core_err)?;
+    Ok(ResponseBody::Ack)
+}
+
+pub(super) fn apply(rules: &mut VersionRules, new: VersionSettings) {
     rules.on = new.on;
     rules.per_file = new.per_file;
     rules.minutes_apart = new.minutes_apart;
@@ -39,8 +45,6 @@ pub(super) fn set_settings<S: RemoteStorage>(
             rules.ignored.insert(extension.to_owned());
         }
     }
-    vol.set_version_rules(&rules).map_err(core_err)?;
-    Ok(ResponseBody::Ack)
 }
 
 /// One page of `entries`, which are newest first: all of them may not fit in one frame.

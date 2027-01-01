@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use std::time::Duration;
 use telefs_core::storage::Op;
+use telefs_core::volume::VersionRules;
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
@@ -246,4 +247,47 @@ async fn the_trash_folder_can_be_kept_out_of_the_drive() {
     std::fs::remove_file(&hide).unwrap();
     assert!(listed(), "shown again at once");
     assert!(fx.vol.drive_stat("/.Trash/docs/a.txt").is_ok());
+}
+
+#[tokio::test]
+async fn the_versions_folder_can_be_kept_out_of_the_drive() {
+    let fx = fx().await;
+    let data = tempfile::tempdir().unwrap();
+    // both switches are files of the same data folder
+    fx.vol
+        .set_trash_hidden_file(data.path().join("hide-trash-folder"));
+    let hide = data.path().join("hide-versions-folder");
+    // the person's own folder with that name, which ours then steps aside from
+    fx.vol.mkdir("/.Versions").unwrap();
+    fx.vol
+        .set_version_rules(&VersionRules {
+            on: true,
+            minutes_apart: 0,
+            ..VersionRules::default()
+        })
+        .unwrap();
+    let h = fx.vol.open_file("/docs/a.txt").unwrap();
+    fx.vol.write(h, 0, b"changed").await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(fx.vol.all_versions().unwrap().len(), 1);
+
+    let root = fx.vol.open_dir("/").unwrap();
+    let listed = |name: &str| {
+        let children = fx.vol.drive_list_handle(root).unwrap();
+        children.iter().any(|n| n.name == name)
+    };
+    assert!(listed(".Versions (1)"), "shown by default");
+
+    std::fs::write(&hide, []).unwrap();
+    assert!(!listed(".Versions (1)"));
+    assert!(fx.vol.drive_lookup_handle(root, ".versions (1)").is_err());
+    assert!(fx.vol.drive_stat("\\.VERSIONS (1)").is_err());
+    assert!(listed(".Versions"), "a folder of the person's own stays");
+    assert!(fx.vol.drive_stat("/.Versions").is_ok());
+    // the app's list does not change
+    assert_eq!(fx.vol.all_versions().unwrap().len(), 1);
+
+    std::fs::remove_file(&hide).unwrap();
+    assert!(listed(".Versions (1)"), "shown again at once");
 }

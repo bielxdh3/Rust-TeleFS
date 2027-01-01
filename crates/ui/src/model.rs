@@ -591,6 +591,7 @@ pub enum Action {
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
     SetTrashFolder(bool),
+    SetVersionsFolder(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -637,6 +638,7 @@ pub enum Effect {
     SaveGroupSmallFiles(bool),
     SaveVerifyUploads(bool),
     SaveTrashFolder(bool),
+    SaveVersionsFolder(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -872,6 +874,8 @@ pub struct Model {
     pub verify_uploads: bool,
     /// The recycle bin is also a folder in the drive.
     pub trash_folder: bool,
+    /// The versions folder is also in the drive.
+    pub versions_folder: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -1097,6 +1101,7 @@ impl Model {
             group_small_files: false,
             verify_uploads: true,
             trash_folder: true,
+            versions_folder: true,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -2902,6 +2907,7 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
+            Action::SetVersionsFolder(_) => {}
             Action::SetTrashFolder(b) => {
                 self.trash_folder = b;
                 self.effects.push(Effect::SaveTrashFolder(b));

@@ -878,6 +878,7 @@ impl PlatformRuntime {
                 .set_verify_uploads(on)
                 .map(|()| None)
                 .map_err(|e| e.to_string()),
+            Effect::SaveVersionsFolder(_) => Ok(None),
             Effect::SaveTrashFolder(on) => self
                 .prefs_file
                 .as_ref()

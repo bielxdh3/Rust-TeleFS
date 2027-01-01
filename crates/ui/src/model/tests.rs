@@ -3329,6 +3329,74 @@ fn versions_that_cannot_be_read_do_not_stay_loading() {
 }
 
 #[test]
+fn a_restore_or_delete_that_failed_reads_the_list_again() {
+    for restore in [true, false] {
+        let mut r = open_versions(&[7], 1);
+        r.act(Action::AskVersion { id: 7, restore });
+        r.act(Action::ConfirmVersion);
+        r.take_sent();
+        // gone meanwhile: the limits, or another PC
+        r.reply(
+            |b| {
+                matches!(
+                    b,
+                    RequestBody::RestoreVersion { .. } | RequestBody::DeleteVersion { .. }
+                )
+            },
+            server(ErrorCode::NotFound, "not found"),
+        );
+        assert_eq!(
+            r.take_sent(),
+            vec![RequestBody::ListVersions {
+                drive: "d1".into(),
+                offset: 0
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_list_that_shrank_goes_straight_to_its_last_page() {
+    let page = VERSIONS_PAGE as u64;
+    let mut r = open_versions(&[1], page * 9);
+    r.act(Action::VersionsPage(page * 8));
+    r.take_sent();
+    r.reply(
+        |b| matches!(b, RequestBody::ListVersions { .. }),
+        Ok(ResponseBody::Versions {
+            entries: vec![],
+            total: page + 5,
+        }),
+    );
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListVersions {
+            drive: "d1".into(),
+            offset: page
+        }]
+    );
+}
+
+#[test]
+fn the_versions_window_closes_when_its_drive_is_unmounted() {
+    let mut r = open_versions(&[1], 1);
+    r.incoming(Incoming::Event(Event::Drive(drive(
+        "d1",
+        DriveState::Stopped,
+    ))));
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn the_versions_folder_switch_is_saved_on_this_pc() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    assert!(r.m().versions_folder, "shown by default");
+    r.act(Action::SetVersionsFolder(false));
+    assert!(!r.m().versions_folder);
+    assert!(r.effects().contains(&Effect::SaveVersionsFolder(false)));
+}
+
+#[test]
 fn the_size_difference_is_chosen_for_each_drive() {
     let mut r = open_versions(&[], 0);
     assert!(!r.m().prefs.versions_show_change.contains("d1"));
