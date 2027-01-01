@@ -77,6 +77,7 @@ fn a_valid_form_becomes_the_request() {
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
             write_buffer_mb: None,
             remember_password: false,
+            direct_upload: false,
         }
     );
     let mut f = valid();

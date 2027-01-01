@@ -261,6 +261,8 @@ pub struct VolumeStats {
     pub storage: StorageDiagnostics,
     /// Unpublished files whose bytes exist only in RAM.
     pub ram_only_files: u64,
+    /// Direct copies running.
+    pub direct_copies: u64,
 }
 
 /// Holds a drain's claim on a job until the attempt returns. Dropped with the drain (a caller's
@@ -286,6 +288,7 @@ impl<S: RemoteStorage> Drop for Claim<S> {
 }
 
 mod bundle;
+mod direct;
 mod dirty;
 #[cfg(test)]
 mod future_sizes;
@@ -301,6 +304,10 @@ mod sync_gate;
 mod sync_merge;
 mod trash;
 mod upload_progress;
+pub use direct::{
+    DIRECT_KEEP, DIRECT_MIN_BYTES, DIRECT_PARTS, DIRECT_STALL_LIMIT, DirectState, DirectTransfer,
+    DirectWait,
+};
 pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 
 use crate::stream::PartHashes;
@@ -3992,6 +3999,7 @@ impl<S: RemoteStorage> Volume<S> {
             queue,
             cache,
             ram_only_files: self.inner.queue.ram_only()?.0,
+            direct_copies: self.direct_copies(),
         })
     }
 

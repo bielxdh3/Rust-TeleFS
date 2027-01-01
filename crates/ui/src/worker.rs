@@ -692,6 +692,7 @@ mod tests {
                     preview_limit: 1_000_000_000,
                     write_buffer_mb: None,
                     remember_password: false,
+                    direct_upload: false,
                 },
             }),
         ] {

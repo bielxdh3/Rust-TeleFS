@@ -37,9 +37,9 @@ use telefs_core::upgrade::{
     only_copy_elsewhere, upgrade_volume,
 };
 use telefs_core::volume::{
-    ImportOptions, RemoteViewFile, SentPack, UnlistedFiles,
-    UploadFileProgress as CoreUploadFileProgress, UploadFileState as CoreUploadFileState,
-    UploadWindow, UploadWorkTimings, Volume, VolumeStats,
+    DirectTransfer as CoreDirectTransfer, DirectWait as CoreDirectWait, ImportOptions,
+    RemoteViewFile, SentPack, UnlistedFiles, UploadFileProgress as CoreUploadFileProgress,
+    UploadFileState as CoreUploadFileState, UploadWindow, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{
     catalog_identity, delete_encrypted_files, encrypted_files, has_stored_data,
@@ -2438,6 +2438,7 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         local_write_read_cache_bytes: s.storage.local_write_read_cache_bytes,
         local_write_staging_bytes: s.storage.local_write_staging_bytes,
         ram_only_files: s.ram_only_files,
+        direct_copies: s.direct_copies,
     }
 }
 
@@ -2466,6 +2467,20 @@ fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
         },
         retries: file.retries,
         error: file.error,
+        direct: file.direct.map(direct_transfer),
+    }
+}
+
+fn direct_transfer(direct: CoreDirectTransfer) -> DirectTransfer {
+    DirectTransfer {
+        wait: direct.wait.map(|wait| match wait {
+            CoreDirectWait::Telegram => DirectWait::Telegram,
+            CoreDirectWait::Network => DirectWait::Network,
+            CoreDirectWait::Paused => DirectWait::Paused,
+            CoreDirectWait::OtherCopies => DirectWait::OtherCopies,
+        }),
+        wait_secs_left: direct.wait_secs_left,
+        resumed_bytes: direct.resumed_bytes,
     }
 }
 
@@ -7725,6 +7740,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Ack)
             }
+            SetDirectUpload { .. } => Err(err(
+                ErrorCode::Unsupported,
+                "direct upload is not ready yet",
+            )),
             UnlockDrive { drive, password } => {
                 let d = self.need_drive(&drive)?;
                 let mut run = d.run.lock().await;

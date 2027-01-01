@@ -34,6 +34,7 @@ fn file(state: UploadFileState) -> UploadFileProgress {
         state,
         retries: 0,
         error: None,
+        direct: None,
     }
 }
 
@@ -61,6 +62,7 @@ fn parts(
         state,
         retries: 0,
         error: None,
+        direct: None,
     }
 }
 

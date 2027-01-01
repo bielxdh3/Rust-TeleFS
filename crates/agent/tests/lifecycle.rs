@@ -212,6 +212,7 @@ fn opts(mp: &str) -> DriveOptions {
         preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
         write_buffer_mb: None,
         remember_password: false,
+        direct_upload: false,
     }
 }
 

@@ -153,6 +153,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             retries: 0,
             error: None,
             pack: None,
+            direct: None,
         },
         CoreUploadFileProgress {
             node: 2,
@@ -171,6 +172,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             retries: 0,
             error: None,
             pack: None,
+            direct: None,
         },
         CoreUploadFileProgress {
             node: 3,
@@ -189,6 +191,7 @@ fn upload_diagnostics_count_only_parts_waiting_to_start() {
             retries: 0,
             error: None,
             pack: None,
+            direct: None,
         },
     ];
 
@@ -1469,6 +1472,7 @@ fn rows_cut_to_fit_one_frame_are_totalled() {
         state,
         retries: 1,
         error: None,
+        direct: None,
     };
     // either half alone is over one frame, so rows of both are cut
     let half = (telefs_ipc::frame::MAX_FRAME / 1_000) as u64;
@@ -1527,6 +1531,7 @@ fn a_full_frame_drops_finished_rows_before_waiting_ones() {
         state,
         retries: 0,
         error: None,
+        direct: None,
     };
     let frame = (telefs_ipc::frame::MAX_FRAME / 1_000) as u64;
     let waiting = frame / 2;
@@ -1614,6 +1619,7 @@ fn a_failed_packaged_file_is_marked_as_having_its_own_row() {
         retries: 1,
         error: None,
         pack: Some((1, 1)),
+        direct: None,
     };
 
     let (rows, packs) = group_packs(vec![failed], &[], &mut UploadTotals::default(), 0, None);
@@ -1641,6 +1647,7 @@ fn a_copy_still_being_sent_counts_the_files_it_sent_long_ago() {
         retries: 0,
         error: None,
         pack: Some((1, 1)),
+        direct: None,
     };
     let files = vec![
         file(1, CoreUploadFileState::Confirmed, Some(0)),

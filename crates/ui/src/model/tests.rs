@@ -50,6 +50,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
             write_buffer_mb: None,
             remember_password: false,
+            direct_upload: false,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,

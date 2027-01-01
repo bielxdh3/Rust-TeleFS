@@ -262,6 +262,10 @@ pub struct DriveOptions {
     /// restart without asking. Off by default.
     #[serde(default)]
     pub remember_password: bool,
+    /// A new file copied into the drive is answered as done only once Telegram has it. Off by
+    /// default; changed with [`RequestBody::SetDirectUpload`].
+    #[serde(default)]
+    pub direct_upload: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -582,6 +586,11 @@ pub enum RequestBody {
         drive: DriveId,
         remember: bool,
     },
+    /// Turn a drive's direct upload on or off, for copies that start from now on.
+    SetDirectUpload {
+        drive: DriveId,
+        on: bool,
+    },
     SetWriteMode {
         mode: WriteMode,
         buffer_limit_mb: u16,
@@ -745,6 +754,7 @@ impl RequestBody {
             RemoveDrive { drive }
             | DeleteDriveInfo { drive }
             | SetRememberPassword { drive, .. }
+            | SetDirectUpload { drive, .. }
             | Mount { drive }
             | Unmount { drive }
             | ListUnverified { drive }
@@ -1247,6 +1257,9 @@ pub struct TransferInfo {
     /// Unpublished files whose bytes exist only in RAM: stopping the agent loses them.
     #[serde(default)]
     pub ram_only_files: u64,
+    /// Direct copies running: unmounting or exiting interrupts them.
+    #[serde(default)]
+    pub direct_copies: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1319,6 +1332,35 @@ pub struct UploadFileProgress {
     /// Why a `Failed` upload failed, in the engine's words.
     #[serde(default)]
     pub error: Option<String>,
+    /// Set for a direct copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<DirectTransfer>,
+}
+
+/// Why a direct copy is not moving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectWait {
+    /// Telegram asked to wait.
+    Telegram,
+    /// Telegram does not answer.
+    Network,
+    /// Paused by the person.
+    Paused,
+    /// The other direct copies of the drive hold all its parts.
+    OtherCopies,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectTransfer {
+    #[serde(default)]
+    pub wait: Option<DirectWait>,
+    /// While waiting: seconds left before the copy gives up. `None` while paused.
+    #[serde(default)]
+    pub wait_secs_left: Option<u64>,
+    /// Bytes found already on Telegram, which this copy did not send again.
+    #[serde(default)]
+    pub resumed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1787,6 +1829,7 @@ mod tests {
                     preview_limit: DEFAULT_PREVIEW_BYTES,
                     write_buffer_mb: None,
                     remember_password: false,
+                    direct_upload: false,
                 },
             })
         };
@@ -2006,6 +2049,7 @@ mod wire_tests {
                 preview_limit: DEFAULT_PREVIEW_BYTES,
                 write_buffer_mb: None,
                 remember_password: false,
+                direct_upload: false,
             },
             encrypted: true,
             snapshot_interval_secs: 900,

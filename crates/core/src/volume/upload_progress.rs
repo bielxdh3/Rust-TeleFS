@@ -1,6 +1,6 @@
 //! Read-only projection of the existing upload journal for the desktop progress view.
 
-use super::{Volume, lock};
+use super::{DirectTransfer, Volume, lock};
 use crate::cache::Cache;
 use crate::error::{CoreError, Result};
 use crate::queue::JobState;
@@ -44,6 +44,8 @@ pub struct UploadFileProgress {
     pub error: Option<String>,
     /// `(package, first package of its copy)` of a small file that was queued.
     pub pack: Option<(u64, u64)>,
+    /// Set for a direct copy.
+    pub direct: Option<DirectTransfer>,
 }
 
 /// Sent small files of one package, summed.
@@ -477,6 +479,7 @@ impl<S: RemoteStorage> Volume<S> {
                     // the journal keeps the last reason through retries: only a failure shows it
                     error: last_error.filter(|_| state == UploadFileState::Failed),
                     pack,
+                    direct: None,
                 });
             }
             let window = UploadWindow {
