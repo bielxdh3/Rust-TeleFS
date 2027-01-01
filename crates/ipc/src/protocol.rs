@@ -560,6 +560,18 @@ pub enum RequestBody {
         drive: DriveId,
         write_buffer_mb: Option<u16>,
     },
+    /// The saved proxy, without its password.
+    GetProxy,
+    /// Keep a proxy and put every connection behind it at once.
+    SetProxy {
+        proxy: crate::proxy::ProxyForm,
+    },
+    /// Whether Telegram answers through this proxy, which is not saved.
+    TestProxy {
+        proxy: crate::proxy::ProxyForm,
+    },
+    /// Whether there is internet while Telegram does not answer, without a proxy.
+    CheckTelegram,
     SetRememberPassword {
         drive: DriveId,
         remember: bool,
@@ -864,6 +876,8 @@ impl RequestBody {
                 }
                 Ok(())
             }
+            SetProxy { proxy } => proxy.validate(proxy.enabled).map_err(Into::into),
+            TestProxy { proxy } => proxy.validate(true).map_err(Into::into),
             SetWriteMode {
                 buffer_limit_mb, ..
             } => {
@@ -1480,6 +1494,15 @@ pub enum ResponseBody {
         linked_folders: Vec<String>,
     },
     Status(StatusInfo),
+    Proxy {
+        proxy: crate::proxy::ProxyInfo,
+    },
+    ProxyChecked {
+        result: crate::proxy::ProxyCheck,
+    },
+    TelegramReach {
+        unreachable: bool,
+    },
     Drives {
         drives: Vec<DriveInfo>,
     },

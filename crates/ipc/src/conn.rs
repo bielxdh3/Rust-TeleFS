@@ -27,7 +27,12 @@ pub trait Handler: Send + Sync + 'static {
 /// Requests that only read, can take minutes, and are worth nothing once the client that asked
 /// has gone.
 fn ends_with_the_client(body: &RequestBody) -> bool {
-    matches!(body, RequestBody::ListImportedChatDocuments { .. })
+    matches!(
+        body,
+        RequestBody::ListImportedChatDocuments { .. }
+            | RequestBody::TestProxy { .. }
+            | RequestBody::CheckTelegram
+    )
 }
 
 fn reply(id: u64, body: Result<ResponseBody, ErrorBody>) -> ServerFrame {

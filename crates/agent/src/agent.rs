@@ -1885,6 +1885,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     write_settings: Mutex<WriteSettings>,
     /// Where the passwords of drives that remember theirs are kept.
     secrets: Arc<dyn SecretStore>,
+    proxy: crate::proxy::Proxy,
     events: broadcast::Sender<Event>,
     /// The saved login could not be checked yet (offline); see [`Agent::start`].
     session_pending: std::sync::atomic::AtomicBool,
@@ -2572,6 +2573,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             paths,
             timings,
             write_settings: Mutex::new(write_settings),
+            proxy: crate::proxy::Proxy::new(Arc::clone(&secrets)),
             secrets,
             events,
             drives,
@@ -2792,6 +2794,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     pub fn set_bundle_limit(&self, limit: u64) {
         self.bundle_limit
             .store(limit, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What the proxy requests act on. Without one they only read and save.
+    pub fn set_proxy_control(&self, control: Arc<dyn crate::proxy::ProxyControl>) {
+        self.proxy.connect(control);
     }
 
     /// Fired when a `Shutdown` request arrives; the process should then call [`Agent::shutdown`].
@@ -7286,6 +7293,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 self.resize_buffers().await;
                 Ok(ResponseBody::Ack)
             }
+            GetProxy => Ok(ResponseBody::Proxy {
+                proxy: self.proxy.info(),
+            }),
+            SetProxy { proxy } => {
+                self.proxy.set(proxy)?;
+                Ok(ResponseBody::Ack)
+            }
+            TestProxy { proxy } => Ok(ResponseBody::ProxyChecked {
+                result: self.proxy.test(proxy).await?,
+            }),
+            CheckTelegram => Ok(ResponseBody::TelegramReach {
+                unreachable: self.proxy.telegram_unreachable().await,
+            }),
             SetWriteMode {
                 mode,
                 buffer_limit_mb,

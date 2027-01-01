@@ -1489,4 +1489,68 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("and {} more", "e mais {}"),
     ("ask Windows to wait", "pedir ao Windows para esperar"),
+    ("Proxy", "Proxy"),
+    ("Proxy settings", "Configurações de proxy"),
+    ("Use a SOCKS5 proxy", "Usar um proxy SOCKS5"),
+    ("Server", "Servidor"),
+    ("Port", "Porta"),
+    ("User name (optional)", "Usuário (opcional)"),
+    ("Password (optional)", "Senha (opcional)"),
+    ("Saved", "Salva"),
+    ("Save", "Salvar"),
+    ("Test", "Testar"),
+    ("Testing…", "Testando…"),
+    ("Back", "Voltar"),
+    ("Set up a proxy", "Configurar um proxy"),
+    ("Proxy settings saved.", "Configurações de proxy salvas."),
+    ("Telegram does not answer", "O Telegram não responde"),
+    (
+        "There is an internet connection, so this network may be blocking Telegram. A proxy may help.",
+        "Há conexão com a internet, então esta rede pode estar bloqueando o Telegram. Um proxy pode ajudar.",
+    ),
+    (
+        "The proxy works: Telegram answered.",
+        "O proxy funciona: o Telegram respondeu.",
+    ),
+    (
+        "The proxy cannot be reached. Check the server and the port.",
+        "Não foi possível alcançar o proxy. Confira o servidor e a porta.",
+    ),
+    (
+        "The proxy refused the user name or password.",
+        "O proxy recusou o usuário ou a senha.",
+    ),
+    (
+        "The proxy answers, but Telegram does not answer through it.",
+        "O proxy responde, mas o Telegram não responde através dele.",
+    ),
+    (
+        "The server, user name and password can have up to 255 characters.",
+        "O servidor, o usuário e a senha podem ter até 255 caracteres.",
+    ),
+    (
+        "Only a SOCKS5 proxy works. MTProto (tg://proxy) and HTTP proxies are not supported.",
+        "Só proxy SOCKS5 funciona. Proxies MTProto (tg://proxy) e HTTP não são suportados.",
+    ),
+    ("Type the proxy server.", "Digite o servidor do proxy."),
+    (
+        "The port must be between 1 and 65535.",
+        "A porta deve ficar entre 1 e 65535.",
+    ),
+    (
+        "This connection cannot use a proxy.",
+        "Esta conexão não pode usar um proxy.",
+    ),
+    (
+        "Could not save the proxy settings.",
+        "Não foi possível salvar as configurações de proxy.",
+    ),
+    (
+        "This PC could not start the proxy. Nothing connects to Telegram until it is changed or turned off.",
+        "Este PC não conseguiu iniciar o proxy. Nada se conecta ao Telegram até ele ser alterado ou desligado.",
+    ),
+    (
+        "This PC could not start the proxy test.",
+        "Este PC não conseguiu iniciar o teste do proxy.",
+    ),
 ];
