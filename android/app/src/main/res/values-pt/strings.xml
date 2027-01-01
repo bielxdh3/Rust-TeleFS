@@ -300,8 +300,8 @@
     <string name="password_again">Repita</string>
     <string name="password_hint_label">Dica de senha (opcional)</string>
     <string name="password_hint_reveals">A dica não pode conter a senha.</string>
-    <string name="password_lost">Senha esquecida não tem recuperação.</string>
-    <string name="password_add_warning">O que já está no drive continua sem criptografia. Senha esquecida não tem recuperação.</string>
+    <string name="password_lost">Sem a recuperação de senha configurada, uma senha esquecida não tem volta.</string>
+    <string name="password_add_warning">O que já está no drive continua sem criptografia. Sem a recuperação de senha configurada, uma senha esquecida não tem volta.</string>
     <string name="password_done">Senha salva.</string>
     <string name="password_wrong">Senha atual errada.</string>
     <string name="password_on_pc">Esta se troca no computador.</string>

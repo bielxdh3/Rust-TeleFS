@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
@@ -10,7 +11,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.telefs_android_bridge.BridgeException
 
-enum class RecoveryNote { WrongPassword, MissingKey, WrongKey, Failed }
+enum class RecoveryNote {
+    WrongPassword, MissingKey, WrongKey, MistypedKey, NothingHere, NotSetUp, Damaged, OtherDevice, Uploading, Failed
+}
 
 /**
  * What the screens of password recovery show. A new recovery key is held here only: not in [AppState],
@@ -23,13 +26,19 @@ class RecoveryModel(
 ) {
     val supported get() = repository.recoversPasswords
 
-    private var known by mutableStateOf<Pair<Int, Recovery>?>(null)
+    private val known = mutableStateMapOf<Int, Recovery>()
 
     /** The new key, until the person says it was written down. */
     var key by mutableStateOf<String?>(null)
         private set
-    var note by mutableStateOf<RecoveryNote?>(null)
+    private var keyDrive = 0
+
+    /** A new password was set that only this phone has so far. */
+    var onlyHere by mutableStateOf(false)
         private set
+
+    // With its drive: an answer that comes after another drive was opened is not that one's.
+    private var noted by mutableStateOf<Pair<Int, RecoveryNote>?>(null)
     var busy by mutableStateOf(false)
         private set
 
@@ -37,7 +46,9 @@ class RecoveryModel(
     private var session = 0
 
     /** Null until read. */
-    fun of(drive: Int) = known?.takeIf { it.first == drive }?.second
+    fun of(drive: Int) = known[drive]
+
+    fun note(drive: Int) = noted?.takeIf { it.first == drive }?.second
 
     private fun <T> ask(work: () -> T, done: (Result<T>) -> Unit) {
         val mine = session
@@ -54,21 +65,44 @@ class RecoveryModel(
     }
 
     fun read(drive: Int) = ask({ repository.recovery(drive) }) { result ->
-        result.onSuccess { known = drive to it }
+        result.fold(
+            { known[drive] = it },
+            // Said only with nothing to show: after a change, a failed second look is not the change failing.
+            { if (of(drive) == null && note(drive) == null) say(drive, it, RecoveryNote.Failed) },
+        )
     }
 
-    private fun wrongSecret(failure: Throwable) = (failure as? BridgeException.Failed)?.code == "bad_password"
+    private fun say(drive: Int, failure: Throwable, badPassword: RecoveryNote) {
+        val note = when ((failure as? BridgeException.Failed)?.code) {
+            // The person asked for it.
+            "cancelled" -> return
+            "bad_password" -> badPassword
+            "invalid_name" -> RecoveryNote.MistypedKey
+            "key_unavailable" -> RecoveryNote.NothingHere
+            "not_found" -> RecoveryNote.NotSetUp
+            "integrity" -> RecoveryNote.Damaged
+            "read_only" -> RecoveryNote.OtherDevice
+            "wrong_state" -> RecoveryNote.Uploading
+            else -> RecoveryNote.Failed
+        }
+        noted = drive to note
+    }
 
     /** [act] answers with a new key when there is one to show. */
     private fun change(drive: Int, act: () -> String?) {
         if (busy) return
         busy = true
-        note = null
+        noted = null
         ask(act) { result ->
             busy = false
             result.fold(
-                { made -> if (made != null) key = made },
-                { note = if (wrongSecret(it)) RecoveryNote.WrongPassword else RecoveryNote.Failed },
+                { made ->
+                    if (made != null) {
+                        keyDrive = drive
+                        key = made
+                    }
+                },
+                { say(drive, it, RecoveryNote.WrongPassword) },
             )
             read(drive)
         }
@@ -94,35 +128,47 @@ class RecoveryModel(
         if (busy) return
         val given = typed.trim().takeIf { now.key && it.isNotEmpty() }
         if (given == null && now.key && (now.both || !now.thisPhone)) {
-            note = RecoveryNote.MissingKey
+            noted = drive to RecoveryNote.MissingKey
             return
         }
         busy = true
-        note = null
-        ask({ repository.recover(drive, given, newPassword); Unit }) { result ->
+        noted = null
+        ask({ repository.recover(drive, given, newPassword) }) { result ->
             busy = false
             result.fold(
-                { done() },
-                { note = if (given != null && wrongSecret(it)) RecoveryNote.WrongKey else RecoveryNote.Failed },
+                { posted ->
+                    onlyHere = !posted
+                    done()
+                },
+                { say(drive, it, if (given != null) RecoveryNote.WrongKey else RecoveryNote.Failed) },
             )
         }
     }
 
-    fun cancel() = Unit
+    fun cancel() = repository.cancelRecovery()
 
     fun written() {
         key = null
+        val drive = keyDrive
+        // Not marked as seen, it is only asked for again.
+        ask({ repository.confirmRecoveryKey(drive) }) { read(drive) }
+    }
+
+    fun onlyHereSeen() {
+        onlyHere = false
     }
 
     fun forgetNote() {
-        note = null
+        noted = null
     }
 
     fun clear() {
+        cancel()
         session++
-        known = null
+        known.clear()
         key = null
-        note = null
+        noted = null
+        onlyHere = false
         busy = false
     }
 }

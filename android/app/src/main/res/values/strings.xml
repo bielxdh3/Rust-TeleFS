@@ -300,8 +300,8 @@
     <string name="password_again">Repeat it</string>
     <string name="password_hint_label">Password hint (optional)</string>
     <string name="password_hint_reveals">The hint cannot contain the password.</string>
-    <string name="password_lost">A forgotten password cannot be recovered.</string>
-    <string name="password_add_warning">Files already there stay unencrypted. A forgotten password cannot be recovered.</string>
+    <string name="password_lost">Without password recovery set up, a forgotten password cannot be recovered.</string>
+    <string name="password_add_warning">Files already there stay unencrypted. Without password recovery set up, a forgotten password cannot be recovered.</string>
     <string name="password_done">Password saved.</string>
     <string name="password_wrong">Wrong current password.</string>
     <string name="password_on_pc">Change this one on the computer.</string>

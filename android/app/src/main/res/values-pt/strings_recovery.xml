@@ -20,4 +20,12 @@
     <string name="recovery_missing">Digite a chave de recuperação.</string>
     <string name="recovery_wrong">Chave de recuperação errada.</string>
     <string name="recovery_failed">Não foi possível. Tente de novo.</string>
+    <string name="recovery_mistyped">Essa chave foi digitada errada.</string>
+    <string name="recovery_nothing_here">Este celular não tem o que é preciso para recuperar.</string>
+    <string name="recovery_not_set">Este drive não tem chave de recuperação.</string>
+    <string name="recovery_damaged">Os dados de recuperação estão danificados.</string>
+    <string name="recovery_other_device">Só o aparelho que publica este drive pode mudar isto.</string>
+    <string name="recovery_uploading">Espere os envios terminarem.</string>
+    <string name="recovery_unseen">A última chave de recuperação não foi confirmada. Crie uma nova.</string>
+    <string name="recovery_only_here">Por enquanto a nova senha só vale neste celular.</string>
 </resources>
