@@ -218,6 +218,8 @@ data class AppState(
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
     val zip: ZipWork? = null,
     val zipNote: ZipNote? = null,
+    /** Jobs cut off before their end, until dismissed. */
+    val zipEnded: List<EndedJob> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -304,6 +306,7 @@ class AppModel(
     /** Milliseconds, to time a send. */
     private val clock: () -> Long = System::currentTimeMillis,
     private val newCancellation: () -> Cancellation = { Cancellation() },
+    private val jobs: JobWatch = NoJobWatch,
 ) {
     var state = signedOut()
         private set
@@ -882,6 +885,8 @@ class AppModel(
     }
 
     fun dismissZipNote() = set(state.copy(zipNote = null))
+
+    fun dismissZipEnded() = Unit
 
     /** Asks the system where to save a ZIP of this name. */
     var onSaveZip: (String) -> Unit = {}
