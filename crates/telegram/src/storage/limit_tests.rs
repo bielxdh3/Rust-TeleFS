@@ -59,7 +59,10 @@ async fn downloading_keeps_the_chosen_rate() {
     rig.limits.download.set_bytes_per_sec(CHUNK);
     let start = Instant::now();
     let len = 8 * CHUNK;
-    assert_eq!(s.get_range(&remote, 0, len).await.unwrap().len() as u64, len);
+    assert_eq!(
+        s.get_range(&remote, 0, len).await.unwrap().len() as u64,
+        len
+    );
     // getFile asks for at most 1 MiB, two seconds' worth: 0, 2, 4, 6
     assert_eq!(secs(start), 6);
 }

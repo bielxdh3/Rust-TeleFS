@@ -1686,6 +1686,6 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod tests;
