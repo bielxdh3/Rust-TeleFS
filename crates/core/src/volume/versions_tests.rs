@@ -140,7 +140,8 @@ fn text(v: &Vol, query: &str) -> String {
 }
 
 /// 50,000 versions of the files of a folder of 50,000: publishing one file must not read them all.
-/// The old code took tens of seconds here, so the limit is far from what either costs.
+/// While it publishes, none of the other files' versions can be read: a pass over all of them fails
+/// whatever the machine's speed.
 #[tokio::test]
 async fn publishing_with_50_000_versions_does_not_read_them_all() {
     let fx = Fx {
@@ -196,9 +197,23 @@ async fn publishing_with_50_000_versions_does_not_read_them_all() {
     );
 
     write_file(b"three").await;
+    // their names are `file<i> [t].txt`, which no version this volume made is called
+    let others = format!("parent = {root} AND name LIKE '% [t].txt'");
+    sql(
+        &v,
+        &format!("UPDATE nodes SET size = 'unread' WHERE {others}"),
+    );
     let started = Instant::now();
-    v.run_uploads(1).await.unwrap();
+    let sent = v
+        .run_uploads(1)
+        .await
+        .map(|all| all.iter().map(|r| r.outcome).collect::<Vec<_>>());
     let took = started.elapsed();
+    assert!(
+        matches!(sent.as_deref(), Ok([UploadOutcome::Confirmed])),
+        "publication read another file's versions: {sent:?}"
+    );
+    sql(&v, &format!("UPDATE nodes SET size = 3 WHERE {others}"));
 
     println!("publication with 50,000 versions: {took:?}");
     assert!(took < Duration::from_secs(5), "{took:?}");
@@ -248,23 +263,33 @@ async fn a_part_an_unfinished_copy_shares_is_kept_for_the_backup() {
         .unwrap();
     v.set_snapshot_floor(Some(taken)).unwrap();
 
-    // the first part is the one on the drive, the second fails
-    let h = v.create("/g").unwrap();
-    v.write(h, 0, &first).await.unwrap();
-    v.write(h, 1024, &[7; 100]).await.unwrap();
-    v.close(h).unwrap();
+    // two copies: the first part of each is the one on the drive, the second fails
+    for copy in ["/g", "/h"] {
+        let h = v.create(copy).unwrap();
+        v.write(h, 0, &first).await.unwrap();
+        v.write(h, 1024, &[7; 100]).await.unwrap();
+        v.close(h).unwrap();
+    }
     fx.storage
         .fail_always(Op::Put, crate::storage::Fault::Permanent);
     v.run_uploads(1).await.unwrap();
     fx.storage.clear_faults();
     let staged = "SELECT CAST(COUNT(*) AS TEXT) FROM parts WHERE state = 'staged'";
-    assert_eq!(text(&v, staged), "1", "the shared part waits for the other");
+    assert_eq!(text(&v, staged), "2", "each copy waits for its other part");
 
     save(&v, b"new").await;
+    // one copy thrown away leaves a row older than the backup, which makes the shared part be
+    // looked at while the other copy still waits
+    v.delete("/h").unwrap();
     while v.process_deletions(100).await.unwrap() > 0 {}
     v.delete("/g").unwrap();
     while v.process_deletions(100).await.unwrap() > 0 {}
 
+    assert_eq!(
+        fx.storage.calls(Op::Delete),
+        0,
+        "the part the backup needs was deleted"
+    );
     let old = backup.open();
     let file = old.stat("/f").unwrap().id;
     assert_eq!(bytes(&old, file).await, first);
