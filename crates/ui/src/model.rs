@@ -23,9 +23,12 @@ use telefs_ipc::protocol::{
     CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
     MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RecoveryChange,
     RecoveryInfo, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo,
-    TrashItem, UploadFileState, WriteMode,
+    TrashItem, UploadFileState, VERSIONS_PAGE, VersionItem, VersionSettings, WriteMode,
 };
 use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
+
+mod versions;
+pub use versions::{VersionList, VersionsView};
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
 pub const WINFSP_URL: &str = "https://winfsp.dev/rel/";
@@ -194,6 +197,9 @@ pub enum Busy {
     Restore(DriveId),
     Unverified(DriveId),
     Trash(DriveId),
+    /// The versions list: reading it, or changing one of them.
+    Versions(DriveId),
+    VersionSettings(DriveId),
     Logs,
     LogsPoll,
     WriteMode,
@@ -279,6 +285,7 @@ pub enum Dialog {
         name: String,
         confirm_empty: bool,
     },
+    Versions(VersionsView),
     DriveSettings {
         drive: DriveId,
         name: String,
@@ -478,6 +485,17 @@ pub enum Action {
         id: u64,
     },
     AskEmptyTrash,
+    OpenVersions(DriveId),
+    SaveVersionSettings,
+    AskVersion {
+        id: u64,
+        restore: bool,
+    },
+    CancelVersionAsk,
+    ConfirmVersion,
+    /// Show the page of versions starting here.
+    VersionsPage(u64),
+    SetShowVersionChange(bool),
     ShowKeepOffline(DriveId),
     ShowWatchFolder(DriveId),
     SubmitWatchFolder,
@@ -665,6 +683,11 @@ enum Pending {
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
     ListTrash(DriveId),
+    VersionSettings(DriveId),
+    SaveVersionSettings(DriveId, VersionSettings),
+    ListVersions(DriveId, u64),
+    /// True for a restore, false for a delete.
+    ChangeVersion(DriveId, bool),
     /// With the text of the path field when this request adds a mark.
     KeepOffline(DriveId, Option<String>),
     /// The position the compression switch was moved to.
@@ -2532,6 +2555,13 @@ impl Model {
                     );
                 }
             }
+            Action::OpenVersions(id) => self.open_versions(id),
+            Action::SaveVersionSettings => self.save_version_settings(),
+            Action::AskVersion { id, restore } => self.ask_version(Some((id, restore))),
+            Action::CancelVersionAsk => self.ask_version(None),
+            Action::ConfirmVersion => self.confirm_version(),
+            Action::VersionsPage(offset) => self.turn_versions_page(offset),
+            Action::SetShowVersionChange(on) => self.set_show_version_change(on),
             Action::AskEmptyTrash => {
                 if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
                     *confirm_empty = true;
@@ -3149,6 +3179,12 @@ impl Model {
         {
             self.dialog = None;
         }
+        if let Some(Dialog::Versions(view)) = &self.dialog
+            && !view.unsupported
+            && (view.saved.is_none() || view.list.is_none())
+        {
+            self.dialog = None;
+        }
     }
 
     fn show_logs(&mut self, lines: Vec<String>) {
@@ -3407,6 +3443,10 @@ impl Model {
                 | Dialog::Recover { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
             Some(Dialog::Trash { drive, .. }) => self.is_busy(&Busy::Trash(drive.clone())),
+            Some(Dialog::Versions(view)) => {
+                self.is_busy(&Busy::Versions(view.drive.clone()))
+                    || self.is_busy(&Busy::VersionSettings(view.drive.clone()))
+            }
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
             Some(Dialog::UnmountBeforeRestore { drive, .. }) => {
                 self.is_busy(&Busy::Drive(drive.clone()))
@@ -3936,6 +3976,12 @@ impl Model {
                     Err(e) => self.fail(&id, &e),
                 }
             }
+            (Pending::VersionSettings(id), r) => self.on_version_settings(id, r),
+            (Pending::SaveVersionSettings(id, settings), r) => {
+                self.on_version_settings_saved(id, settings, r);
+            }
+            (Pending::ListVersions(id, offset), r) => self.on_version_list(id, offset, r),
+            (Pending::ChangeVersion(id, restored), r) => self.on_version_changed(id, restored, r),
             (Pending::ListUnverified(id), r) => {
                 self.busy.remove(&Busy::Unverified(id.clone()));
                 match r {
@@ -4410,6 +4456,7 @@ impl Model {
                 | Dialog::ChangePassword { drive, .. }
                 | Dialog::Recover { drive, .. },
             ) => drive == id,
+            Some(Dialog::Versions(view)) => view.drive == id,
             _ => false,
         };
         if matches {

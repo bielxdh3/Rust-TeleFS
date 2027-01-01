@@ -63,6 +63,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 mod recovery;
+mod versions;
 
 type Vol<T> = Volume<TelegramStorage<T>>;
 
@@ -6838,6 +6839,28 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             EmptyTrash { drive } => {
                 let (_, vol) = self.volume_of(&drive).await?;
                 vol.empty_trash().map_err(core_err)?;
+                Ok(ResponseBody::Ack)
+            }
+            GetVersionSettings { drive } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                versions::settings(&vol)
+            }
+            SetVersionSettings { drive, settings } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                versions::set_settings(&vol, settings)
+            }
+            ListVersions { drive, offset } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                let entries = vol.all_versions().map_err(core_err)?;
+                Ok(versions::page(entries, offset))
+            }
+            RestoreVersion { drive, id } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                versions::restore(&vol, id)
+            }
+            DeleteVersion { drive, id } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                vol.delete_version(id).map_err(core_err)?;
                 Ok(ResponseBody::Ack)
             }
             ResolveUnverified { drive, path, keep } => {

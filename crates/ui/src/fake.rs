@@ -41,6 +41,7 @@ struct State {
     recovery: BTreeMap<DriveId, RecoveryInfo>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
+    versions: BTreeMap<DriveId, VersionSettings>,
     logs: Vec<String>,
     started: Instant,
     qr_serial: u32,
@@ -128,6 +129,7 @@ impl FakeAgent {
             recovery: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
+            versions: BTreeMap::new(),
             logs: vec!["agent started (fake)".into()],
             started: Instant::now(),
             qr_serial: 0,
@@ -479,6 +481,18 @@ impl FakeAgent {
                 entries: Vec::new(),
             }),
             RestoreTrash { .. } | EmptyTrash { .. } => Ok(ResponseBody::Ack),
+            GetVersionSettings { drive } => Ok(ResponseBody::VersionSettings(
+                s.versions.get(&drive).copied().unwrap_or_default(),
+            )),
+            SetVersionSettings { drive, settings } => {
+                s.versions.insert(drive, settings);
+                Ok(ResponseBody::Ack)
+            }
+            ListVersions { .. } => Ok(ResponseBody::Versions {
+                entries: Vec::new(),
+                total: 0,
+            }),
+            RestoreVersion { .. } | DeleteVersion { .. } => Ok(ResponseBody::Ack),
             GetCacheOptions { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 let t = s.transfers.get(&drive).copied().unwrap_or_default();

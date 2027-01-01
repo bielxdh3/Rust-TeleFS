@@ -81,6 +81,8 @@ pub struct UiPrefs {
     pub logs_cleared: Vec<(String, String)>,
     /// Show a Windows notification when an upload fails.
     pub notify_upload_failures: bool,
+    /// Drives whose version list shows how many bytes each version gained or lost.
+    pub versions_show_change: std::collections::BTreeSet<String>,
 }
 
 impl Default for UiPrefs {
@@ -384,6 +386,7 @@ mod tests {
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
             logs_cleared: Vec::new(),
             notify_upload_failures: false,
+            versions_show_change: ["d1".to_owned()].into(),
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);

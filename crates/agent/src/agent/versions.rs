@@ -1,0 +1,77 @@
+//! Earlier versions of files, as the window asks for them: see docs/rust/VERSIONS.md.
+
+use super::*;
+use telefs_core::storage::RemoteStorage;
+use telefs_core::volume::VersionEntry;
+
+const LOG: &str = "log";
+const TEMP: [&str; 2] = ["tmp", "temp"];
+
+pub(super) fn settings<S: RemoteStorage>(vol: &Volume<S>) -> Result<ResponseBody, ErrorBody> {
+    let rules = vol.version_rules().map_err(core_err)?;
+    Ok(ResponseBody::VersionSettings(VersionSettings {
+        on: rules.on,
+        per_file: rules.per_file,
+        minutes_apart: rules.minutes_apart,
+        days: rules.days,
+        include_log: !rules.ignored.contains(LOG),
+        include_temp: !TEMP.iter().any(|e| rules.ignored.contains(*e)),
+    }))
+}
+
+/// Change what the window shows and nothing else: the phone sets more than that.
+pub(super) fn set_settings<S: RemoteStorage>(
+    vol: &Volume<S>,
+    new: VersionSettings,
+) -> Result<ResponseBody, ErrorBody> {
+    let mut rules = vol.version_rules().map_err(core_err)?;
+    rules.on = new.on;
+    rules.per_file = new.per_file;
+    rules.minutes_apart = new.minutes_apart;
+    rules.days = new.days;
+    let left_out = [(LOG, new.include_log)]
+        .into_iter()
+        .chain(TEMP.map(|e| (e, new.include_temp)));
+    for (extension, include) in left_out {
+        if include {
+            rules.ignored.remove(extension);
+        } else {
+            rules.ignored.insert(extension.to_owned());
+        }
+    }
+    vol.set_version_rules(&rules).map_err(core_err)?;
+    Ok(ResponseBody::Ack)
+}
+
+/// One page of `entries`, which are newest first: all of them may not fit in one frame.
+pub(super) fn page(entries: Vec<VersionEntry>, offset: u64) -> ResponseBody {
+    let total = entries.len() as u64;
+    let entries = entries
+        .into_iter()
+        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+        .take(VERSIONS_PAGE)
+        .map(|e| VersionItem {
+            id: e.id,
+            path: e.path,
+            size: e.size,
+            saved_ms: e.saved_ms,
+            change: e.change,
+        })
+        .collect();
+    ResponseBody::Versions { entries, total }
+}
+
+pub(super) fn restore<S: RemoteStorage>(
+    vol: &Volume<S>,
+    id: u64,
+) -> Result<ResponseBody, ErrorBody> {
+    match vol.restore_version(id) {
+        Ok(_) => Ok(ResponseBody::Ack),
+        // what the engine answers while the file has changes not yet confirmed
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(err(
+            ErrorCode::Conflict,
+            "this file is still being sent; restore it after the upload ends",
+        )),
+        Err(e) => Err(core_err(e)),
+    }
+}

@@ -1239,6 +1239,8 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
+mod versions;
+
 /// Technical settings, closed until asked for.
 fn advanced(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     // a fixed id: a change of language must not close an open section
@@ -1584,6 +1586,18 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 .clicked()
             {
                 actions.push(Action::OpenTrash(id.clone()));
+            }
+            if drive.state == DriveState::Mounted
+                && widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::DOCUMENT),
+                    "Versions",
+                    !busy,
+                )
+                .clicked()
+            {
+                actions.push(Action::OpenVersions(id.clone()));
             }
             if widgets::button(
                 ui,
@@ -3033,6 +3047,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         }
         _ => false,
     };
+    let show_change = matches!(
+        &model.dialog,
+        Some(Dialog::Versions(view)) if model.prefs.versions_show_change.contains(&view.drive)
+    );
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3170,6 +3188,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 }
                             }
                         }
+                    }
+                    Dialog::Versions(view) => {
+                        versions::dialog(ui, view, busy, show_change, actions);
                     }
                     Dialog::DriveSettings {
                         drive,
@@ -3758,6 +3779,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::RemoveDrive { .. } => "Remove drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
+        Dialog::Versions(_) => "Earlier versions",
         Dialog::KeepOffline { .. } => "Keep offline",
         Dialog::WatchFolder { .. } => "Watched folder",
         Dialog::DriveSettings { .. } => "Drive settings",
@@ -3795,6 +3817,10 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::WatchFolder { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
+        Dialog::Versions(view) => {
+            return busy.contains(&Busy::Versions(view.drive.clone()))
+                || busy.contains(&Busy::VersionSettings(view.drive.clone()));
+        }
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
@@ -7056,6 +7082,81 @@ mod tests {
             let harness = harness_for(state, vec2(1_080.0, 1_100.0));
             assert_eq!(harness.query_by_label(NOTE).is_some(), shown, "{files}");
         }
+    }
+
+    fn versions_state(on: bool, show_change: bool) -> TestUi {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        if show_change {
+            state.model.prefs.versions_show_change.insert("a".into());
+        }
+        let settings = telefs_ipc::protocol::VersionSettings {
+            on,
+            ..Default::default()
+        };
+        let item = |id: u64, change: Option<i64>| telefs_ipc::protocol::VersionItem {
+            id,
+            path: format!("/{id}.txt"),
+            size: 2048,
+            saved_ms: 1_800_000_000_000,
+            change,
+        };
+        state.model.dialog = Some(Dialog::Versions(crate::model::VersionsView {
+            drive: "a".into(),
+            name: "Drive a".into(),
+            saved: Some(settings),
+            draft: settings,
+            list: Some(crate::model::VersionList {
+                offset: 0,
+                total: 2,
+                entries: vec![item(1, Some(1024)), item(2, Some(-512))],
+            }),
+            ..Default::default()
+        }));
+        state
+    }
+
+    #[test]
+    fn turning_versions_on_warns_before_it_is_saved() {
+        const WARNING: &str = "The recycle bin can fill up fast with earlier versions.";
+        let mut harness = harness_for(versions_state(false, false), vec2(1_080.0, 1_100.0));
+        assert_eq!(harness.query_all_by_label(WARNING).count(), 0);
+        assert_eq!(harness.query_all_by_label("Save").count(), 0);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, "Keep earlier versions")
+            .click();
+        harness.run_steps(4);
+        assert!(harness.query_all_by_label(WARNING).count() > 0);
+        harness.get_by_label("Save");
+        // the unit stays beside each typed number
+        harness.get_by_label("minutes");
+        harness.get_by_label("days");
+    }
+
+    #[test]
+    fn each_version_shows_its_date_and_can_be_restored_or_deleted() {
+        let harness = harness_for(versions_state(false, false), vec2(1_080.0, 1_100.0));
+        let date = crate::format::date_time(1_800_000_000_000);
+        harness.get_by_label(&format!("Restore /1.txt from {date}"));
+        harness.get_by_label(&format!("Delete /1.txt from {date}"));
+        assert!(harness.query_all_by_label_contains(&date).count() >= 2);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("than the version before")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_size_difference_has_a_sign_as_well_as_a_colour() {
+        let harness = harness_for(versions_state(true, true), vec2(1_080.0, 1_100.0));
+        let (more, less) = (crate::format::bytes(1024), crate::format::bytes(512));
+        harness.get_by_label(&format!("{more} more than the version before"));
+        harness.get_by_label(&format!("{less} less than the version before"));
+        assert_eq!(crate::format::size_change(1024), format!("+{more}"));
+        assert_eq!(crate::format::size_change(-512), format!("-{less}"));
+        assert_eq!(crate::format::size_change(0), crate::format::bytes(0));
     }
 
     /// Opens the collapsed Advanced section of the screen or dialog on top.

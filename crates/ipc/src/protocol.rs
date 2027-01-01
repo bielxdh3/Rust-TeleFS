@@ -536,6 +536,29 @@ pub enum RequestBody {
     EmptyTrash {
         drive: DriveId,
     },
+    /// What a mounted drive keeps when a file's content changes.
+    GetVersionSettings {
+        drive: DriveId,
+    },
+    SetVersionSettings {
+        drive: DriveId,
+        settings: VersionSettings,
+    },
+    /// Earlier versions on a mounted drive, newest first, [`VERSIONS_PAGE`] from `offset` on.
+    ListVersions {
+        drive: DriveId,
+        offset: u64,
+    },
+    /// Give a file the content of a version again; what it holds now becomes a version.
+    RestoreVersion {
+        drive: DriveId,
+        id: u64,
+    },
+    /// Delete one version for good.
+    DeleteVersion {
+        drive: DriveId,
+        id: u64,
+    },
     GetCacheOptions {
         drive: DriveId,
     },
@@ -779,6 +802,11 @@ impl RequestBody {
             | ListTrash { drive }
             | RestoreTrash { drive, .. }
             | EmptyTrash { drive }
+            | GetVersionSettings { drive }
+            | SetVersionSettings { drive, .. }
+            | ListVersions { drive, .. }
+            | RestoreVersion { drive, .. }
+            | DeleteVersion { drive, .. }
             | GetCacheOptions { drive }
             | ClearCache { drive }
             | ListKeepOffline { drive }
@@ -1519,6 +1547,56 @@ pub struct TrashItem {
     pub deleted_ms: i64,
 }
 
+/// How the reply to a request an agent cannot read begins: an older one, to a newer window.
+pub const UNREADABLE_REQUEST: &str = "bad request:";
+
+/// Most versions one [`ResponseBody::Versions`] holds.
+pub const VERSIONS_PAGE: usize = 100;
+
+/// A drive's choices about earlier versions of files. What else the engine keeps with them (the
+/// folders, the size limit, renames) has no control here and is left as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionSettings {
+    pub on: bool,
+    /// Versions kept for one file (0: no limit).
+    pub per_file: u32,
+    /// A change this soon after the last version makes none.
+    pub minutes_apart: u32,
+    /// How long a version is kept (0: no limit).
+    pub days: u32,
+    /// Keep versions of `.log` files too.
+    pub include_log: bool,
+    /// Keep versions of `.tmp` and `.temp` files too.
+    pub include_temp: bool,
+}
+
+impl Default for VersionSettings {
+    fn default() -> Self {
+        Self {
+            on: false,
+            per_file: 20,
+            minutes_apart: 5,
+            days: 30,
+            include_log: false,
+            include_temp: false,
+        }
+    }
+}
+
+/// One earlier content of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionItem {
+    pub id: u64,
+    /// The file's path on the drive when it had this content.
+    pub path: String,
+    pub size: u64,
+    /// When it was kept, in milliseconds since the Unix epoch.
+    pub saved_ms: i64,
+    /// Bytes more or fewer than the version before it; none for the first.
+    pub change: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
@@ -1559,6 +1637,12 @@ pub enum ResponseBody {
     },
     Trash {
         entries: Vec<TrashItem>,
+    },
+    VersionSettings(VersionSettings),
+    Versions {
+        entries: Vec<VersionItem>,
+        /// Versions on the drive, all pages.
+        total: u64,
     },
     Cache(CacheInfo),
     CacheCleared {
@@ -2499,5 +2583,54 @@ mod upload_protocol_tests {
         let old: ImportedChatInfo =
             serde_json::from_str(r#"{"id":-7,"title":"Archive","kind":"group"}"#).unwrap();
         assert_eq!(old.options, ChatImportOptions::default());
+    }
+}
+
+#[cfg(test)]
+mod version_wire_tests {
+    use super::*;
+
+    #[test]
+    fn version_requests_cross_the_wire_with_the_owners_defaults() {
+        let settings = VersionSettings::default();
+        assert_eq!(
+            settings,
+            VersionSettings {
+                on: false,
+                per_file: 20,
+                minutes_apart: 5,
+                days: 30,
+                include_log: false,
+                include_temp: false,
+            }
+        );
+        let drive = || "d1".to_owned();
+        for body in [
+            RequestBody::GetVersionSettings { drive: drive() },
+            RequestBody::SetVersionSettings {
+                drive: drive(),
+                settings,
+            },
+            RequestBody::ListVersions {
+                drive: drive(),
+                offset: 100,
+            },
+            RequestBody::RestoreVersion {
+                drive: drive(),
+                id: 7,
+            },
+            RequestBody::DeleteVersion {
+                drive: drive(),
+                id: 7,
+            },
+        ] {
+            body.validate_for_wire().unwrap();
+            let sent = serde_json::to_string(&body).unwrap();
+            assert_eq!(serde_json::from_str::<RequestBody>(&sent).unwrap(), body);
+        }
+        let bad = RequestBody::GetVersionSettings {
+            drive: "../d1".into(),
+        };
+        assert!(bad.validate().is_err());
     }
 }

@@ -1817,3 +1817,37 @@ fn a_large_backlog_is_summed_and_the_screen_says_the_same() {
         }
     }
 }
+
+#[test]
+fn a_long_list_of_versions_is_sent_one_page_at_a_time() {
+    let count = 20_000_u64;
+    let entries: Vec<_> = (0..count)
+        .map(|id| telefs_core::volume::VersionEntry {
+            id,
+            name: format!("picture-{id:05}.jpg"),
+            path: format!("/Photos/2026/holiday/picture-{id:05}.jpg"),
+            size: 1,
+            saved_ms: 1,
+            change: None,
+        })
+        .collect();
+
+    let ResponseBody::Versions {
+        entries: first,
+        total,
+    } = super::versions::page(entries.clone(), 0)
+    else {
+        panic!("not a version list");
+    };
+    assert_eq!((first.len(), total), (VERSIONS_PAGE, count));
+    assert_eq!(first[0].id, 0, "in the engine's order, newest first");
+    let sent = serde_json::to_vec(&ResponseBody::Versions {
+        entries: first,
+        total,
+    })
+    .unwrap();
+    assert!(sent.len() < telefs_ipc::frame::MAX_FRAME, "{}", sent.len());
+
+    let last = super::versions::page(entries, count - 1);
+    assert!(matches!(last, ResponseBody::Versions { entries, .. } if entries.len() == 1));
+}

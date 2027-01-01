@@ -3166,6 +3166,178 @@ fn a_recycle_bin_that_cannot_be_listed_does_not_stay_loading() {
     assert_eq!(r.m().dialog, None, "the listing was lost with the agent");
 }
 
+fn version(id: u64) -> telefs_ipc::protocol::VersionItem {
+    telefs_ipc::protocol::VersionItem {
+        id,
+        path: format!("/{id}.txt"),
+        size: 1,
+        saved_ms: 0,
+        change: None,
+    }
+}
+
+fn versions_view(r: &Rig) -> &VersionsView {
+    match &r.m().dialog {
+        Some(Dialog::Versions(view)) => view,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The versions window of `d1`, with its settings and `ids` listed.
+fn open_versions(ids: &[u64], total: u64) -> Rig {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenVersions("d1".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![
+            RequestBody::GetVersionSettings { drive: "d1".into() },
+            RequestBody::ListVersions {
+                drive: "d1".into(),
+                offset: 0
+            },
+        ]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::GetVersionSettings { .. }),
+        Ok(ResponseBody::VersionSettings(Default::default())),
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::ListVersions { .. }),
+        Ok(ResponseBody::Versions {
+            entries: ids.iter().copied().map(version).collect(),
+            total,
+        }),
+    );
+    r
+}
+
+#[test]
+fn version_settings_are_sent_only_when_saved() {
+    let mut r = open_versions(&[], 0);
+    let on = telefs_ipc::protocol::VersionSettings {
+        on: true,
+        ..Default::default()
+    };
+    r.act(Action::SaveVersionSettings);
+    assert_eq!(r.take_sent(), vec![], "nothing was changed");
+    if let Some(Dialog::Versions(view)) = &mut r.c.model.dialog {
+        view.draft = on;
+    }
+    r.act(Action::SaveVersionSettings);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::SetVersionSettings {
+            drive: "d1".into(),
+            settings: on
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetVersionSettings { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(versions_view(&r).saved, Some(on));
+}
+
+#[test]
+fn a_version_is_restored_or_deleted_only_after_asking() {
+    for restore in [true, false] {
+        let mut r = open_versions(&[7, 8], 2);
+        r.act(Action::AskVersion { id: 7, restore });
+        assert_eq!(r.take_sent(), vec![]);
+        r.act(Action::CancelVersionAsk);
+        r.act(Action::ConfirmVersion);
+        assert_eq!(r.take_sent(), vec![], "the question was withdrawn");
+        r.act(Action::AskVersion { id: 7, restore });
+        r.act(Action::ConfirmVersion);
+        let drive = "d1".to_owned();
+        let asked = if restore {
+            RequestBody::RestoreVersion { drive, id: 7 }
+        } else {
+            RequestBody::DeleteVersion { drive, id: 7 }
+        };
+        assert_eq!(r.take_sent(), vec![asked.clone()]);
+        r.reply(|b| *b == asked, Ok(ResponseBody::Ack));
+        // the list on the drive changed, so it is read again
+        assert_eq!(
+            r.take_sent(),
+            vec![RequestBody::ListVersions {
+                drive: "d1".into(),
+                offset: 0
+            }]
+        );
+    }
+}
+
+#[test]
+fn versions_are_read_a_page_at_a_time() {
+    let mut r = open_versions(&[1], VERSIONS_PAGE as u64 + 1);
+    let next = VERSIONS_PAGE as u64;
+    r.act(Action::VersionsPage(next));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListVersions {
+            drive: "d1".into(),
+            offset: next
+        }]
+    );
+    // the only version of that page was deleted meanwhile
+    r.reply(
+        |b| matches!(b, RequestBody::ListVersions { offset, .. } if *offset > 0),
+        Ok(ResponseBody::Versions {
+            entries: vec![],
+            total: next,
+        }),
+    );
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListVersions {
+            drive: "d1".into(),
+            offset: 0
+        }]
+    );
+}
+
+#[test]
+fn an_older_agent_is_told_apart_from_a_failure() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenVersions("d1".into()));
+    let old = || {
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `list_versions`",
+        )
+    };
+    r.reply(
+        |b| matches!(b, RequestBody::GetVersionSettings { .. }),
+        old(),
+    );
+    r.reply(|b| matches!(b, RequestBody::ListVersions { .. }), old());
+    assert!(versions_view(&r).unsupported);
+    assert!(r.toast_texts().is_empty());
+    r.act(Action::CloseDialog);
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn versions_that_cannot_be_read_do_not_stay_loading() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenVersions("d1".into()));
+    r.incoming(Incoming::Disconnected {
+        reason: "gone".into(),
+    });
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn the_size_difference_is_chosen_for_each_drive() {
+    let mut r = open_versions(&[], 0);
+    assert!(!r.m().prefs.versions_show_change.contains("d1"));
+    r.act(Action::SetShowVersionChange(true));
+    assert!(r.m().prefs.versions_show_change.contains("d1"));
+    r.act(Action::SetShowVersionChange(false));
+    assert!(r.m().prefs.versions_show_change.is_empty());
+}
+
 #[test]
 fn the_new_login_errors_are_said_in_words() {
     for (name, words) in [
