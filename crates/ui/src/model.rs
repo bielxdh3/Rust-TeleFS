@@ -250,12 +250,30 @@ pub struct Environment {
     pub pc_memory_bytes: Option<u64>,
 }
 
+/// What the confirmation of a deletion says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteInfo {
+    pub synced: bool,
+    pub unsent: bool,
+    pub linked_folders: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     AddDrive(AddDriveForm),
     RemoveDrive {
         drive: DriveId,
         name: String,
+    },
+    DeleteDrive {
+        drive: DriveId,
+        name: String,
+        typed: String,
+        /// `None` until the agent has said what is at stake.
+        info: Option<DeleteInfo>,
+        /// When the confirm button unlocks.
+        ready_at: Option<Instant>,
+        error: Option<String>,
     },
     ClearCache {
         drive: DriveId,
@@ -444,6 +462,8 @@ pub enum Action {
     Unmount(DriveId),
     OpenDrive(DriveId),
     AskRemove(DriveId),
+    AskDelete(DriveId),
+    ConfirmDelete,
     ConfirmRemove,
     AskClearCache(DriveId),
     ConfirmClearCache,
@@ -1925,6 +1945,7 @@ impl Model {
                     );
                 }
             }
+            Action::AskDelete(_) | Action::ConfirmDelete => {}
             Action::AskClearCache(id) => match self.drive(&id) {
                 Some(d) if d.state == DriveState::Mounted => {
                     let name = d.name.clone();
@@ -3144,6 +3165,11 @@ impl Model {
             .map_or_else(|| id.to_owned(), |d| d.name.clone())
     }
 
+    /// Seconds until the deletion's confirm button unlocks; 0 once it has.
+    pub fn delete_wait(&self) -> Option<u64> {
+        None
+    }
+
     /// The drive's name if it is not mounted; otherwise explain why `what` has to wait.
     fn stopped_drive_name(&mut self, id: &str, what: &str) -> Option<String> {
         let d = self.drive(id)?;
@@ -3169,6 +3195,7 @@ impl Model {
             Some(Dialog::AddDrive(_)) => self.is_busy(&Busy::AddDrive),
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::DeleteDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
@@ -4150,6 +4177,7 @@ impl Model {
         let matches = match &self.dialog {
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::DeleteDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::Trash { drive, .. }
                 | Dialog::KeepOffline { drive, .. }

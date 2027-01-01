@@ -3058,6 +3058,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::small_muted(ui, "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.");
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
                     }
+                    Dialog::DeleteDrive { .. } => {}
                     Dialog::ClearCache { name, .. } => {
                         widgets::muted(ui, tf!("Clear the cache of {}?", name));
                         ui.add_space(theme::space::S);
@@ -3595,6 +3596,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::AddDrive(_) => "Add a drive",
         Dialog::RemoveDrive { .. } => "Remove drive",
+        Dialog::DeleteDrive { .. } => "Delete drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
         Dialog::KeepOffline { .. } => "Keep offline",
@@ -3619,6 +3621,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
     let key = match dialog {
         Dialog::AddDrive(_) => Busy::AddDrive,
         Dialog::RemoveDrive { drive, .. }
+        | Dialog::DeleteDrive { drive, .. }
         | Dialog::ClearCache { drive, .. }
         | Dialog::DriveSettings { drive, .. }
         | Dialog::Unlock { drive, .. }
@@ -7357,6 +7360,62 @@ mod tests {
         harness.get_by_label_contains(
             "Só este computador é afetado: o drive sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o drive de novo.",
         );
+    }
+
+    fn delete_dialog(synced: bool, unsent: bool, linked: &[&str], wait: u64) -> TestUi {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::DeleteDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+            typed: "Archive".into(),
+            info: Some(crate::model::DeleteInfo {
+                synced,
+                unsent,
+                linked_folders: linked.iter().map(|f| (*f).to_owned()).collect(),
+            }),
+            ready_at: Some(state.model.now + std::time::Duration::from_secs(wait)),
+            error: None,
+        });
+        state
+    }
+
+    #[test]
+    fn the_delete_confirmation_says_what_is_lost() {
+        let state = delete_dialog(true, true, &["/Photos", "/Docs"], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("for every device it is synced with");
+        harness.get_by_label_contains("Files not sent yet are lost too.");
+        harness.get_by_label_contains("stay on Telegram: /Photos, /Docs");
+
+        let state = delete_dialog(false, false, &[], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("There is no undo.");
+        for absent in ["every device", "Files not sent yet", "stay on Telegram:"] {
+            assert_eq!(
+                harness.query_all_by_label_contains(absent).count(),
+                0,
+                "{absent}"
+            );
+        }
+
+        let mut state = pt(delete_dialog(true, true, &[], 0));
+        state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("em todos os aparelhos com que ele é sincronizado");
+        harness.get_by_label_contains("Os arquivos que ainda não foram enviados também se perdem.");
+    }
+
+    #[test]
+    fn the_delete_button_shows_its_countdown_and_unlocks() {
+        let locked = harness_for(delete_dialog(false, false, &[], 3), vec2(1_080.0, 1_100.0));
+        let button =
+            locked.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive (3)");
+        assert!(button.accesskit_node().is_disabled());
+
+        let open = harness_for(delete_dialog(false, false, &[], 0), vec2(1_080.0, 1_100.0));
+        let button = open.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive");
+        assert!(!button.accesskit_node().is_disabled());
     }
 
     fn min_window_pt(page: Page, drives: Vec<DriveInfo>) -> Harness<'static, TestUi> {

@@ -3934,3 +3934,107 @@ fn dismissing_the_lost_files_tells_the_agent() {
             .contains(&RequestBody::DismissLostFiles { drive: "d1".into() })
     );
 }
+
+fn delete_dialog(r: &Rig) -> (&str, &Option<DeleteInfo>, &Option<String>) {
+    match &r.m().dialog {
+        Some(Dialog::DeleteDrive {
+            drive, info, error, ..
+        }) => (drive, info, error),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn type_name(r: &mut Rig, text: &str) {
+    let Some(Dialog::DeleteDrive { typed, .. }) = &mut r.c.model.dialog else {
+        panic!("{:?}", r.m().dialog)
+    };
+    *typed = text.into();
+}
+
+#[test]
+fn deleting_asks_the_agent_what_is_at_stake_and_waits_for_the_name_and_three_seconds() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::AskDelete("d1".into()));
+    assert_eq!(r.m().dialog, None, "a mounted drive is unmounted first");
+    r.act(Action::AskDelete("d2".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::DeleteDriveInfo { drive: "d2".into() }]
+    );
+    assert_eq!(r.m().delete_wait(), None, "nothing is known yet");
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDriveInfo { .. }),
+        Ok(ResponseBody::DeleteDriveInfo {
+            drive: "d2".into(),
+            synced: true,
+            unsent: true,
+            linked_folders: vec!["/Archive".into()],
+        }),
+    );
+    assert_eq!(
+        delete_dialog(&r).1,
+        &Some(DeleteInfo {
+            synced: true,
+            unsent: true,
+            linked_folders: vec!["/Archive".into()],
+        })
+    );
+
+    type_name(&mut r, "Drive d2");
+    r.act(Action::ConfirmDelete);
+    r.advance(2.9);
+    r.act(Action::ConfirmDelete);
+    assert!(r.sent().is_empty(), "the button is locked for 3 seconds");
+    assert_eq!(r.m().delete_wait(), Some(1));
+
+    r.advance(0.2);
+    assert_eq!(r.m().delete_wait(), Some(0));
+    type_name(&mut r, "drive d2");
+    r.act(Action::ConfirmDelete);
+    assert!(r.sent().is_empty(), "the name has to match");
+
+    type_name(&mut r, "Drive d2");
+    r.act(Action::ConfirmDelete);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::DeleteDrive {
+            drive: "d2".into(),
+            name: "Drive d2".into()
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDrive { .. }),
+        server(ErrorCode::Internal, "no answer"),
+    );
+    assert_eq!(delete_dialog(&r).2.as_deref(), Some("no answer"));
+    assert!(r.m().drive("d2").is_some());
+
+    r.act(Action::ConfirmDelete);
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDrive { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(r.m().drive("d2").is_none());
+    assert!(r.m().drive("d1").is_some());
+}
+
+#[test]
+fn an_older_agent_is_explained_in_the_delete_dialog() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskDelete("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDriveInfo { .. }),
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `delete_drive_info`",
+        ),
+    );
+    let (drive, info, error) = delete_dialog(&r);
+    assert_eq!((drive, info), ("d1", &None));
+    assert!(error.as_deref().unwrap().contains("older"), "{error:?}");
+    assert_eq!(r.m().delete_wait(), None);
+}

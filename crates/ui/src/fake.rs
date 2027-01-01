@@ -308,6 +308,9 @@ impl FakeAgent {
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
             }
+            DeleteDriveInfo { .. } | DeleteDrive { .. } => {
+                Err(err(ErrorCode::Unsupported, "not done yet"))
+            }
             RemoveDrive { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 if s.drives[i].state == DriveState::Mounted {

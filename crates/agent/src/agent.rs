@@ -6645,6 +6645,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             AddDrive(a) => self.add_drive(a).await,
             RemoveDrive { drive } => self.remove_drive(&drive).await,
+            DeleteDriveInfo { .. } | DeleteDrive { .. } => {
+                Err(err(ErrorCode::Unsupported, "no such drive"))
+            }
             Mount { drive } => {
                 let d = self.need_drive(&drive)?;
                 self.do_mount(&d, false).await?;

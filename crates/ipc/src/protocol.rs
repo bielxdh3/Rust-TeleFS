@@ -386,6 +386,16 @@ pub enum RequestBody {
     RemoveDrive {
         drive: DriveId,
     },
+    /// What the confirmation of [`RequestBody::DeleteDrive`] has to say.
+    DeleteDriveInfo {
+        drive: DriveId,
+    },
+    /// Delete the drive's own channel on Telegram, then this PC's copy. There is no undo.
+    DeleteDrive {
+        drive: DriveId,
+        /// The drive's name as the person typed it; the agent checks it again.
+        name: String,
+    },
     /// Give a drive another name: in the app, as its Explorer label and on its Telegram channel.
     RenameDrive {
         drive: DriveId,
@@ -715,6 +725,7 @@ impl RequestBody {
                 Ok(())
             }
             RemoveDrive { drive }
+            | DeleteDriveInfo { drive }
             | SetRememberPassword { drive, .. }
             | Mount { drive }
             | Unmount { drive }
@@ -750,6 +761,10 @@ impl RequestBody {
                 Ok(())
             }
             SetDriveSync { drive, .. } => d(drive),
+            DeleteDrive { drive, name } => {
+                d(drive)?;
+                s("name", name, 128)
+            }
             ForgetSyncDevice { drive, device } => {
                 d(drive)?;
                 s("device", device, 128)
@@ -1455,6 +1470,15 @@ pub struct TrashItem {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
     Ack,
+    DeleteDriveInfo {
+        drive: DriveId,
+        /// Sync is on: the other devices lose the drive too.
+        synced: bool,
+        /// Some files are only on this PC.
+        unsent: bool,
+        /// Folders linked to channels of their own, which are not deleted.
+        linked_folders: Vec<String>,
+    },
     Status(StatusInfo),
     Drives {
         drives: Vec<DriveInfo>,

@@ -11716,3 +11716,223 @@ async fn the_transfers_count_the_files_that_are_only_in_memory() {
     release_uploads(&fx.transport);
     fx.agent.shutdown().await;
 }
+
+fn channel_of(fx: &Fx, id: &str) -> ChannelRef {
+    let records = load_drives(&fx.paths.drives_file()).unwrap();
+    let record = records.iter().find(|record| record.id == id).unwrap();
+    ChannelRef {
+        id: record.channel_id,
+        access_hash: record.access_hash,
+    }
+}
+
+async fn on_telegram(fx: &Fx, channel: ChannelRef) -> bool {
+    let own = fx.transport.owned_channels().await.unwrap();
+    own.iter().any(|info| info.channel.id == channel.id)
+}
+
+fn delete(id: &str, name: &str) -> RequestBody {
+    RequestBody::DeleteDrive {
+        drive: id.into(),
+        name: name.into(),
+    }
+}
+
+async fn unmount(fx: &Fx, id: &str) {
+    ok(&fx.agent, RequestBody::Unmount { drive: id.into() }).await;
+    fx.mounter.mounted.lock().unwrap().clear(); // the test mounter's volume handle
+}
+
+async fn delete_info(fx: &Fx, id: &str) -> (bool, bool, Vec<String>) {
+    let request = RequestBody::DeleteDriveInfo { drive: id.into() };
+    match ok(&fx.agent, request).await {
+        ResponseBody::DeleteDriveInfo {
+            synced,
+            unsent,
+            linked_folders,
+            ..
+        } => (synced, unsent, linked_folders),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The drive, its channel and its local folder are all still there.
+async fn assert_kept(fx: &Fx, id: &str, channel: ChannelRef) {
+    assert!(on_telegram(fx, channel).await);
+    assert!(fx.paths.drive_dir(id).join("vol").exists() || fx.paths.volume_dir(id).exists());
+    let records = load_drives(&fx.paths.drives_file()).unwrap();
+    assert!(records.iter().any(|record| record.id == id));
+}
+
+#[tokio::test]
+async fn deleting_one_of_several_drives_leaves_the_others_and_the_linked_channel() {
+    let fx = fixture(fast(), true).await;
+    let first = add(&fx.agent, "first", "X:").await;
+    let doomed = add(&fx.agent, "doomed", "Y:").await;
+    let last = add(&fx.agent, "last", "Z:").await;
+    mount(&fx.agent, &doomed.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let linked = fx
+        .transport
+        .seed_channel("Archive", "existing user channel");
+    let chats = match ok(&fx.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    let chat_id = chats
+        .iter()
+        .find(|chat| chat.title == "Archive")
+        .unwrap()
+        .id;
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: doomed.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(chat_id),
+        },
+    )
+    .await;
+    drop(volume);
+    unmount(&fx, &doomed.id).await;
+    let (gone, kept_a, kept_b) = (
+        channel_of(&fx, &doomed.id),
+        channel_of(&fx, &first.id),
+        channel_of(&fx, &last.id),
+    );
+    let (_, _, folders) = delete_info(&fx, &doomed.id).await;
+    assert_eq!(folders, vec!["/Archive".to_owned()]);
+
+    ok(&fx.agent, delete(&doomed.id, "doomed")).await;
+
+    assert!(!on_telegram(&fx, gone).await);
+    assert!(
+        on_telegram(&fx, linked.channel).await,
+        "a linked channel stays"
+    );
+    assert!(!fx.paths.drive_dir(&doomed.id).exists());
+    assert_kept(&fx, &first.id, kept_a).await;
+    assert_kept(&fx, &last.id, kept_b).await;
+    assert_eq!(load_drives(&fx.paths.drives_file()).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_wrong_name_or_a_mounted_drive_deletes_nothing() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "photos", "X:").await;
+    let channel = channel_of(&fx, &d.id);
+    mount(&fx.agent, &d.id).await;
+    let message = refusal(&fx, delete(&d.id, "photos")).await;
+    assert!(message.contains("unmount"), "{message}");
+    unmount(&fx, &d.id).await;
+
+    for typed in ["", "Photos", "photo"] {
+        let error = fx.agent.handle(delete(&d.id, typed)).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::BadRequest, "{typed:?}");
+    }
+
+    assert_eq!(fx.transport.calls("delete_channel"), 0);
+    assert_kept(&fx, &d.id, channel).await;
+}
+
+#[tokio::test]
+async fn a_deletion_telegram_refuses_touches_nothing_here() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    unmount(&fx, &d.id).await;
+    let channel = channel_of(&fx, &d.id);
+    for error in [
+        TgError::rpc(400, "CHAT_ADMIN_REQUIRED", None),
+        TgError::rpc(420, "FLOOD_WAIT_30", None),
+        TgError::Io("offline".into()),
+        // the account's own channels still hold it: only the access failed
+        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+    ] {
+        fx.transport.fail_next("delete_channel", 1, error.clone());
+        let answer = fx.agent.handle(delete(&d.id, "v")).await;
+        assert!(answer.is_err(), "{error:?}");
+        assert_kept(&fx, &d.id, channel).await;
+    }
+    // nor when Telegram cannot say whether the channel is still there
+    fx.transport.fail_next(
+        "delete_channel",
+        1,
+        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+    );
+    fx.transport
+        .fail_next("owned_channels", 1, TgError::Io("offline".into()));
+    assert!(fx.agent.handle(delete(&d.id, "v")).await.is_err());
+    assert_kept(&fx, &d.id, channel).await;
+
+    ok(&fx.agent, delete(&d.id, "v")).await;
+    assert!(!fx.paths.drive_dir(&d.id).exists());
+}
+
+#[tokio::test]
+async fn trying_again_finishes_a_deletion_cut_after_telegram() {
+    for name in ["CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_FORBIDDEN"] {
+        let fx = fixture(fast(), true).await;
+        let d = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &d.id).await;
+        unmount(&fx, &d.id).await;
+        // what an agent that died between the two halves leaves behind
+        fx.transport
+            .delete_channel(channel_of(&fx, &d.id))
+            .await
+            .unwrap();
+        fx.transport
+            .fail_next("delete_channel", 1, TgError::rpc(400, name, None));
+
+        ok(&fx.agent, delete(&d.id, "v")).await;
+
+        assert!(!fx.paths.drive_dir(&d.id).exists(), "{name}");
+        assert!(load_drives(&fx.paths.drives_file()).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn files_not_sent_yet_are_announced_and_do_not_block_deleting() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    assert_eq!(delete_info(&fx, &d.id).await, (false, false, Vec::new()));
+    // on disk, so that the drive unmounts with files still to send
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaferPowerLoss,
+            buffer_limit_mb: DEFAULT_WRITE_BUFFER_MB,
+            upload_part_size_mb: None,
+        },
+    )
+    .await;
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    fx.transport
+        .fail_next("save_file_part", 1000, TgError::Io("offline".into()));
+    write_file(&volume, "/pending.bin", b"only on this PC").await;
+    drop(volume);
+    unmount(&fx, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: d.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+
+    assert_eq!(delete_info(&fx, &d.id).await, (true, true, Vec::new()));
+    assert!(
+        fx.agent
+            .handle(RequestBody::RemoveDrive {
+                drive: d.id.clone()
+            })
+            .await
+            .is_err(),
+        "removing still waits for the files"
+    );
+    ok(&fx.agent, delete(&d.id, "v")).await;
+    assert!(!fx.paths.drive_dir(&d.id).exists());
+}
