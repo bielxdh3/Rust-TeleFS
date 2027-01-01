@@ -52,6 +52,7 @@ It is an independent rewrite, written entirely in Rust, including the native int
 
 | | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Telegram Drive](https://github.com/caamer20/Telegram-Drive) |
 |---|---|---|---|
+| **Ads** | **None** | None found | **Yes:** sponsor ads in the free version; a US$ 5 license removes them |
 | Saves your SSD (TBW) while uploading | **Yes, by default:** the copy goes into RAM. It is fast while the file fits the buffer (1 GB, less on PCs with little RAM); beyond that it runs at upload speed. Until Telegram confirms, keep the PC on | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache | Uploads from the original files; no drive in File Explorer (WebDAV optional) |
 | Installer download | **about 13 MB** | about 138 MB | about 35 MB |
 | RAM at idle (Task Manager "Memory", before sign-in) | **about 14 MB** | about 32 MB | about 43 MB |
