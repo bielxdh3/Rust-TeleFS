@@ -36,6 +36,7 @@ import io.github.bielxdh3.telefs.upload.UploadHost
 import io.github.bielxdh3.telefs.upload.UploadService
 import io.github.bielxdh3.telefs.upload.askForUploadNotifications
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Locale
 
@@ -149,6 +150,23 @@ class MainActivity : ComponentActivity() {
         viewModel.model.saving(id, document.toString()) { saveDocument(app, id, document, from) }
     }
 
+    private val zipPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val document = result.data?.data?.takeIf { result.resultCode == RESULT_OK }
+            ?: return@registerForActivityResult
+        val app = applicationContext
+        // Closed behind the picker, what the ZIP was of is gone: the empty file it made goes too.
+        if (!viewModel.model.zipAsked) return@registerForActivityResult dropPartialDocument(app, document.toString(), 1)
+        if (viewModel.lock(this).locked) {
+            viewModel.model.zipTo(document.toString()) { throw IOException("The app is locked") }
+            return@registerForActivityResult
+        }
+        val access = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { app.contentResolver.takePersistableUriPermission(document, access) }
+        viewModel.model.zipTo(document.toString()) { write ->
+            fillDocument(app, document) { write(FileOutputStream(it.fileDescriptor)) }
+        }
+    }
+
     // Android 10's way to ask for the screen lock. With no one waiting, the activity that asked was
     // destroyed behind that screen: a confirmed owner is still let in, or the app would ask for ever.
     private val screenLock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -188,6 +206,13 @@ class MainActivity : ComponentActivity() {
             } catch (_: ActivityNotFoundException) {
                 viewModel.saving = null
                 viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
+            }
+        }
+        viewModel.model.onSaveZip = { name ->
+            try {
+                zipPicker.launch(createDocument(name))
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(this, R.string.download_no_app, Toast.LENGTH_LONG).show()
             }
         }
         viewModel.model.onOpenDownload = { openDocument(this, it.document, it.name) }

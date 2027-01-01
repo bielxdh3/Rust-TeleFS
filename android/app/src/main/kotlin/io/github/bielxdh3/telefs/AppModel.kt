@@ -15,6 +15,9 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.Job
 import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.Dispatchers
@@ -213,6 +216,8 @@ data class AppState(
     /** The open file was tapped in the gallery: back leads there. */
     val fromGallery: Boolean = false,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
+    val zip: ZipWork? = null,
+    val zipNote: ZipNote? = null,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -635,7 +640,7 @@ class AppModel(
     }
 
     /** Something here is at work on the open drive. */
-    val busy get() = asking || backingUp || unzip.running || state.keeping != null || sending.values.any { it.cancel != null } || refreshing > 0
+    val busy get() = asking || backingUp || unzip.running || state.keeping != null || sending.values.any { it.cancel != null } || refreshing > 0 || zipping != null
 
     /**
      * Whether the drive open now is the one on the screen. A background run may have opened another:
@@ -737,6 +742,202 @@ class AppModel(
             change { sent.getOrThrow() }
             queue()
             onUploadAction(true)
+        }
+    }
+
+    /** The ZIP being made in the drive: one at a time. */
+    private var zipping: Zipping? = null
+
+    private class Zipping(val job: Job, val cancel: Cancellation)
+
+    /** What a ZIP is to be made of, fixed when it is asked for. */
+    private class ZipPlan(val name: String, val items: List<ZipItem>, val verify: () -> Unit)
+
+    /** The [ids] of the open drive [from], and what proves at the end that none changed meanwhile. */
+    private fun drivePlan(from: Repository, ids: Set<Int>, around: String, cancel: Cancellation): ZipPlan {
+        val entries = from.entries
+        val read = mutableListOf<Entry>()
+        val items = driveZip(entries, ids) { file ->
+            read += file
+            from.contents(file, cancel)
+        }
+        if (items.isEmpty()) throw java.io.IOException("Nothing to zip")
+        // One is named after itself, several after the folder they are in, or the drive.
+        val one = entries.filter { it.id in ids }.singleOrNull()
+        val stem = one?.let { if (it.isFolder) it.name else it.name.substringBeforeLast('.').ifEmpty { it.name } }
+            ?: around
+        return ZipPlan("$stem.zip", items) {
+            val now = from.entries.associateBy { it.id }
+            for ((file, item) in read.zip(items.filter { it.open != null })) {
+                val there = now[file.id]
+                if (there == null || there.size != file.size || there.changedMs != file.changedMs) throw ZipFailed(item.path)
+            }
+        }
+    }
+
+    /** The phone's folder [tree]; listed again at the end, to find what changed meanwhile. */
+    private fun phonePlan(tree: String, name: String): ZipPlan {
+        val (files, folders) = phone.everything(tree)
+        val sources = mutableListOf<String>()
+        val items = phoneZip(name, files, folders) { source ->
+            sources += source
+            phone.open(source)
+        }
+        return ZipPlan("$name.zip", items) {
+            val now = phone.everything(tree).first.associate { it.source to it.stamp }
+            val before = files.associate { it.source to it.stamp }
+            for ((source, item) in sources.zip(items.filter { it.open != null })) {
+                if (now[source] != before[source]) throw ZipFailed(item.path)
+            }
+        }
+    }
+
+    /** Puts the ZIP [plan] describes into [parent] of the open drive, or beside what [ids] name. */
+    private fun zipIntoDrive(parent: () -> Int?, plan: (Repository, Cancellation) -> ZipPlan) {
+        if (state.screen != Screen.Main || state.readOnly || state.demo || zipping != null) return
+        val mine = session0
+        val drive = state.drive
+        val cancel = newCancellation()
+        fun here() = session0 === mine
+        set(state.copy(zip = ZipWork("", 0, 0), zipNote = null))
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            var note: ZipNote? = null
+            var made = false
+            try {
+                if (!takenBack()) return@launch setCatalogError(true)
+                // Held: another drive opened meanwhile gets nothing of this one, and gives nothing.
+                val held = repository.held()
+                val into = parent()
+                fun why(failure: Throwable) = ZipNote((failure as? ZipFailed)?.path.orEmpty())
+                val (planned, name) = attempt {
+                    val planned = plan(held, cancel)
+                    val taken = held.entries.filter { it.parent == into }.map { it.name.lowercase() }.toSet()
+                    planned to freeName(driveName(planned.name), taken)
+                }.getOrElse {
+                    note = why(it)
+                    return@launch
+                }
+                val missing = zipEstimate(planned.items) - room()
+                if (missing > 0) {
+                    note = ZipNote(missing = missing)
+                    return@launch
+                }
+                val total = planned.items.sumOf { it.size }
+                if (here()) set(state.copy(zip = ZipWork(name, 0, total)))
+                var percent = 0L
+                fun report(done: Long) {
+                    val now = if (total == 0L) 100 else done * 100 / total
+                    if (now == percent) return
+                    percent = now
+                    scope.launch { if (here() && state.zip != null) set(state.copy(zip = ZipWork(name, done, total))) }
+                }
+                val sent = attempt {
+                    val job = currentCoroutineContext().job
+                    ZipStream(planned.items, { job.isActive }, ::report, planned.verify).use {
+                        held.destination().add(into, name, it)
+                    }
+                    made = true
+                }
+                note = sent.exceptionOrNull()?.let(::why)
+            } finally {
+                zipping = null
+                cancel.close()
+                if (here()) {
+                    set(state.copy(zip = null, zipNote = note.takeIf { state.drive == drive }))
+                    if (made) {
+                        change()
+                        queue()
+                        onUploadAction(true)
+                    }
+                }
+            }
+        }
+        zipping = Zipping(job, cancel)
+        job.start()
+    }
+
+    /** What a ZIP of several is named after: read on the main thread, before the listing. */
+    private val zipAround get() = state.folder?.name ?: state.drive?.name.orEmpty()
+
+    /** The [ids] as one ZIP in the drive, beside them. */
+    fun makeZip(ids: Set<Int>) {
+        val one = state.entries.filter { it.id in ids }.singleOrNull()
+        val parent = if (one != null) one.parent else state.folderId
+        val around = zipAround
+        set(state.copy(selected = emptySet()))
+        zipIntoDrive({ parent }) { from, cancel -> drivePlan(from, ids, around, cancel) }
+    }
+
+    /** The phone's folder [tree] as one file "name.zip" in the open folder. */
+    fun zipFolder(tree: String, name: String) {
+        val into = state.folderId
+        select(Tab.Uploads)
+        zipIntoDrive({ into }) { _, _ -> phonePlan(tree, name) }
+    }
+
+    fun cancelZip() {
+        val running = zipping ?: return
+        running.job.cancel()
+        running.cancel.cancel()
+    }
+
+    fun dismissZipNote() = set(state.copy(zipNote = null))
+
+    /** Asks the system where to save a ZIP of this name. */
+    var onSaveZip: (String) -> Unit = {}
+
+    private class ZipDownload(val plan: ZipPlan, val cancel: Cancellation)
+
+    /** The ZIP the system is choosing a place for. */
+    private var asked: ZipDownload? = null
+
+    fun askZipDownload(ids: Set<Int>) {
+        if (state.screen != Screen.Main || state.demo) return
+        if (!onScreen()) return refuse()
+        val around = zipAround
+        set(state.copy(selected = emptySet(), zipNote = null))
+        val mine = session0
+        val cancel = newCancellation()
+        scope.launch {
+            val planned = attempt { drivePlan(repository.held(), ids, around, cancel) }.getOrNull()
+            if (session0 !== mine) return@launch
+            if (planned == null) return@launch set(state.copy(zipNote = ZipNote("")))
+            asked = ZipDownload(planned, cancel)
+            onSaveZip(planned.name)
+        }
+    }
+
+    /** False when the app was closed behind the system's picker and the request is gone. */
+    val zipAsked get() = asked != null
+
+    /** Writes the ZIP asked for into [document]; [save] leaves nothing behind when it throws. */
+    fun zipTo(document: String, save: suspend (suspend (java.io.OutputStream) -> Unit) -> Unit) {
+        val download = asked ?: return
+        asked = null
+        val mine = session0
+        val total = zipEstimate(download.plan.items)
+        saving(-1, document, download.plan.name to total) {
+            save { out ->
+                val control = currentCoroutineContext()[SaveControl]
+                try {
+                    // Already off the main thread, as every save is.
+                    val job = currentCoroutineContext().job
+                    ZipStream(download.plan.items, { job.isActive }, verify = download.plan.verify).use { zip ->
+                        val piece = ByteArray(1 shl 16)
+                        while (true) {
+                            val read = zip.read(piece)
+                            if (read < 0) break
+                            out.write(piece, 0, read)
+                            control?.step(zip.done)
+                        }
+                    }
+                } catch (failure: ZipFailed) {
+                    scope.launch { if (session0 === mine) set(state.copy(zipNote = ZipNote(failure.path))) }
+                    throw failure
+                } finally {
+                    download.cancel.close()
+                }
+            }
         }
     }
 
@@ -1470,15 +1671,19 @@ class AppModel(
     }
 
     /** Fills the place picked for file [id]; [write] leaves nothing behind when it throws. */
-    fun saving(id: Int, document: String = "", write: suspend () -> Unit) {
+    fun saving(
+        id: Int,
+        document: String = "",
+        listing: Pair<String, Long>? = state.entries.find { it.id == id }?.let { it.name to it.size },
+        write: suspend () -> Unit,
+    ) {
         val mine = session0
         val drive = listedDrive
         val key = nextDownload++
         val control = SaveControl { done -> scope.launch { download(key) { it.copy(done = done) } } }
         // Listed once there is a document to fill; without one the save only reports its failure.
-        val file = state.entries.find { it.id == id }
-        if (file != null && document.isNotEmpty()) {
-            set(state.copy(downloads = state.downloads + Download(key, file.name, file.size, document)))
+        if (listing != null && document.isNotEmpty()) {
+            set(state.copy(downloads = state.downloads + Download(key, listing.first, listing.second, document)))
         }
         val job = scope.launch {
             val result = attempt { withContext(control) { write() } }
@@ -1718,6 +1923,8 @@ class AppModel(
 
     fun signOut() {
         unzip.close()
+        cancelZip()
+        asked = null
         dropAccountCopies()
         place = null
         preparing = null

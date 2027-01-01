@@ -30,6 +30,9 @@ fun interface PhoneFolders {
     /** Deletes the file whose [PhoneFile.source] this is. */
     fun delete(source: String) = Unit
 
+    /** Every file and folder under [tree]; throws when one of them does not list. */
+    fun everything(tree: String): Pair<List<PhoneFile>, List<String>> = files(tree) to emptyList()
+
     /** The content of the file whose [PhoneFile.source] this is. */
     fun open(source: String): java.io.InputStream = throw java.io.IOException("The file did not open")
 }
@@ -74,7 +77,7 @@ private const val ROOT = "Backup"
 private const val SETTLED_MS = 10_000L
 
 /** Android's media store renames what the gallery deletes, and what an app has not finished saving. */
-private fun passing(path: String) =
+internal fun passing(path: String) =
     path.split('/').any { it.startsWith(".trashed-") || it.startsWith(".pending-") }
 
 /** The ids of the recycle bin's folder and of all in it. A deleted file keeps its number there. */

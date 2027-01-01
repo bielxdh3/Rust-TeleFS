@@ -282,6 +282,37 @@ class BridgeRepository(
         }
     }
 
+    override fun contents(file: Entry, cancel: Cancellation): InputStream {
+        val drive = openId
+        if (kept != null && drive != null) {
+            kept.open(drive, file.id, file.size, file.changedMs)?.let { return it }
+        }
+        val open = drive().open(file.id.toULong())
+        return object : InputStream() {
+            private var offset = 0uL
+
+            override fun read(): Int {
+                val one = ByteArray(1)
+                return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len == 0) return 0
+                // The bridge blocks on the network: this is not for the main thread.
+                val bytes = runBlocking { open.readAt(offset, minOf(len, CHUNK).toUInt(), cancel) }
+                if (bytes.isEmpty()) return -1
+                bytes.copyInto(b, off)
+                offset += bytes.size.toULong()
+                return bytes.size
+            }
+
+            override fun close() {
+                runCatching { open.closeFile() }
+                open.close()
+            }
+        }
+    }
+
     /** Writes the drive file [id] into [dest]. */
     suspend fun export(id: Int, dest: ParcelFileDescriptor) {
         val drive = openId

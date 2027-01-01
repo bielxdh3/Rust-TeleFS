@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="zip">ZIP</string>
+    <string name="zip_make">Make a ZIP</string>
+    <string name="zip_download">Download as ZIP</string>
+    <string name="zip_files">File by file</string>
+    <string name="zip_one">As one ZIP</string>
+    <string name="zip_preparing">Preparing the ZIP…</string>
+    <string name="zip_making">Making %1$s · %2$d%%</string>
+    <string name="zip_no_room">Not enough space for the ZIP: %1$s missing.</string>
+    <string name="zip_failed">The ZIP could not be made.</string>
+    <string name="zip_failed_file">ZIP not made: %1$s changed or could not be read.</string>
+    <string name="zip_close">OK</string>
+</resources>

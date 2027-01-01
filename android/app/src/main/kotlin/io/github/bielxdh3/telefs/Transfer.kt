@@ -105,7 +105,16 @@ class DocumentOccupied : IOException("The document is not empty")
  * Fills the document the system created with the file [id] of the drive [from]. A failed copy does
  * not leave a partial one.
  */
-suspend fun saveDocument(context: Context, id: Int, document: Uri, from: String? = null) {
+suspend fun saveDocument(context: Context, id: Int, document: Uri, from: String? = null) =
+    fillDocument(context, document) {
+        // Ids are the drive's own: on another drive this one is some other file.
+        val held = ExportHost.hold()
+        if (from != null && from != held.drive) throw IOException("Another drive is open")
+        held.exporter.export(id, it)
+    }
+
+/** Fills a document the system created with what [write] puts in it, or leaves nothing of it. */
+suspend fun fillDocument(context: Context, document: Uri, write: suspend (ParcelFileDescriptor) -> Unit) {
     val resolver = context.contentResolver
     // "Save as" lets the user pick a file that exists: what is in it is never written over.
     val first = try {
@@ -117,12 +126,7 @@ suspend fun saveDocument(context: Context, id: Int, document: Uri, from: String?
     // Outside the try: a document that does not open was not written to.
     val dest = resolver.openFileDescriptor(document, "wt") ?: throw IOException("The document did not open")
     try {
-        dest.use {
-            // Ids are the drive's own: on another drive this one is some other file.
-            val held = ExportHost.hold()
-            if (from != null && from != held.drive) throw IOException("Another drive is open")
-            held.exporter.export(id, it)
-        }
+        dest.use { write(it) }
     } catch (failure: Throwable) {
         val deleted = runCatching { DocumentsContract.deleteDocument(resolver, document) }.getOrDefault(false)
         // Not every provider deletes: then at least leave it empty.
