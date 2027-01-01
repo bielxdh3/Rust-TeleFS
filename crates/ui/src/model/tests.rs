@@ -4,7 +4,7 @@ use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
     AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatImportOptions, ChatInfo, ChatKind,
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, DriveTransfers, ErrorBody, FolderChannelInfo,
-    FolderSyncState, ImportedChatInfo, UpdateInfo, WriteMode,
+    FolderSyncState, ImportedChatInfo, RecoveryChange, RecoveryInfo, UpdateInfo, WriteMode,
 };
 use telefs_ipc::protocol::{CacheRetention, RetentionUnit};
 
@@ -3933,4 +3933,241 @@ fn dismissing_the_lost_files_tells_the_agent() {
         r.sent()
             .contains(&RequestBody::DismissLostFiles { drive: "d1".into() })
     );
+}
+
+fn encrypted(state: DriveState) -> DriveInfo {
+    DriveInfo {
+        encrypted: true,
+        ..drive("d1", state)
+    }
+}
+
+fn recovery_of(key: bool, this_pc: bool, both: bool) -> RecoveryInfo {
+    RecoveryInfo { key, this_pc, both }
+}
+
+fn recovery_reply(info: RecoveryInfo, made: Option<&str>) -> Result<ResponseBody, ReplyError> {
+    Ok(ResponseBody::Recovery {
+        info,
+        key: made.map(Secret::new),
+    })
+}
+
+fn get_recovery() -> RequestBody {
+    RequestBody::GetRecovery { drive: "d1".into() }
+}
+
+fn set_recovery(change: RecoveryChange) -> RequestBody {
+    RequestBody::SetRecovery {
+        drive: "d1".into(),
+        password: Secret::new("the password"),
+        change,
+    }
+}
+
+fn type_password(r: &mut Rig) {
+    let Some(Dialog::Recovery { password, .. }) = &mut r.c.model.dialog else {
+        panic!("{:?}", r.c.model.dialog)
+    };
+    *password = SecretText("the password".into());
+}
+
+/// The settings of a mounted drive's recovery, with what the agent says is on.
+fn recovery_settings(info: RecoveryInfo) -> Rig {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Mounted)]);
+    r.act(Action::AskRecovery("d1".into()));
+    assert_eq!(r.take_sent(), vec![get_recovery()]);
+    r.reply(|b| *b == get_recovery(), recovery_reply(info, None));
+    r
+}
+
+#[test]
+fn a_recovery_key_is_shown_once_and_stays_until_it_was_written_down() {
+    let mut r = recovery_settings(recovery_of(false, false, false));
+    r.act(Action::SubmitRecovery(RecoveryChange::NewKey));
+    assert!(r.sent().is_empty(), "every set-up needs the password");
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Recovery { error: Some(_), .. })
+    ));
+    type_password(&mut r);
+    r.act(Action::SubmitRecovery(RecoveryChange::NewKey));
+    assert_eq!(r.take_sent(), vec![set_recovery(RecoveryChange::NewKey)]);
+    r.reply(
+        |b| matches!(b, RequestBody::SetRecovery { .. }),
+        recovery_reply(recovery_of(true, false, false), Some("AAAA-BBBB")),
+    );
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::RecoveryKey { written: false, .. })
+    ));
+    assert!(!format!("{:?}", r.m()).contains("AAAA-BBBB"));
+
+    // Not lost to Cancel, to the window's X, or to the agent going away.
+    r.effects();
+    r.act(Action::CloseDialog);
+    r.act(Action::CloseRequested);
+    assert!(r.effects().is_empty(), "the window stays open");
+    r.incoming(Incoming::Disconnected { reason: "x".into() });
+    assert!(matches!(&r.m().dialog, Some(Dialog::RecoveryKey { .. })));
+    r.act(Action::CopyRecoveryKey);
+    let copied = Effect::CopySecret(Secret::new("AAAA-BBBB"));
+    assert!(r.effects().contains(&copied));
+
+    let Some(Dialog::RecoveryKey { written, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *written = true;
+    r.act(Action::CloseDialog);
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn requiring_both_warns_before_anything_is_sent() {
+    let mut r = recovery_settings(recovery_of(true, true, false));
+    type_password(&mut r);
+    let both = RecoveryChange::RequireBoth(true);
+    r.act(Action::SubmitRecovery(both));
+    assert!(r.sent().is_empty());
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Recovery { ask_both: true, .. })
+    ));
+    r.act(Action::SubmitRecovery(both));
+    assert_eq!(r.take_sent(), vec![set_recovery(both)]);
+    r.reply(
+        |b| matches!(b, RequestBody::SetRecovery { .. }),
+        server(ErrorCode::Locked, "wrong password"),
+    );
+    let Some(Dialog::Recovery {
+        password,
+        error: Some(error),
+        ..
+    }) = &r.m().dialog
+    else {
+        panic!("{:?}", r.m().dialog)
+    };
+    assert!(error.contains("current password"), "{error}");
+    assert!(password.is_empty(), "a refused password is wiped");
+}
+
+#[test]
+fn a_forgotten_password_is_offered_only_when_recovery_is_set_up() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Locked)]);
+    r.act(Action::AskUnlock("d1".into()));
+    assert_eq!(r.take_sent(), vec![get_recovery()]);
+    let nothing = recovery_of(false, false, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(nothing, None));
+    assert_eq!(r.m().offered_recovery("d1"), None);
+
+    r.act(Action::CloseDialog);
+    r.act(Action::AskUnlock("d1".into()));
+    let key_only = recovery_of(true, false, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(key_only, None));
+    assert_eq!(r.m().offered_recovery("d1"), Some(key_only));
+    r.act(Action::AskRecover("d1".into()));
+    r.mark();
+
+    let fill = |r: &mut Rig, k: &str, n: &str, c: &str| {
+        let Some(Dialog::Recover {
+            key, new, confirm, ..
+        }) = &mut r.c.model.dialog
+        else {
+            panic!("{:?}", r.c.model.dialog)
+        };
+        *key = SecretText(k.into());
+        *new = SecretText(n.into());
+        *confirm = SecretText(c.into());
+    };
+    for (key, new, confirm) in [
+        ("", "new password", "new password"),
+        ("the key", "short", "short"),
+        ("the key", "new password", "other password"),
+    ] {
+        fill(&mut r, key, new, confirm);
+        r.act(Action::SubmitRecover);
+        assert!(r.sent().is_empty(), "{key:?} {new:?} {confirm:?}");
+    }
+    fill(&mut r, "the key", "new password", "new password");
+    r.act(Action::SubmitRecover);
+    let recover = RequestBody::RecoverDrive {
+        drive: "d1".into(),
+        key: Some(Secret::new("the key")),
+        new: Secret::new("new password"),
+    };
+    assert_eq!(r.take_sent(), vec![recover]);
+    let sent = |b: &RequestBody| matches!(b, RequestBody::RecoverDrive { .. });
+    r.reply(
+        sent,
+        server(
+            ErrorCode::Locked,
+            "that recovery key does not open this drive",
+        ),
+    );
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Recover { error: Some(_), .. })
+    ));
+
+    fill(&mut r, "the key", "new password", "new password");
+    r.act(Action::SubmitRecover);
+    r.reply(
+        sent,
+        Ok(ResponseBody::Drive(encrypted(DriveState::Stopped))),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.m().drives[0].state, DriveState::Stopped);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Success);
+}
+
+#[test]
+fn a_pc_that_is_trusted_needs_no_recovery_key() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Locked)]);
+    r.act(Action::AskUnlock("d1".into()));
+    let this_pc = recovery_of(false, true, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(this_pc, None));
+    r.act(Action::AskRecover("d1".into()));
+    r.mark();
+    let Some(Dialog::Recover { new, confirm, .. }) = &mut r.c.model.dialog else {
+        panic!("{:?}", r.c.model.dialog)
+    };
+    *new = SecretText("new password".into());
+    *confirm = SecretText("new password".into());
+    r.act(Action::SubmitRecover);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: None,
+            new: Secret::new("new password"),
+        }]
+    );
+}
+
+#[test]
+fn a_password_that_does_not_open_an_adopted_drive_offers_recovery() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskEnableEncryption("d1".into()));
+    let Some(Dialog::EnableEncryption {
+        password,
+        confirm,
+        understood,
+        ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    *password = SecretText("not the password".into());
+    *confirm = SecretText("not the password".into());
+    *understood = true;
+    r.act(Action::SubmitEnableEncryption);
+    r.mark();
+    r.reply(
+        |b| matches!(b, RequestBody::SetEncryption { .. }),
+        server(ErrorCode::Locked, "wrong password"),
+    );
+    assert_eq!(r.take_sent(), vec![get_recovery()]);
+    let key_only = recovery_of(true, false, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(key_only, None));
+    assert_eq!(r.m().offered_recovery("d1"), Some(key_only));
 }

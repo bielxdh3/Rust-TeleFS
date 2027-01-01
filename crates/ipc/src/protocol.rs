@@ -1586,6 +1586,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_messages_cross_the_wire_and_keep_their_secrets() {
+        let set = RequestBody::SetRecovery {
+            drive: "d1".into(),
+            password: Secret::new("pw-secret"),
+            change: RecoveryChange::RequireBoth(true),
+        };
+        let recover = RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: Some(Secret::new("KEY-SECRET")),
+            new: Secret::new("new-secret"),
+        };
+        for body in [
+            RequestBody::GetRecovery { drive: "d1".into() },
+            set,
+            recover,
+        ] {
+            let wire = serde_json::to_string(&body).unwrap();
+            assert_eq!(serde_json::from_str::<RequestBody>(&wire).unwrap(), body);
+            assert!(body.validate().is_ok(), "{body:?}");
+            let shown = format!("{body:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("SECRET"),
+                "{shown}"
+            );
+        }
+        let long = Secret::new("x".repeat(MAX_SECRET + 1));
+        let refused = RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: Some(long.clone()),
+            new: Secret::new("new-password"),
+        };
+        assert!(refused.validate().is_err());
+        let reply = ResponseBody::Recovery {
+            info: RecoveryInfo::default(),
+            key: Some(Secret::new("KEY-SECRET")),
+        };
+        assert!(!format!("{reply:?}").contains("KEY-SECRET"));
+    }
+
+    #[test]
+    fn a_secret_is_wiped_when_it_goes() {
+        fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wipes_on_drop::<Secret>();
+        let mut secret = Secret::new("pw-secret");
+        zeroize::Zeroize::zeroize(&mut secret);
+        assert_eq!(secret.expose(), "");
+    }
+
+    #[test]
     fn debug_never_shows_secrets() {
         let r = Request {
             v: PROTOCOL_VERSION,
