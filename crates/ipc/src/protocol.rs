@@ -1020,6 +1020,7 @@ impl RequestBody {
                 }
             }
             Status
+            | GetSpeedLimits
             | CheckForUpdates
             | ListDrives
             | AuthStatus
