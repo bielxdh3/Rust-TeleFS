@@ -20,6 +20,7 @@ import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
 import uniffi.telefs_android_bridge.DriveKeyStore
+import uniffi.telefs_android_bridge.DriveLeftovers
 import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.FoundDrive
@@ -220,6 +221,25 @@ internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
 
     override fun discover(cancel: Cancellation) = emptyList<FoundDrive>()
 
+    /** The code the next removal or deletion is refused with. */
+    var refusal: String? = null
+    val takenOff = mutableListOf<String>()
+
+    override fun shared(id: String, cancel: Cancellation) = false
+
+    override fun removeFromPhone(id: String, leftovers: DriveLeftovers, cancel: Cancellation) =
+        takeOff("remove", id, leftovers)
+
+    override fun deleteEverywhere(id: String, leftovers: DriveLeftovers, cancel: Cancellation) =
+        takeOff("delete", id, leftovers)
+
+    private fun takeOff(how: String, id: String, leftovers: DriveLeftovers) {
+        refusal?.let { throw BridgeException.Failed(it, null) }
+        leftovers.remove(id)
+        records.removeAll { it.id == id }
+        takenOff += "$how $id"
+    }
+
     var synced = SyncState.UP_TO_DATE
     var syncs = 0
 
@@ -306,7 +326,8 @@ private class FakePhone : PhoneFolders {
     override fun files(tree: String): List<PhoneFile> {
         looked++
         if (gone) throw java.io.IOException("The card is out")
-        return names.map { PhoneFile(it, 1, modified, "$tree/$it") }
+        // As on a phone, a deleted file is not listed again.
+        return names.map { PhoneFile(it, 1, modified, "$tree/$it") }.filterNot { it.source in deleted }
     }
 
     override fun open(source: String): ByteArrayInputStream {
@@ -619,6 +640,37 @@ class RealAccountTest {
         model.backUp()
 
         assertEquals(emptyList<String>(), phone.deleted)
+    }
+
+    @Test
+    fun aLargeFileThatFinishesWhileAnotherDriveIsOpenIsStillDeletedByItsMoveFolder() {
+        val model = AppModel(
+            repository = repository,
+            executor = OpenDriveExecutor(),
+            login = login,
+            backups = backups,
+            phone = phone,
+            room = { 0 },
+            sends = sends,
+        )
+        registry.records += DriveRecord("b", "b", 1L, 2L, false)
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        drive.importedSize = 1uL
+        backups.folders = listOf(BackupFolder(repository.openDrive!!, "content://camera", "Camera", move = true))
+        val sent = CompletableDeferred<Unit>()
+        drive.importing = { sent.await() }
+        model.backUp()
+
+        registry.current = FakeDrive()
+        model.openDrive(1)
+        sent.complete(Unit)
+        registry.current = drive
+        model.openDrive(2)
+        model.backUp()
+
+        assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
     }
 
     @Test

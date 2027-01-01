@@ -233,7 +233,7 @@ private fun Main(
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
-            if (state.viewer != null) ViewerScreen(model, state.viewer)
+            if (state.viewer != null) ViewerScreen(model, state.viewer, state, state.handOutNote)
             else if (state.trash != null) TrashScreen(model, state)
             else when (state.tab) {
                 Tab.Home -> HomeScreen(model, state)

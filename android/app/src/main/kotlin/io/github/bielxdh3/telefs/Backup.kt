@@ -42,6 +42,11 @@ interface BackupStore {
     fun sent(folder: BackupFolder, path: String): String?
 
     fun mark(folder: BackupFolder, path: String, stamp: String)
+
+    /** The drive is gone from this phone: what was chosen for it goes too. */
+    fun forget(drive: String) {
+        folders = folders.filterNot { it.drive == drive }
+    }
 }
 
 /** Nothing chosen: backup is off. */

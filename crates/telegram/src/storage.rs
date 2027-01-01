@@ -701,7 +701,7 @@ async fn fetch_cell_into<T: Transport>(
     let mut dc = None;
     let limit = inner.cfg.speed_limits.as_deref().filter(|_| limited);
     inner
-        .wait_turn(limit.map(|l| &l.download), fetch.limit as u64)
+        .wait_turn(limit.map(|l| &l.download), fetch.limit)
         .await?;
     // a getFile the server never answers is cut at this time and sent again, like the metadata calls
     let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, fetch.limit as usize);

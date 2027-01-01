@@ -201,6 +201,8 @@ class MainActivity : ComponentActivity() {
                 viewModel.model.backUp()
                 viewModel.updater(this).shown(true)
             } else if (event == Lifecycle.Event.ON_STOP) {
+                // A folder switched to offline while the app was open needs the job.
+                BackgroundBackup.ensure(this)
                 viewModel.updater(this).shown(false)
             }
         })
@@ -211,8 +213,13 @@ class MainActivity : ComponentActivity() {
             val from = viewModel.model.screenKey
             viewModel.model.sharing(file) { shareCopy(app, file.id, name, held, from) }
         }
+        viewModel.model.onCopy = { copyImage(app, it) }
         viewModel.model.hasDefaultApp = { hasDefaultApp(app, it) }
         viewModel.model.onSignOut = {
+            viewModel.ready = null
+            deleteShares(app, 0)
+        }
+        viewModel.model.onDriveGone = {
             viewModel.ready = null
             deleteShares(app, 0)
         }
@@ -281,7 +288,11 @@ class MainActivity : ComponentActivity() {
         if (!copy.exists()) return
         // The hour the receiver has starts now.
         copy.parentFile?.setLastModified(System.currentTimeMillis())
-        if (viewModel.model.viewing) viewCopy(this, copy) else sendCopy(this, copy)
+        when {
+            viewModel.model.copying -> viewModel.model.putOnClipboard(copy)
+            viewModel.model.viewing -> viewCopy(this, copy)
+            else -> sendCopy(this, copy)
+        }
     }
 
     /** Reports on the main thread whether there is a network to reach Telegram with. */
