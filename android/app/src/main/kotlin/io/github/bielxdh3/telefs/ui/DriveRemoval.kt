@@ -58,6 +58,7 @@ fun DriveRemoval(model: AppModel, state: AppState, drive: Drive) {
             RemoveNote.Unsent -> R.string.drive_remove_failed
             RemoveNote.Unreachable -> R.string.drive_remove_offline
             RemoveNote.Busy -> R.string.drive_remove_busy
+            RemoveNote.InUse -> R.string.drive_delete_in_use
             RemoveNote.Failed -> R.string.drive_remove_failed
             null -> null
         }
