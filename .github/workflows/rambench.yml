@@ -1,0 +1,54 @@
+name: rambench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rust/12-sonnet-rambench]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [telefs, telegramdrive, tele2drive]
+        run: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./scripts/rambench/tree.test.ps1
+        shell: pwsh
+      - run: ./scripts/rambench/rambench.ps1 -App ${{ matrix.app }} -Run ${{ matrix.run }}
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: part-${{ matrix.app }}-${{ matrix.run }}
+          path: rambench-out
+
+  csv:
+    needs: measure
+    if: always()
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          foreach ($kind in 'summary', 'processes') {
+            Get-ChildItem parts -Filter "$kind-*.csv" | Sort-Object Name | ForEach-Object { Import-Csv $_ } |
+              Export-Csv "out/ram-idle-$kind.csv" -NoTypeInformation
+          }
+          Copy-Item parts/*.png out/
+          Get-Content out/ram-idle-summary.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ram-idle
+          path: out
