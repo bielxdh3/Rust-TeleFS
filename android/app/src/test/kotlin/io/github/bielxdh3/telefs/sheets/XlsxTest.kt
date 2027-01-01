@@ -238,4 +238,23 @@ class XlsxTest {
             first(file).leftOut,
         )
     }
+
+    // "m2" is not "m²": raised and lowered runs are marked apart from the rest.
+    @Test
+    fun raisedAndLoweredRunsAreMarkedInSharedAndInlineStrings() {
+        fun run(text: String, align: String? = null) =
+            "<r>" + align?.let { """<rPr><vertAlign val="$it"/></rPr>""" }.orEmpty() + "<t>$text</t></r>"
+        val several = run("10") + run("6", "superscript") + run(" H") + run("2", "subscript") + run("O")
+        val row = """<row><c t="s"><v>0</v></c><c t="inlineStr"><is>${run("m") + run("2", "superscript")}</is></c>
+            <c t="s"><v>1</v></c><c t="str"><v>a_xFDD0_b</v></c></row>"""
+        xlsx(file, listOf("S" to worksheet(row)), "<si>$several</si><si>${run("x") + run("1", "baseline")}</si>")
+        val sheet = first(file)
+        // A cell's own text cannot pass for a mark.
+        assertEquals(
+            listOf("10\uFDD06\uFDD2 H\uFDD12\uFDD2O", "m\uFDD02\uFDD2", "x1", "ab"),
+            (0..3).map { sheet.text(0, it) },
+        )
+        // The marks take no room on screen.
+        assertEquals(6, sheet.longest[0])
+    }
 }

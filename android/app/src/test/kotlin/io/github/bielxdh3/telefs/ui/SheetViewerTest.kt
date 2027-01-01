@@ -135,4 +135,13 @@ class SheetViewerTest {
         rule.onNodeWithContentDescription("Row 2, column A: 2").assertDoesNotExist()
         rule.onNodeWithText("This sheet has hidden rows or columns.").assertExists()
     }
+
+    // Two runs of a raised "1" and "0" are one power, and what follows does not join it.
+    @Test
+    fun aRaisedNumberIsReadAsAPower() {
+        val up = """<rPr><vertAlign val="superscript"/></rPr>"""
+        val cell = """<c r="A1" t="inlineStr"><is><r><t>10</t></r><r>$up<t>1</t></r><r>$up<t>0</t></r><r><t>m</t></r></is></c>"""
+        open(xlsx(temp("book.xlsx"), listOf("S" to worksheet("""<row r="1">$cell</row>"""))))
+        waitForCell("Row 1, column A: 10^10 m")
+    }
 }
