@@ -436,6 +436,20 @@ class DocxTest {
         assertEquals(listOf("[EQUATION]", "[EQUATION]"), marked(blocks))
     }
 
+    // The author's own mark, as a dagger, is the text after the reference: the note gets the same one.
+    @Test
+    fun aNoteWithItsOwnMarkKeepsIt() {
+        val blocks = read(
+            """<w:p><w:r><w:footnoteReference w:customMarkFollows="1" w:id="1"/><w:t>†</w:t></w:r></w:p>""",
+            extra = mapOf(
+                "word/footnotes.xml" to
+                    """<w:footnotes xmlns:w="$W"><w:footnote w:id="1">${p("mine")}</w:footnote></w:footnotes>""".toByteArray(),
+            ),
+        )
+        assertEquals(listOf("†", "mine"), texts(blocks))
+        assertEquals(listOf(null, "†"), paragraphs(blocks).map { it.marker })
+    }
+
     @Test
     fun aPictureOutsideARunIsNotLost() {
         val blocks = read(
