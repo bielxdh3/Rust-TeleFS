@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlin.coroutines.ContinuationInterceptor
+import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -299,6 +300,9 @@ class AppModel(
     /** Milliseconds, to time a send. */
     private val clock: () -> Long = System::currentTimeMillis,
     private val newCancellation: () -> Cancellation = { Cancellation() },
+    /** Milliseconds that only go forward, for the player's sleep timer. */
+    private val uptime: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val random: Random = Random.Default,
 ) {
     var state = signedOut()
         private set
