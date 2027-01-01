@@ -3232,8 +3232,10 @@ fn load_from_files(r: &mut Rig, dir: &std::path::Path) {
     );
 }
 
+/// Regression (owner, 1.2): "Clear logs" only hid the lines on screen, and "Refresh" brought back
+/// the older ones that had not fitted on it.
 #[test]
-fn clearing_keeps_every_line_that_was_never_on_screen() {
+fn clearing_deletes_every_logged_line_not_only_those_on_screen() {
     let line = |day: &str, n: usize| {
         format!(
             "{day}T10:{:02}:{:02}.000000Z  INFO line {n}",
@@ -3242,36 +3244,40 @@ fn clearing_keeps_every_line_that_was_never_on_screen() {
         )
     };
     let dir = tempfile::tempdir().unwrap();
-    let write = |day: &str, lines: &[String]| {
+    // as the agent writes: at the end of the day's file
+    let append = |day: &str, lines: &[String]| {
+        use std::io::Write;
         let text = lines.join("\n") + "\n";
-        std::fs::write(dir.path().join(format!("agent.log.{day}")), text).unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.path().join(format!("agent.log.{day}")))
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
     };
     let mut yesterday: Vec<String> = (0..100).map(|n| line("2026-12-30", n)).collect();
     yesterday.insert(51, "  a line without a time".into());
-    let mut today: Vec<String> = (0..250).map(|n| line("2026-12-31", n)).collect();
-    write("2026-12-30", &yesterday);
-    write("2026-12-31", &today);
+    let today: Vec<String> = (0..250).map(|n| line("2026-12-31", n)).collect();
+    append("2026-12-30", &yesterday);
+    append("2026-12-31", &today);
 
     let mut r = Rig::logged_in(vec![]);
     load_from_files(&mut r, dir.path());
     assert_eq!(r.m().logs, today[50..]);
     r.act(Action::ClearLogs);
     load_from_files(&mut r, dir.path());
-    let unseen = [&yesterday[..], &today[..50]].concat();
-    assert_eq!(r.m().logs, unseen);
-
-    // a new line, then the next day's file
-    today.push(line("2026-12-31", 250));
-    write("2026-12-31", &today);
-    let tomorrow = [line("2027-01-01", 0)];
-    write("2027-01-01", &tomorrow);
-    load_from_files(&mut r, dir.path());
-    let fresh = [&unseen[..], &today[250..], &tomorrow[..]].concat();
-    assert_eq!(r.m().logs, fresh);
-
-    r.act(Action::ClearLogs);
-    load_from_files(&mut r, dir.path());
     assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // what is written afterwards shows, in the same file and in the next day's
+    let later = [line("2026-12-31", 250)];
+    append("2026-12-31", &later);
+    load_from_files(&mut r, dir.path());
+    assert_eq!(r.m().logs, later);
+    let tomorrow = [line("2027-01-01", 0)];
+    append("2027-01-01", &tomorrow);
+    load_from_files(&mut r, dir.path());
+    assert_eq!(r.m().logs, [&later[..], &tomorrow[..]].concat());
 }
 
 #[test]
