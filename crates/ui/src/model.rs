@@ -22,9 +22,9 @@ use telefs_ipc::protocol::{
     AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
     CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
     MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, NO_PASSWORD,
-    RecoveryChange, RecoveryInfo, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
-    TransferInfo, TrashItem, UploadFileState, VERSIONS_PAGE, VersionItem, VersionSettings,
-    WriteMode,
+    PASSWORD_REMOVED, RecoveryChange, RecoveryInfo, RequestBody, ResponseBody, Secret,
+    SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState, VERSIONS_PAGE, VersionItem,
+    VersionSettings, WriteMode,
 };
 use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
 
@@ -2270,8 +2270,9 @@ impl Model {
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
                     let write_buffer_mb = *write_buffer_mb;
                     let remember = *remember_password;
-                    let Some((old_name, mut options)) =
-                        self.drive(&id).map(|d| (d.name.clone(), d.options.clone()))
+                    let Some((old_name, mut options, removed)) = self
+                        .drive(&id)
+                        .map(|d| (d.name.clone(), d.options.clone(), d.password_removed))
                     else {
                         return;
                     };
@@ -2302,7 +2303,9 @@ impl Model {
                             Pending::DriveWriteBuffer(id.clone(), write_buffer_mb),
                         );
                     }
-                    if remember != options.remember_password
+                    // the checkbox is gone with the password, what was ticked in it too
+                    if !removed
+                        && remember != options.remember_password
                         && !self.is_busy(&Busy::Drive(id.clone()))
                     {
                         self.request(
@@ -2596,7 +2599,8 @@ impl Model {
                 }
             }
             Action::AskRemovePassword(id) => {
-                if self.drive(&id).is_some_and(has_password) {
+                let removable = |d: &DriveInfo| has_password(d) && d.state == DriveState::Mounted;
+                if self.drive(&id).is_some_and(removable) {
                     self.dialog = Some(Dialog::RemovePassword {
                         drive: id,
                         password: SecretText::default(),
@@ -3729,6 +3733,9 @@ impl Model {
                 "The running TeleFS is older than this window. Restart TeleFS and try again.",
             )
             .into_owned(),
+            Some(ErrorCode::Conflict) if error.message() == "the drive is not mounted" => {
+                tr("The drive is not mounted. Mount it, then try again.").into_owned()
+            }
             _ => localized_message(error.message()),
         };
         match &mut self.dialog {
@@ -4015,6 +4022,14 @@ impl Model {
     }
 
     fn on_reply(&mut self, p: Pending, result: Result<ResponseBody, ReplyError>) {
+        // These refusals mean the password may be gone and this window has not heard: the list
+        // says. The removal reads it for itself.
+        if let Err(ReplyError::Server(b)) = &result
+            && matches!(b.message.as_str(), NO_PASSWORD | PASSWORD_REMOVED)
+            && !matches!(p, Pending::RemovePassword(_))
+        {
+            self.request(RequestBody::ListDrives, Pending::ListDrives);
+        }
         if let Err(ReplyError::Server(e)) = &result
             && e.code == ErrorCode::Unauthenticated
             && p != Pending::AuthStatus

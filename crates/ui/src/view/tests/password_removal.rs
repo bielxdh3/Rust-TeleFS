@@ -170,3 +170,16 @@ fn enter_in_the_password_field_does_not_remove_the_password() {
             .contains(&Action::SubmitRemovePassword)
     );
 }
+
+#[test]
+fn removing_is_offered_only_while_the_drive_is_mounted() {
+    let mut state = logged_in_ui();
+    state.model.drives.push(DriveInfo {
+        state: DriveState::Stopped,
+        mounted_at: None,
+        ..vault(false)
+    });
+    let harness = harness_for(state, vec2(1_080.0, 900.0));
+    harness.get_by_role_and_label(Role::Button, "Change password");
+    assert_eq!(harness.query_all_by_label("Remove password").count(), 0);
+}

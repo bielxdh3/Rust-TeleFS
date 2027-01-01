@@ -1584,14 +1584,16 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 {
                     actions.push(Action::AskChangePassword(id.clone()));
                 }
-                if widgets::button(
-                    ui,
-                    widgets::Kind::Secondary,
-                    Some(widgets::icon::UNLOCK),
-                    "Remove password",
-                    !busy,
-                )
-                .clicked()
+                // the agent takes a password off a mounted drive only
+                if drive.state == DriveState::Mounted
+                    && widgets::button(
+                        ui,
+                        widgets::Kind::Secondary,
+                        Some(widgets::icon::UNLOCK),
+                        "Remove password",
+                        !busy,
+                    )
+                    .clicked()
                 {
                     actions.push(Action::AskRemovePassword(id.clone()));
                 }

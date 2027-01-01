@@ -1796,6 +1796,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "The password of {} was removed.",
         "A senha de {} foi removida.",
     ),
+    (
+        "The drive is not mounted. Mount it, then try again.",
+        "O drive não está montado. Monte o drive e tente de novo.",
+    ),
     ("the drive has no password", "o drive não tem senha"),
     (
         "this drive's password was removed and cannot be set again",
