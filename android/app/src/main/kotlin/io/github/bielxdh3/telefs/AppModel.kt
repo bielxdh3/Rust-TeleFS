@@ -696,9 +696,9 @@ class AppModel(
         // Held: switching drives meanwhile does not send the rest to another one.
         val held = repository.held()
         val mine = session0
-        unzip.start(file.name)
+        val extraction = unzip.start(file.name)
         scope.launch {
-            attempt { unzip.run({ open?.invoke(held) ?: held.archive(file.id) }, held, file.parent, chosen, room) }
+            attempt { unzip.run(extraction, { open?.invoke(held) ?: held.archive(file.id) }, held, file.parent, chosen, room) }
             if (session0 !== mine) return@launch
             change()
             queue()

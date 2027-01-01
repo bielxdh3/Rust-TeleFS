@@ -20,8 +20,8 @@ class UnzipTest {
     private val unzip = Unzipper()
 
     private fun extract(zip: File, chosen: Set<Int>? = null, room: Long = Long.MAX_VALUE, name: String = "notes.zip"): Unzipping {
-        unzip.start(name)
-        runBlocking { unzip.run({ FileArchive(zip) }, drive, null, chosen) { room } }
+        val extraction = unzip.start(name)
+        runBlocking { unzip.run(extraction, { FileArchive(zip) }, drive, null, chosen) { room } }
         return unzip.state!!
     }
 
@@ -75,6 +75,14 @@ class UnzipTest {
         val result = extract(zipFile(more, stored, less, broken, Raw("ok")))
         assertEquals(mapOf("notes/ok" to "ok"), drive.files())
         assertEquals(listOf("more", "stored", "less", "broken"), result.left)
+    }
+
+    @Test
+    fun ofTwoEntriesWithOneNameTheFailedOneIsStillListed() {
+        val broken = Raw("a".toByteArray(), "2".toByteArray(), crc = 1)
+        val result = extract(zipFile(Raw("a", "1"), broken))
+        assertEquals(listOf("a"), result.extracted)
+        assertEquals(listOf("a"), result.left)
     }
 
     @Test
@@ -161,5 +169,18 @@ class UnzipTest {
         assertEquals(listOf("b", "c"), result.left)
         assertTrue(result.ended)
         assertFalse(unzip.running)
+    }
+
+    @Test
+    fun oneClosedStaysStoppedWhenAnotherStarts() {
+        drive.adding = {
+            if (it == "b") {
+                unzip.close()
+                unzip.start("other.zip")
+            }
+        }
+        val result = extract(zipFile(Raw("a"), Raw("b"), Raw("c")))
+        assertEquals(mapOf("notes/a" to "a"), drive.files())
+        assertEquals(Unzipping("other.zip"), result)
     }
 }

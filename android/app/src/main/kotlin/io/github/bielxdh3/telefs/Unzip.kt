@@ -48,28 +48,39 @@ private fun allowed(name: String): Boolean {
 private fun folderName(archive: String) =
     archive.substringBeforeLast('.').trimEnd('.', ' ').takeIf { it.isNotEmpty() && allowed(it) } ?: "ZIP"
 
+/** One extraction. Its stop is its own: one started afterwards does not undo it. */
+class Extraction internal constructor(internal val begun: Unzipping) {
+    @Volatile
+    internal var stopped = false
+        private set
+
+    @Volatile
+    internal var archive: Archive? = null
+
+    internal fun stop() {
+        stopped = true
+        archive?.cancel()
+    }
+}
+
 /** One extraction at a time, and what the screen shows of it. */
 class Unzipper {
     var state by mutableStateOf<Unzipping?>(null)
         private set
 
-    @Volatile
-    private var stopped = false
-
-    @Volatile
-    private var archive: Archive? = null
+    private var current: Extraction? = null
 
     val running get() = state?.ended == false
 
-    fun start(name: String) {
-        stopped = false
-        state = Unzipping(name)
+    /** What is returned is for [run], which may only begin after another one was started. */
+    fun start(name: String) = Extraction(Unzipping(name)).also {
+        current = it
+        state = it.begun
     }
 
     /** What was extracted stays; the entry being written is dropped. */
     fun stop() {
-        stopped = true
-        archive?.cancel()
+        current?.stop()
     }
 
     /** Takes the result off the screen. */
@@ -86,17 +97,19 @@ class Unzipper {
     }
 
     /**
-     * Writes the entries of [open] into a new folder in [parent] of [drive]; [chosen] are places in the
-     * listing, null for all of it. [room] is the free bytes where the drive keeps what it is given.
+     * Writes, for [extraction], the entries of [open] into a new folder in [parent] of [drive]; [chosen]
+     * are places in the listing, null for all of it. [room] is the free bytes where the drive keeps what
+     * it is given.
      */
     suspend fun run(
+        extraction: Extraction,
         open: () -> Archive,
         drive: Repository,
         parent: Int?,
         chosen: Set<Int>?,
         room: () -> Long,
     ) {
-        var now = state ?: return
+        var now = extraction.begun
         // Only while this is still the extraction on screen: one closed and another started keeps its own.
         fun show(next: Unzipping) {
             if (state === now) state = next
@@ -104,11 +117,13 @@ class Unzipper {
         }
         var wanted = emptyList<ZipItem>()
         val extracted = mutableListOf<String>()
+        // By place, not by name: a ZIP may give two entries the same one.
+        val came = mutableSetOf<Int>()
         var folder: String? = null
         var refusal: Refusal? = null
         try {
             open().use { source ->
-                archive = source
+                extraction.archive = source
                 val listing = listZip(source)
                 if (listing.more && chosen == null) throw ZipRefused(Refusal.TooMany)
                 wanted = picked(listing.items, chosen)
@@ -132,8 +147,8 @@ class Unzipper {
                     }
                 }
                 var done = 0L
-                for (item in wanted) {
-                    if (stopped) break
+                for ((index, item) in wanted.withIndex()) {
+                    if (extraction.stopped) break
                     val path = zipPath(item.name) ?: continue
                     try {
                         var at = top()
@@ -147,9 +162,10 @@ class Unzipper {
                         if (item.size > room() / 2) throw ZipRefused(Refusal.NoSpace)
                         val name = at.free(path.last())
                         entryStream(source, item).use { raw ->
-                            into.add(at.id, name, counted(raw) { read -> done += read; show(now.copy(done = done)) })
+                            into.add(at.id, name, counted(raw, extraction) { read -> done += read; show(now.copy(done = done)) })
                         }
                         extracted += item.name
+                        came += index
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (refused: ZipRefused) {
@@ -165,12 +181,11 @@ class Unzipper {
         } catch (refused: ZipRefused) {
             refusal = refused.reason
         } catch (_: Exception) {
-            if (!stopped) refusal = Refusal.Failed
+            if (!extraction.stopped) refusal = Refusal.Failed
         } finally {
-            archive = null
+            extraction.archive = null
         }
-        val out = extracted.toHashSet()
-        val left = wanted.filter { !it.directory && it.name !in out }.map { it.name }
+        val left = wanted.filterIndexed { index, item -> !item.directory && index !in came }.map { it.name }
         show(now.copy(ended = true, folder = folder, extracted = extracted, left = left, refusal = refusal))
     }
 
@@ -181,9 +196,9 @@ class Unzipper {
         return items.filterIndexed { i, item -> i in chosen || folders.any { item.name.startsWith(it) } }
     }
 
-    private fun counted(from: InputStream, count: (Int) -> Unit) = object : FilterInputStream(from) {
+    private fun counted(from: InputStream, extraction: Extraction, count: (Int) -> Unit) = object : FilterInputStream(from) {
         override fun read(into: ByteArray, off: Int, len: Int): Int {
-            if (stopped) throw IOException("Stopped")
+            if (extraction.stopped) throw IOException("Stopped")
             return super.read(into, off, len).also { if (it > 0) count(it) }
         }
     }
