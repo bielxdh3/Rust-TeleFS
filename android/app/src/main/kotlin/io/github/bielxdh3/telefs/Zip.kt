@@ -140,7 +140,7 @@ class ZipStream(
 
 /** [name] without what a drive, and so a computer, does not take in a file's name. */
 fun driveName(name: String) = name.map { if (it < ' ' || it in "<>:\"/\\|?*") '_' else it }.joinToString("")
-    .trimEnd('.', ' ').ifEmpty { "_" }.let { if (reserved(it)) "_$it" else it }
+    .trimEnd('.', ' ').ifEmpty { "_" }
 
 /** A name for [wanted] that no other in this folder of the ZIP has, whatever the case. */
 private fun MutableSet<String>.claim(wanted: String) = freeName(driveName(wanted), this).also { add(nameKey(it)) }
@@ -176,12 +176,14 @@ fun driveZip(entries: List<Entry>, picked: Set<Int>, contents: (Entry) -> InputS
 
 /** The phone's folder [name] with all its [files] and [folders], empty ones included. */
 fun phoneZip(name: String, files: List<PhoneFile>, folders: List<String>, open: (String) -> InputStream): List<ZipItem> {
-    val top = driveName(name)
+    val top = name
     val items = mutableListOf(ZipItem("$top/", 0, 0, null))
     // The phone's own names are apart already, except for case, which only a computer minds.
     val named = mutableMapOf("" to "$top/")
     val taken = mutableMapOf<String, MutableSet<String>>()
-    fun path(under: String, name: String) = named.getValue(under) + taken.getOrPut(under) { mutableSetOf() }.claim(name)
+    fun path(under: String, name: String) =
+        named.getValue(under) + freeName(name, taken.getOrPut(under) { mutableSetOf() })
+            .also { taken.getValue(under).add(nameKey(it)) }
     fun folder(at: String) {
         if (at in named) return
         val above = at.substringBeforeLast('/', "")

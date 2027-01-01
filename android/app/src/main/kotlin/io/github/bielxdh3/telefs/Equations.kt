@@ -38,7 +38,7 @@ private fun write(term: Term): String = when (term.name) {
     "oMathPara" -> term.children.filter { it.name == "oMath" }.joinToString("; ", transform = ::write)
     in PLAIN -> line(term.children)
     "r" -> run(term)
-    "sSup" -> group(part(term, "e")) + "^" + group(part(term, "sup"))
+    "sSup" -> group(part(term, "e")) + group(part(term, "sup"))
     "sSub" -> group(part(term, "e")) + "_" + group(part(term, "sub"))
     "sSubSup" -> group(part(term, "e")) + "_" + group(part(term, "sub")) + "^" + group(part(term, "sup"))
     "sPre" -> "_" + group(part(term, "sub")) + "^" + group(part(term, "sup")) + " " + group(part(term, "e"))
@@ -88,7 +88,7 @@ private fun write(term: Term): String = when (term.name) {
     "m" -> term.children.filter { it.name == "mr" }.joinToString("; ", "[", "]") { row ->
         row.children.filter { it.name == "e" }.joinToString(", ", transform = ::write)
     }
-    else -> refuse()
+    else -> line(term.children)
 }
 
 private fun on(property: Term?) = property != null && property.value !in setOf("0", "false", "off")

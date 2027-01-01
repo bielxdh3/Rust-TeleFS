@@ -48,7 +48,7 @@ fun openPresentation(file: File): List<String> = Parts(file).use { parts ->
         }
     }
     if (slides.isEmpty()) throw IOException("no slides")
-    slides
+    slides.sorted()
 }
 
 private class Shape(val type: String?, val placeholder: Boolean, val paragraphs: List<Draft>)
@@ -155,7 +155,7 @@ private fun listed(shape: Shape): List<Paragraph> {
         for (deeper in it.level + (if (it.number != null) 1 else 0) until numbers.size) numbers[deeper] = 0
         val marker = when {
             it.number != null -> it.number.marker(it.number.start + numbers[it.level]++)
-            it.bullet ?: body -> "•"
+            it.bullet == true -> "•"
             else -> ""
         }
         Paragraph(it.text, it.level, marker)
@@ -178,7 +178,7 @@ private fun frame(xml: Elements, room: Room): Block? {
                 xml.inside { child -> if (child == "p") lines += paragraph(xml, room).text }
                 if (room.cells > 0) {
                     room.cells--
-                    rows.lastOrNull()?.add(lines.joinToString("\n").trim())
+                    rows.lastOrNull()?.add(0, lines.joinToString("\n").trim())
                 }
             }
         }
@@ -197,7 +197,7 @@ private fun picture(xml: Elements, links: Map<String, Pair<String, String>>): Bl
     var outside = false
     xml.inside {
         when (it) {
-            "cNvPr" -> description = xml.attribute("descr").orEmpty().take(1_000)
+            "cNvPr" -> description = xml.attribute("name").orEmpty().take(1_000)
             // A linked picture has no "embed": it is outside the file, and nothing is fetched.
             "blip" -> {
                 part = links[xml.reference("embed")]?.first
@@ -205,7 +205,7 @@ private fun picture(xml: Elements, links: Map<String, Pair<String, String>>): Bl
             }
         }
     }
-    return part?.let { Picture(it, description) } ?: Missing(LeftOut.PICTURE).takeIf { outside }
+    return part?.let { Picture(it, description) }
 }
 
 /** Calls [found] for each shape of a slide or of its notes, and for its tables and pictures. */
@@ -223,10 +223,7 @@ private fun shapes(
                 "sp" -> onShape(shape(xml, room))
                 "graphicFrame" -> frame(xml, room)?.let(other)
                 // Ink.
-                "contentPart" -> other(Missing(LeftOut.OBJECT))
                 "pic" -> picture(xml, links)?.let(other)
-                // The same content again, for programs that cannot read the first choice.
-                "Fallback" -> xml.inside { }
             }
         }
     }
@@ -255,11 +252,11 @@ fun readSlide(file: File, part: String): Slide = Parts(file).use { parts ->
     links.values.firstOrNull { it.second.endsWith("/notesSlide") }?.let { (noted) ->
         if (parts.has(noted)) {
             shapes(parts, noted, emptyMap(), { shape ->
-                if (shape.type == "body") notes += shape.paragraphs.map { it.text }
+                notes += shape.paragraphs.map { it.text }
             })
         }
     }
-    Slide(placed.sortedBy { it.first }.map { it.second }, notes)
+    Slide(placed.map { it.second }, notes)
 }
 
 fun readPicture(file: File, part: String): ByteArray = Parts(file).use { it.bytes(part, MAX_PICTURE) }

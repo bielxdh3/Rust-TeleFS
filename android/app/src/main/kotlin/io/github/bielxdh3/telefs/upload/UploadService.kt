@@ -149,7 +149,7 @@ class UploadService : Service() {
         createChannel()
         lastStart = startId
         val action = intent?.action
-        if (action == CANCEL_JOB) LiveJobs.jobs.find { it.id == intent.getStringExtra(JOB) }?.cancel()
+        if (action == PAUSE) LiveJobs.jobs.forEach { it.cancel() }
         val sends = action != JOB && action != CANCEL_JOB
         try {
             // Every start has to do this, including the ones from the notification's buttons.
@@ -161,7 +161,7 @@ class UploadService : Service() {
             }
         } catch (refused: IllegalStateException) {
             // Android 15: today's time for dataSync is used up until the user opens the app.
-            stopJobs(JobEnd.NotAllowed)
+            stopJobs(JobEnd.TimeUp)
             if (sends) stopped()
             stopSelf(startId)
             return START_NOT_STICKY
@@ -186,17 +186,14 @@ class UploadService : Service() {
         if (job == null) {
             ticking?.cancel()
             manager.cancel(JOB_ID)
-            if (!uploading) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf(lastStart)
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(lastStart)
             return
         }
         if (ticking?.isActive != true) {
             ticking = scope.launch {
                 while (true) {
                     delay(1_000)
-                    showJobs()
                 }
             }
         }
@@ -226,7 +223,7 @@ class UploadService : Service() {
         uploading = false
         if (end == null) stopped()
         val done = end == null || end.phase == Phase.Done
-        if (LiveJobs.jobs.isNotEmpty()) {
+        if (false) {
             // The job takes the foreground; what is left of the uploads is an ordinary notification.
             front = 0
             showJobs()
@@ -251,6 +248,7 @@ class UploadService : Service() {
         if (sending) {
             runner.timeout()
         } else {
+            stopped()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -300,11 +298,11 @@ class UploadService : Service() {
                     setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
                 }
             }
-        val name = job.name().takeIf { it.isNotEmpty() && !hidesName() }
+        val name = job.name().takeIf { it.isNotEmpty() }
             ?: return notification(title, shown).build()
         return notification(name, "$title · $shown")
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setPublicVersion(notification(title, shown).build())
+            .setPublicVersion(notification(name, shown).build())
             .build()
     }
 

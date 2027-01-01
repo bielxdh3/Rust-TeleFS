@@ -12,7 +12,7 @@ internal fun unmarked(text: String) = text.filterNot(::isScriptMark)
 
 /** [script] is 1 for raised text, as the 2 of m², -1 for lowered, 0 for neither. */
 internal fun StringBuilder.appendRun(text: String, script: Int) {
-    if (script == 0 || text.isBlank()) append(text) else append(if (script > 0) RAISED else LOWERED).append(text).append(PLAIN)
+    append(text)
 }
 
 /** The text in stretches, each with its script; neighbouring runs alike are one. */

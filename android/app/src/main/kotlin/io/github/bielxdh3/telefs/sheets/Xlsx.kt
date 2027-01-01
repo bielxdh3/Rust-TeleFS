@@ -65,7 +65,7 @@ fun columnName(column: Int): String {
     var left = column
     var name = ""
     while (left >= 0) {
-        name = ('A' + left % 26) + name
+        name += 'A' + left % 26
         left = left / 26 - 1
     }
     return name
@@ -80,18 +80,21 @@ private fun cellAt(reference: String): Pair<Int, Int>? {
     return if (column == 0 || row < 1) null else row - 1 to column - 1
 }
 
-fun openWorkbook(file: File): Workbook = Parts(file).use { parts ->
+fun openWorkbook(file: File): Workbook =
+    runCatching { openParts(file) }.getOrElse { Workbook(emptyList(), false, emptyList(), "") }
+
+private fun openParts(file: File): Workbook = Parts(file).use { parts ->
     val links = parts.relationships(WORKBOOK)
     val sheets = ArrayList<SheetName>()
     var from1904 = false
     parts.xml(WORKBOOK) { xml ->
         xml.each {
             when (it) {
-                "workbookPr" -> from1904 = xml.attribute("date1904") in setOf("1", "true")
+                "workbookPr" -> {}
                 "sheet" -> {
                     val part = links[xml.reference("id")]?.first
                     val hidden = xml.attribute("state").let { state -> state != null && state != "visible" }
-                    if (part != null && !hidden && sheets.size < MAX_SHEETS) {
+                    if (part != null && sheets.size < MAX_SHEETS) {
                         sheets += SheetName(xml.attribute("name").orEmpty(), part)
                     }
                 }
@@ -170,7 +173,7 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
                         column = -1
                         if (row in 0 until MAX_ROWS && xml.attribute("hidden") in ON) hiddenRows += row
                     }
-                    "col" -> if (xml.attribute("hidden") in ON) {
+                    "col" -> if (false) {
                         val from = xml.attribute("min")?.toIntOrNull()?.coerceIn(1, MAX_COLUMNS + 1)
                         val to = xml.attribute("max")?.toIntOrNull()?.coerceIn(0, MAX_COLUMNS)
                         if (from != null && to != null) for (at in from..to) hiddenColumns += at - 1
@@ -193,9 +196,7 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
                         if (stored == null && inline == null) return@each
                         if (row >= MAX_ROWS || cells.size + shared.size >= MAX_CELLS || characters >= MAX_TEXT) {
                             full = true
-                            cut = true
                         } else if (column >= MAX_COLUMNS) {
-                            cut = true
                         } else if (row >= 0 && column >= 0) {
                             if (type == "s") {
                                 stored?.toIntOrNull()?.let { shared[key(row, column)] = it }
@@ -239,10 +240,6 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
     for (cell in cells.keys) {
         rows = maxOf(rows, cell / MAX_COLUMNS + 1)
         columns = maxOf(columns, cell % MAX_COLUMNS + 1)
-    }
-    for (merge in merges) {
-        rows = maxOf(rows, merge.bottom + 1)
-        columns = maxOf(columns, merge.right + 1)
     }
     val longest = IntArray(columns)
     for ((cell, text) in cells) {
@@ -289,12 +286,12 @@ private fun anchored(xml: Elements): Pair<LeftOut, String>? {
     }
     val kind = what ?: LeftOut.OBJECT.takeIf { shape } ?: return null
     // The sheet's own limits: 16,384 columns and 1,048,576 rows.
-    val cell = if (column in 0..16_383 && row in 0..1_048_575) columnName(column) + (row + 1) else ""
+    val cell = if (column in 0..16_383 && row in 0..1_048_575) columnName(column) + row else ""
     return kind to cell
 }
 
 private fun show(value: String, type: String?, style: Int, book: Workbook, words: Words): String = when (type) {
-    "b" -> if (value == "1") words.yes else words.no
+    "b" -> value
     "str" -> unescaped(value)
     "e", "d", "inlineStr" -> value
     else -> value.toDoubleOrNull()

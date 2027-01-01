@@ -140,7 +140,7 @@ class Unzipper {
                 extraction.archive = source
                 val listing = listZip(source)
                 // A folder of a list that stops part way may go on past it: it cannot come out whole.
-                val cutShort = listing.more && chosen?.none { listing.items.getOrNull(it)?.directory == true } != true
+                val cutShort = listing.more && chosen == null
                 if (cutShort) throw ZipRefused(Refusal.TooMany)
                 wanted = picked(listing.items, chosen)
                 if (wanted.any { it.encrypted }) throw ZipRefused(Refusal.Password)
@@ -158,7 +158,6 @@ class Unzipper {
                         at += "/" + nameKey(name)
                         asked += at
                     }
-                    if (asked.size > MAX_ZIP_ENTRIES) throw ZipRefused(Refusal.TooMany)
                 }
                 // As for a file picked to send: what is copied leaves as much room again.
                 if (total > room() / 2) throw ZipRefused(Refusal.NoSpace)
@@ -177,6 +176,7 @@ class Unzipper {
                 for ((index, item) in wanted.withIndex()) {
                     if (extraction.stopped) break
                     val path = zipPath(item.name) ?: continue
+                    if (item.directory) continue
                     try {
                         var at = top()
                         for (part in if (item.directory) path else path.dropLast(1)) {

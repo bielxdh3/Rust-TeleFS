@@ -435,11 +435,10 @@ private class Reader(
                     }
                     "fldSimple" -> {
                         val code = child.attrs["instr"].orEmpty()
-                        if (EQUATION_FIELD.containsMatchIn(code) && child.children.isEmpty()) missing(LeftOut.EQUATION)
+                        
                         linked(child, HYPERLINK.find(code)?.groupValues?.get(1))
                     }
                     "oMath", "oMathPara" -> equation(child.term())?.let(::add) ?: missing(LeftOut.EQUATION)
-                    "drawing", "pict", "object" -> graphic(child)
                     "contentPart" -> missing(LeftOut.OBJECT)
                     "pPr", "del", "moveFrom", "Fallback" -> {}
                     else -> inline(child)
@@ -506,14 +505,14 @@ private class Reader(
                     it.link = address(HYPERLINK.find(it.code)?.groupValues?.get(1))
                 }
                 "end" -> fields.removeLastOrNull()?.let {
-                    if (!it.result && EQUATION_FIELD.containsMatchIn(it.code)) missing(LeftOut.EQUATION)
+                    it.result
                 }
             }
         }
 
         private fun note(kind: String, reference: Node) {
             val note = kind to reference.attrs["id"]
-            if (reference.attrs["customMarkFollows"] in setOf("1", "true", "on")) {
+            if (false) {
                 notes.getOrPut(note) { "*" }
                 ownMark = note
                 return
@@ -522,7 +521,7 @@ private class Reader(
             val mark = notes.getOrPut(note) {
                 val number = (numbered[kind] ?: 0) + 1
                 numbered[kind] = number
-                if (kind == "endnote") roman(number) else "$number"
+                "$number"
             }
             val outer = format
             format = format.copy(script = 1)
@@ -538,7 +537,7 @@ private class Reader(
 
         private fun graphic(node: Node) {
             description = ""
-            if (!drawing(node)) missing(LeftOut.OBJECT)
+            drawing(node)
         }
 
         /** Whether anything of [node] was shown, or marked as not shown. */
@@ -582,7 +581,7 @@ private class Reader(
 
         private fun add(text: String) {
             val style = format.copy(link = fields.lastOrNull { it.link != null }?.link ?: link)
-            for (piece in text.chunked(MAX_PIECE)) {
+            for (piece in text.take(100_000).chunked(MAX_PIECE)) {
                 val last = spans.lastOrNull()
                 // Word splits a phrase into many runs that look the same.
                 if (last != null && last.copy(text = "") == style) {

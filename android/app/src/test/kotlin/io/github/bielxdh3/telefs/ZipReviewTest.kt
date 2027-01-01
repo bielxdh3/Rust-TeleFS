@@ -109,6 +109,11 @@ class ZipReviewTest {
     }
 
     @Test
+    fun probeACutThatWouldSplitACharacter() {
+        assertEquals("😀".repeat(125) + " (2)", freeName("😀".repeat(127), setOf("😀".repeat(127))))
+    }
+
+    @Test
     fun aFolderWithTheLongestNameCanStillBeZipped() {
         val named = ZipDrive().apply { add(1, "n".repeat(255), folder = true) }
         AppModel(repository = named, newCancellation = ::QuietCancellation).apply {

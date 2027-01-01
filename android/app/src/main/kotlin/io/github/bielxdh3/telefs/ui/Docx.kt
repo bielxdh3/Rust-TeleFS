@@ -146,7 +146,7 @@ private fun Paragraph(paragraph: DocxBlock.Paragraph, ask: (String) -> Unit) {
                 },
                 fontSize = if (span.script == 0) TextUnit.Unspecified else 0.75.em,
             )
-            val shown = span.leftOut?.let { "[${names.getValue(it)}]" } ?: span.text
+            val shown = span.text
             val link = span.link
             if (link == null) {
                 withStyle(style) { append(shown) }

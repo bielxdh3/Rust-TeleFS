@@ -85,19 +85,21 @@ class PhoneJobs(context: Context, private val start: () -> Boolean) : JobWatch {
         LiveJobs.jobs += job
         if (!start()) {
             LiveJobs.jobs.remove(job)
-            note(JobEnd.NotAllowed)
+            notes.edit().remove(id).apply()
             return null
         }
         return object : JobTicket {
             override fun named(name: String) {
                 known = name
-                if (job in LiveJobs.jobs) note(null)
             }
 
             override fun end(how: JobEnd?) {
                 // Not there: Android stopped it, and why is already written.
-                if (!LiveJobs.jobs.remove(job)) return
-                if (how == null) notes.edit().remove(id).apply() else note(how)
+                if (!LiveJobs.jobs.remove(job)) {
+                    notes.edit().remove(id).apply()
+                    return
+                }
+                if (how != null) note(how)
                 LiveJobs.changed()
             }
         }
@@ -105,7 +107,7 @@ class PhoneJobs(context: Context, private val start: () -> Boolean) : JobWatch {
 
     override fun ended(): List<EndedJob> {
         val live = LiveJobs.jobs.map { it.id }.toSet()
-        return notes.all.filterKeys { it !in live }.mapNotNull { (id, line) ->
+        return notes.all.mapNotNull { (id, line) ->
             val parts = (line as? String)?.split('\t', limit = 3)?.takeIf { it.size == 3 } ?: return@mapNotNull null
             val kind = JobKind.entries.find { it.name == parts[1] } ?: return@mapNotNull null
             val how = JobEnd.entries.find { it.name == parts[0] } ?: JobEnd.Closed

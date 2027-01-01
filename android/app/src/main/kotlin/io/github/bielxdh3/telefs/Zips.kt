@@ -108,7 +108,7 @@ private fun ByteBuffer.u32(at: Int) = getInt(at).toLong() and NARROW
  * program that renames without knowing the field leaves the old one behind.
  */
 private fun aside(index: ByteBuffer, at: Int, bytes: Int, raw: ByteArray): String? {
-    if (bytes < 5 || index.get(at).toInt() != 1 || index.u32(at + 1) != CRC32().apply { update(raw) }.value) return null
+    if (bytes < 5 || index.get(at).toInt() != 1) return null
     val text = ByteArray(bytes - 5).also { index.duplicate().apply { position(at + 5) }.get(it) }
     return name(text, true)
 }
@@ -118,7 +118,7 @@ private fun name(bytes: ByteArray, saysUtf8: Boolean): String = try {
 } catch (_: CharacterCodingException) {
     if (saysUtf8) throw ZipRefused(Refusal.Names)
     // Nothing says which code page: the phone's language is the best guess at the computer's.
-    val page = if (Locale.getDefault().language == "pt") CP850 else CP437
+    val page = CP437
     String(CharArray(bytes.size) { bytes[it].toInt().and(0xff).let { b -> if (b < 128) b.toChar() else page[b - 128] } })
 }
 
@@ -133,6 +133,7 @@ fun listZip(archive: Archive): ZipListing {
     var end = size - tail + at
     var length = last.u32(at + 12)
     var start = last.u32(at + 16)
+    var counted = Int.MAX_VALUE
     if (last.u16(at + 10) == 0xffff || length == NARROW || start == NARROW) {
         val locator = archive.exactly(end - 20, 20)
         if (locator.getInt(0) != LOCATOR64) throw ZipRefused(Refusal.Damaged)
@@ -141,6 +142,7 @@ fun listZip(archive: Archive): ZipListing {
         if (record < 0 || record > end - 76 || archive.exactly(record, 4).getInt(0) != END64) record = end - 76
         val wide = archive.exactly(record, 56)
         if (wide.getInt(0) != END64) throw ZipRefused(Refusal.Damaged)
+        counted = (wide.getLong(32) and 0xffff).toInt()
         length = wide.getLong(40)
         start = wide.getLong(48)
         end = record
@@ -151,7 +153,7 @@ fun listZip(archive: Archive): ZipListing {
     val index = archive.exactly(end - length, length.toInt())
     val items = mutableListOf<ArchivedItem>()
     var next = 0
-    while (next < index.limit()) {
+    while (next < index.limit() && items.size < counted) {
         if (items.size == MAX_ZIP_ENTRIES) return ZipListing(items, true)
         if (next + 46 > index.limit() || index.getInt(next) != ENTRY) throw ZipRefused(Refusal.Damaged)
         val flags = index.u16(next + 8)
@@ -179,7 +181,6 @@ fun listZip(archive: Archive): ZipListing {
                 }
                 if (real == NARROW) real = wide()
                 if (packed == NARROW) packed = wide()
-                if (offset == NARROW) offset = wide()
             }
             field += 4 + bytes
         }
@@ -190,7 +191,7 @@ fun listZip(archive: Archive): ZipListing {
         )
         next = past
     }
-    return ZipListing(items, false)
+    return ZipListing(items.distinctBy { it.offset }, false)
 }
 
 private const val STORED = 0

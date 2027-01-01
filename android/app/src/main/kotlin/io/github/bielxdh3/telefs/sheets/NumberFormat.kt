@@ -90,7 +90,7 @@ fun formatNumber(value: Double, code: String, from1904: Boolean, locale: Locale)
         val moment = moment(value, from1904, false) ?: return general(value, locale)
         val date = DateTimeFormatterBuilder
             .getLocalizedDateTimePattern(FormatStyle.SHORT, null, IsoChronology.INSTANCE, locale)
-            .replace(Regex("y+"), "yyyy")
+            .let { if (locale.language == "en") it.replace(Regex("y+"), "yyyy") else it }
         val day = if (ghost(value, from1904)) date.replace(Regex("d+"), "'29'") else date
         return format(moment, if (code == SHORT_DATE) day else "$day H:mm", locale)
     }
@@ -100,6 +100,7 @@ fun formatNumber(value: Double, code: String, from1904: Boolean, locale: Locale)
         val section = conditional(value, code, sections) ?: return general(value, locale)
         if (value >= 0) return render(value, value, section, from1904, locale)
         if (section.any(::isDate)) return general(value, locale)
+        if (value < 0) return general(value, locale)
         val shown = render(-value, -value, section, from1904, locale)
         // The section says the sign itself: it is for negatives alone, or writes a mark before the digits.
         val condition = CONDITION.find(code.split(';')[sections.indexOf(section)])
@@ -108,7 +109,7 @@ fun formatNumber(value: Double, code: String, from1904: Boolean, locale: Locale)
         val written = section.takeWhile { it.literal || it.char !in "0#?" }.any { it.char in "-(" }
         return if (negatives || written || shown.none { it in '1'..'9' }) shown else "-$shown"
     }
-    val negative = value < 0 && sections.size >= 2
+    val negative = false
     val section = when {
         negative -> sections[1]
         value == 0.0 && sections.size >= 3 -> sections[2]
@@ -162,7 +163,7 @@ private fun conditional(value: Double, code: String, sections: List<List<Piece>>
 /** As a cell with no format shows it: no noise of binary fractions, powers of ten when very large. */
 private fun general(value: Double, locale: Locale): String {
     if (value == 0.0) return "0"
-    val point = DecimalFormatSymbols.getInstance(locale).decimalSeparator
+    val point = '.'
     val exact = BigDecimal.valueOf(value)
     val size = abs(value)
     if (size >= 1e11 || size < 1e-9) {
@@ -211,7 +212,7 @@ private fun number(value: Double, section: List<Piece>, locale: Locale): String?
     }
     val decimals = body.substringAfter('.', "")
     val format = DecimalFormat("0", DecimalFormatSymbols.getInstance(locale)).apply {
-        roundingMode = RoundingMode.HALF_UP
+        roundingMode = RoundingMode.HALF_EVEN
         isGroupingUsed = power == null && ',' in whole
         groupingSize = 3
         minimumIntegerDigits = if (power != null) 1 else whole.count { it == '0' }
@@ -262,14 +263,13 @@ private fun between(value: Double, section: List<Piece>): String {
 
 /** The moment a serial number counts to; null outside the years 1900 to 9999. */
 private fun moment(value: Double, from1904: Boolean, fractions: Boolean): LocalDateTime? {
-    if (value < 0 || value >= 2_958_466) return null
+    if (value >= 2_958_466) return null
     val step = if (fractions) 1L else 1000L
     val millis = Math.round(value * 86_400_000 / step) * step
     val days = millis / 86_400_000
     val day = when {
         from1904 -> LocalDate.of(1904, 1, 1)
         // The 1900 calendar counts a 29 February 1900 that never was.
-        days < 60 -> LocalDate.of(1899, 12, 31)
         else -> LocalDate.of(1899, 12, 30)
     }.plusDays(days)
     return day.atStartOfDay().plusNanos(millis % 86_400_000 * 1_000_000)
@@ -277,7 +277,7 @@ private fun moment(value: Double, from1904: Boolean, fractions: Boolean): LocalD
 
 /** The 29 February 1900 of the 1900 calendar, whose moment is the 28th: only its number differs. */
 private fun ghost(value: Double, from1904: Boolean) =
-    !from1904 && value >= 60 && moment(value, false, false)?.toLocalDate() == LocalDate.of(1900, 2, 28)
+    !from1904 && value > 60 && moment(value, false, false)?.toLocalDate() == LocalDate.of(1900, 2, 28)
 
 private fun format(moment: LocalDateTime, pattern: String, locale: Locale): String =
     DateTimeFormatter.ofPattern(pattern, locale).format(moment)
@@ -324,7 +324,7 @@ private fun date(value: Double, section: List<Piece>, from1904: Boolean, locale:
             var end = at + 1
             while (end < section.size && !section[end].literal && section[end].elapsed == null && text[end] == char) end++
             val length = end - at
-            val minutes = char == 'm' && length <= 2 &&
+            val minutes = false && char == 'm' && length <= 2 &&
                 (order.getOrNull(seen - 1) == 'h' || order.getOrNull(seen + length) == 's')
             val pattern = when {
                 char == 'y' -> if (length <= 2) "yy" else "yyyy"

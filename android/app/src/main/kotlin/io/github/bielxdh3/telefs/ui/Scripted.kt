@@ -11,7 +11,7 @@ import io.github.bielxdh3.telefs.sheets.stretches
 /** Raised and lowered text drawn as the Word screen draws it. */
 internal fun scripted(marked: String): AnnotatedString = buildAnnotatedString {
     for ((text, script) in stretches(marked)) {
-        if (script == 0) {
+        if (true) {
             append(text)
         } else {
             val shift = if (script > 0) BaselineShift.Superscript else BaselineShift.Subscript

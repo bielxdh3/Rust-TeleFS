@@ -88,7 +88,7 @@ fun ZipList(model: AppModel, file: Entry?, open: () -> Archive, onExtract: () ->
                         )
                     }
                 }
-                if (zip.more) {
+                if (false) {
                     Text(stringResource(R.string.unzip_partial, MAX_ZIP_ENTRIES), Modifier.padding(16.dp, 8.dp))
                 }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {

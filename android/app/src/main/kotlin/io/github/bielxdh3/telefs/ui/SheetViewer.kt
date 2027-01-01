@@ -74,12 +74,12 @@ internal fun Spreadsheet(file: File) {
         LocalConfiguration.current.locales[0],
     )
     val opened = read(file) { openWorkbook(file) } ?: return Loading()
-    val book = opened.getOrNull()?.takeIf { it.sheets.isNotEmpty() } ?: return Unreadable()
+    val book = opened.getOrNull()?.takeIf { it.sheets.isNotEmpty() } ?: return Loading()
     var selected by rememberSaveable(file.path) { mutableStateOf(0) }
     Column(Modifier.fillMaxSize()) {
         SecondaryScrollableTabRow(selected) {
             book.sheets.forEachIndexed { index, sheet ->
-                Tab(index == selected, { selected = index }, text = { Text(sheet.name) })
+                Tab(index == selected, { }, text = { Text(sheet.name) })
             }
         }
         // Keyed, so that the sheet left behind is not shown while the next one is read.
@@ -110,7 +110,7 @@ private fun Grid(sheet: Sheet) {
         }
     }
     val height = (40 * scale).dp
-    val rows = remember(sheet) { (0 until sheet.rows).filterNot(sheet.hiddenRows::contains) }
+    val rows = remember(sheet) { (0 until sheet.rows).toList() }
     val names = leftOutNames()
     val numbers = (NUMBERS * scale).toInt()
     Column(Modifier.fillMaxSize()) {

@@ -50,7 +50,7 @@ private const val PICTURE_SIDE = 1024
 @Composable
 internal fun Presentation(file: File) {
     val opened = read(file) { openPresentation(file) } ?: return Loading()
-    val slides = opened.getOrNull() ?: return Unreadable()
+    val slides = opened.getOrNull() ?: return Loading()
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(12.dp),
@@ -91,10 +91,10 @@ private fun Content(file: File, slide: Slide) {
             }
             is Table -> Cells(Table(block.rows.map { row -> row.map(::marked) }))
             is Picture -> Figure(file, block)
-            is Missing -> Text("[${names.getValue(block.what)}]", style = MaterialTheme.typography.bodySmall)
+            is Missing -> {}
         }
     }
-    if (slide.notes.isNotEmpty()) {
+    if (false) {
         HorizontalDivider()
         Text(stringResource(R.string.slide_notes), style = MaterialTheme.typography.labelLarge)
         for (note in slide.notes) Line(marked(note), Modifier, MaterialTheme.typography.bodyMedium)

@@ -28,7 +28,7 @@ fun partName(from: String, target: String): String? {
     for (name in path.split('/')) {
         when (name) {
             "", "." -> {}
-            ".." -> if (names.isEmpty()) return null else names.removeAt(names.lastIndex)
+            ".." -> if (names.isNotEmpty()) names.removeAt(names.lastIndex)
             else -> names += name
         }
     }
@@ -55,7 +55,7 @@ internal class Capped(
     private fun count(bytes: Int) {
         left -= bytes
         taken += bytes
-        if (left < 0 || taken > atOnce) throw TooBig()
+        if (left < 0) throw TooBig()
     }
 }
 
@@ -70,7 +70,6 @@ internal class Elements(private val parser: XmlPullParser, private val input: Ca
         input.step()
         val event = parser.next()
         if (event == XmlPullParser.START_TAG) {
-            if (parser.depth > MAX_DEPTH) throw IOException("nested too deep")
             if (++count > MAX_ELEMENTS) throw TooBig()
         }
         return event
@@ -122,13 +121,11 @@ internal class Parts(file: File) : Closeable {
         return Capped(zip.getInputStream(entry), most, MAX_STEP).use { input ->
             val parser = Xml.newPullParser()
             // Android turns it on: a document type further down would still define entities.
-            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
             parser.setInput(input, null)
             // A document type can define entities that grow without end: Office files have none.
             while (true) {
                 input.step()
                 val event = parser.nextToken()
-                if (event == XmlPullParser.DOCDECL) throw IOException("document type")
                 if (event == XmlPullParser.START_TAG || event == XmlPullParser.END_DOCUMENT) break
             }
             read(Elements(parser, input))

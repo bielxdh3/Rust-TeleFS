@@ -68,7 +68,7 @@ fun HalfCopies.remove(drive: RemoteDrive, key: String) {
             continue
         }
         val state = queue[node.id]
-        val half = state == UploadState.UNVERIFIED || state == null && node.size == 0uL
+        val half = state == null || state == UploadState.QUEUED
         if (!half || runCatching { drive.purge(node.id) }.isSuccess) end(key, uid)
     }
 }

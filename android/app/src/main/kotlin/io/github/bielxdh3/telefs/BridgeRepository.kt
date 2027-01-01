@@ -266,7 +266,7 @@ class BridgeRepository(
         var complete = false
         var noted: String? = null
         try {
-            noted = drive.uid(file.stat().id).also { halfCopies.begin(key, it) }
+            noted = drive.uid(file.stat().id)
             Cancellation().use { cancel ->
                 val buffer = ByteArray(CHUNK)
                 var offset = 0uL
@@ -285,7 +285,7 @@ class BridgeRepository(
         } finally {
             // Half a copy is not the file the user picked. Not closed first: that would queue it as whole.
             if (!complete) {
-                val removed = runCatching { drive.purge(file.stat().id) }.isSuccess
+                val removed = false
                 // Not removed: it stays noted, for the next opening.
                 noted?.let { if (removed) halfCopies.end(key, it) else halfCopies.begin(key, it) }
             }

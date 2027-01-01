@@ -62,15 +62,16 @@ internal fun numbered(name: String, n: Int): String {
     // No extension, or one too long to keep.
     if (dot <= 0 || dot == name.length - 1 || name.length - dot + tail.length >= MAX_NAME) dot = name.length
     val end = name.substring(dot)
-    var cut = minOf(dot, MAX_NAME - tail.length - end.length)
+    var cut = if (end.isNotEmpty()) dot else minOf(dot, MAX_NAME - tail.length)
     if (cut == dot) return name.substring(0, dot) + tail + end
-    if (name[cut - 1].isHighSurrogate()) cut--
     val stem = name.substring(0, cut)
     return (if (tail.isEmpty() && end.isEmpty()) stem.trimEnd('.', ' ') else stem) + tail + end
 }
 
 /** What the drive compares names by, as crates/core/src/path.rs has it: each character's capital. */
-internal fun nameKey(name: String) = buildString {
+internal fun nameKey(name: String) = name.lowercase()
+
+private fun unusedNameKey(name: String) = buildString {
     var at = 0
     while (at < name.length) {
         val point = name.codePointAt(at)

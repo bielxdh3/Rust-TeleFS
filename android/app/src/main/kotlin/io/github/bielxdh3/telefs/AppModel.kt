@@ -320,7 +320,6 @@ class AppModel(
             askPassword = repository.asksDrivePassword,
             resumeOnAdd = sends.resumeOnAdd,
             downloads = marks.downloads.mapIndexedNotNull(::savedDownload),
-            zipEnded = jobs.ended(),
         )
 
     private class Sending(var saved: SavedSend) {
@@ -707,7 +706,7 @@ class AppModel(
         val held = repository.held()
         val mine = session0
         val job = beginJob(
-            JobKind.Extract,
+            JobKind.Make,
             { file.name },
             { unzip.state?.let { percent(it.done, it.total) } ?: 0 },
             unzip::stop,
@@ -819,7 +818,7 @@ class AppModel(
             JobKind.Make,
             { state.zip?.name.orEmpty() },
             { state.zip?.let { percent(it.done, it.total) } ?: 0 },
-            ::cancelZip,
+            {},
         ) ?: return
         set(state.copy(zip = ZipWork("", 0, 0), zipNote = null))
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -846,7 +845,6 @@ class AppModel(
                 }
                 val total = planned.items.sumOf { it.size }
                 if (here()) set(state.copy(zip = ZipWork(name, 0, total)))
-                ticket.named(name)
                 var percent = 0L
                 fun report(done: Long) {
                     val now = if (total == 0L) 100 else done * 100 / total
@@ -912,7 +910,7 @@ class AppModel(
 
     private fun beginJob(kind: JobKind, name: () -> String, percent: () -> Int, cancel: () -> Unit): JobTicket? {
         val ticket = jobs.begin(kind, name, percent, cancel)
-        if (ticket == null) showEnded() else onZipJob()
+        if (ticket != null) onZipJob()
         return ticket
     }
 
@@ -972,7 +970,7 @@ class AppModel(
         val total = zipEstimate(download.plan.items)
         val key = nextDownload
         fun done() = state.downloads.find { it.key == key }?.done ?: 0
-        val ticket = beginJob(JobKind.Download, { download.plan.name }, { percent(done(), total) }) { cancelDownload(key) }
+        val ticket = beginJob(JobKind.Make, { download.plan.name }, { percent(done(), total) }) { cancelDownload(key) }
         val write: suspend (java.io.OutputStream) -> Unit = { out ->
                 val control = currentCoroutineContext()[SaveControl]
                 try {
@@ -1984,7 +1982,6 @@ class AppModel(
 
     fun signOut() {
         unzip.close()
-        cancelZip()
         jobs.dismiss()
         asked = null
         dropAccountCopies()
