@@ -14,7 +14,9 @@ private const val MAX_STYLES = 65_536
 
 /** Excel holds no more in one cell. */
 private const val MAX_CELL_TEXT = 32_767
-private const val MAX_SHARED_TEXT = 8_000_000
+
+/** All the text kept of a sheet, and again of the shared strings it uses. */
+private const val MAX_TEXT = 8_000_000
 
 private const val WORKBOOK = "xl/workbook.xml"
 
@@ -123,6 +125,7 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
     val merges = ArrayList<Merge>()
     var cut = false
     var full = false
+    var characters = 0
     var row = -1
     var column = -1
     try {
@@ -147,7 +150,7 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
                         }
                         val stored = value
                         if (stored == null && inline == null) return@each
-                        if (row >= MAX_ROWS || cells.size + shared.size >= MAX_CELLS) {
+                        if (row >= MAX_ROWS || cells.size + shared.size >= MAX_CELLS || characters >= MAX_TEXT) {
                             full = true
                             cut = true
                         } else if (column >= MAX_COLUMNS) {
@@ -157,7 +160,7 @@ fun readSheet(file: File, book: Workbook, index: Int, words: Words): Sheet = Par
                                 stored?.toIntOrNull()?.let { shared[key(row, column)] = it }
                             } else {
                                 val text = inline ?: show(stored!!, type, style, book, words)
-                                cells[key(row, column)] = text.take(MAX_CELL_TEXT)
+                                cells[key(row, column)] = text.take(MAX_CELL_TEXT).also { characters += it.length }
                             }
                         }
                     }
@@ -227,7 +230,7 @@ private fun sharedStrings(parts: Parts, wanted: Set<Int>): Map<Int, String> {
             xml.each {
                 if (it != "si") return@each
                 index++
-                if (index > last || characters > MAX_SHARED_TEXT) return@xml
+                if (index > last || characters > MAX_TEXT) return@xml
                 if (index in wanted) {
                     val text = richText(xml)
                     found[index] = text

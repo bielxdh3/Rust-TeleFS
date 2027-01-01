@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="slide_number">Slide %1$d of %2$d</string>
+    <string name="slide_notes">Speaker notes</string>
+    <string name="slide_cell">Row %1$d, column %2$d: %3$s</string>
+    <string name="slide_picture">Picture</string>
+    <string name="slide_picture_not_shown">%1$s (cannot be shown here)</string>
+</resources>

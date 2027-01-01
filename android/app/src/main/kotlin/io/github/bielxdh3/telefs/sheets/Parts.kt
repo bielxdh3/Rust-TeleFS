@@ -113,6 +113,12 @@ internal class Parts(file: File) : Closeable {
         }
     }
 
+    /** A part that is not XML, such as a picture. */
+    fun bytes(name: String, most: Long): ByteArray {
+        val entry = zip.getEntry(name) ?: throw IOException("missing part")
+        return Capped(zip.getInputStream(entry), most).use { it.readBytes() }
+    }
+
     /** What [part] links to inside the file, by id. Links to the outside are left out. */
     fun relationships(part: String): Map<String, Pair<String, String>> {
         val rels = part.substringBeforeLast('/', "") + "/_rels/" + part.substringAfterLast('/') + ".rels"

@@ -62,7 +62,7 @@ import kotlinx.coroutines.launch
 private const val NUMBERS = 56
 
 @Composable
-private fun Loading() = Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+internal fun Loading() = Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
