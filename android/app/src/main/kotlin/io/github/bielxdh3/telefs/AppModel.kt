@@ -267,7 +267,8 @@ data class AppState(
         val wanted = query.trim()
         // Deleted from a search, a file already in the recycle bin would be gone for good.
         val shown = if (wanted.isEmpty()) {
-            entries.filter { it.parent == folderId }
+            val archiveFolder = archiveRoot(entries)?.id
+            entries.filter { it.parent == folderId && it.id != archiveFolder }
         } else {
             val sought = folded(wanted)
             live().filter { sought in folded(it.name) }
@@ -1286,7 +1287,8 @@ class AppModel(
             val trash = state.trash?.let { bin?.getOrNull() ?: it }
             val trashRead = state.trashRead || bin?.isSuccess == true
             // The open folder may be gone: hidden by a setting, or removed on another device.
-            val folderId = state.folderId?.takeIf { id -> entries.any { it.id == id } }
+            val away = archived(entries)
+            val folderId = state.folderId?.takeIf { id -> id !in away && entries.any { it.id == id } }
             set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
             // On its own only off mobile data.
             if (!metered()) keepMarked()
@@ -1303,7 +1305,8 @@ class AppModel(
         val kept = place?.takeIf { it.size > 2 && it[1] == "${drive.id}" }
         place = null
         // What is no longer there is left out.
-        val folder = entries.find { it.isFolder && "${it.id}" == kept?.get(2) }?.id
+        val away = archived(entries)
+        val folder = entries.find { it.isFolder && it.id !in away && "${it.id}" == kept?.get(2) }?.id
         val file = entries.find { !it.isFolder && it.parent == folder && "${it.id}" == kept?.get(3) }?.id
         set(
             state.copy(
@@ -1312,6 +1315,8 @@ class AppModel(
                 readOnly = false,
                 trash = null,
                 emptyingTrash = false,
+                archive = null,
+                archiveTaken = false,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Home,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
@@ -1631,6 +1636,20 @@ class AppModel(
         set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(parent = parent, name = free) else it }))
     }
 
+    internal fun update(next: (AppState) -> AppState) = set(next(state))
+
+    /** Moves things in or out of the archive (Archive.kt); [act] gets the folders still being sent into. */
+    internal fun rearrange(act: Repository.(Set<Int>) -> Unit) {
+        if (state.readOnly) return
+        val queued = state.uploads.filter { it.status != UploadStatus.Done && onOpenDrive(it.drive) }.map { it.folder }
+        val inParts = sending.values.filter { it.saved.drive == repository.openDrive }.map { it.saved.parent }
+        val receiving = (queued + inParts).filterNotNull().toSet()
+        if (login != null) return edit { act(receiving) }
+        val demo = MemoryDrive(state.entries) { nextId++ }
+        demo.act(receiving)
+        set(state.copy(entries = demo.entries))
+    }
+
     fun createFolder(name: String) {
         if (!valid(name) || state.readOnly) return
         if (login != null) {
@@ -1694,7 +1713,8 @@ class AppModel(
         scope.launch { attempt { newCancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
+    // A file opened from "Archived" closes with it.
+    fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false, archive = null, fileId = state.fileId.takeIf { state.archive == null }))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = "", selected = emptySet()))
 
@@ -1877,7 +1897,7 @@ class AppModel(
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
             Screen.Main ->
-                state.tab != Tab.Home || state.trash != null || state.selected.isNotEmpty()
+                state.tab != Tab.Home || state.trash != null || state.archive != null || state.selected.isNotEmpty()
             else -> true
         }
 
@@ -1899,6 +1919,7 @@ class AppModel(
             state.screen != Screen.Main -> show(Screen.Phone)
             state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
+            state.archive != null -> archiveBack()
             state.tab == Tab.Files && state.fileId != null && state.fromGallery ->
                 set(state.copy(tab = Tab.Gallery, fileId = null, fromGallery = false, saveNote = null, handOutNote = null))
             state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, handOutNote = null))

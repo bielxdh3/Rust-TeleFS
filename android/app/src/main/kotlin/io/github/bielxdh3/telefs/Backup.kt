@@ -79,15 +79,8 @@ private fun passing(path: String) =
 
 /** The ids of the recycle bin's folder and of all in it. A deleted file keeps its number there. */
 fun binned(entries: List<Entry>): Set<Int> {
-    val gone = entries.filter { it.parent == null && it.isFolder && it.name.equals(".Trash", ignoreCase = true) }
-        .mapTo(mutableSetOf()) { it.id }
-    if (gone.isEmpty()) return gone
-    val inside = entries.groupBy { it.parent }
-    val walk = ArrayDeque(gone)
-    while (walk.isNotEmpty()) {
-        for (child in inside[walk.removeFirst()].orEmpty()) if (gone.add(child.id)) walk += child.id
-    }
-    return gone
+    val bins = entries.filter { it.parent == null && it.isFolder && it.name.equals(".Trash", ignoreCase = true) }
+    return under(entries, bins.mapTo(mutableSetOf()) { it.id })
 }
 
 /** Under it the [proof] for a file sent from [path] is kept. No path has a line break. */
@@ -142,6 +135,11 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
                     continue
                 }
                 val parts = listOfNotNull(root, folder.name) + file.path.split('/')
+                // Archived, it is still on the drive: with the record lost, it is not sent a second time.
+                if (before == null && store !== NoBackups && archivedAlready(drive.entries, parts, file.size)) {
+                    store.mark(folder, file.path, stamp)
+                    continue
+                }
                 val parent = parts.dropLast(1).fold(into) { at, name -> drive.folder(at, name) }
                 val there = drive.entries.filter { it.parent == parent }
                 // With no record of it, the same name and size is taken to be this file.
@@ -208,7 +206,9 @@ class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
     /** The folder [name] in [parent], made if it is not there. A file of that name is left alone. */
     private fun BackupDrive.folder(parent: Int?, name: String): Int {
         val there = entries.filter { it.parent == parent }
-        there.find { it.isFolder && it.name.equals(name, ignoreCase = true) }?.let { return it.id }
+        // A phone folder named like the archive does not go into it.
+        val archive = archiveRoot(entries)?.id
+        there.find { it.isFolder && it.id != archive && it.name.equals(name, ignoreCase = true) }?.let { return it.id }
         val free = freeName(name, there.map { it.name.lowercase() }.toSet())
         createFolder(parent, free)
         return entries.first { it.parent == parent && it.isFolder && it.name == free }.id

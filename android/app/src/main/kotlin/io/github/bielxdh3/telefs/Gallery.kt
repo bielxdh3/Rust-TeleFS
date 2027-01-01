@@ -26,9 +26,9 @@ private val extensions = mapOf(
 
 fun category(name: String) = extensions[name.substringAfterLast('.', "").lowercase()] ?: Category.Other
 
-/** The entries outside the recycle bin. */
+/** The entries outside the recycle bin and the archive. */
 fun AppState.live(): List<Entry> {
-    val gone = binned(entries)
+    val gone = binned(entries) + archived(entries)
     return if (gone.isEmpty()) entries else entries.filterNot { it.id in gone }
 }
 

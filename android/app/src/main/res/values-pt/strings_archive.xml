@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="archive">Arquivar</string>
+    <string name="archive_title">Arquivados</string>
+    <string name="archive_put_back">Desarquivar</string>
+    <string name="archive_nothing">Nada arquivado.</string>
+    <string name="archive_taken_title">Ainda não dá para arquivar</string>
+    <string name="archive_taken_text">Este drive tem um arquivo ou pasta sua chamada “.Archive”. Renomeie e depois arquive.</string>
+    <string name="archive_ok">OK</string>
+</resources>

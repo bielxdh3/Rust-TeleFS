@@ -37,7 +37,7 @@ private class Disk : Repository {
     fun id(path: String) = all.single { path(it) == path }.id
 
     /** Every file, and every folder with nothing in it but the marker, as paths. */
-    fun tree(): List<String> = all.filter { e -> !e.isFolder || all.none { it.parent == e.id } }
+    fun tree(): List<String> = all.filter { e -> !e.isFolder || all.none { it.parent == e.id && it.name != ARCHIVE_MARK } }
         .filter { it.name != ARCHIVE_MARK }
         .map { path(it) + if (it.isFolder) "/" else "" }.sorted()
 
