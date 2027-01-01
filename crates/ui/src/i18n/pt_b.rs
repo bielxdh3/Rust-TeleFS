@@ -1469,7 +1469,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "The recovery key was never confirmed as written down",
         "Ninguém confirmou que anotou a chave de recuperação",
     ),
-    ("If you do not have it, replace it.", "Se você não a tem, troque-a."),
+    (
+        "If you do not have it, replace it.",
+        "Se você não a tem, troque-a.",
+    ),
     ("Forgot the password?", "Esqueceu a senha?"),
     ("Set a new password", "Definir uma nova senha"),
     (

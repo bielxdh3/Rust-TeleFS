@@ -3353,8 +3353,7 @@ impl Model {
                     Dialog::Unlock { drive, .. }
                     | Dialog::EnableEncryption { drive, .. }
                     | Dialog::RemoveDrive { drive, .. },
-                ) if *drive == id =>
-                {
+                ) if *drive == id => {
                     self.recovery_offer = Some((id, info));
                 }
                 _ => {}

@@ -232,9 +232,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Ok(None);
         };
         Ok(match PhoneSecret::from_bytes(&bytes).map_err(core_err)? {
-            PhoneSecret::Half(half)
-                if half_fits(&self.paths.drive_dir(id), &bytes, envelope) =>
-            {
+            PhoneSecret::Half(half) if half_fits(&self.paths.drive_dir(id), &bytes, envelope) => {
                 Some(half)
             }
             _ => None,
@@ -282,9 +280,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let bytes = self.secrets.get(&secret_key(id)).map_err(internal)?;
         let bytes = bytes.map(Zeroizing::new);
         let held = match bytes.as_deref() {
-            Some(bytes)
-                if matches!(PhoneSecret::from_bytes(bytes), Ok(PhoneSecret::Half(_))) =>
-            {
+            Some(bytes) if matches!(PhoneSecret::from_bytes(bytes), Ok(PhoneSecret::Half(_))) => {
                 // without a copy there is nothing to tell a replaced half by
                 let copy = kept(&drive_dir).map_err(internal)?;
                 copy.is_none_or(|copy| half_fits(&drive_dir, bytes, &copy))
@@ -403,8 +399,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
             RecoveryChange::RequireBoth(on) => {
-                let already = on == is_both(&posted)
-                    && (!on || self.fitting_half(id, &posted)?.is_some());
+                let already =
+                    on == is_both(&posted) && (!on || self.fitting_half(id, &posted)?.is_some());
                 if !already {
                     let key = RecoveryKey::new().map_err(core_err)?;
                     let half = if on {

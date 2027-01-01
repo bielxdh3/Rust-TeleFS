@@ -122,9 +122,8 @@ mod windows_clipboard_tests {
         ] {
             let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
             // SAFETY: the name is NUL-terminated, and both calls only read.
-            let there = unsafe {
-                IsClipboardFormatAvailable(RegisterClipboardFormatW(name.as_ptr()))
-            };
+            let there =
+                unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(name.as_ptr())) };
             assert_ne!(there, 0);
         }
         writer.clear_secret().unwrap();
@@ -278,9 +277,8 @@ impl ClipboardWriter for WindowsClipboardWriter {
     fn write_secret(&mut self, text: &str) -> Result<(), String> {
         self.write(text, true)?;
         // SAFETY: only reads a counter.
-        let copied = unsafe {
-            windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
-        };
+        let copied =
+            unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
         SECRET_COPY.store(copied, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
