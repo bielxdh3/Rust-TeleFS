@@ -118,6 +118,7 @@ fun App(
                         prefs.edit().putString(MainActivity.THEME, it).apply()
                     }
                     state.duplicates?.let { DuplicateDialog(it, model::answerDuplicates) }
+                    RecoveryKeyDialog(model.recovery)
                 }
                 Screen.Drives -> Box(Modifier.safeDrawingPadding()) { DrivesScreen(model, state) }
                 else -> Box(Modifier.safeDrawingPadding()) {

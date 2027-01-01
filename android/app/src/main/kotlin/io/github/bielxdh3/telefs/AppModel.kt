@@ -303,6 +303,24 @@ class AppModel(
     var state = signedOut()
         private set
 
+    val versions = VersionsModel(repository, scope, copies) {
+        if (onScreen()) repository.held().takeIf { onScreen() } else null
+    }
+    val recovery = RecoveryModel(repository, scope, copies)
+
+    /** The drive's file has an earlier content again. */
+    fun versionRestored(version: Version) {
+        if (login != null) return refreshDrive()
+        val restored = state.entries.map { if (!it.isFolder && it.name == version.name) it.copy(size = version.size) else it }
+        set(state.copy(entries = restored))
+    }
+
+    /** The drive whose password was just recovered, opened with the new one. */
+    fun openRecovered(password: String) {
+        val drive = state.drive ?: return
+        if (login != null) open(drive, password) else show(drive, catalogs[drive.id] ?: repository.entries)
+    }
+
     private fun signedOut() =
         AppState(
             demo = repository.demo,
@@ -1674,6 +1692,7 @@ class AppModel(
 
     fun signOut() {
         dropAccountCopies()
+        recovery.clear()
         place = null
         preparing = null
         search = null

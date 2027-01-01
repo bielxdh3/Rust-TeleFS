@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="versions_title">Earlier versions</string>
+    <string name="versions_keep">Keep earlier versions</string>
+    <string name="versions_warning">The recycle bin can fill up fast with earlier versions.</string>
+    <string name="versions_per_file">Versions per file</string>
+    <string name="versions_minutes">Minutes between versions</string>
+    <string name="versions_days">Days to keep them</string>
+    <string name="versions_max">Most space in MB (empty: no limit)</string>
+    <string name="versions_folders">Folders</string>
+    <string name="versions_whole_drive">Whole drive</string>
+    <string name="versions_renames">Count renames</string>
+    <string name="versions_include_log">Include .log files</string>
+    <string name="versions_include_tmp">Include .tmp and .temp files</string>
+    <string name="versions_show_change">Show the size difference</string>
+    <string name="versions_open">Versions</string>
+    <string name="versions_of">Versions of %1$s</string>
+    <string name="versions_none">No earlier versions.</string>
+    <string name="versions_restore">Restore</string>
+    <string name="versions_delete">Delete</string>
+    <string name="versions_restore_title">Restore this version?</string>
+    <string name="versions_restore_text">The current content of %1$s becomes a version.</string>
+    <string name="versions_delete_title">Delete this version?</string>
+    <string name="versions_delete_text">It will be deleted for good.</string>
+    <string name="versions_restore_label">Restore %1$s from %2$s</string>
+    <string name="versions_delete_label">Delete %1$s from %2$s</string>
+    <string name="versions_more">%1$s more than the version before</string>
+    <string name="versions_less">%1$s less than the version before</string>
+    <string name="versions_read_failed">Couldn’t read the versions.</string>
+    <string name="versions_save_failed">Not saved. Try again.</string>
+    <string name="versions_restore_failed">Not restored. Try again.</string>
+    <string name="versions_delete_failed">Not deleted. Try again.</string>
+    <string name="versions_done">Done</string>
+</resources>
