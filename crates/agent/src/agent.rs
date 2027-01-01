@@ -1475,6 +1475,11 @@ fn recover_pending_restores(
             return errors;
         }
         for (id, root, cursor) in recovered {
+            // as a restore that was not cut short does
+            if let Err(error) = recovery::forget_copy(&paths.drive_dir(&id)) {
+                errors.insert(id, format!("could not drop the recovery copy: {error}"));
+                continue;
+            }
             let cursor_path = paths.drive_dir(&id).join(BACKUP_CURSOR);
             if let Err(error) = save_snapshot_cursor(&cursor_path, &cursor) {
                 errors.insert(
@@ -1760,10 +1765,7 @@ impl<T: Transport> SnapCtx<T> {
         let recovery = match replacement {
             Some(envelope) => Some(envelope.to_vec()),
             None => {
-                // a head this PC posted has its catalog recorded, one it only followed does not
-                let cursor = load_snapshot_cursor(&self.cursor_file)?;
-                let ours = expected_head.is_none()
-                    || cursor.head_message_id == expected_head && cursor.catalog_hash.is_some();
+                let ours = recovery::head_is_ours(&self.cursor_file, expected_head)?;
                 recovery::to_publish(&self.drive_dir, posted.as_deref(), ours)?
             }
         };
@@ -6208,7 +6210,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             run.key = None;
             // the key file stays, so turning encryption on again still opens old backups
             self.forget_password(id)?;
-            self.forget_recovery(id, false)?;
+            // a half opens nothing alone, and still serves while the head keeps its envelope
+            self.forget_recovery(id, true)?;
             recovery::forget_copy(&self.paths.drive_dir(id))
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             lock(&d.rec).encrypted_data = false;
@@ -7264,11 +7267,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
             GetRecovery { drive } => self.recovery_info(&drive).await,
-            ConfirmRecoveryKey { .. } => Ok(ResponseBody::Ack),
-            RecoveryHeld { .. } => Ok(ResponseBody::Recovery {
-                info: Default::default(),
-                key: None,
-            }),
+            ConfirmRecoveryKey { drive } => self.confirm_recovery_key(&drive),
+            RecoveryHeld { drive } => self.recovery_held(&drive),
             SetRecovery {
                 drive,
                 password,

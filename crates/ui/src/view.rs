@@ -3033,6 +3033,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         }
         _ => false,
     };
+    // removing the drive forgets this PC's half of a required pair
+    let holds_half = match &model.dialog {
+        Some(Dialog::RemoveDrive { drive, .. }) => model
+            .offered_recovery(drive)
+            .is_some_and(|info| info.both && info.this_pc),
+        _ => false,
+    };
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3077,6 +3084,17 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, tf!("Remove {} from this computer?", name));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.");
+                        if holds_half {
+                            ui.add_space(theme::space::S);
+                            widgets::banner(
+                                ui,
+                                widgets::Tone::Danger,
+                                widgets::icon::WARNING,
+                                "This PC holds half of the password recovery",
+                                "Removing the drive destroys it, and a forgotten password can no longer be recovered.",
+                                |_| {},
+                            );
+                        }
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
                     }
                     Dialog::ClearCache { name, .. } => {
@@ -3537,6 +3555,16 @@ fn recovery_settings(
             "No recovery key."
         },
     );
+    if info.unconfirmed {
+        widgets::banner(
+            ui,
+            widgets::Tone::Warning,
+            widgets::icon::WARNING,
+            "The recovery key was never confirmed as written down",
+            "If you do not have it, replace it.",
+            |_| {},
+        );
+    }
     ui.horizontal_wrapped(|ui| {
         let label = if info.key {
             "Replace recovery key"

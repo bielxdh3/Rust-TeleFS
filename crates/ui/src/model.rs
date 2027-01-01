@@ -663,6 +663,8 @@ enum Pending {
     ChangePassword(DriveId),
     RecoveryStatus(DriveId),
     SetRecovery(DriveId),
+    /// Nothing waits for it: an unconfirmed key keeps being said so.
+    KeyConfirmed,
     Recover(DriveId),
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
@@ -1566,7 +1568,7 @@ impl Model {
         );
         match action {
             Action::CloseDialog | Action::CloseRequested if unwritten => {}
-            Action::Tray(TrayCommand::Unlock(_)) if unwritten => {
+            Action::Tray(TrayCommand::Unlock(_) | TrayCommand::Quit) if unwritten => {
                 self.act(Action::Tray(TrayCommand::Show));
             }
             Action::Navigate(p) => {
@@ -1968,6 +1970,14 @@ impl Model {
             },
             Action::AskRemove(id) => {
                 if let Some(name) = self.stopped_drive_name(&id, "removing it") {
+                    // Removing forgets this PC's half of a required pair: asked, to warn first.
+                    if self.drive(&id).is_some_and(|d| d.encrypted) {
+                        self.recovery_offer = None;
+                        self.request(
+                            RequestBody::RecoveryHeld { drive: id.clone() },
+                            Pending::RecoveryStatus(id.clone()),
+                        );
+                    }
                     self.dialog = Some(Dialog::RemoveDrive { drive: id, name });
                 }
             }
@@ -2409,6 +2419,15 @@ impl Model {
             Action::CloseDialog => {
                 // A dialog with a request in flight stays until the answer arrives.
                 if !self.dialog_busy() {
+                    // The key was written down: say so, and take a copy off the clipboard.
+                    if let Some(Dialog::RecoveryKey { drive, .. }) = &self.dialog {
+                        let drive = drive.clone();
+                        self.effects.push(Effect::ClearSecretCopy);
+                        self.request(
+                            RequestBody::ConfirmRecoveryKey { drive },
+                            Pending::KeyConfirmed,
+                        );
+                    }
                     self.dialog = None;
                 }
             }
@@ -3330,8 +3349,11 @@ impl Model {
                 Some(Dialog::Recovery {
                     drive, info: shown, ..
                 }) if *drive == id => *shown = Some(info),
-                Some(Dialog::Unlock { drive, .. } | Dialog::EnableEncryption { drive, .. })
-                    if *drive == id =>
+                Some(
+                    Dialog::Unlock { drive, .. }
+                    | Dialog::EnableEncryption { drive, .. }
+                    | Dialog::RemoveDrive { drive, .. },
+                ) if *drive == id =>
                 {
                     self.recovery_offer = Some((id, info));
                 }
@@ -3486,7 +3508,10 @@ impl Model {
                     self.page = Page::Drives;
                     self.back.clear();
                     self.forward.clear();
-                    self.dialog = None;
+                    // A recovery key is shown once: signing out does not take it away.
+                    if !matches!(self.dialog, Some(Dialog::RecoveryKey { .. })) {
+                        self.dialog = None;
+                    }
                 }
                 self.maybe_start_qr();
             }
@@ -3798,6 +3823,7 @@ impl Model {
             ) => self.on_drive_reply(p, r),
             (Pending::RecoveryStatus(id), r) => self.on_recovery_status(id, r),
             (Pending::SetRecovery(id), r) => self.on_recovery_change(id, r),
+            (Pending::KeyConfirmed, _) => {}
             (Pending::DriveWriteBuffer(id, mb), r) => match r {
                 Ok(_) => {
                     if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {

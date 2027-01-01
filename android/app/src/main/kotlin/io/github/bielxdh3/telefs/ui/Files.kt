@@ -627,7 +627,7 @@ fun PhotoTile(
 fun RowIcon(icon: ImageVector) = Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
 
 @Composable
-private fun KeepFolder(model: AppModel, state: AppState, folder: Int) {
+internal fun KeepFolder(model: AppModel, state: AppState, folder: Int) {
     var warning by rememberSaveable { mutableStateOf(false) }
     if (warning) {
         ConfirmDialog(

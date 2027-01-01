@@ -68,6 +68,8 @@ import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.archiveRoot
+import io.github.bielxdh3.telefs.archived
 import io.github.bielxdh3.telefs.Version
 import io.github.bielxdh3.telefs.VersionRules
 import io.github.bielxdh3.telefs.VersionsNote
@@ -197,15 +199,21 @@ private fun NumberRule(label: Int, value: Long?, least: Long = 1, optional: Bool
     )
 }
 
-private fun path(folder: Entry, entries: List<Entry>): String {
+private fun path(folder: Entry, entries: List<Entry>, archive: Int?, archiveName: String): String {
+    val name = if (folder.id == archive) archiveName else folder.name
     val parent = entries.find { it.id == folder.parent }
-    return if (parent == null) folder.name else "${path(parent, entries)}/${folder.name}"
+    return if (parent == null) name else "${path(parent, entries, archive, archiveName)}/$name"
 }
 
 @Composable
 private fun Folders(rules: VersionRules, state: AppState, save: (VersionRules) -> Unit) {
     var choosing by rememberSaveable { mutableStateOf(false) }
-    val folders = state.entries.filter { it.isFolder }.map { it.id to path(it, state.entries) }.sortedBy { it.second }
+    val top = archiveRoot(state.entries)?.id
+    val away = archived(state.entries)
+    val archiveName = stringResource(R.string.archive_title)
+    // The archive's folders are not offered, except one chosen before it was archived: to be let go.
+    val folders = state.entries.filter { it.isFolder && (it.id !in away || it.id in rules.folders) }
+        .map { it.id to path(it, state.entries, top, archiveName) }.sortedBy { it.second }
     val chosen = folders.filter { it.first in rules.folders }.joinToString { it.second }
     Column(
         Modifier.fillMaxWidth().clickable(role = Role.Button) { choosing = true }

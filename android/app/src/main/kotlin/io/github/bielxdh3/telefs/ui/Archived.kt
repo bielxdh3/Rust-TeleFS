@@ -83,6 +83,8 @@ fun ArchivedScreen(model: AppModel, state: AppState) {
             Title(folder?.name ?: stringResource(R.string.archive_title), Modifier.weight(1f))
         }
         OfflineBanner(state.offline)
+        // A kept folder stays kept when archived, and this is the one place to let it go.
+        if (folder != null && !state.demo) KeepFolder(model, state, folder.id)
         if (state.catalogError) {
             Problem(Icons.close, stringResource(R.string.catalog_error)) {
                 MainButton(stringResource(R.string.retry), model::retryCatalog)

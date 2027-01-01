@@ -1831,8 +1831,11 @@ class AppModel(
         val chosen = marks.kept.toSet()
         val followed = marks.followed.toSet() +
             state.entries.filter { it.onPhone && "$prefix${it.id}" in inside }.map { "$prefix${it.id}" }
-        // Only what is still listed, outside the recycle bin: a deleted file keeps its copy.
-        val out = state.live().filter { !it.isFolder && "$prefix${it.id}".let { m -> m in followed && m !in inside } }
+        // Outside the recycle bin only: a deleted file keeps its copy. An archived one has left the folder.
+        val bin = binned(state.entries)
+        val out = state.entries.filter {
+            !it.isFolder && it.id !in bin && "$prefix${it.id}".let { m -> m in followed && m !in inside }
+        }
         out.filter { "$prefix${it.id}" !in chosen }.forEach { kept.drop(drive, it) }
         val left = out.mapTo(mutableSetOf()) { "$prefix${it.id}" }
         marks.followed = (followed - left - chosen).toList()
