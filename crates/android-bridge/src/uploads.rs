@@ -17,8 +17,6 @@ type Result<T> = std::result::Result<T, BridgeError>;
 const UPLOAD_JOBS: usize = 8;
 /// What parts a writer left on the network get to finish when the uploads stop, as on the PC.
 const STOP_GRACE: Duration = Duration::from_millis(500);
-/// When a held drive is looked at again.
-const HELD_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadState {
@@ -48,7 +46,8 @@ impl<S: RemoteStorage> Drive<S> {
     /// requeues the ones on their way. Failed and paused uploads stay as they are.
     ///
     /// `may_send` is where the caller's own conditions (network, battery) go: `false` starts
-    /// nothing and is returned. If they change during a pass, the caller cancels it.
+    /// nothing and is returned. If they change during a pass, the caller cancels it. A held drive
+    /// also returns `false`, so that the caller leaves it until a sync reads its list again.
     pub async fn run_uploads(
         &self,
         may_send: impl FnOnce() -> bool,
@@ -65,7 +64,7 @@ impl<S: RemoteStorage> Drive<S> {
         }
         // Saved by a newer TeleFS: nothing is claimed, so no attempt is spent.
         if self.held() {
-            return Ok(true);
+            return Ok(false);
         }
         let (volume, token) = (self.volume.clone(), cancel.token());
         let pass =
@@ -100,13 +99,7 @@ impl<S: RemoteStorage> Drive<S> {
     /// When to run the next pass (unix milliseconds; a time already past means now). `None`:
     /// nothing is waiting to be sent.
     pub fn next_upload_due(&self) -> Result<Option<i64>> {
-        let due = self.volume.next_upload_due()?;
-        if !self.held() {
-            return Ok(due);
-        }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let later = now.map_or(0, |d| d.as_millis() as i64) + HELD_MS;
-        Ok(due.map(|due| due.max(later)))
+        Ok(self.volume.next_upload_due()?)
     }
 
     /// Pause every unfinished upload; returns how many it paused.
