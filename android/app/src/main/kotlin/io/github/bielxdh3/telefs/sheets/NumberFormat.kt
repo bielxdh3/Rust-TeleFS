@@ -90,7 +90,7 @@ fun formatNumber(value: Double, code: String, from1904: Boolean, locale: Locale)
         val moment = moment(value, from1904, false) ?: return general(value, locale)
         val date = DateTimeFormatterBuilder
             .getLocalizedDateTimePattern(FormatStyle.SHORT, null, IsoChronology.INSTANCE, locale)
-            .let { if (locale.language == "en") it.replace(Regex("y+"), "yyyy") else it }
+            
         val day = if (ghost(value, from1904)) date.replace(Regex("d+"), "'29'") else date
         return format(moment, if (code == SHORT_DATE) day else "$day H:mm", locale)
     }

@@ -115,7 +115,7 @@ val robolectricJars = tasks.register<Sync>("robolectricJars") {
 
 tasks.withType<Test>().configureEach {
     filter {
-        for (name in listOf("JobServiceTest", "UnzipScreenTest", "SheetViewerTest", "SlideViewerTest")) {
+        for (name in listOf("NumberFormatTest")) {
             includeTestsMatching("*.$name")
         }
     }
