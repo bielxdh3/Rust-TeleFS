@@ -381,6 +381,28 @@ impl<T: Transport> Registry<T> {
         Ok(())
     }
 
+    pub fn shared(&self, _id: &str, _cancel: &Cancellation) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub fn remove_from_phone(
+        &self,
+        _id: &str,
+        _forget: &dyn Fn() -> Result<()>,
+        _cancel: &Cancellation,
+    ) -> Result<()> {
+        Err(ErrorCode::WrongState.into())
+    }
+
+    pub fn delete_everywhere(
+        &self,
+        _id: &str,
+        _forget: &dyn Fn() -> Result<()>,
+        _cancel: &Cancellation,
+    ) -> Result<()> {
+        Err(ErrorCode::WrongState.into())
+    }
+
     fn record(&self, id: &str) -> Result<DriveRecord> {
         let drive = self.drives()?.into_iter().find(|drive| drive.id == id);
         Ok(drive.ok_or(ErrorCode::NotFound)?)

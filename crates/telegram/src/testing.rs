@@ -1173,6 +1173,10 @@ impl Transport for FakeTransport {
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
         self.enter("delete_channel").await?;
         let mut g = self.g();
+        // Telegram refuses a channel that is not there.
+        if !g.channels.iter().any(|info| info.channel == channel) {
+            return Err(rpc(400, "CHANNEL_INVALID"));
+        }
         g.channels.retain(|info| info.channel.id != channel.id);
         g.parts.remove(&channel.id);
         g.messages.retain(|(id, _), _| *id != channel.id);

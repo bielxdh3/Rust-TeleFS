@@ -16,6 +16,9 @@ interface KeptFiles {
     fun drop(drive: String, file: Entry)
 
     fun clear()
+
+    /** The copies of one drive. */
+    fun clear(drive: String) = Unit
 }
 
 /** The demonstration keeps nothing. */

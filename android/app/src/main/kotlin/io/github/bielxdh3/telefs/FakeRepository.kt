@@ -47,6 +47,9 @@ interface Repository {
 
     fun renameDrive(id: Int, name: String): Unit = throw UnsupportedOperationException()
 
+    /** Whether other devices have drive [id] too. Asks Telegram: not for the main thread. */
+    fun driveShared(id: Int): Boolean = false
+
     /** Whether the open drive's channel has everything changed here. */
     fun upToDate(): Boolean = false
 
