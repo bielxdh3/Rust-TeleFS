@@ -38,6 +38,10 @@ impl ProxyForm {
         {
             return Err("The server, user name and password can have up to 255 characters.");
         }
+        // switched on or not: a pasted login would be shown in the window and in `Debug`
+        if host.contains('@') {
+            return Err("Type the user name and password in their own fields.");
+        }
         if !used {
             return Ok(());
         }
@@ -49,6 +53,12 @@ impl ProxyForm {
         }
         if host.is_empty() {
             return Err("Type the proxy server.");
+        }
+        // the transport refuses `server:port`, and then nothing connects at all
+        let address = host.trim_matches(['[', ']']);
+        let address = address.split('%').next().unwrap_or_default();
+        if address.contains(':') && address.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Type the port in its own field.");
         }
         if self.port == 0 {
             return Err("The port must be between 1 and 65535.");
@@ -101,6 +111,24 @@ mod tests {
         // switching off never gets stuck on what is typed
         assert_eq!(form("", 0).validate(false), Ok(()));
         assert!(form(&"a".repeat(256), 1).validate(false).is_err());
+    }
+
+    /// A login pasted with the address would be shown in the window and in `Debug`; a port there
+    /// would cut every connection, as a server nobody can reach.
+    #[test]
+    fn a_login_or_a_port_in_the_server_field_is_refused() {
+        for host in ["person:word@proxy.example", "person@proxy.example"] {
+            for used in [true, false] {
+                assert!(form(host, 1080).validate(used).is_err(), "{host} {used}");
+            }
+        }
+        for host in ["proxy.example:1080", "10.0.0.1:1080", "[::1]:1080"] {
+            let why = form(host, 1080).validate(true).unwrap_err();
+            assert!(why.contains("port"), "{host}: {why}");
+        }
+        for host in ["::1", "[2001:db8::1]", "fe80::1%12", " [::1] "] {
+            assert_eq!(form(host, 1080).validate(true), Ok(()), "{host}");
+        }
     }
 
     #[test]

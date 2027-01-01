@@ -961,6 +961,8 @@ pub(crate) fn localized_message(message: &str) -> String {
         "could not install the restored catalog (the current one is kept): {}",
         "could not delete the local files of the removed drive: {}",
         "could not delete the local files of the drive: {}",
+        "another drive keeps folder files in this drive's channel; remove that drive from this PC first: {}",
+        "could not save the speed limits: {}",
         "copy your files with the older TeleFS version, delete this folder, then delete the drive: {}",
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
@@ -3414,6 +3416,8 @@ impl Model {
                     ..LoginForm::default()
                 };
                 self.busy.remove(&Busy::Login);
+                // a later sign-out starts at the sign-in screen
+                self.proxy_panel = false;
             }
             AuthInfo::LoggedOut => {
                 self.available_chats.clear();
