@@ -18,7 +18,8 @@ use tokio::time::Instant as Clock;
 pub const DIRECT_MIN_BYTES: u64 = 1 << 20;
 /// How many parts all the direct copies of one drive hold in RAM at once, together.
 pub const DIRECT_PARTS: usize = 4;
-/// How long a direct copy goes on without progress before its writer gets an error.
+/// How long a direct copy waits for Telegram or the network without progress before its writer
+/// gets an error. Time its writer is idle, paused, or behind other copies does not count.
 pub const DIRECT_STALL_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long the parts sent by a copy that failed stay on Telegram, for a new copy of the same
 /// content.
@@ -252,15 +253,6 @@ impl DirectCopy {
         let order = lock(&self.order);
         order.prefix == 0 && order.pending.is_empty() && order.ahead.is_empty()
     }
-
-    /// While a write waits for a part slot or for RAM room.
-    pub(super) fn waiting(&self, waits: bool) {
-        if waits {
-            self.waiting.fetch_add(1, Ordering::SeqCst);
-        } else {
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
 }
 
 type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -463,8 +455,9 @@ impl<S: RemoteStorage> Volume<S> {
             let mut end = copy.end.subscribe();
             tokio::select! {
                 biased;
+                // Windows gave the request up: only the person's own cancel deletes
                 () = token.cancelled() => {
-                    self.direct_end(id, Failure::Cancelled);
+                    self.direct_end(id, Failure::Interrupted);
                 }
                 // in its own block: what `wait_for` lends is not to be held across anything
                 () = async { let _ = end.wait_for(Option::is_some).await; } => {}
@@ -477,16 +470,40 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
-    /// The person gave up: both sides stop, no file appears and what was sent is deleted.
+    /// The person gave up: both sides stop, no file appears and what was sent is deleted, also
+    /// when the request had already been given up on, which by itself keeps it.
     pub fn direct_cancel(&self, h: Handle) -> Result<()> {
         let id = self.node_of(h)?;
-        self.direct_cancel_node(id);
+        if !self.direct_cancel_node(id)
+            && self
+                .direct_of(id)
+                .is_some_and(|copy| matches!(copy.failure(), Some(Failure::Interrupted)))
+        {
+            let due = Failure::Cancelled.keep_until();
+            self.inner.db.tx(|c| {
+                c.execute(
+                    "UPDATE parts SET keep_until = ?2 WHERE node = ?1 AND keep_until > ?2",
+                    (id as i64, due),
+                )?;
+                c.execute(
+                    "UPDATE upload_attempts SET keep_until = ?2
+                     WHERE node = ?1 AND keep_until > ?2",
+                    (id as i64, due),
+                )?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
     /// `true` when `id` was a running direct copy, which is now cancelled and gone.
     pub(super) fn direct_cancel_node(&self, id: NodeId) -> bool {
         self.direct_end(id, Failure::Cancelled)
+    }
+
+    /// The same for a copy whose request was given up on: what it sent is kept.
+    pub(super) fn direct_interrupt_node(&self, id: NodeId) -> bool {
+        self.direct_end(id, Failure::Interrupted)
     }
 
     /// End the running copy of `id` without its file.
@@ -803,19 +820,35 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
-    /// Bytes of the copy's parts the remote confirmed, plus those its sends have taken.
-    fn direct_moved(&self, id: NodeId) -> u64 {
-        let staged = self
-            .inner
+    /// Bytes of parts the remote confirmed and no file lists yet, of one file or of all.
+    fn staged_bytes(&self, id: Option<NodeId>) -> u64 {
+        self.inner
             .db
             .with(|c| {
                 Ok(c.query_row(
-                    "SELECT COALESCE(SUM(len), 0) FROM parts WHERE node = ?1 AND state = 'staged'",
-                    [id as i64],
+                    "SELECT COALESCE(SUM(len), 0) FROM parts
+                     WHERE state = 'staged' AND (?1 IS NULL OR node = ?1)",
+                    [id.map(|id| id as i64)],
                     |r| r.get::<_, i64>(0),
                 )?)
             })
-            .unwrap_or(0) as u64;
+            .unwrap_or(0) as u64
+    }
+
+    /// Whether Telegram has something of the copy still to confirm: a whole part the writer
+    /// handed over, or everything once it asks for the confirmation. A writer that is slow or
+    /// paused keeps no one waiting for the remote.
+    fn direct_owes(&self, copy: &DirectCopy) -> bool {
+        if copy.finishing.load(Ordering::SeqCst) {
+            return true;
+        }
+        let part = self.file_geometry(copy.node).2.max(1);
+        lock(&copy.order).prefix / part * part > self.staged_bytes(Some(copy.node))
+    }
+
+    /// Bytes of the copy's parts the remote confirmed, plus those its sends have taken.
+    fn direct_moved(&self, id: NodeId) -> u64 {
+        let staged = self.staged_bytes(Some(id));
         let sending: u64 = lock(&self.inner.sending)
             .values()
             .filter(|part| part.node == id)
@@ -843,8 +876,8 @@ impl<S: RemoteStorage> Volume<S> {
                 .all(|&id| self.inner.queue.is_paused(id).unwrap_or(false))
     }
 
-    /// End the copy once it went [`DIRECT_STALL_LIMIT`] without progress, or the drive may no
-    /// longer send. Time paused by the person does not count.
+    /// End the copy once it waited [`DIRECT_STALL_LIMIT`] for Telegram or the network without
+    /// progress, or once the drive may no longer send.
     async fn direct_watch(&self, copy: &Arc<DirectCopy>) {
         let id = copy.node;
         // the furthest it got: a part sent again is no progress until it passes that
@@ -859,11 +892,12 @@ impl<S: RemoteStorage> Volume<S> {
             let moved = self.direct_moved(id);
             let mut progress = moved > best;
             best = best.max(moved);
-            progress |= self.inner.queue.is_paused(id).unwrap_or(false);
-            // waiting for a turn: what the others move brings it closer
-            if copy.waiting.load(Ordering::SeqCst) > 0 && !self.sending_for(id) {
-                let all = self.inner.moved.load(Ordering::Relaxed);
-                progress |= all != others || self.held_by_paused();
+            progress |= self.inner.queue.is_paused(id).unwrap_or(false) || !self.direct_owes(copy);
+            // nothing of it on the wire: its parts wait behind others, and what the remote
+            // confirms of theirs brings its turn closer. Bytes a failing send moves do not.
+            if !self.sending_for(id) {
+                let all = self.staged_bytes(None);
+                progress |= all != others;
                 others = all;
             }
             if progress {
@@ -884,7 +918,7 @@ impl<S: RemoteStorage> Volume<S> {
             Some(DirectWait::Paused)
         } else if waiting && lock(&copy.slots).is_empty() {
             Some(DirectWait::OtherCopies)
-        } else if stuck <= LOOK_EVERY * 2 {
+        } else if stuck <= LOOK_EVERY * 2 || !self.direct_owes(copy) {
             None
         } else if self.inner.storage.wait_remaining().is_some() {
             Some(DirectWait::Telegram)
@@ -893,8 +927,9 @@ impl<S: RemoteStorage> Volume<S> {
         };
         DirectTransfer {
             wait,
+            // only a wait for Telegram or the network runs out
             wait_secs_left: wait
-                .filter(|wait| *wait != DirectWait::Paused)
+                .filter(|wait| matches!(wait, DirectWait::Telegram | DirectWait::Network))
                 .map(|_| DIRECT_STALL_LIMIT.saturating_sub(stuck).as_secs()),
             resumed_bytes: copy.resumed.load(Ordering::SeqCst),
         }

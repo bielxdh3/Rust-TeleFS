@@ -544,7 +544,7 @@ async fn a_waiting_copy_blocks_neither_listing_nor_reading_nor_another_file() {
 
 #[tokio::test(start_paused = true)]
 async fn a_cancel_from_either_side_leaves_no_file_and_deletes_what_was_sent() {
-    for way in ["windows", "delete", "app", "all", "token"] {
+    for way in ["windows", "delete", "app", "all"] {
         let fx = Fx::new(false);
         let v = fx.open();
         let data = content(LEN, 14);
@@ -563,17 +563,8 @@ async fn a_cancel_from_either_side_leaves_no_file_and_deletes_what_was_sent() {
                         .unwrap()
                 );
             }
-            "all" => {
-                v.cancel_all_uploads().unwrap();
-            }
             _ => {
-                let token = CancellationToken::new();
-                token.cancel();
-                let err = v
-                    .write_cancellable(h, 3 * PART, &data[..CHUNK], &token)
-                    .await
-                    .unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::Cancelled);
+                v.cancel_all_uploads().unwrap();
             }
         }
         gone(&v, "/a");
@@ -609,6 +600,99 @@ async fn a_deletion_that_fails_is_tried_again_and_never_forgotten() {
     fx.storage.clear_faults();
     delete_due(&v).await;
     assert_eq!(fx.storage.part_count(), 0);
+}
+
+// ---------- a request Windows gave up on ----------
+
+#[tokio::test(start_paused = true)]
+async fn a_request_windows_gave_up_on_is_an_interruption_and_keeps_the_parts() {
+    for held in [false, true] {
+        let fx = Fx::new(false);
+        let v = fx.open();
+        let data = content(LEN, 27);
+        let h = begin(&v, "/a", LEN).await;
+        write_range(&v, h, &data, 0, 3 * PART as usize)
+            .await
+            .unwrap();
+        until(|| staged_parts(&v) == 3).await;
+        let token = CancellationToken::new();
+        let err = if held {
+            fx.storage.close_gate(Op::Put);
+            write_range(&v, h, &data, 3 * PART as usize, LEN)
+                .await
+                .unwrap();
+            let (waiting, given_up) = (v.clone(), token.clone());
+            let finish = tokio::spawn(async move { waiting.direct_finish(h, &given_up).await });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            token.cancel();
+            finish.await.unwrap().unwrap_err()
+        } else {
+            token.cancel();
+            v.write_cancellable(h, 3 * PART, &data[..CHUNK], &token)
+                .await
+                .unwrap_err()
+        };
+        assert_eq!(err.kind(), ErrorKind::Cancelled, "held={held}");
+        fx.storage.open_gate(Op::Put);
+        gone(&v, "/a");
+        delete_due(&v).await;
+        assert_eq!(fx.storage.part_count(), 3, "held={held}: kept");
+        // the person's own cancel, told after the request was given up
+        v.direct_cancel(h).unwrap();
+        delete_due(&v).await;
+        assert_eq!(fx.storage.part_count(), 0, "held={held}: deleted");
+    }
+}
+
+// ---------- only Telegram and the network are waited for five minutes ----------
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_stops_writing_is_held_with_no_limit() {
+    let fx = Fx::new(false);
+    let v = fx.open();
+    let data = content(LEN, 28);
+    let h = begin(&v, "/a", LEN).await;
+    // as a copy paused in Explorer: two parts and a half, then nothing
+    let some = 2 * PART as usize + 2 * CHUNK;
+    write_range(&v, h, &data, 0, some).await.unwrap();
+    tokio::time::sleep(HOUR).await;
+    let state = v.direct_state(h).unwrap().expect("still running");
+    assert_eq!(state.transfer.wait, None);
+    write_range(&v, h, &data, some, LEN).await.unwrap();
+    assert!(v.direct_finish(h, &never()).await.unwrap());
+    v.close(h).unwrap();
+    assert_eq!(read_back(&v, "/a", LEN).await, data);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copy_waiting_for_the_others_never_fails_for_it_and_says_so() {
+    let fx = Fx::new(false);
+    let v = fx.open();
+    let data = content(LEN, 29);
+    let mut holders = Vec::new();
+    for i in 0..DIRECT_PARTS {
+        let h = begin(&v, &format!("/{i}"), LEN).await;
+        write_range(&v, h, &data, 0, CHUNK).await.unwrap();
+        holders.push(h);
+    }
+    let last = begin(&v, "/last", LEN).await;
+    let writer = {
+        let (v, data) = (v.clone(), data.clone());
+        tokio::spawn(async move { send(&v, last, &data).await })
+    };
+    tokio::time::sleep(HOUR).await;
+    assert!(!writer.is_finished());
+    let transfer = v.direct_state(last).unwrap().expect("running").transfer;
+    assert_eq!(
+        (transfer.wait, transfer.wait_secs_left),
+        (Some(DirectWait::OtherCopies), None)
+    );
+    for h in holders {
+        v.direct_cancel(h).unwrap();
+    }
+    writer.await.unwrap().unwrap();
+    v.close(last).unwrap();
+    assert_eq!(read_back(&v, "/last", LEN).await, data);
 }
 
 // ---------- half way ----------
