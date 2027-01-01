@@ -1053,6 +1053,26 @@ class RealAccountTest {
     }
 
     @Test
+    fun sendingStartsAgainOnceASyncReadsTheNewerList() {
+        val executor = OpenDriveExecutor().apply { this.drive = BridgeUploadExecutor(this@RealAccountTest.drive) }
+        val model = AppModel(repository = repository, executor = executor, login = login)
+        var started = 0
+        model.onUploadAction = { started++ }
+        registry.syncFails = "unsupported_schema"
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        // Queued, and left by the service while the drive is held.
+        drive.queued = listOf(Queued(1uL, ByteArray(16), "a", 1uL, 0uL, UploadState.QUEUED))
+        model.createFolder("Fotos")
+        assertEquals(0, started)
+
+        registry.syncFails = null
+        model.createFolder("Fim")
+        assertEquals(1, started)
+    }
+
+    @Test
     fun aDriveThatCannotBeRestoredFromANewerListSaysToUpdate() {
         login.stored = LoginState.LoggedIn
         registry.records += DriveRecord("a", "a", 1L, 2L, false)
