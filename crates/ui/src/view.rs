@@ -7789,4 +7789,110 @@ mod tests {
         let harness = harness_for(state, vec2(1_080.0, 1_600.0));
         harness.get_by_label("No log lines loaded.");
     }
+
+    fn speed_settings(
+        lang: Lang,
+        speed: Option<telefs_ipc::speed::SpeedSettings>,
+    ) -> Harness<'static, TestUi> {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(lang);
+        state.model.page = Page::Settings;
+        state.model.speed = speed;
+        harness_for(state, vec2(1_080.0, 2_000.0))
+    }
+
+    fn upload_on() -> telefs_ipc::speed::SpeedSettings {
+        let mut speed = telefs_ipc::speed::SpeedSettings::default();
+        speed.upload.on = true;
+        speed
+    }
+
+    fn type_upload_limit(harness: &mut Harness<'static, TestUi>, text: &str) {
+        let role = egui::accesskit::Role::TextInput;
+        harness.get_by_role_and_label(role, "Upload limit").click();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness
+            .get_by_role_and_label(role, "Upload limit")
+            .type_text(text);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(4);
+    }
+
+    fn limits_asked(harness: &Harness<'static, TestUi>) -> Vec<telefs_ipc::speed::SpeedSettings> {
+        harness
+            .state()
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetSpeedLimits(speed) => Some(*speed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_speed_limit_is_a_switch_and_a_typed_number_with_its_unit() {
+        for (lang, title, switch, field) in [
+            (
+                Lang::EnUs,
+                "Speed limit",
+                "Limit upload speed",
+                "Upload limit",
+            ),
+            (
+                Lang::PtBr,
+                "Limite de velocidade",
+                "Limitar a velocidade de envio",
+                "Limite de envio",
+            ),
+        ] {
+            let harness = speed_settings(lang, Some(upload_on()));
+            harness.get_by_label(title);
+            harness.get_by_role_and_label(egui::accesskit::Role::Switch, switch);
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, field);
+            assert_eq!(harness.query_all_by_label("MB/s").count(), 2, "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_speed_limit_is_sent_in_bytes() {
+        let mut harness = speed_settings(Lang::EnUs, Some(upload_on()));
+        type_upload_limit(&mut harness, "2,5");
+        let mut wanted = upload_on();
+        wanted.upload.bytes_per_sec = 2_500_000;
+        assert_eq!(limits_asked(&harness), vec![wanted]);
+    }
+
+    #[test]
+    fn an_unusable_speed_limit_says_why_and_changes_nothing() {
+        for (typed, why) in [
+            ("0", "The lowest limit is 0.1 MB/s."),
+            ("-1", "The lowest limit is 0.1 MB/s."),
+            ("999999", "The highest limit is 10000 MB/s."),
+            ("fast", "Type a number of MB/s."),
+        ] {
+            let mut harness = speed_settings(Lang::EnUs, Some(upload_on()));
+            type_upload_limit(&mut harness, typed);
+            harness.get_by_label(why);
+            assert_eq!(limits_asked(&harness), vec![], "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_switch_turns_a_speed_limit_on() {
+        let mut harness = speed_settings(Lang::EnUs, Some(Default::default()));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, "Limit upload speed")
+            .click();
+        harness.run_steps(4);
+        assert_eq!(limits_asked(&harness), vec![upload_on()]);
+    }
+
+    #[test]
+    fn an_agent_without_speed_limits_shows_none() {
+        let harness = speed_settings(Lang::EnUs, None);
+        assert!(harness.query_by_label("Speed limit").is_none());
+    }
 }

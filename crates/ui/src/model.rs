@@ -559,6 +559,7 @@ pub enum Action {
     /// First-run screen done: remember it, and start with Windows unless the person opted out.
     FinishSetup,
     SetWriteMode(WriteMode),
+    SetSpeedLimits(telefs_ipc::speed::SpeedSettings),
     SetWriteBufferMb(u16),
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
@@ -825,6 +826,7 @@ fn date_start(text: &str, lang: Lang) -> Option<i64> {
 
 #[derive(Debug)]
 pub struct Model {
+    pub speed: Option<telefs_ipc::speed::SpeedSettings>,
     /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
     /// Read every upload back before reporting it done.
@@ -1057,6 +1059,7 @@ impl Model {
             verify_uploads: true,
             trash_folder: true,
             now,
+            speed: None,
             unix_now,
             connection: Connection::Connecting,
             agent: None,
@@ -2799,6 +2802,7 @@ impl Model {
                     self.effects.push(Effect::EnableAutostartByDefault);
                 }
             }
+            Action::SetSpeedLimits(_) => {}
             Action::SetWriteMode(mode) => {
                 self.set_write_settings(mode, self.prefs.write_buffer_mb);
             }

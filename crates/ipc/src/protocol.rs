@@ -560,6 +560,12 @@ pub enum RequestBody {
         drive: DriveId,
         write_buffer_mb: Option<u16>,
     },
+    /// The speed limits for all drives together.
+    GetSpeedLimits,
+    /// Keep new speed limits; they also hold transfers already going on.
+    SetSpeedLimits {
+        limits: crate::speed::SpeedSettings,
+    },
     SetRememberPassword {
         drive: DriveId,
         remember: bool,
@@ -1480,6 +1486,9 @@ pub enum ResponseBody {
         linked_folders: Vec<String>,
     },
     Status(StatusInfo),
+    SpeedLimits {
+        limits: crate::speed::SpeedSettings,
+    },
     Drives {
         drives: Vec<DriveInfo>,
     },

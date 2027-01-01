@@ -7286,6 +7286,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 self.resize_buffers().await;
                 Ok(ResponseBody::Ack)
             }
+            GetSpeedLimits => Ok(ResponseBody::SpeedLimits {
+                limits: Default::default(),
+            }),
+            SetSpeedLimits { .. } => Ok(ResponseBody::Ack),
             SetWriteMode {
                 mode,
                 buffer_limit_mb,

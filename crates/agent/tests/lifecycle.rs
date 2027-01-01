@@ -16,6 +16,7 @@ use telefs_core::upgrade::{BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING};
 use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
+use telefs_ipc::speed::{SpeedLimit, SpeedSettings};
 use telefs_telegram::error::TgError;
 use telefs_telegram::secrets::{ApiCreds, MemorySecretStore, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
@@ -11935,4 +11936,100 @@ async fn files_not_sent_yet_are_announced_and_do_not_block_deleting() {
     );
     ok(&fx.agent, delete(&d.id, "v")).await;
     assert!(!fx.paths.drive_dir(&d.id).exists());
+}
+
+// --- speed limits -------------------------------------------------------------------------------
+
+async fn speed_limits(a: &Ag) -> SpeedSettings {
+    match ok(a, RequestBody::GetSpeedLimits).await {
+        ResponseBody::SpeedLimits { limits } => limits,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Sending held to the lowest rate, downloading chosen but switched off.
+fn slow_sending() -> SpeedSettings {
+    SpeedSettings {
+        upload: SpeedLimit {
+            on: true,
+            bytes_per_sec: 100_000,
+        },
+        download: SpeedLimit {
+            on: false,
+            bytes_per_sec: 3_000_000,
+        },
+    }
+}
+
+#[tokio::test]
+async fn speed_limits_start_off_and_are_kept_across_a_restart() {
+    let fx = fixture(fast(), true).await;
+    assert_eq!(speed_limits(&fx.agent).await, SpeedSettings::default());
+    ok(
+        &fx.agent,
+        RequestBody::SetSpeedLimits {
+            limits: slow_sending(),
+        },
+    )
+    .await;
+    assert_eq!(speed_limits(&fx.agent).await, slow_sending());
+    fx.agent.shutdown().await;
+    let (agent, _) = build(&fx.paths, &fx.transport, fast());
+    agent.start().await;
+    assert_eq!(speed_limits(&agent).await, slow_sending());
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unusable_speed_limit_is_refused_and_nothing_changes() {
+    let fx = fixture(fast(), true).await;
+    for bytes_per_sec in [0, u64::MAX] {
+        let mut limits = slow_sending();
+        limits.upload.bytes_per_sec = bytes_per_sec;
+        let refused = fx
+            .agent
+            .handle(RequestBody::SetSpeedLimits { limits })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::BadRequest, "{bytes_per_sec}");
+    }
+    assert_eq!(speed_limits(&fx.agent).await, SpeedSettings::default());
+    fx.agent.shutdown().await;
+}
+
+/// The kept limit holds a drive mounted after a restart, and switching it off reaches the
+/// upload already waiting.
+#[tokio::test]
+async fn a_speed_limit_holds_uploads_until_it_is_switched_off() {
+    let fx = fixture(fast(), true).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetSpeedLimits {
+            limits: slow_sending(),
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+    let (agent, mounter) = build(&fx.paths, &fx.transport, fast());
+    agent.start().await;
+    let d = add(&agent, "limited", "X:").await;
+    mount(&agent, &d.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    // four chunks: over 15 s at 0.1 MB/s, at once without a limit
+    let before = fx.transport.calls("save_file_part");
+    write_file(&volume, "/slow.bin", &vec![7u8; 4 * 512 * 1024]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let sent = fx.transport.calls("save_file_part") - before;
+    assert!(sent < 4, "{sent} chunks went through the limit");
+
+    let mut off = slow_sending();
+    off.upload.on = false;
+    let released = Instant::now();
+    ok(&agent, RequestBody::SetSpeedLimits { limits: off }).await;
+    settled(&agent, &d.id).await;
+    assert!(
+        released.elapsed() < Duration::from_secs(8),
+        "the waiting upload kept the old limit"
+    );
+    agent.shutdown().await;
 }

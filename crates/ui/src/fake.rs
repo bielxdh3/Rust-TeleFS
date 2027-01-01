@@ -308,6 +308,7 @@ impl FakeAgent {
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
             }
+            GetSpeedLimits | SetSpeedLimits { .. } => Ok(ResponseBody::Ack),
             DeleteDriveInfo { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::DeleteDriveInfo {

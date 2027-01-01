@@ -186,6 +186,7 @@ pub struct UploadsState {
     pub speed_by_drive: BTreeMap<DriveId, u64>,
     /// Longest wait Telegram asked any drive for, in the last reply.
     pub telegram_wait_secs: u64,
+    pub upload_limit: u64,
     pub confirmed_today: u64,
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
     /// Totals of the rows each drive's last reply had no room for.
