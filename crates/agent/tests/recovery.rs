@@ -1,20 +1,21 @@
 //! Setting a new password on this PC without the old one, against `FakeTransport` and a fake
 //! mounter: nothing is mounted, no network.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use telefs_agent::config::Paths;
 use telefs_agent::drive::{FileKeyStore, load_drives};
 use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
-use telefs_core::crypto::recovery::{PhoneSecret, RecoveryKey, needs_phone, seal};
+use telefs_core::crypto::recovery::{PhoneHalf, PhoneSecret, RecoveryKey, needs_phone, seal};
 use telefs_core::crypto::{KdfParams, KeyStore, MasterKey, unlock_key};
 use telefs_core::upgrade::BACKUP_CURSOR;
 use telefs_core::volume::Volume;
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
 use telefs_telegram::error::TgError;
-use telefs_telegram::secrets::{ApiCreds, MemorySecretStore, SecretStore};
+use telefs_telegram::secrets::{ApiCreds, MemorySecretStore, SecretError, SecretStore};
 use telefs_telegram::snapshot::{Head, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
@@ -55,11 +56,35 @@ impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
     }
 }
 
+/// The PC's secret store, which a test can make refuse to save.
+#[derive(Default)]
+struct Secrets {
+    inner: MemorySecretStore,
+    refuse_put: AtomicBool,
+}
+
+impl SecretStore for Secrets {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        self.inner.get(key)
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
+        if self.refuse_put.load(Ordering::SeqCst) {
+            return Err(SecretError::Io("refused".into()));
+        }
+        self.inner.put(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), SecretError> {
+        self.inner.remove(key)
+    }
+}
+
 struct Pc {
     _dir: tempfile::TempDir,
     paths: Paths,
     transport: Arc<FakeTransport>,
-    secrets: Arc<MemorySecretStore>,
+    secrets: Arc<Secrets>,
     mounter: FakeMounter,
     agent: Arc<Ag>,
 }
@@ -67,7 +92,7 @@ struct Pc {
 async fn agent(
     paths: &Paths,
     transport: &Arc<FakeTransport>,
-    secrets: &Arc<MemorySecretStore>,
+    secrets: &Arc<Secrets>,
 ) -> (Arc<Ag>, FakeMounter) {
     let mounter = FakeMounter::default();
     let agent = Agent::new(AgentDeps {
@@ -108,7 +133,7 @@ fn telegram() -> Arc<FakeTransport> {
 async fn pc(transport: &Arc<FakeTransport>) -> Pc {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path().join("agent"));
-    let secrets = Arc::new(MemorySecretStore::new());
+    let secrets = Arc::new(Secrets::default());
     let (agent, mounter) = agent(&paths, transport, &secrets).await;
     Pc {
         _dir: dir,
@@ -124,6 +149,10 @@ impl Pc {
     /// Stop the agent and start it again: encrypted drives are locked.
     async fn restart(&mut self) {
         self.agent.shutdown().await;
+        self.start().await;
+    }
+
+    async fn start(&mut self) {
         (self.agent, self.mounter) = agent(&self.paths, &self.transport, &self.secrets).await;
     }
 
@@ -192,8 +221,23 @@ impl Pc {
         }
     }
 
-    /// The recovery key the change made, if it made one.
+    /// [`Pc::change_unseen`], with the person saying they wrote the key down.
     async fn change(
+        &self,
+        id: &str,
+        password: &str,
+        change: RecoveryChange,
+    ) -> Result<Option<String>, ErrorBody> {
+        let made = self.change_unseen(id, password, change).await?;
+        if made.is_some() {
+            self.ok(RequestBody::ConfirmRecoveryKey { drive: id.into() })
+                .await;
+        }
+        Ok(made)
+    }
+
+    /// The recovery key the change made, if it made one.
+    async fn change_unseen(
         &self,
         id: &str,
         password: &str,
@@ -231,6 +275,36 @@ impl Pc {
             })
             .await
             .map(|_| ())
+    }
+
+    /// Whether this PC holds half of a required pair, as it knows without the channel.
+    async fn held(&self, id: &str) -> bool {
+        let reply = self.ok(RequestBody::RecoveryHeld { drive: id.into() });
+        match reply.await {
+            ResponseBody::Recovery { info, key: None } => info.both && info.this_pc,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The cursor as it is after following `head` through sync: no catalog of this PC's there.
+    fn followed(&self, id: &str, head: i32) {
+        let cursor = self.paths.drive_dir(id).join(BACKUP_CURSOR);
+        std::fs::write(cursor, format!(r#"{{"head_message_id":{head}}}"#)).unwrap();
+    }
+
+    /// Another device publishes the same file list with `envelope`, and this PC follows it.
+    async fn follow_another(&self, id: &str, envelope: &[u8]) {
+        let (channel, keys) = (self.channel(id), self.keys(id));
+        let master = unlock_key(&keys, OLD).unwrap();
+        let other = store(&self.transport, channel, Some(master));
+        let catalog = other.restore().await.unwrap();
+        other
+            .with_key_envelope(keys.load().unwrap())
+            .with_recovery(Some(envelope.to_vec()))
+            .publish(&catalog, 1)
+            .await
+            .unwrap();
+        self.followed(id, self.head(id).await.0.0);
     }
 
     async fn unlock(&self, id: &str, password: &str) -> Result<(), ErrorBody> {
@@ -314,7 +388,12 @@ fn store(
 }
 
 fn on(key: bool, this_pc: bool, both: bool) -> RecoveryInfo {
-    RecoveryInfo { key, this_pc, both }
+    RecoveryInfo {
+        key,
+        this_pc,
+        both,
+        unconfirmed: false,
+    }
 }
 
 fn code<T: std::fmt::Debug>(result: Result<T, ErrorBody>) -> ErrorCode {
@@ -669,5 +748,204 @@ async fn changing_the_password_keeps_recovery_and_giving_the_drive_up_forgets_it
     pc.ok(RequestBody::Unmount { drive: id.clone() }).await;
     pc.ok(RequestBody::RemoveDrive { drive: id.clone() }).await;
     assert_eq!(pc.secrets.get(&secret).unwrap(), None);
+    pc.agent.shutdown().await;
+}
+
+/// The phone turns the requirement off and on again: the half this PC holds opens nothing now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_half_another_device_replaced_is_not_shown_as_this_pcs() {
+    let pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let both = RecoveryChange::RequireBoth(true);
+    pc.change(&id, OLD, both).await.unwrap();
+    assert_eq!(pc.recovery(&id).await, on(true, true, true));
+
+    let master = unlock_key(&pc.keys(&id), OLD).unwrap();
+    let (key, half) = (RecoveryKey::new().unwrap(), PhoneHalf::new().unwrap());
+    let envelope = seal(&master, &key, Some(&half), pc.channel(&id).id).unwrap();
+    pc.follow_another(&id, &envelope).await;
+    pc.backup(&id).await;
+
+    assert_eq!(pc.recovery(&id).await, on(true, false, true));
+    let replaced = pc.change(&id, OLD, RecoveryChange::NewKey).await;
+    assert_eq!(code(replaced), ErrorCode::Conflict);
+    let made = pc.change(&id, OLD, both).await.unwrap();
+    assert!(made.is_some(), "a new set-up takes the part back");
+    assert_eq!(pc.recovery(&id).await, on(true, true, true));
+    pc.agent.shutdown().await;
+}
+
+/// An older release on this PC dropped the field, and the next backup puts it back: what the
+/// head lacks meanwhile must not let this PC's half be thrown away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_field_does_not_let_this_pc_throw_its_half_away() {
+    let pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let both = RecoveryChange::RequireBoth(true);
+    pc.change(&id, OLD, both).await.unwrap();
+    let older = pc.publish_without_the_field(&id).await;
+    let cursor = pc.paths.drive_dir(&id).join(BACKUP_CURSOR);
+    let own = format!(r#"{{"head_message_id":{older},"catalog_hash":"older"}}"#);
+    std::fs::write(cursor, own).unwrap();
+
+    let off = pc
+        .change(&id, OLD, RecoveryChange::TrustThisPc(false))
+        .await;
+    assert_eq!(code(off), ErrorCode::Conflict);
+    pc.backup(&id).await;
+    assert_eq!(pc.recovery(&id).await, on(true, true, true));
+    pc.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_field_does_not_let_trusting_this_pc_overwrite_its_half() {
+    let pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let both = RecoveryChange::RequireBoth(true);
+    pc.change(&id, OLD, both).await.unwrap();
+    let older = pc.publish_without_the_field(&id).await;
+    let cursor = pc.paths.drive_dir(&id).join(BACKUP_CURSOR);
+    let own = format!(r#"{{"head_message_id":{older},"catalog_hash":"older"}}"#);
+    std::fs::write(cursor, own).unwrap();
+
+    let on_again = pc.change(&id, OLD, RecoveryChange::TrustThisPc(true)).await;
+    on_again.unwrap();
+    pc.backup(&id).await;
+    assert_eq!(pc.recovery(&id).await, on(true, true, true));
+    pc.agent.shutdown().await;
+}
+
+/// The paper of the replaced key may be the one that was lost: this PC's copy must not honour it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_replaced_on_another_device_no_longer_opens_here() {
+    let mut pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let first = pc.new_key(&id).await;
+    let master = unlock_key(&pc.keys(&id), OLD).unwrap();
+    let second = RecoveryKey::new().unwrap();
+    let envelope = seal(&master, &second, None, pc.channel(&id).id).unwrap();
+    pc.follow_another(&id, &envelope).await;
+
+    // locked again, so no backup has refreshed this PC's copy
+    pc.restart().await;
+    let old = pc.recover(&id, Some(&first), NEW).await;
+    assert_eq!(code(old), ErrorCode::Locked);
+    pc.recover(&id, Some(&second.text()), NEW).await.unwrap();
+    pc.agent.shutdown().await;
+}
+
+/// Restoring the list from the channel drops the copy, also when a restart finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_finished_by_a_restart_does_not_bring_a_removed_key_back() {
+    let mut pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    pc.new_key(&id).await;
+    // Another PC took the key out.
+    let removed = pc.publish_without_the_field(&id).await;
+    pc.agent.shutdown().await;
+    // A restore of that list stopped after it was installed, its journal still there.
+    let root = pc.paths.volume_dir(&id);
+    let catalog = std::fs::read(root.join("catalog.db")).unwrap();
+    let journal = serde_json::json!({
+        "version": 1,
+        "head_message_id": removed,
+        "catalog_hash": blake3::hash(&catalog).to_hex().to_string(),
+        "folder_channels": {},
+        "known_channels": [],
+    });
+    std::fs::write(root.join("restore.pending.json"), journal.to_string()).unwrap();
+
+    pc.start().await;
+    pc.unlock(&id, OLD).await.unwrap();
+    pc.mount(&id).await;
+    pc.backup(&id).await;
+    assert_eq!(pc.head(&id).await.1, None);
+    pc.agent.shutdown().await;
+}
+
+/// The key is shown once, in the answer. With the answer lost, the drive would say a recovery
+/// key is set up that nobody has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_nobody_said_they_wrote_down_is_reported_so() {
+    let mut pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let made = pc.change_unseen(&id, OLD, RecoveryChange::NewKey).await;
+    made.unwrap().expect("a key");
+
+    pc.restart().await;
+    assert!(pc.recovery(&id).await.unconfirmed);
+    pc.ok(RequestBody::ConfirmRecoveryKey { drive: id.clone() })
+        .await;
+    assert_eq!(pc.recovery(&id).await, on(true, false, false));
+    pc.agent.shutdown().await;
+}
+
+/// The channel already has the new key when this PC stores its secret: a store that fails then
+/// must not lose the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pc_that_cannot_keep_its_secret_still_shows_the_new_key() {
+    let mut pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let both = RecoveryChange::RequireBoth(true);
+    pc.change(&id, OLD, both).await.unwrap();
+
+    pc.secrets.refuse_put.store(true, Ordering::SeqCst);
+    let off = RecoveryChange::RequireBoth(false);
+    let key = pc.change(&id, OLD, off).await.unwrap();
+    let key = key.expect("shown whatever the store does");
+    pc.secrets.refuse_put.store(false, Ordering::SeqCst);
+    assert_eq!(pc.recovery(&id).await, on(true, false, false));
+    pc.restart().await;
+    pc.recover(&id, Some(&key), NEW).await.unwrap();
+    pc.agent.shutdown().await;
+}
+
+/// Turning encryption off and on again before a backup leaves the head as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_encryption_off_and_on_keeps_this_pcs_half() {
+    let pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let both = RecoveryChange::RequireBoth(true);
+    pc.change(&id, OLD, both).await.unwrap();
+
+    pc.ok(RequestBody::Unmount { drive: id.clone() }).await;
+    pc.encrypt(&id, false).await;
+    pc.encrypt(&id, true).await;
+    assert_eq!(pc.recovery(&id).await, on(true, true, true));
+    pc.agent.shutdown().await;
+}
+
+/// What is asked before a drive is removed, which needs neither a sign-in nor the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn this_pc_says_that_it_holds_half_of_a_recovery() {
+    let pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    assert!(!pc.held(&id).await);
+    let trusted = pc.change(&id, OLD, RecoveryChange::TrustThisPc(true)).await;
+    trusted.unwrap();
+    assert!(!pc.held(&id).await, "trusted alone is not a half");
+    let both = RecoveryChange::RequireBoth(true);
+    pc.change(&id, OLD, both).await.unwrap();
+    assert!(pc.held(&id).await);
+
+    pc.ok(RequestBody::AuthLogout).await;
+    assert!(pc.held(&id).await);
+    pc.agent.shutdown().await;
+}
+
+/// A key made and cut short before anything was recorded leaves the one on paper working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_cut_short_leaves_the_old_key_working() {
+    let mut pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let first = pc.new_key(&id).await;
+    let ((before, _), envelope) = pc.head(&id).await;
+    let made = pc.change_unseen(&id, OLD, RecoveryChange::NewKey).await;
+    made.unwrap().expect("a key");
+    std::fs::write(pc.paths.drive_dir(&id).join("recovery"), envelope.unwrap()).unwrap();
+    pc.followed(&id, before);
+
+    pc.restart().await;
+    pc.recover(&id, Some(&first), NEW).await.unwrap();
     pc.agent.shutdown().await;
 }

@@ -7264,6 +7264,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
             GetRecovery { drive } => self.recovery_info(&drive).await,
+            ConfirmRecoveryKey { .. } => Ok(ResponseBody::Ack),
+            RecoveryHeld { .. } => Ok(ResponseBody::Recovery {
+                info: Default::default(),
+                key: None,
+            }),
             SetRecovery {
                 drive,
                 password,

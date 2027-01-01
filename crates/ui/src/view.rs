@@ -4022,6 +4022,7 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::PickMountFolder => "choose the mount folder",
         crate::model::Effect::CopyText(_) => "copy the diagnostics",
         crate::model::Effect::CopySecret(_) => "copy the recovery key",
+        crate::model::Effect::ClearSecretCopy => "clear the clipboard",
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
         crate::model::Effect::DisableAutostart => "turn off starting with Windows",
         crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",
@@ -4789,12 +4790,55 @@ mod tests {
     }
 
     #[test]
+    fn recovery_warns_before_a_half_is_destroyed_and_about_an_unconfirmed_key() {
+        use telefs_ipc::protocol::RecoveryInfo;
+        let info = RecoveryInfo {
+            key: true,
+            this_pc: true,
+            both: true,
+            unconfirmed: true,
+        };
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::RemoveDrive {
+            drive: "drive-1".into(),
+            name: "TeleFS".into(),
+        });
+        state.model.recovery_offer = Some(("drive-1".into(), info));
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    for action in render(ui, &mut state.model, &mut state.cache) {
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        harness.get_by_label("This PC holds half of the password recovery");
+
+        harness.state_mut().model.dialog = Some(Dialog::Recovery {
+            drive: "drive-1".into(),
+            info: Some(info),
+            password: Default::default(),
+            ask_both: false,
+            error: None,
+        });
+        harness.run();
+        harness.get_by_label("The recovery key was never confirmed as written down");
+    }
+
+    #[test]
     fn password_recovery_dialogs_name_their_controls_and_warn_at_the_choice() {
         use egui::accesskit::Role;
         let info = telefs_ipc::protocol::RecoveryInfo {
             key: true,
             this_pc: true,
             both: false,
+            unconfirmed: false,
         };
         let mut state = logged_in_ui();
         state.model.dialog = Some(Dialog::Recovery {

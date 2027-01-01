@@ -608,6 +608,8 @@ pub enum Effect {
     CopyText(String),
     /// [`Effect::CopyText`] of something `Debug` must not show.
     CopySecret(Secret),
+    /// Empty the clipboard if it still holds what [`Effect::CopySecret`] put there.
+    ClearSecretCopy,
     SetAutostart(bool),
     /// Remove every start-with-Windows mechanism, remember the opt-out and read the state again.
     DisableAutostart,

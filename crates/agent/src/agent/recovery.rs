@@ -170,6 +170,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             key: shape.is_some(),
             this_pc,
             both,
+            unconfirmed: false,
         })
     }
 

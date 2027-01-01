@@ -3943,7 +3943,12 @@ fn encrypted(state: DriveState) -> DriveInfo {
 }
 
 fn recovery_of(key: bool, this_pc: bool, both: bool) -> RecoveryInfo {
-    RecoveryInfo { key, this_pc, both }
+    RecoveryInfo {
+        key,
+        this_pc,
+        both,
+        unconfirmed: false,
+    }
 }
 
 fn recovery_reply(info: RecoveryInfo, made: Option<&str>) -> Result<ResponseBody, ReplyError> {
@@ -4170,4 +4175,61 @@ fn a_password_that_does_not_open_an_adopted_drive_offers_recovery() {
     let key_only = recovery_of(true, false, false);
     r.reply(|b| *b == get_recovery(), recovery_reply(key_only, None));
     assert_eq!(r.m().offered_recovery("d1"), Some(key_only));
+}
+
+#[test]
+fn removing_a_drive_asks_whether_this_pc_holds_half_of_its_recovery() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Stopped)]);
+    r.act(Action::AskRemove("d1".into()));
+    let held = RequestBody::RecoveryHeld { drive: "d1".into() };
+    assert_eq!(r.take_sent(), vec![held.clone()]);
+    let half = recovery_of(true, true, true);
+    r.reply(|b| *b == held, recovery_reply(half, None));
+    assert_eq!(r.m().offered_recovery("d1"), Some(half));
+}
+
+/// The recovery key dialog of a drive, not yet written down.
+fn unwritten_key() -> Rig {
+    let mut r = recovery_settings(recovery_of(false, false, false));
+    type_password(&mut r);
+    r.act(Action::SubmitRecovery(RecoveryChange::NewKey));
+    r.reply(
+        |b| matches!(b, RequestBody::SetRecovery { .. }),
+        recovery_reply(recovery_of(true, false, false), Some("AAAA-BBBB")),
+    );
+    r.mark();
+    r.effects();
+    r
+}
+
+#[test]
+fn done_says_the_key_was_written_down_and_takes_it_off_the_clipboard() {
+    let mut r = unwritten_key();
+    r.act(Action::CopyRecoveryKey);
+    r.effects();
+    let Some(Dialog::RecoveryKey { written, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *written = true;
+    r.act(Action::CloseDialog);
+    let confirm = RequestBody::ConfirmRecoveryKey { drive: "d1".into() };
+    assert_eq!(r.take_sent(), vec![confirm]);
+    assert!(r.effects().contains(&Effect::ClearSecretCopy));
+}
+
+#[test]
+fn neither_the_tray_nor_a_sign_out_takes_an_unwritten_key_away() {
+    let mut r = unwritten_key();
+    r.act(Action::Tray(TrayCommand::Quit));
+    assert!(
+        matches!(r.m().dialog, Some(Dialog::RecoveryKey { .. })),
+        "{:?}",
+        r.m().dialog
+    );
+    r.incoming(Incoming::Event(Event::Auth(AuthInfo::LoggedOut)));
+    assert!(
+        matches!(r.m().dialog, Some(Dialog::RecoveryKey { .. })),
+        "{:?}",
+        r.m().dialog
+    );
 }

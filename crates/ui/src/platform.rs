@@ -35,12 +35,37 @@ mod clipboard_writer_tests {
 
         assert_eq!(writer.0, ["one\ntwo"]);
     }
+
+    #[test]
+    fn a_recovery_key_is_written_as_a_secret() {
+        #[derive(Default)]
+        struct Kinds(Vec<&'static str>);
+        impl ClipboardWriter for Kinds {
+            fn write_text(&mut self, _: &str) -> Result<(), String> {
+                self.0.push("text");
+                Ok(())
+            }
+
+            fn write_secret(&mut self, _: &str) -> Result<(), String> {
+                self.0.push("secret");
+                Ok(())
+            }
+        }
+        let mut writer = Kinds::default();
+        let secret = telefs_ipc::protocol::Secret::new("AAAA-BBBB");
+
+        copy_text_effect(Effect::CopySecret(secret), &mut writer).unwrap();
+
+        assert_eq!(writer.0, ["secret"]);
+    }
 }
 
 #[cfg(all(test, windows))]
 mod windows_clipboard_tests {
     use super::*;
-    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, EnumClipboardFormats};
+    use windows_sys::Win32::System::DataExchange::{
+        EmptyClipboard, EnumClipboardFormats, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
     struct ClearClipboardOnDrop {
@@ -86,11 +111,39 @@ mod windows_clipboard_tests {
         writer.write_text(text).unwrap();
 
         assert_eq!(read_clipboard_text(owner).unwrap(), text);
+
+        // A secret is kept out of the clipboard's history and cloud, and taken back.
+        writer.write_secret("AAAA-BBBB").unwrap();
+        assert_eq!(read_clipboard_text(owner).unwrap(), "AAAA-BBBB");
+        for name in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ] {
+            let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: the name is NUL-terminated, and both calls only read.
+            let there = unsafe {
+                IsClipboardFormatAvailable(RegisterClipboardFormatW(name.as_ptr()))
+            };
+            assert_ne!(there, 0);
+        }
+        writer.clear_secret().unwrap();
+        assert!(read_clipboard_text(owner).is_err());
     }
 }
 
 trait ClipboardWriter {
     fn write_text(&mut self, text: &str) -> Result<(), String>;
+
+    /// [`ClipboardWriter::write_text`] of a secret.
+    fn write_secret(&mut self, text: &str) -> Result<(), String> {
+        self.write_text(text)
+    }
+
+    /// Take back what [`ClipboardWriter::write_secret`] put there, if it is still there.
+    fn clear_secret(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn copy_text_effect(effect: Effect, clipboard: &mut impl ClipboardWriter) -> Result<(), String> {
@@ -770,6 +823,7 @@ impl PlatformRuntime {
             }
             Effect::StartAgent => start_agent().map(|()| None),
             Effect::Reconnect => Ok(None),
+            Effect::ClearSecretCopy => Ok(None),
             Effect::CheckEnvironment => Ok(Some(PlatformOutput::Environment(detect_environment()))),
             Effect::HideWindow => {
                 self.ctx

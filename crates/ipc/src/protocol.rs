@@ -132,6 +132,9 @@ pub struct RecoveryInfo {
     pub this_pc: bool,
     /// Only the two together do.
     pub both: bool,
+    /// The key in use was never confirmed as written down: its answer may have been lost.
+    #[serde(default)]
+    pub unconfirmed: bool,
 }
 
 /// A change to how a drive's password can be recovered.
@@ -637,6 +640,15 @@ pub enum RequestBody {
         password: Secret,
         change: RecoveryChange,
     },
+    /// The person wrote down the key a change made.
+    ConfirmRecoveryKey {
+        drive: DriveId,
+    },
+    /// Whether this PC holds half of a required pair, as it knows without the channel: asked
+    /// before the drive is removed.
+    RecoveryHeld {
+        drive: DriveId,
+    },
     /// Set a new password without the old one and unlock the drive: with the recovery key, with
     /// this PC (`key` is `None`), or both.
     RecoverDrive {
@@ -1009,7 +1021,10 @@ impl RequestBody {
                 d(drive)?;
                 s("password", password.expose(), MAX_SECRET)
             }
-            RemoveEncryptedFiles { drive } | GetRecovery { drive } => d(drive),
+            RemoveEncryptedFiles { drive }
+            | GetRecovery { drive }
+            | ConfirmRecoveryKey { drive }
+            | RecoveryHeld { drive } => d(drive),
             SetRecovery {
                 drive, password, ..
             } => {
