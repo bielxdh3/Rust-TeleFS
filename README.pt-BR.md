@@ -110,7 +110,7 @@ O tempo conta do início da cópia até todas as partes serem confirmadas no Tel
 
 ## Status
 
-Versão 1.0.
+Versão 1.0.1.
 
 O Rust TeleFS não é afiliado ao Telegram.
 

@@ -110,7 +110,7 @@ Time counts from the start of the copy until every part is confirmed on Telegram
 
 ## Status
 
-Version 1.0.
+Version 1.0.1.
 
 Rust TeleFS is not affiliated with Telegram.
 
