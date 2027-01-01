@@ -931,6 +931,7 @@ mod trash;
 pub use trash::TRASH_DIR;
 pub(crate) use trash::{holds_trash, in_trash, is_trash_uid, restore};
 mod versions;
+pub(crate) use versions::INDEXES as VERSION_INDEXES;
 pub use versions::{VERSIONS_DIR, VersionEntry, VersionRules};
 pub(crate) use versions::{keep_replaced, restore_version, roots as version_roots, version_target};
 

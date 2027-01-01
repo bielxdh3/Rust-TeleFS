@@ -15,6 +15,42 @@ const ROOT_UID: &str = "versions:/.versions";
 const DAY_MS: i64 = 24 * 3600 * 1000;
 const MINUTE_MS: i64 = 60 * 1000;
 
+// A version's uid is `version:<16 hex tag>:<path key>:<path>:<uid of the file>`; names cannot hold a
+// colon. These read it in SQL, so that an index answers without going through every version. Only
+// built-in functions: an older release keeps the indexes up to date too.
+macro_rules! a_version {
+    () => {
+        "deleted = 0 AND uid >= 'version:' AND uid < 'version;'"
+    };
+}
+macro_rules! key {
+    () => {
+        "substr(uid, 26, instr(substr(uid, 26), ':') - 1)"
+    };
+}
+// the path key has as many characters as the path (`name_key` maps one to one)
+macro_rules! owner {
+    () => {
+        "substr(uid, 28 + 2 * (instr(substr(uid, 26), ':') - 1))"
+    };
+}
+pub(crate) const INDEXES: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS nodes_version_key ON nodes(",
+    key!(),
+    ") WHERE ",
+    a_version!(),
+    "; CREATE INDEX IF NOT EXISTS nodes_version_owner ON nodes(",
+    owner!(),
+    ") WHERE ",
+    a_version!(),
+    "; CREATE INDEX IF NOT EXISTS nodes_version_age ON nodes(mtime, id, parent, size) WHERE ",
+    a_version!(),
+    ";"
+);
+const BY_KEY: &str = "nodes INDEXED BY nodes_version_key";
+const BY_OWNER: &str = "nodes INDEXED BY nodes_version_owner";
+const BY_AGE: &str = "nodes INDEXED BY nodes_version_age";
+
 /// When to keep the content a change replaces, and for how long.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionRules {
@@ -115,7 +151,17 @@ fn load(c: &Connection) -> Result<Option<(VersionRules, Vec<String>)>> {
         return Ok(None);
     };
     let fields: Vec<&str> = line.split(' ').collect();
-    let [on, per_file, minutes_apart, days, max_bytes, count_renames] = fields[..] else {
+    // a later release may add fields
+    let [
+        on,
+        per_file,
+        minutes_apart,
+        days,
+        max_bytes,
+        count_renames,
+        ..,
+    ] = fields[..]
+    else {
         return Err(CoreError::Integrity("invalid version settings".into()));
     };
     let lines = |key: &str| -> Result<Vec<String>> {
@@ -199,15 +245,16 @@ fn live_by_uid(c: &Connection, uid: &str) -> Result<Option<NodeId>> {
     .map(|id| id as u64))
 }
 
-/// The folders of the root that hold versions: ours by uid, or holding versions already (one made
-/// again after the first was deleted has an ordinary uid).
+/// The folders of the root that hold versions. Each has a uid of ours, which a folder the person
+/// made never has, and only counts under its name, numbered or not.
 pub(crate) fn roots(c: &Connection) -> Result<Vec<NodeId>> {
     let prefix = name_key(VERSIONS_DIR);
+    let numbered = format!("{prefix} (");
     let mut st = c.prepare(
-        "SELECT id, name_key FROM nodes p WHERE parent = ?1 AND kind = 0 AND deleted = 0
-           AND (uid = ?2 OR EXISTS (
-               SELECT 1 FROM nodes n WHERE n.parent = p.id AND n.deleted = 0
-                 AND n.uid >= 'version:' AND n.uid < 'version;'))",
+        "SELECT id, name_key FROM nodes INDEXED BY nodes_uid
+         WHERE uid <> '' AND uid >= 'versions:' AND uid < 'versions;'
+           AND parent = ?1 AND kind = 0 AND deleted = 0
+         ORDER BY uid <> ?2, id",
     )?;
     let found = st
         .query_map((ROOT_ID as i64, ROOT_UID), |r| {
@@ -216,7 +263,7 @@ pub(crate) fn roots(c: &Connection) -> Result<Vec<NodeId>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(found
         .into_iter()
-        .filter(|(_, key)| key.starts_with(&prefix))
+        .filter(|(_, key)| *key == prefix || key.starts_with(&numbered))
         .map(|(id, _)| id)
         .collect())
 }
@@ -229,46 +276,85 @@ pub(crate) fn is_version(c: &Connection, node: &Node) -> Result<bool> {
         && roots(c)?.iter().any(|&root| Some(root) == node.parent))
 }
 
-/// Every version, newest first.
-fn all(c: &Connection) -> Result<Vec<Found>> {
-    // shortcut: reads them all each time; index them by file if drives hold many thousands
+/// Whether `node` is anywhere inside a versions folder, a version or not.
+fn inside_versions(c: &Connection, node: &Node) -> Result<bool> {
+    let roots = roots(c)?;
+    let mut at = node.parent;
+    while let Some(id) = at {
+        if roots.contains(&id) {
+            return Ok(true);
+        }
+        at = get(c, id)?.parent;
+    }
+    Ok(false)
+}
+
+fn query(from: &str, condition: &str) -> String {
+    format!(
+        "SELECT id, parent, uid, size, mtime FROM {from} WHERE {} AND {condition}",
+        a_version!()
+    )
+}
+
+/// The versions that match `condition`, newest first.
+fn select(
+    c: &Connection,
+    from: &str,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Found>> {
+    let roots = roots(c)?;
     let mut out = Vec::new();
-    for root in roots(c)? {
-        let mut st = c.prepare(
-            "SELECT id, uid, size, mtime FROM nodes WHERE parent = ?1 AND kind = 1 AND deleted = 0
-               AND uid >= 'version:' AND uid < 'version;'",
-        )?;
-        let rows = st.query_map([root as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)? as u64,
-                r.get::<_, i64>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, uid, size, made) = row?;
-            // version:<tag>:<path>:<uid of the file>; names cannot hold a colon
-            let mut fields = uid.splitn(4, ':').skip(2);
-            if let (Some(path), Some(owner)) = (fields.next(), fields.next()) {
-                out.push(Found {
-                    id,
-                    path: path.to_owned(),
-                    owner: owner.to_owned(),
-                    size,
-                    made,
-                });
-            }
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    let mut st = c.prepare(&query(from, condition))?;
+    let rows = st.query_map(params, |r| {
+        Ok((
+            r.get::<_, i64>(0)? as u64,
+            r.get::<_, i64>(1)? as u64,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)? as u64,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, parent, uid, size, made) = row?;
+        let mut fields = uid.splitn(5, ':').skip(3);
+        if roots.contains(&parent)
+            && let (Some(path), Some(owner)) = (fields.next(), fields.next())
+        {
+            out.push(Found {
+                id,
+                path: path.to_owned(),
+                owner: owner.to_owned(),
+                size,
+                made,
+            });
         }
     }
     out.sort_by_key(|v| std::cmp::Reverse((v.made, v.id)));
     Ok(out)
 }
 
+/// Every version, newest first.
+fn all(c: &Connection) -> Result<Vec<Found>> {
+    select(c, BY_AGE, "1", [])
+}
+
+/// The versions made from the file with this uid.
+fn owned_by(c: &Connection, uid: &str) -> Result<Vec<Found>> {
+    select(c, BY_OWNER, concat!(owner!(), " = ?1"), [uid])
+}
+
+/// The versions of what had `path`, whatever its case.
+fn at_path(c: &Connection, path: &str) -> Result<Vec<Found>> {
+    select(c, BY_KEY, concat!(key!(), " = ?1"), [name_key(path)])
+}
+
 fn found(c: &Connection, id: NodeId) -> Result<Found> {
-    all(c)?
-        .into_iter()
-        .find(|v| v.id == id)
+    select(c, "nodes", "id = ?1", [id as i64])?
+        .pop()
         .ok_or(CoreError::NotFound)
 }
 
@@ -288,21 +374,40 @@ fn file_of(c: &Connection, version: &Found) -> Result<Option<NodeId>> {
     }
 }
 
-fn newest_of(c: &Connection, file: NodeId) -> Result<Option<Found>> {
-    let versions = all(c)?;
-    if versions.is_empty() {
-        return Ok(None);
-    }
-    let (owner, path) = (uid(c, file)?, name_key(&path_of(c, file)?));
-    for version in versions {
-        // looked up only for the few that can be this file's: every publication asks
-        if version.owner == owner
-            || (name_key(&version.path) == path && file_of(c, &version)? == Some(file))
-        {
-            return Ok(Some(version));
+/// The newest version of `file` dated `until` or before.
+fn newest_of(c: &Connection, file: NodeId, until: i64) -> Result<Option<Found>> {
+    let mine = owned_by(c, &uid(c, file)?)?
+        .into_iter()
+        .find(|v| v.made <= until);
+    let mut named = None;
+    for version in at_path(c, &path_of(c, file)?)? {
+        if version.made <= until && file_of(c, &version)? == Some(file) {
+            named = Some(version);
+            break;
         }
     }
-    Ok(None)
+    Ok(mine.into_iter().chain(named).max_by_key(|v| (v.made, v.id)))
+}
+
+/// The versions of the file `file`, newest first.
+fn versions_of(c: &Connection, file: NodeId) -> Result<Vec<Found>> {
+    match get(c, file) {
+        Ok(_) => {}
+        Err(CoreError::NotFound) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    }
+    let mut candidates = owned_by(c, &uid(c, file)?)?;
+    candidates.extend(at_path(c, &path_of(c, file)?)?);
+    candidates.sort_by_key(|v| std::cmp::Reverse((v.made, v.id)));
+    candidates.dedup_by_key(|v| v.id);
+    let mut seen = HashMap::new();
+    let mut out = Vec::new();
+    for version in candidates {
+        if group(c, &version, &mut seen)? == file.to_string() {
+            out.push(version);
+        }
+    }
+    Ok(out)
 }
 
 /// The path of `id` below the root; for a file in the recycle bin, where it was.
@@ -367,7 +472,8 @@ fn copy_parts(c: &Connection, from: &Node, to: NodeId, version: u64) -> Result<(
 /// `stem [tag].ext`, cut to fit the longest name. The tag keeps two PCs from colliding.
 fn version_name(name: &str, tag: &str) -> String {
     let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => name.split_at(dot),
+        // an extension too long to keep beside the tag is cut with the rest
+        Some(dot) if dot > 0 && name.len() - dot < 200 => name.split_at(dot),
         _ => (name, ""),
     };
     let tail = format!(" [{tag}]{ext}");
@@ -387,9 +493,12 @@ fn make_root(c: &Connection) -> Result<NodeId> {
         name = format!("{VERSIONS_DIR} ({n})");
     }
     let made = mkdir(c, ROOT_ID, &name)?.id;
+    // the usual uid, so that sync sees one folder; another while a renamed or deleted one has it
     c.execute(
-        "UPDATE nodes SET uid = ?2 WHERE id = ?1
-         AND NOT EXISTS (SELECT 1 FROM nodes WHERE uid = ?2)",
+        "UPDATE nodes SET uid = CASE
+             WHEN EXISTS (SELECT 1 FROM nodes WHERE uid = ?2 AND uid <> '')
+             THEN 'versions:' || lower(hex(randomblob(16))) ELSE ?2 END
+         WHERE id = ?1",
         (made as i64, ROOT_UID),
     )?;
     Ok(made)
@@ -402,7 +511,7 @@ fn keep(c: &Connection, node: &Node, path: &str) -> Result<Option<NodeId>> {
     if content.is_empty() {
         return Ok(None);
     }
-    if let Some(newest) = newest_of(c, node.id)?
+    if let Some(newest) = newest_of(c, node.id, i64::MAX)?
         && newest.path == path
         && same(&content_of(c, newest.id)?, &content)
     {
@@ -418,7 +527,7 @@ fn keep(c: &Connection, node: &Node, path: &str) -> Result<Option<NodeId>> {
     };
     let tag: String = c.query_row("SELECT lower(hex(randomblob(8)))", [], |r| r.get(0))?;
     let name = path.rsplit('/').next().unwrap_or_default();
-    let made = create(c, root, &version_name(name, &tag[..6]))?.id;
+    let made = create(c, root, &version_name(name, &tag[..12]))?.id;
     copy_parts(c, node, made, 1)?;
     c.execute(
         "UPDATE nodes SET uid = ?2, version = 1, readonly = 1,
@@ -426,36 +535,37 @@ fn keep(c: &Connection, node: &Node, path: &str) -> Result<Option<NodeId>> {
          WHERE id = ?1",
         (
             made as i64,
-            format!("version:{tag}:{path}:{}", uid(c, node.id)?),
+            format!(
+                "version:{tag}:{}:{path}:{}",
+                name_key(path),
+                uid(c, node.id)?
+            ),
         ),
     )?;
     Ok(Some(made))
 }
 
-fn allowed(
-    c: &Connection,
-    rules: &VersionRules,
-    folders: &[String],
-    node: &Node,
-    path: &str,
-) -> Result<bool> {
+/// Whether the rules take a file at `path`: not of an ignored type, and inside a chosen folder. By
+/// path, so that an upload which ends in the recycle bin counts where the file was.
+fn allowed(c: &Connection, rules: &VersionRules, folders: &[String], path: &str) -> Result<bool> {
     let name = path.rsplit('/').next().unwrap_or_default();
     if let Some((_, ext)) = name.rsplit_once('.')
         && rules.ignored.contains(&ext.to_lowercase())
     {
         return Ok(false);
     }
-    if folders.is_empty() {
-        return Ok(true);
-    }
-    let mut at = node.parent;
-    while let Some(id) = at {
-        if folders.contains(&uid(c, id)?) {
-            return Ok(true);
+    // none chosen, or none of them left: the whole drive, as the settings then show
+    let mut any = false;
+    for folder in folders {
+        if let Some(folder) = live_by_uid(c, folder)? {
+            any = true;
+            let inside = name_key(path_of(c, folder)?.trim_end_matches('/')) + "/";
+            if name_key(path).starts_with(&inside) {
+                return Ok(true);
+            }
         }
-        at = get(c, id)?.parent;
     }
-    Ok(false)
+    Ok(!any)
 }
 
 /// A version of `node` if the rules ask for one. `next` is the content about to replace it.
@@ -463,7 +573,7 @@ fn by_rules(c: &Connection, node: &Node, next: Option<&[Piece]>, path: &str) -> 
     let Some((rules, folders)) = enabled(c)? else {
         return Ok(());
     };
-    if is_version(c, node)? || !allowed(c, &rules, &folders, node, path)? {
+    if inside_versions(c, node)? || !allowed(c, &rules, &folders, path)? {
         return Ok(());
     }
     if let Some(next) = next
@@ -472,11 +582,13 @@ fn by_rules(c: &Connection, node: &Node, next: Option<&[Piece]>, path: &str) -> 
         return Ok(());
     }
     let apart = i64::from(rules.minutes_apart) * MINUTE_MS;
-    if apart > 0 && newest_of(c, node.id)?.is_some_and(|v| now_ms() - v.made < apart) {
+    let now = now_ms();
+    // one dated further ahead, by another PC's clock, must not stop new ones
+    if apart > 0 && newest_of(c, node.id, now + apart)?.is_some_and(|v| now - v.made < apart) {
         return Ok(());
     }
     if keep(c, node, path)?.is_some() {
-        prune(c, &rules, now_ms(), None)?;
+        prune(c, &rules, now_ms(), Some(node.id), None)?;
     }
     Ok(())
 }
@@ -495,9 +607,11 @@ pub(crate) fn keep_replaced(c: &Connection, id: NodeId, new: u64) -> Result<()> 
     let path = path_of(c, id)?;
     // A new file that took another's name, saved without a change: nothing was replaced.
     if new == 1
-        && let Some(newest) = newest_of(c, id)?
+        && let Some(newest) = newest_of(c, id, i64::MAX)?
         && newest.path == path
         && same(&next, &content_of(c, newest.id)?)
+        // one of a file still in the recycle bin is its history, and stays
+        && live_by_uid(c, &newest.owner)?.is_none()
     {
         return tombstone(c, newest.id);
     }
@@ -536,37 +650,42 @@ pub(crate) fn keep_overwritten(
 
 /// `id`, once at `old_path`, has a new name.
 pub(crate) fn keep_renamed(c: &Connection, id: NodeId, old_path: &str) -> Result<()> {
-    let in_versions = name_key(old_path).starts_with(&name_key(&format!("/{VERSIONS_DIR}")));
-    if in_versions || enabled(c)?.is_none_or(|(rules, _)| !rules.count_renames) {
-        return Ok(());
-    }
     by_rules(c, &get(c, id)?, None, old_path)
 }
 
-/// The path to remember if renaming `node` to `name` is to count.
+/// The path to remember if renaming `node` to `name` is to count. Asked before the rename, while
+/// the node is still where it was.
 pub(crate) fn path_before_rename(
     c: &Connection,
     node: &Node,
     name: &str,
 ) -> Result<Option<String>> {
-    (node.kind == NodeKind::File && node.name != name)
-        .then(|| path_of(c, node.id))
-        .transpose()
+    if node.kind != NodeKind::File
+        || node.name == name
+        || enabled(c)?.is_none_or(|(rules, _)| !rules.count_renames)
+        || inside_versions(c, node)?
+    {
+        return Ok(None);
+    }
+    path_of(c, node.id).map(Some)
 }
 
 /// The file `node` is leaving the recycle bin for good: its history goes with it, unless another
 /// file has its name by now.
 pub(crate) fn file_gone(c: &Connection, node: &Node) -> Result<()> {
-    let versions = all(c)?;
-    if versions.is_empty() {
+    if roots(c)?.is_empty() {
         return Ok(());
     }
     let owner = uid(c, node.id)?;
     let path = path_of(c, node.id)?;
-    for version in versions {
-        let its = version.owner == owner
-            || (version.path == path && live_by_uid(c, &version.owner)?.is_none());
-        if its && file_of(c, &version)?.is_none() {
+    let mut its = owned_by(c, &owner)?;
+    for version in at_path(c, &path)? {
+        if version.path == path && live_by_uid(c, &version.owner)?.is_none() {
+            its.push(version);
+        }
+    }
+    for version in its {
+        if file_of(c, &version)?.is_none() {
             tombstone(c, version.id)?;
         }
     }
@@ -595,47 +714,117 @@ fn group(
 }
 
 /// Remove what the limits no longer allow, the oldest first. `protect` stays whatever they say.
-fn prune(c: &Connection, rules: &VersionRules, now: i64, protect: Option<NodeId>) -> Result<u64> {
-    let mut count: HashMap<String, u32> = HashMap::new();
-    let mut seen = HashMap::new();
-    let (mut total, mut full, mut removed) = (0u64, false, 0);
-    for version in all(c)? {
-        let of_file = count.entry(group(c, &version, &mut seen)?).or_default();
-        let expired = rules.days > 0 && now - version.made >= i64::from(rules.days) * DAY_MS;
-        let over = rules.per_file > 0 && *of_file >= rules.per_file;
-        full |= rules
-            .max_bytes
-            .is_some_and(|max| total.saturating_add(version.size) > max);
-        if protect != Some(version.id) && (expired || over || full) {
+/// With `of`, the limit per file is applied to that file only, the one a new version can have put
+/// over it, so that publishing costs the same however many versions the drive holds.
+fn prune(
+    c: &Connection,
+    rules: &VersionRules,
+    now: i64,
+    of: Option<NodeId>,
+    protect: Option<NodeId>,
+) -> Result<u64> {
+    // too old, or too large ever to fit: these go first and push nothing else out
+    let cutoff = match rules.days {
+        0 => i64::MIN,
+        days => now - i64::from(days) * DAY_MS,
+    };
+    let mut gone = select(c, BY_AGE, "mtime <= ?1", [cutoff])?;
+    if let Some(max) = rules.max_bytes {
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        gone.extend(select(
+            c,
+            BY_AGE,
+            "size > ?1 AND mtime > ?2",
+            [max, cutoff],
+        )?);
+    }
+    let mut removed = 0;
+    for version in gone {
+        if protect != Some(version.id) {
             tombstone(c, version.id)?;
             removed += 1;
-        } else {
-            *of_file += 1;
-            total = total.saturating_add(version.size);
         }
+    }
+    if rules.per_file > 0 {
+        let versions = match of {
+            Some(file) => versions_of(c, file)?,
+            None => all(c)?,
+        };
+        let mut count: HashMap<String, u32> = HashMap::new();
+        let mut seen = HashMap::new();
+        for version in versions {
+            let of_file = count.entry(group(c, &version, &mut seen)?).or_default();
+            if *of_file >= rules.per_file && protect != Some(version.id) {
+                tombstone(c, version.id)?;
+                removed += 1;
+            } else {
+                *of_file += 1;
+            }
+        }
+    }
+    if let Some(max) = rules.max_bytes {
+        removed += fit(c, max, protect)?;
+    }
+    Ok(removed)
+}
+
+/// Remove the oldest until all the versions together take `max` bytes or less.
+// shortcut: adds every size up, from the index alone; keep a running total if that ever shows
+fn fit(c: &Connection, max: u64, protect: Option<NodeId>) -> Result<u64> {
+    let roots = roots(c)?;
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    let max = i64::try_from(max).unwrap_or(i64::MAX);
+    let roots: Vec<String> = roots.iter().map(u64::to_string).collect();
+    let counted = format!(
+        "{BY_AGE} WHERE {} AND parent IN ({}) AND size <= ?1",
+        a_version!(),
+        roots.join(",")
+    );
+    let mut total: i64 = c.query_row(
+        &format!("SELECT COALESCE(SUM(size), 0) FROM {counted}"),
+        [max],
+        |r| r.get(0),
+    )?;
+    let oldest = format!("SELECT id, size FROM {counted} AND id <> ?2 ORDER BY mtime, id LIMIT 1");
+    let protect = protect.map_or(0, |id| id as i64);
+    let mut removed = 0;
+    while total > max {
+        let Some((id, size)) = c
+            .query_row(&oldest, (max, protect), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?
+        else {
+            break;
+        };
+        tombstone(c, id as u64)?;
+        total -= size;
+        removed += 1;
     }
     Ok(removed)
 }
 
 /// Versions newest first: those of the file `of`, or all of them.
 fn entries(c: &Connection, of: Option<NodeId>) -> Result<Vec<VersionEntry>> {
+    let versions = match of {
+        Some(file) => versions_of(c, file)?,
+        None => all(c)?,
+    };
     let mut before: HashMap<String, u64> = HashMap::new();
     let mut seen = HashMap::new();
     let mut out = Vec::new();
-    for version in all(c)?.into_iter().rev() {
-        let group = group(c, &version, &mut seen)?;
-        let wanted = of.is_none_or(|of| group == of.to_string());
-        let older = before.insert(group, version.size);
-        if wanted {
-            out.push(VersionEntry {
-                id: version.id,
-                name: version.path.rsplit('/').next().unwrap_or_default().into(),
-                path: version.path,
-                size: version.size,
-                saved_ms: version.made,
-                change: older.map(|older| version.size as i64 - older as i64),
-            });
-        }
+    for version in versions.into_iter().rev() {
+        let older = before.insert(group(c, &version, &mut seen)?, version.size);
+        out.push(VersionEntry {
+            id: version.id,
+            name: version.path.rsplit('/').next().unwrap_or_default().into(),
+            path: version.path,
+            size: version.size,
+            saved_ms: version.made,
+            change: older.map(|older| version.size as i64 - older as i64),
+        });
     }
     out.reverse();
     Ok(out)
@@ -688,18 +877,17 @@ pub(crate) fn restore_version(
         (node.id as i64, next_retention_timestamp_tx(c)?),
     )?;
     copy_parts(c, &from, node.id, node.version + 1)?;
+    // the size of what was copied: the version's own may follow an edit that was never sent
     c.execute(
-        "UPDATE nodes SET version = ?2, size = ?3, mtime = ?4, content_lost = 0 WHERE id = ?1",
-        (
-            node.id as i64,
-            (node.version + 1) as i64,
-            from.size as i64,
-            now_ms(),
-        ),
+        "UPDATE nodes SET version = ?2, mtime = ?3, content_lost = 0,
+             size = (SELECT COALESCE(SUM(len), 0) FROM parts
+                     WHERE node = ?1 AND version = ?2 AND state = 'live')
+         WHERE id = ?1",
+        (node.id as i64, (node.version + 1) as i64, now_ms()),
     )?;
     Cache::forget_tx(c, node.id)?;
     if let Some((rules, _)) = load(c)? {
-        prune(c, &rules, now_ms(), kept)?;
+        prune(c, &rules, now_ms(), Some(node.id), kept)?;
     }
     Ok((get(c, node.id)?, true))
 }
@@ -740,12 +928,41 @@ impl Catalog {
     /// Apply the limits at `now`. A PC where the rules were never saved removes nothing.
     pub(crate) fn expire_versions(&self, now: i64) -> Result<u64> {
         self.db.tx(|c| match load(c)? {
-            Some((rules, _)) => prune(c, &rules, now, None),
+            Some((rules, _)) => prune(c, &rules, now, None, None),
             None => Ok(0),
         })
     }
 
     pub(crate) fn version_folders(&self) -> Result<Vec<NodeId>> {
         self.db.read(roots)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a publication asks about versions is answered by a search of an index, not a scan.
+    #[test]
+    fn each_lookup_a_publication_makes_searches_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("catalog.db")).unwrap();
+        db.with(|c| {
+            for (from, condition, index) in [
+                (BY_OWNER, concat!(owner!(), " = ?1"), "nodes_version_owner"),
+                (BY_KEY, concat!(key!(), " = ?1"), "nodes_version_key"),
+                (BY_AGE, "mtime <= ?1", "nodes_version_age"),
+            ] {
+                let plan: String = c.query_row(
+                    &format!("EXPLAIN QUERY PLAN {}", query(from, condition)),
+                    [1],
+                    |r| r.get(3),
+                )?;
+                let search = format!("SEARCH nodes USING INDEX {index} (");
+                assert!(plan.starts_with(&search), "{plan}");
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 }

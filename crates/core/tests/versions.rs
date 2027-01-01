@@ -713,3 +713,325 @@ async fn two_pcs_that_edit_at_once_keep_both_edits_and_share_one_versions_folder
         );
     }
 }
+
+// ---------- review: limits ----------
+
+#[tokio::test]
+async fn a_version_larger_than_the_space_limit_does_not_take_the_others_with_it() {
+    let fx = fx_with(VersionRules {
+        max_bytes: Some(25),
+        ..rules()
+    });
+    save(&fx, "/a.txt", b"version-01").await;
+    save(&fx, "/a.txt", b"version-02").await;
+    save(&fx, "/big.bin", &pattern(100)).await;
+
+    save(&fx, "/big.bin", b"small").await;
+
+    assert!(of(&fx.vol, "/big.bin").is_empty(), "it can never fit");
+    assert_eq!(kept(&fx.vol, "/a.txt").await, [b"version-01".to_vec()]);
+}
+
+/// Another PC's clock, which sync carries, can be ahead of this one.
+#[tokio::test]
+async fn a_version_dated_in_the_future_does_not_stop_new_ones() {
+    let fx = fx_with(VersionRules {
+        minutes_apart: 5,
+        ..rules()
+    });
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+    age(&fx.vol, -DAY_MS);
+
+    save(&fx, "/a.txt", b"three").await;
+
+    assert_eq!(of(&fx.vol, "/a.txt").len(), 2);
+}
+
+// ---------- review: names ----------
+
+#[tokio::test]
+async fn a_very_long_extension_does_not_stop_the_upload() {
+    let fx = fx();
+    let path = format!("/a.{}", "x".repeat(250));
+    save(&fx, &path, b"one").await;
+
+    save(&fx, &path, b"two").await;
+
+    assert_eq!(kept(&fx.vol, &path).await, [b"one".to_vec()]);
+}
+
+/// Six hex digits collide within a few thousand versions of one name, and the change then fails.
+#[tokio::test]
+async fn the_tag_in_a_version_name_is_long_enough_not_to_collide() {
+    let fx = fx();
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+
+    let name = fx.vol.stat_id(of(&fx.vol, "/a.txt")[0].id).unwrap().name;
+
+    let tag = name.split(['[', ']']).nth(1).unwrap();
+    assert!(tag.len() >= 12, "{name}");
+}
+
+// ---------- review: which folder holds versions ----------
+
+/// The name in the versions folder of the newest version of `path`.
+fn version_path(vol: &Vol, folder: &str, path: &str) -> String {
+    let name = vol.stat_id(of(vol, path)[0].id).unwrap().name;
+    format!("/{folder}/{name}")
+}
+
+#[tokio::test]
+async fn a_persons_own_versions_folder_never_holds_versions() {
+    let fx = fx();
+    let own = fx.vol.mkdir("/.Versions").unwrap().id;
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+    let from = version_path(&fx.vol, ".Versions (1)", "/a.txt");
+
+    // moved out, into the folder the person already had
+    fx.vol
+        .rename(&from, "/.Versions/rescued.txt", false)
+        .unwrap();
+
+    assert!(fx.vol.all_versions().unwrap().is_empty());
+    assert!(!fx.vol.version_folders().unwrap().contains(&own));
+    assert_eq!(fx.vol.expire_versions(now_ms() + 400 * DAY_MS).unwrap(), 0);
+    assert_eq!(read(&fx.vol, "/.Versions/rescued.txt").await, b"one");
+}
+
+#[tokio::test]
+async fn a_renamed_versions_folder_is_an_ordinary_folder() {
+    let fx = fx();
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+
+    fx.vol
+        .rename("/.Versions", "/.Versions keep", false)
+        .unwrap();
+
+    assert!(fx.vol.all_versions().unwrap().is_empty());
+    assert_eq!(fx.vol.expire_versions(now_ms() + 400 * DAY_MS).unwrap(), 0);
+    save(&fx, "/a.txt", b"three").await;
+    assert_eq!(kept(&fx.vol, "/a.txt").await, [b"two".to_vec()]);
+    assert_eq!(fx.vol.list("/.Versions keep").unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_inside_the_versions_folder_gets_versions() {
+    let fx = fx();
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+    save(&fx, "/.Versions/mine.txt", b"x").await;
+
+    save(&fx, "/.Versions/mine.txt", b"y").await;
+
+    assert!(of(&fx.vol, "/.Versions/mine.txt").is_empty());
+    assert_eq!(fx.vol.all_versions().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rename_counts_in_a_folder_whose_name_only_starts_alike() {
+    let fx = fx_with(VersionRules {
+        count_renames: true,
+        ..rules()
+    });
+    fx.vol.mkdir("/.Versions-old").unwrap();
+    save(&fx, "/.Versions-old/a.txt", b"x").await;
+
+    fx.vol
+        .rename("/.Versions-old/a.txt", "/.Versions-old/b.txt", false)
+        .unwrap();
+
+    assert_eq!(of(&fx.vol, "/.Versions-old/b.txt").len(), 1);
+}
+
+/// The settings screen shows no folder as the whole drive, so that is what it has to mean.
+#[tokio::test]
+async fn chosen_folders_that_are_gone_mean_the_whole_drive() {
+    let fx = fx();
+    let folder = fx.vol.mkdir("/in").unwrap().id;
+    fx.vol
+        .set_version_rules(&VersionRules {
+            folders: vec![folder],
+            ..rules()
+        })
+        .unwrap();
+    fx.vol.delete("/in").unwrap();
+    assert!(fx.vol.version_rules().unwrap().folders.is_empty());
+
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+
+    assert_eq!(kept(&fx.vol, "/a.txt").await, [b"one".to_vec()]);
+}
+
+#[tokio::test]
+async fn versions_of_a_conflict_copy_are_not_conflicts_to_look_at() {
+    let fx = fx();
+    save(&fx, "/a (conflict from B).txt", b"one").await;
+
+    save(&fx, "/a (conflict from B).txt", b"two").await;
+
+    assert_eq!(fx.vol.sync_conflicts().unwrap(), 1);
+}
+
+// ---------- review: restore ----------
+
+#[tokio::test]
+async fn restoring_a_version_with_an_unsent_edit_gives_its_published_content() {
+    let fx = fx();
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+    let version = of(&fx.vol, "/a.txt")[0].id;
+    let edited = version_path(&fx.vol, ".Versions", "/a.txt");
+    write(&fx.vol, &edited, b"much longer than one").await;
+
+    fx.vol.restore_version(version).unwrap();
+
+    assert_eq!(read(&fx.vol, "/a.txt").await, b"one");
+}
+
+// ---------- review: what already held ----------
+
+#[tokio::test]
+async fn with_the_option_never_set_no_change_leaves_a_trace() {
+    let fx = Fx::new(PART, 1 << 20);
+    fx.vol.set_trash_days(30).unwrap();
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+    save(&fx, "/b.txt", b"three").await;
+    fx.vol.rename("/b.txt", "/a.txt", true).unwrap();
+    fx.vol.rename("/a.txt", "/c.txt", false).unwrap();
+    fx.vol.delete("/c.txt").unwrap();
+    fx.vol.restore(fx.vol.trash().unwrap()[0].id).unwrap();
+    fx.vol.delete("/c.txt").unwrap();
+    fx.vol.empty_trash().unwrap();
+    collect(&fx.vol).await;
+
+    assert!(fx.vol.all_versions().unwrap().is_empty());
+    assert!(fx.vol.version_folders().unwrap().is_empty());
+    let root: Vec<String> = fx
+        .vol
+        .list("/")
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    assert!(root.iter().all(|n| !n.starts_with(".Versions")), "{root:?}");
+    assert_eq!(fx.storage.part_count(), 0, "nothing is left behind");
+}
+
+#[tokio::test]
+async fn content_only_a_version_holds_is_reused_and_outlives_the_version() {
+    let mut fx = fx();
+    let first = pattern(PART as usize);
+    save(&fx, "/a.txt", &first).await;
+    save(&fx, "/a.txt", b"two").await;
+    let puts = fx.storage.calls(Op::Put);
+
+    save(&fx, "/copy.txt", &first).await;
+    assert_eq!(fx.storage.calls(Op::Put), puts, "referenced, not sent");
+    fx.vol.delete_version(of(&fx.vol, "/a.txt")[0].id).unwrap();
+    collect(&fx.vol).await;
+    fx.reopen_with_cold_cache();
+
+    assert_eq!(read(&fx.vol, "/copy.txt").await, first);
+}
+
+/// Send what `from` has pending to `to`, as two PCs sharing the drive would.
+fn send(from: &Vol, to: &Vol, revision: &mut i64, names: (&str, &str)) {
+    loop {
+        let pending = from.sync_pending().unwrap();
+        if pending.is_empty() {
+            return;
+        }
+        for record in pending {
+            *revision += 1;
+            from.sync_sent(&record, *revision).unwrap();
+            to.sync_merge(&record, *revision, names.0, names.1).unwrap();
+        }
+    }
+}
+
+/// A PC on a release without versions bins a version as it would any file, and renames another.
+#[tokio::test]
+async fn an_older_release_can_bin_and_rename_versions_without_losing_content() {
+    let a = fx();
+    a.vol.set_trash_days(30).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let b = Volume::open(&dir.path().join("vol"), a.storage.clone(), a.cfg.clone()).unwrap();
+    let mut revision = 0;
+    for data in [&b"one"[..], b"two", b"three"] {
+        save(&a, "/a.txt", data).await;
+    }
+    send(&a.vol, &b, &mut revision, ("A", "B"));
+    let versions = of(&a.vol, "/a.txt");
+    let name = |i: usize| a.vol.stat_id(versions[i].id).unwrap().name;
+
+    b.mkdir("/.Trash").unwrap();
+    b.mkdir("/.Trash/.Versions").unwrap();
+    let (binned, renamed) = (name(0), name(1));
+    b.rename(
+        &format!("/.Versions/{binned}"),
+        &format!("/.Trash/.Versions/{binned}"),
+        false,
+    )
+    .unwrap();
+    b.rename(
+        &format!("/.Versions/{renamed}"),
+        "/.Versions/old draft.txt",
+        false,
+    )
+    .unwrap();
+    send(&b, &a.vol, &mut revision, ("B", "A"));
+
+    assert_eq!(kept(&a.vol, "/a.txt").await, [b"one".to_vec()]);
+    collect(&a.vol).await;
+    collect(&b).await;
+    assert_eq!(a.storage.calls(Op::Delete), 0);
+    let binned = a.vol.trash().unwrap()[0].id;
+    a.vol.restore(binned).unwrap();
+    assert_eq!(
+        kept(&a.vol, "/a.txt").await,
+        [b"two".to_vec(), b"one".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn a_new_file_with_a_binned_files_old_content_leaves_its_history() {
+    let fx = fx();
+    fx.vol.set_trash_days(30).unwrap();
+    save(&fx, "/a.txt", b"one").await;
+    save(&fx, "/a.txt", b"two").await;
+    fx.vol.delete("/a.txt").unwrap();
+
+    save(&fx, "/a.txt", b"one").await;
+    let binned = fx.vol.trash().unwrap()[0].id;
+    let back = fx.vol.restore(binned).unwrap().id;
+
+    assert_eq!(fx.vol.versions(back).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_chosen_folder_still_counts_for_an_upload_that_ends_in_the_bin() {
+    let fx = fx();
+    fx.vol.set_trash_days(30).unwrap();
+    let folder = fx.vol.mkdir("/in").unwrap().id;
+    fx.vol
+        .set_version_rules(&VersionRules {
+            folders: vec![folder],
+            ..rules()
+        })
+        .unwrap();
+    save(&fx, "/in/a.txt", b"one").await;
+    write(&fx.vol, "/in/a.txt", b"two").await;
+    fx.vol.delete("/in/a.txt").unwrap();
+
+    fx.upload_all().await;
+
+    let versions = fx.vol.all_versions().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].path, "/in/a.txt");
+}
