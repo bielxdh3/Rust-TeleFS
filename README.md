@@ -35,7 +35,7 @@ It is an independent rewrite, written entirely in Rust, including the native int
 | **Login** | Sign in with a QR Code or a phone number, with support for two-step verification. |
 | **Drive in File Explorer** | Configurable drive letter, mounted automatically, with the common file operations. |
 | **Private channel** | Data is kept in a private channel that you choose or create. Nothing is public. |
-| **Large files** | Larger files are split into parts, respecting Telegram's limit. |
+| **Large files** | Larger files are split into parts, respecting Telegram's limit. They go in 32 MB parts: if the connection drops or you pause, only the part in progress is sent again. |
 | **Local cache** | Configurable folder and maximum size, for faster access. |
 | **Optional encryption** | Content is encrypted and authenticated before it is sent, with the key protected by Windows. |
 | **Synchronization** | Brings only the chosen conversations into the drive and keeps the catalog the same across computers. |
