@@ -1,14 +1,17 @@
 //! Taking a drive off the phone, and deleting it from Telegram, over the fake transport.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use telefs_android_bridge::drives::{Device, DriveRecord, Registry};
+use telefs_android_bridge::drives::{Device, DriveRecord, Registry, SyncState};
 use telefs_android_bridge::error::{BridgeError, ErrorCode};
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::ROOT_ID;
 use telefs_telegram::error::TgError;
+use telefs_telegram::snapshot::RemoteRouting;
 use telefs_telegram::testing::FakeTransport;
+use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 
 type Done = Result<(), BridgeError>;
 
@@ -310,6 +313,67 @@ fn a_drive_made_on_this_phone_is_not_shared_until_another_device_posts_it() {
     let other = registry(other.path(), &phone.fake);
     other.adopt(drive.channel_id, &Cancellation::new()).unwrap();
     assert!(shared(&other));
+}
+
+/// What is kept of a drive whose folder the PC pointed at another drive's own channel.
+fn route_into(folder: &Path, holder: &DriveRecord) {
+    let route = ChannelRoute {
+        dialog_id: 1,
+        channel: ChannelRef {
+            id: holder.channel_id,
+            access_hash: holder.access_hash,
+        },
+        node_id: None,
+    };
+    let routing = RemoteRouting {
+        folder_channels: BTreeMap::from([("Shared".to_owned(), route)]),
+        ..RemoteRouting::default()
+    };
+    let json = serde_json::to_vec(&routing).unwrap();
+    std::fs::write(folder.join("routes.json"), json).unwrap();
+}
+
+#[test]
+fn a_channel_another_drive_keeps_folder_files_in_is_not_deleted() {
+    let phone = phone();
+    let (holder, borrower) = (phone.make("Holder"), phone.make("Borrower"));
+    route_into(&phone.folder(&borrower), &holder);
+
+    let refused = phone.delete(&holder);
+
+    assert_eq!(refused.unwrap_err().code, ErrorCode::InUse);
+    phone.assert_kept(&holder);
+    assert_eq!(phone.fake.calls("delete_channel"), 0);
+    // Once the other drive has left this phone it no longer holds this one back.
+    phone.remove(&borrower).unwrap();
+    phone.delete(&holder).unwrap();
+    phone.assert_gone(&holder);
+}
+
+#[test]
+fn the_file_list_of_a_drive_never_opened_here_names_the_channel_it_uses() {
+    let first = phone();
+    let (holder, borrower) = (first.make("Holder"), first.make("Borrower"));
+    route_into(&first.folder(&borrower), &holder);
+    let open = first
+        .registry
+        .open(&borrower.id, None, &Cancellation::new())
+        .unwrap();
+    open.mkdir(ROOT_ID, "Shared").unwrap();
+    let sent = first.registry.sync(&borrower.id, &Cancellation::new());
+    assert_eq!(sent.unwrap(), SyncState::UpToDate);
+
+    let dir = tempfile::tempdir().unwrap();
+    let second = registry(dir.path(), &first.fake);
+    for drive in [&holder, &borrower] {
+        second
+            .adopt(drive.channel_id, &Cancellation::new())
+            .unwrap();
+    }
+    let refused = second.delete_everywhere(&holder.id, &|| Ok(()), &Cancellation::new());
+
+    assert_eq!(refused.unwrap_err().code, ErrorCode::InUse);
+    assert_eq!(first.fake.calls("delete_channel"), 0);
 }
 
 /// The app died after the record's app data went, before the record did.

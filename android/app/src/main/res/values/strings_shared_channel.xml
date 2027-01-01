@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="drive_delete_in_use">Another drive on this phone keeps folder files here. Remove it from this phone first. Nothing was deleted.</string>
+</resources>
