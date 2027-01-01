@@ -57,6 +57,7 @@ class ProxyTest {
         assertTrue(isTelegramProxyLink(" https://t.me/proxy?server=a.example&port=443&secret=ee"))
         assertFalse(isTelegramProxyLink("proxy.example"))
         assertFalse(Proxy(user = "ana", password = "hunter2").toString().contains("hunter2"))
+        assertFalse(Proxy(host = "ana:hunter2@proxy.example").toString().contains("hunter2"))
     }
 
     @Test

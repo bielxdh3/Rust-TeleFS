@@ -135,3 +135,106 @@ async fn the_test_says_what_is_wrong_with_a_proxy() {
     assert!(reports.try_recv().is_err(), "a direct connection was made");
     t.disconnect();
 }
+
+#[tokio::test]
+async fn the_test_says_a_proxy_that_never_answers_cannot_be_reached() {
+    let (address, mut reports) = black_hole();
+    // the system takes the connection; nothing ever reads or answers it
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let t = start(session_at(address), MemorySecretStore::new());
+    let settings = ProxySettings {
+        enabled: true,
+        host: "127.0.0.1".into(),
+        port: silent.local_addr().unwrap().port(),
+        ..Default::default()
+    };
+    assert_eq!(t.test_proxy(&settings).await, Err(ProxyError::Unreachable));
+    assert!(reports.try_recv().is_err(), "a direct connection was made");
+    t.disconnect();
+}
+
+#[tokio::test]
+async fn turning_the_proxy_on_during_an_upload_ends_the_chunk_so_that_it_is_sent_again() {
+    let (address, mut reports) = black_hole();
+    let proxy = FakeProxy::start("127.0.0.1:0", None, 5).await;
+    let session = session_at(address);
+    with_home_key(&session, 1);
+    let t = start(session, MemorySecretStore::new());
+    let (_, client) = t.upload_client(1);
+    let in_flight = tokio::spawn(async move {
+        client
+            .invoke(&tl::functions::help::GetNearestDc {})
+            .await
+            .map_err(map_err)
+    });
+    assert_eq!(
+        next_connection_event(&mut reports).await,
+        Connection::Opened(1)
+    );
+
+    t.set_proxy(Some(&proxy.settings("", ""))).unwrap();
+
+    let ended = tokio::time::timeout(Duration::from_secs(8), in_flight)
+        .await
+        .expect("the chunk stayed on the direct connection")
+        .unwrap()
+        .expect_err("nothing answered it");
+    assert_eq!(
+        crate::error::classify(&ended),
+        crate::error::Action::RetryNow
+    );
+    assert_eq!(
+        next_connection_event(&mut reports).await,
+        Connection::Closed(1)
+    );
+    let (lane, client) = t.upload_client(1);
+    assert_eq!(lane, 1);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(8),
+        client.invoke(&tl::functions::help::GetNearestDc {}),
+    )
+    .await;
+    assert_eq!(proxy.seen().first(), Some(&target(address)));
+    assert!(reports.try_recv().is_err(), "a direct connection was made");
+    t.disconnect();
+}
+
+#[tokio::test]
+async fn a_rebuilt_connection_and_another_data_centre_go_through_the_proxy() {
+    let (address, mut reports) = black_hole();
+    let proxy = FakeProxy::start("127.0.0.1:0", None, 5).await;
+    let session = session_at(address);
+    // where a download of a file kept in another data centre goes
+    let other = {
+        let mut d = session.data();
+        let home = d.home_dc;
+        let id = *d
+            .dc_options
+            .keys()
+            .find(|id| **id != home)
+            .expect("a second DC");
+        let option = d.dc_options.get_mut(&id).expect("its address");
+        option.ipv4 = address;
+        option.ipv6 = "[::1]:9".parse().unwrap();
+        id
+    };
+    let t = start(session, MemorySecretStore::new());
+    t.set_proxy(Some(&proxy.settings("", ""))).unwrap();
+    t.rebuild_main();
+    for dc in [None, Some(other)] {
+        let before = proxy.seen().len();
+        let client = t.client();
+        let request = tl::functions::help::GetNearestDc {};
+        let _ = tokio::time::timeout(Duration::from_secs(8), async {
+            match dc {
+                Some(dc) => client.invoke_in_dc(dc, &request).await,
+                None => client.invoke(&request).await,
+            }
+        })
+        .await;
+        assert!(proxy.seen().len() > before, "{dc:?} did not use the proxy");
+    }
+    assert!(proxy.seen().iter().all(|seen| *seen == target(address)));
+    assert!(reports.try_recv().is_err(), "a direct connection was made");
+    t.disconnect();
+}
