@@ -166,14 +166,14 @@ impl PrefsFile {
         &self.path
     }
 
-    /// Whether the experimental grouping of small files is on (off unless chosen).
+    /// Whether small files are grouped into one upload (on unless turned off).
     pub fn group_small_files(&self) -> bool {
-        self.group_small_files_file().is_file()
+        !self.group_small_files_off_file().is_file()
     }
 
     pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
-        let file = self.group_small_files_file();
-        if on {
+        let file = self.group_small_files_off_file();
+        if !on {
             if let Some(folder) = file.parent() {
                 std::fs::create_dir_all(folder)?;
             }
@@ -185,9 +185,9 @@ impl PrefsFile {
         }
     }
 
-    fn group_small_files_file(&self) -> PathBuf {
+    fn group_small_files_off_file(&self) -> PathBuf {
         self.path
-            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
+            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE)
     }
 
     /// Store installer choices under the same keys as the UI while preserving other preferences.
@@ -521,17 +521,17 @@ mod tests {
     }
 
     #[test]
-    fn grouping_small_files_is_off_until_chosen_and_survives_a_restart() {
+    fn grouping_small_files_is_on_until_turned_off_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
-        assert!(!file.group_small_files());
-        file.set_group_small_files(false).unwrap();
-
+        assert!(file.group_small_files());
         file.set_group_small_files(true).unwrap();
+
+        file.set_group_small_files(false).unwrap();
         file.save(&UiPrefs::default()).unwrap();
 
-        assert!(PrefsFile::new(file.path()).group_small_files());
-        file.set_group_small_files(false).unwrap();
-        assert!(!file.group_small_files());
+        assert!(!PrefsFile::new(file.path()).group_small_files());
+        file.set_group_small_files(true).unwrap();
+        assert!(file.group_small_files());
     }
 }

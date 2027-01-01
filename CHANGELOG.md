@@ -41,7 +41,7 @@
 - Sync reports when remote changes could not be checked instead of showing the drive as up to date.
 - Live sync recovers a published record after a crash; long chat listings resume where they stopped.
 - Uploads continue while drive sync reads remote history.
-- Group small files into one upload (experimental, off by default).
+- Group small files into one upload (experimental, on by default). The switch takes effect at once on mounted drives, also for files already waiting.
 - Cancelling a copy returns sooner: large files start uploading before the write buffer fills.
 - The upload speed chart has a text description for screen readers.
 - Signing out and shutting down cancel stalled authentication requests.

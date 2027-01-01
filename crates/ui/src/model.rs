@@ -732,7 +732,7 @@ fn date_start(text: &str, lang: Lang) -> Option<i64> {
 
 #[derive(Debug)]
 pub struct Model {
-    /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
+    /// On unless turned off: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
@@ -941,7 +941,7 @@ fn engine_message(message: &str) -> Option<String> {
 impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
-            group_small_files: false,
+            group_small_files: true,
             now,
             unix_now,
             connection: Connection::Connecting,

@@ -1382,19 +1382,17 @@ impl<S: RemoteStorage> Volume<S> {
         };
         // Other PCs refer to synced documents; enrollment protects the gap before the first
         // sync record is published, and compaction would send them no move record.
-        let synced: bool = self.inner.db.with(|c| {
+        // Not `queue.stats()`: a whole-queue report would hold up this runtime thread.
+        let busy_or_synced: bool = self.inner.db.with(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sync_nodes)
-                    OR EXISTS (SELECT 1 FROM meta_text WHERE key = 'sync_device')",
+                    OR EXISTS (SELECT 1 FROM meta_text WHERE key = 'sync_device')
+                    OR EXISTS (SELECT 1 FROM upload_jobs WHERE state IN ('queued', 'uploading'))",
                 [],
                 |r| r.get(0),
             )?)
         })?;
-        if synced {
-            return Ok(());
-        }
-        let waiting = self.inner.queue.stats()?;
-        if waiting.queued + waiting.uploading > 0 {
+        if busy_or_synced {
             return Ok(());
         }
         let Some(old) = self.mostly_dead_document()? else {

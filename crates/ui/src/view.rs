@@ -6493,7 +6493,7 @@ mod tests {
     }
 
     #[test]
-    fn grouping_small_files_is_an_opt_in_setting_in_english_and_portuguese() {
+    fn grouping_small_files_is_on_by_default_in_english_and_portuguese() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
@@ -6506,7 +6506,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(!harness.state().model.group_small_files, "off by default");
+        assert!(harness.state().model.group_small_files, "on by default");
 
         harness
             .get_by_role_and_label(egui::accesskit::Role::Switch, english)
@@ -6514,12 +6514,12 @@ mod tests {
         harness.run();
         harness.key_press(egui::Key::Space);
         harness.run_steps(4);
-        assert!(harness.state().model.group_small_files);
+        assert!(!harness.state().model.group_small_files);
         assert!(
             harness
                 .state()
                 .actions
-                .contains(&Action::SetGroupSmallFiles(true))
+                .contains(&Action::SetGroupSmallFiles(false))
         );
 
         harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);

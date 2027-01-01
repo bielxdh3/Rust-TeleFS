@@ -252,6 +252,12 @@ async fn eventually<F: Fn() -> Fut, Fut: std::future::Future<Output = bool>>(wha
     panic!("timed out waiting for {what}");
 }
 
+/// What the window saves when "Group small files into one upload" is switched off.
+fn turn_grouping_off(paths: &Paths) {
+    std::fs::create_dir_all(paths.root()).unwrap();
+    std::fs::write(paths.root().join("group-small-files-off"), []).unwrap();
+}
+
 async fn write_file(vol: &Vol, path: &str, data: &[u8]) {
     let h = vol.create(path).unwrap();
     vol.write(h, 0, data).await.unwrap();
@@ -341,6 +347,7 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
 async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
     const MIB: usize = 1 << 20;
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "RAM writes", "X:").await;
     ok(
         &fx.agent,
@@ -1117,6 +1124,7 @@ async fn a_sign_out_stops_the_drives_and_keeps_the_session_from_being_written_ba
 #[tokio::test]
 async fn upload_progress_reports_confirmed_and_total_parts_while_publication_is_pending() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "Progress", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -1213,6 +1221,7 @@ async fn cancel_upload_uses_the_volume_delete_path_for_a_sending_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "Pause", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7005,6 +7014,7 @@ async fn a_daily_run_of_the_old_time_does_not_overwrite_the_new_times_marker() {
 #[tokio::test]
 async fn many_small_files_upload_side_by_side_with_telegram_limits() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "small files", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7041,6 +7051,7 @@ async fn many_small_files_upload_side_by_side_with_telegram_limits() {
 #[tokio::test]
 async fn large_files_upload_two_at_a_time_and_let_small_files_pass() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "mixed files", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -8404,16 +8415,22 @@ async fn next_sync(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_keep_uploading_after_a_refused_unmount() {
     // The drive's own uploader never wakes: the refusal comes from the stop's upload wait.
-    refused_unmount_then_uploads(Duration::from_secs(3600), "only in memory").await;
+    refused_unmount_then_uploads(Duration::from_secs(3600), "only in memory", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_keep_uploading_after_a_timed_out_unmount() {
     // The drive's own uploader is inside a held upload and cannot end within the budget.
-    refused_unmount_then_uploads(fast().tick, "in progress").await;
+    refused_unmount_then_uploads(fast().tick, "in progress", false).await;
 }
 
-async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouped_edits_keep_uploading_after_a_timed_out_unmount() {
+    // Which refusal comes depends on whether the group under way was cut within the budget.
+    refused_unmount_then_uploads(fast().tick, "", true).await;
+}
+
+async fn refused_unmount_then_uploads(tick: Duration, refusal: &str, grouping: bool) {
     let fx = fixture_with_write_settings(
         Timings {
             tick,
@@ -8422,6 +8439,9 @@ async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
         r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
     )
     .await;
+    if !grouping {
+        turn_grouping_off(&fx.paths);
+    }
     let drive = add(&fx.agent, "Refused unmount", "X:").await;
     mount(&fx.agent, &drive.id).await;
     hold_uploads(&fx.transport);
@@ -8660,14 +8680,12 @@ async fn next_drive(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Dri
     .expect("the drive's state is sent")
 }
 
-/// The setting the window saves turns grouping on for drives mounted afterwards.
+/// Grouping is on for someone who never touched the setting. Turned off, it stays off after the
+/// agent restarts.
 #[tokio::test]
-async fn the_saved_setting_groups_small_files_from_the_next_mount() {
+async fn small_files_are_grouped_until_turned_off_also_after_a_restart() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "small files", "X:").await;
-    // saved while the agent runs: the next mount reads it
-    std::fs::create_dir_all(fx.paths.root()).unwrap();
-    std::fs::write(fx.paths.root().join("group-small-files"), []).unwrap();
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     for i in 0..20 {
@@ -8679,9 +8697,88 @@ async fn the_saved_setting_groups_small_files_from_the_next_mount() {
         .await;
     }
     settled(&fx.agent, &drive.id).await;
-
     let sends = fx.transport.calls("send_document");
     assert!(sends <= 3, "{sends} documents were sent for 20 small files");
+
+    // what the window saves when the switch is turned off
+    std::fs::write(fx.paths.root().join("group-small-files-off"), []).unwrap();
+    fx.agent.shutdown().await;
+    let (restarted, mounter) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    for i in 0..10 {
+        write_file(
+            &volume,
+            &format!("/alone-{i}.txt"),
+            format!("alone {i}").as_bytes(),
+        )
+        .await;
+    }
+    settled(&restarted, &drive.id).await;
+    assert_eq!(fx.transport.calls("send_document") - sends, 10);
+    restarted.shutdown().await;
+}
+
+/// Regression: the setting was read only at a mount. Turned on or off, it reaches a mounted drive
+/// and the files already waiting.
+#[tokio::test]
+async fn turning_grouping_on_or_off_reaches_a_mounted_drive_at_once() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "small files", "X:").await;
+    // present while the switch is off
+    let off = fx.paths.root().join("group-small-files-off");
+    std::fs::create_dir_all(fx.paths.root()).unwrap();
+    std::fs::write(&off, []).unwrap();
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    for i in 0..40 {
+        write_file(
+            &volume,
+            &format!("/waiting-{i}.txt"),
+            format!("waiting {i}").as_bytes(),
+        )
+        .await;
+    }
+    eventually("a file to reach Telegram", || async {
+        fx.transport.in_flight("send_document") >= 1
+    })
+    .await;
+    let packages = || async {
+        let request = RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        };
+        match ok(&fx.agent, request).await {
+            ResponseBody::UploadProgress { mut drives } => drives.remove(0).packs,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(packages().await.is_empty(), "grouping is turned off");
+
+    std::fs::remove_file(&off).unwrap();
+    eventually("the upload list to show packages", || async {
+        !packages().await.is_empty()
+    })
+    .await;
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+    let sends = fx.transport.calls("send_document");
+    assert!(sends < 20, "{sends} documents were sent for 40 small files");
+
+    std::fs::write(&off, []).unwrap();
+    eventually("grouping to stop", || async { volume.bundle_limit() == 0 }).await;
+    assert!(packages().await.is_empty());
+    for i in 0..10 {
+        write_file(
+            &volume,
+            &format!("/alone-{i}.txt"),
+            format!("alone {i}").as_bytes(),
+        )
+        .await;
+    }
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(fx.transport.calls("send_document") - sends, 10);
     fx.agent.shutdown().await;
 }
 
@@ -8694,7 +8791,6 @@ async fn an_unmount_does_not_wait_for_a_group_to_fill() {
     )
     .await;
     let drive = add(&fx.agent, "Grouped unmount", "X:").await;
-    std::fs::write(fx.paths.root().join("group-small-files"), []).unwrap();
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     let data = vec![0x58; 64 << 10];
@@ -10644,6 +10740,7 @@ async fn a_full_ram_buffer_still_uploads_several_chunks_at_once() {
     let fx =
         fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
             .await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "chunks", "X:").await;
     fx.transport.close_gate("save_file_part");
     mount(&fx.agent, &drive.id).await;
@@ -10674,6 +10771,7 @@ async fn a_full_ram_buffer_still_uploads_several_chunks_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "Many", "X:").await;
     fx.transport.close_gate("save_file_part");
     fx.transport.close_gate("send_document");
