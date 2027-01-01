@@ -22,6 +22,8 @@ import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.StoreException
 import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.TransferProgress
+import uniffi.telefs_android_bridge.VersionItem
+import uniffi.telefs_android_bridge.VersionSettings
 
 /** The id of a drive's top folder. */
 private const val ROOT = 1uL
@@ -322,6 +324,35 @@ class BridgeRepository(
         registry.clearReadCache()
     }
 
+    override val keepsVersions get() = true
+
+    override fun versionRules() = drive().versionRules().let {
+        VersionRules(
+            it.on, it.perFile.toInt(), it.minutesApart.toInt(), it.days.toInt(), it.maxBytes?.toLong(),
+            it.folders.map(ULong::toInt), it.ignored.toSet(), it.countRenames,
+        )
+    }
+
+    override fun setVersionRules(rules: VersionRules) = drive().setVersionRules(
+        VersionSettings(
+            rules.on, rules.perFile.toUInt(), rules.minutesApart.toUInt(), rules.days.toUInt(),
+            rules.maxBytes?.toULong(), rules.folders.map { it.toULong() }, rules.ignored.toList(), rules.countRenames,
+        ),
+    )
+
+    private fun version(item: VersionItem) =
+        Version(item.id.toInt(), item.name, item.path, item.size.toLong(), item.savedMs, item.change)
+
+    override fun versions(file: Int) = drive().versions(file.toULong()).map(::version)
+
+    override fun allVersions() = drive().allVersions().map(::version)
+
+    override fun restoreVersion(version: Int) {
+        drive().restoreVersion(version.toULong())
+    }
+
+    override fun deleteVersion(version: Int) = drive().deleteVersion(version.toULong())
+
     override val recoversPasswords get() = recoverySecrets != null
 
     /** The recovery calls on their way, for [cancelRecovery]. */
@@ -395,6 +426,8 @@ class BridgeRepository(
 
     override fun recover(drive: Int, key: String?, newPassword: String) = recoveryCall(drive) { id, secrets, cancel ->
         val before = forgotten.get()
+        // Before the engine saves the new one: opening with the old one would take back the key a PC publishes.
+        passwords?.remove(id)
         val posted = registry.recover(id, key, newPassword, keys, secrets, cancel)
         synchronized(forgotten) { if (forgotten.get() == before) passwords?.put(id, newPassword) }
         posted

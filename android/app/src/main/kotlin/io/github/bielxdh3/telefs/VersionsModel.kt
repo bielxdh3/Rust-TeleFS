@@ -8,8 +8,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.telefs_android_bridge.BridgeException
 
-enum class VersionsNote { ReadFailed, SaveFailed, RestoreFailed, DeleteFailed }
+enum class VersionsNote { ReadFailed, SaveFailed, RestoreFailed, Unconfirmed, DeleteFailed }
 
 /** What the screens of earlier versions show. Version ids and rules are each drive's own. */
 class VersionsModel(
@@ -87,7 +88,11 @@ class VersionsModel(
                     done()
                     read(file)
                 },
-                { note = VersionsNote.RestoreFailed },
+                {
+                    // The file has changes that are not confirmed on the drive yet.
+                    val unsent = (it as? BridgeException.Failed)?.code == "already_exists"
+                    note = if (unsent) VersionsNote.Unconfirmed else VersionsNote.RestoreFailed
+                },
             )
         }
     }
