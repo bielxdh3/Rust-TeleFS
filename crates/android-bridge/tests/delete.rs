@@ -311,3 +311,75 @@ fn a_drive_made_on_this_phone_is_not_shared_until_another_device_posts_it() {
     other.adopt(drive.channel_id, &Cancellation::new()).unwrap();
     assert!(shared(&other));
 }
+
+/// The app died after the record's app data went, before the record did.
+fn die_in_the_local_half(result: impl FnOnce(&dyn Fn() -> Done) -> Done) {
+    let died = result(&|| Err(ErrorCode::Io.into()));
+    assert_eq!(died.unwrap_err().code, ErrorCode::Io);
+}
+
+#[test]
+fn a_delete_cut_off_is_finished_at_the_next_start() {
+    let phone = phone();
+    let (drive, other) = (phone.make("Holidays"), phone.make("Work"));
+    die_in_the_local_half(|forget| {
+        phone
+            .registry
+            .delete_everywhere(&drive.id, forget, &Cancellation::new())
+    });
+    // As far as a removal of the folder can get: the file list went, so it cannot be opened.
+    std::fs::remove_dir_all(phone.folder(&drive).join("vol")).unwrap();
+
+    let again = registry(phone.dir.path(), &phone.fake);
+    let forgot = Cell::new(0);
+    let forget = |id: &str| {
+        assert_eq!(id, drive.id);
+        forgot.set(forgot.get() + 1);
+        Ok(())
+    };
+    again.finish_removals(&forget);
+    assert_eq!(forgot.get(), 1);
+    assert_eq!(again.drives().unwrap(), [other]);
+    assert!(!phone.folder(&drive).exists());
+    // Nothing is left to finish.
+    again.finish_removals(&forget);
+    assert_eq!(forgot.get(), 1);
+}
+
+#[test]
+fn a_removal_cut_off_is_finished_at_the_next_start() {
+    let phone = phone();
+    let drive = phone.make("Holidays");
+    die_in_the_local_half(|forget| {
+        phone
+            .registry
+            .remove_from_phone(&drive.id, forget, &Cancellation::new())
+    });
+
+    let again = registry(phone.dir.path(), &phone.fake);
+    again.finish_removals(&|_| Ok(()));
+    assert!(again.drives().unwrap().is_empty());
+    assert!(!phone.folder(&drive).exists());
+    assert!(phone.channel_exists(&drive), "Telegram was touched");
+}
+
+#[tokio::test]
+async fn a_removal_that_failed_is_not_finished_over_a_file_saved_since() {
+    let phone = phone();
+    let drive = phone.make("Holidays");
+    die_in_the_local_half(|forget| {
+        phone
+            .registry
+            .remove_from_phone(&drive.id, forget, &Cancellation::new())
+    });
+    // The app lived on, and the drive was used again.
+    phone.write(&drive, "since").await;
+
+    let again = registry(phone.dir.path(), &phone.fake);
+    again.finish_removals(&|_| Ok(()));
+    phone.assert_kept(&drive);
+    // Nor later, once that file is sent: the person was told the removal failed.
+    phone.upload(&drive).await;
+    again.finish_removals(&|_| Ok(()));
+    phone.assert_kept(&drive);
+}

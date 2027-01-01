@@ -146,6 +146,36 @@ class ImageActionsTest {
     }
 
     @Test
+    fun signingOutTakesTheImageOffTheClipboard() {
+        openFile("IMG_2041.jpg")
+        press("Copy image")
+        rule.runOnUiThread { model.signOut() }
+        settle()
+        // The copy is gone, and with it what would only paste an error and show the file's name.
+        assertNull(clipboard.primaryClip)
+    }
+
+    @Test
+    fun signingOutLeavesWhatAnotherAppCopied() {
+        openFile("IMG_2041.jpg")
+        clipboard.setPrimaryClip(ClipData.newPlainText("note", "milk"))
+        rule.runOnUiThread { model.signOut() }
+        settle()
+        assertEquals("milk", clipboard.primaryClip!!.getItemAt(0).text.toString())
+    }
+
+    @Test
+    fun turningThePhoneKeepsTheCopyTheViewerShows() {
+        openFile("IMG_2041.jpg")
+        rule.runOnUiThread { model.openWith() }
+        settle()
+        folder.setLastModified(System.currentTimeMillis() - 2 * SHARE_KEPT_MS)
+        rule.activityRule.scenario.recreate()
+        settle()
+        assertTrue(File(folder, "photo.jpg").isFile)
+    }
+
+    @Test
     fun onlyAnImageOffersToBeCopied() {
         openFile("Contrato aluguel.pdf")
         rule.onNodeWithContentDescription("Copy image").assertDoesNotExist()

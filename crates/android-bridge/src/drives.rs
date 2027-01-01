@@ -442,6 +442,9 @@ impl<T: Transport> Registry<T> {
         self.drop_local(id, forget)
     }
 
+    /// Finish the removals the app died in.
+    pub fn finish_removals(&self, _forget: &dyn Fn(&str) -> Result<()>) {}
+
     fn delete_channel(&self, channel: ChannelRef, token: &CancellationToken) -> Result<()> {
         let deleting = self.transport.delete_channel(channel);
         let Err(error) = wait(cancellable(token, deleting))? else {

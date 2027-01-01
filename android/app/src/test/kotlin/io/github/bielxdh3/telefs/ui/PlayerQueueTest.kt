@@ -32,6 +32,7 @@ import io.github.bielxdh3.telefs.Tab
 import java.io.File
 import java.io.IOException
 import java.time.LocalDate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -312,6 +313,56 @@ class PlayerQueueTest {
         rule.onNodeWithContentDescription("Sleep timer: 30 minutes").assertExists()
         rule.onNodeWithContentDescription("Shuffle").assertExists()
         assertEquals(listOf("m.mp3", "b.mp3"), fetched)
+    }
+
+    private fun copies() = File(rule.activity.cacheDir, "shared").walk().filter { it.isFile }.map { it.name }.toList()
+
+    @Test
+    fun theCopyOfAFileTheQueueHasPassedIsDeleted() {
+        open()
+
+        tap("Next")
+        tap("Next")
+
+        assertEquals(listOf("z.ogg"), copies())
+        rule.runOnUiThread { model.back() }
+        assertEquals(emptyList<String>(), copies())
+    }
+
+    @Test
+    fun aCopyHandedToAnotherAppStaysForIt() {
+        open()
+        model.onShareReady = {}
+        tap("Open with another app")
+
+        tap("Next")
+
+        assertEquals(listOf("b.mp3", "m.mp3"), copies().sorted())
+    }
+
+    @Test
+    fun skippingAheadStopsTheFetchOfTheFileLeftBehind() {
+        open()
+        val wait = CompletableDeferred<Unit>()
+        var stopped = 0
+        model.onShare = { entry ->
+            model.sharing(entry) {
+                try {
+                    wait.await()
+                } catch (cancelled: CancellationException) {
+                    stopped++
+                    throw cancelled
+                }
+                copy(entry)
+            }
+        }
+
+        tap("Next")
+        tap("Next")
+
+        assertEquals(1, stopped)
+        rule.runOnUiThread { model.back() }
+        assertEquals(2, stopped)
     }
 
     @Test
