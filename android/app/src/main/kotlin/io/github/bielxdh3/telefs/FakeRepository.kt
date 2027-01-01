@@ -72,6 +72,9 @@ interface Repository {
 
     fun changePassword(id: Int, old: String, password: String): Unit = throw UnsupportedOperationException()
 
+    /** Returns once the channel has it; after a throw it may still have gone through. */
+    fun removePassword(drive: Int, password: String): Unit = throw UnsupportedOperationException()
+
     /** What the person wrote to remember the drive's password by. Asks Telegram: not for the main thread. */
     fun drivePasswordHint(id: Int): String? = null
 

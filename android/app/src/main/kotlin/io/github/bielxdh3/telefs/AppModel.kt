@@ -55,7 +55,8 @@ enum class Duplicate { Replace, KeepBoth, Skip }
 /** How the last change of a drive's password ended. [OnPc]: the computer's drive, changed there. */
 enum class PasswordNote { Done, Wrong, OnPc, Newer, Failed }
 
-data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
+/** [encrypted]: a password locks it. [passwordRemoved]: it had one, and none can be set again. */
+data class Drive(val id: Int, val name: String, val encrypted: Boolean = false, val passwordRemoved: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
@@ -338,6 +339,7 @@ class AppModel(
         if (onScreen()) repository.held().takeIf { onScreen() } else null
     }
     val recovery = RecoveryModel(repository, scope, copies)
+    val removal = RemovePasswordModel()
 
     /** The drive's file has an earlier content again. */
     fun versionRestored(version: Version) {
