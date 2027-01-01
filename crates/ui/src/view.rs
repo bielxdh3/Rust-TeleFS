@@ -5151,6 +5151,7 @@ mod tests {
             lost: Default::default(),
             sync_setting_damaged: false,
             password_hint: None,
+            password_removed: false,
         });
         state.model.available_chats = vec![
             ChatInfo {
@@ -5852,6 +5853,7 @@ mod tests {
             lost: Default::default(),
             sync_setting_damaged: true,
             password_hint: None,
+            password_removed: false,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5911,6 +5913,7 @@ mod tests {
             lost: Default::default(),
             sync_setting_damaged: false,
             password_hint: None,
+            password_removed: false,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -6474,6 +6477,7 @@ mod tests {
             lost: Default::default(),
             sync_setting_damaged: false,
             password_hint: None,
+            password_removed: false,
         }
     }
 

@@ -4697,6 +4697,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
         password_hint: None,
+        password_removed: false,
     };
     let text = format!("telefs:1 head {}", serde_json::to_string(&head).unwrap());
     let head_message = transport.send_text(primary, &text).await.unwrap();

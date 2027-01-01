@@ -89,6 +89,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         lost: Default::default(),
         sync_setting_damaged: false,
         password_hint: None,
+        password_removed: false,
     }
 }
 
@@ -312,6 +313,7 @@ impl FakeAgent {
                     lost: Default::default(),
                     sync_setting_damaged: false,
                     password_hint: None,
+                    password_removed: false,
                 };
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
@@ -700,6 +702,9 @@ impl FakeAgent {
                 }
                 let d = s.drives[i].clone();
                 Ok(self.changed(&d))
+            }
+            RemovePassword { .. } => {
+                Err(err(ErrorCode::Conflict, telefs_ipc::protocol::NO_PASSWORD))
             }
             ConfirmRecoveryKey { .. } => Ok(ResponseBody::Ack),
             GetRecovery { drive } | RecoveryHeld { drive } => {

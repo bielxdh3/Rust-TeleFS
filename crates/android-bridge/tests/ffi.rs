@@ -52,6 +52,7 @@ fn record(fake: &FakeTransport, id: &str, encrypted: bool) -> DriveRecord {
         channel_id: channel.id,
         access_hash: channel.access_hash,
         encrypted,
+        password_removed: false,
     }
 }
 

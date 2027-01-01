@@ -56,6 +56,14 @@ pub(super) trait RecoveryOps {
         password: &str,
         cancel: &runtime::Cancellation,
     ) -> Result<()>;
+    fn remove_password(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        secrets: &dyn SecretStore,
+        password: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()>;
     fn recover(
         &self,
         id: &str,
@@ -131,6 +139,19 @@ impl<T: Transport> RecoveryOps for drives::Registry<T> {
     ) -> Result<()> {
         Ok(drives::Registry::remove_recovery_key(
             self, id, store, password, cancel,
+        )?)
+    }
+
+    fn remove_password(
+        &self,
+        id: &str,
+        store: &dyn KeyStore,
+        secrets: &dyn SecretStore,
+        password: &str,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()> {
+        Ok(drives::Registry::remove_password(
+            self, id, store, secrets, password, cancel,
         )?)
     }
 
@@ -254,6 +275,25 @@ impl DriveRegistry {
         let password = Zeroizing::new(password);
         self.0
             .remove_recovery_key(&id, &keys(&id, key_store), &password, &cancel.0)
+    }
+
+    /// See `Registry::remove_password`.
+    pub fn remove_password(
+        &self,
+        id: String,
+        password: String,
+        key_store: Arc<dyn DriveKeyStore>,
+        secrets: Arc<dyn AndroidSecretStore>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        let password = Zeroizing::new(password);
+        self.0.remove_password(
+            &id,
+            &keys(&id, key_store),
+            &SecretStoreAdapter(secrets),
+            &password,
+            &cancel.0,
+        )
     }
 
     /// See `Registry::recover`.

@@ -46,6 +46,7 @@ fn record(fake: &FakeTransport, id: &str, encrypted: bool) -> DriveRecord {
         channel_id: channel.id,
         access_hash: channel.access_hash,
         encrypted,
+        password_removed: false,
     }
 }
 
@@ -791,6 +792,7 @@ async fn a_found_drive_is_adopted_with_what_its_snapshot_says() {
         channel_id: channel.id,
         access_hash: channel.access_hash,
         encrypted: true,
+        password_removed: false,
     };
     let cancel = Cancellation::new();
 

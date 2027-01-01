@@ -38,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, BridgeError>;
 
 mod recovery;
+mod removal;
 
 pub use recovery::Recovery;
 
@@ -67,6 +68,10 @@ pub struct DriveRecord {
     pub channel_id: i64,
     pub access_hash: i64,
     pub encrypted: bool,
+    /// The password was removed: the drive opens without one, `encrypted` stays true.
+    #[serde(default)]
+    #[uniffi(default = false)]
+    pub password_removed: bool,
 }
 
 /// A drive channel of the signed-in account, as [`Registry::discover`] sees it.
@@ -261,6 +266,7 @@ impl<T: Transport> Registry<T> {
             channel_id: channel.channel.id,
             access_hash: channel.channel.access_hash,
             encrypted: false,
+            password_removed: false,
         };
         self.add(record.clone())?;
         // Its first file list, so that the PC or a new install can find it. Without the
@@ -753,6 +759,7 @@ impl<T: Transport> Registry<T> {
             channel_id,
             access_hash: channel.access_hash,
             encrypted: head.encrypted,
+            password_removed: false,
         };
         self.add(record.clone())?;
         Ok(record)

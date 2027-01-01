@@ -61,6 +61,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         lost: Default::default(),
         sync_setting_damaged: false,
         password_hint: None,
+        password_removed: false,
     }
 }
 

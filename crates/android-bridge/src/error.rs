@@ -51,6 +51,8 @@ pub enum ErrorCode {
     Unsent,
     /// Another drive here keeps files in this drive's channel.
     InUse,
+    /// The drive's password was removed: one cannot be set again.
+    PasswordRemoved,
 }
 
 impl ErrorCode {
@@ -95,6 +97,7 @@ impl ErrorCode {
             Self::SecretIo => "secret_io",
             Self::Unsent => "unsent",
             Self::InUse => "in_use",
+            Self::PasswordRemoved => "password_removed",
         }
     }
 }

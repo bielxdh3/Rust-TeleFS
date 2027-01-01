@@ -47,6 +47,7 @@ fn request_timeout(body: &RequestBody) -> Duration {
         | RequestBody::GetRecovery { .. }
         | RequestBody::SetRecovery { .. }
         | RequestBody::RecoverDrive { .. }
+        | RequestBody::RemovePassword { .. }
         | RequestBody::RestoreCatalog { .. } => LISTING_TIMEOUT,
         RequestBody::CheckForUpdates => UPDATE_CHECK_BUDGET + Duration::from_secs(30),
         RequestBody::PrepareUpdate { .. } => UPDATE_PREPARE_BUDGET + Duration::from_secs(30),

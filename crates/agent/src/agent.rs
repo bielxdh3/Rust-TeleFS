@@ -4078,6 +4078,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lost: run.volume.as_ref().map(lost_files).unwrap_or_default(),
             sync_setting_damaged,
             password_hint: saved_hint(&self.paths.drive_dir(&d_id)).filter(|h| !h.is_empty()),
+            password_removed: false,
         }
     }
 
@@ -7803,6 +7804,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 drop(run);
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Drive(self.info(&d).await))
+            }
+            RemovePassword { .. } => {
+                Err(err(ErrorCode::Conflict, telefs_ipc::protocol::NO_PASSWORD))
             }
             GetRecovery { drive } => self.recovery_info(&drive).await,
             ConfirmRecoveryKey { drive } => self.confirm_recovery_key(&drive),

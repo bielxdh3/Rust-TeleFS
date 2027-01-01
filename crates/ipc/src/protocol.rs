@@ -149,6 +149,11 @@ pub enum RecoveryChange {
     RequireBoth(bool),
 }
 
+/// Setting or turning off encryption on a drive whose password was removed.
+pub const PASSWORD_REMOVED: &str = "this drive's password was removed and cannot be set again";
+/// A call that needs a password, on a drive that has none to change or remove.
+pub const NO_PASSWORD: &str = "the drive has no password";
+
 /// Opaque drive identifier chosen by the agent: 1..=64 of `[a-z0-9-]`.
 pub type DriveId = String;
 
@@ -676,6 +681,12 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hint: Option<Secret>,
     },
+    /// Take the password off the drive: old files stay sealed and open without it, new ones
+    /// are not encrypted. Needs the current password, whether or not the drive is unlocked.
+    RemovePassword {
+        drive: DriveId,
+        password: Secret,
+    },
     /// Unlock an encrypted drive so it can be mounted.
     UnlockDrive {
         drive: DriveId,
@@ -1081,7 +1092,7 @@ impl RequestBody {
                 s("password", password.expose(), MAX_SECRET)?;
                 s("hint", hint.as_ref().map_or("", |h| h.expose()), MAX_SECRET)
             }
-            UnlockDrive { drive, password } => {
+            UnlockDrive { drive, password } | RemovePassword { drive, password } => {
                 d(drive)?;
                 s("password", password.expose(), MAX_SECRET)
             }
@@ -1254,6 +1265,9 @@ pub struct DriveInfo {
     /// What the person wrote to remember the drive's password by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hint: Option<String>,
+    /// The drive's password was removed: it opens without one, `encrypted` stays true.
+    #[serde(default)]
+    pub password_removed: bool,
     /// Files a restart lost because they were only in memory, until the user dismisses them.
     #[serde(default)]
     pub lost: Box<LostFiles>,
@@ -2237,6 +2251,7 @@ mod wire_tests {
             partly_unmounted: false,
             sync_setting_damaged: false,
             password_hint: None,
+            password_removed: false,
             lost: Default::default(),
         }
     }
