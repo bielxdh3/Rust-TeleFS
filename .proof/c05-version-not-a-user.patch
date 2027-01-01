@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/volume.rs b/crates/core/src/volume.rs
+index bcce57fc..e81021a0 100644
+--- a/crates/core/src/volume.rs
++++ b/crates/core/src/volume.rs
+@@ -3701,7 +3701,8 @@ impl<S: RemoteStorage> Volume<S> {
+             let inspect_references = || {
+                 self.inner.db.tx(|c| {
+                     let shared = c.query_row(
+-                        "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state <> 'obsolete')",
++                        "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state <> 'obsolete'
++                            AND node NOT IN (SELECT id FROM nodes WHERE uid >= 'version:' AND uid < 'version;'))",
+                         [&remote.0],
+                         |r| r.get::<_, bool>(0),
+                     )?;

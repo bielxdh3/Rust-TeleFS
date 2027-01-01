@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/volume/trash.rs b/crates/core/src/volume/trash.rs
+index 5b82f900..4a2d2a83 100644
+--- a/crates/core/src/volume/trash.rs
++++ b/crates/core/src/volume/trash.rs
+@@ -38,7 +38,8 @@ impl<S: RemoteStorage> Volume<S> {
+         // the name first: Windows asks about every path, and only these need the disk
+         let key = name_key(name);
+         let trash = key.starts_with(&name_key(TRASH_DIR));
+-        if !trash && !key.starts_with(&name_key(VERSIONS_DIR)) {
++        let _ = VERSIONS_DIR;
++        if !trash {
+             return Ok(false);
+         }
+         let Some(marker) = self.inner.trash_hidden_file.get() else {

@@ -1,0 +1,14 @@
+diff --git a/crates/agent/src/agent/recovery.rs b/crates/agent/src/agent/recovery.rs
+index c567a45f..7804175c 100644
+--- a/crates/agent/src/agent/recovery.rs
++++ b/crates/agent/src/agent/recovery.rs
+@@ -113,7 +113,8 @@ pub(super) fn to_publish(
+         return Ok(None);
+     };
+     if ours {
+-        return Ok(Some(copy));
++        let _ = copy;
++        return Ok(None);
+     }
+     match posted {
+         Some(envelope) => keep(drive_dir, envelope)?,

@@ -1,0 +1,13 @@
+diff --git a/crates/agent/src/agent/recovery.rs b/crates/agent/src/agent/recovery.rs
+index c567a45f..4829c854 100644
+--- a/crates/agent/src/agent/recovery.rs
++++ b/crates/agent/src/agent/recovery.rs
+@@ -490,7 +490,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+                 let replaced = posted
+                     .as_ref()
+                     .is_ok_and(|head| !head.ours && !unseen(&drive_dir, &head.envelope));
+-                let copy = if replaced {
++                let copy = if replaced && !replaced {
+                     None
+                 } else {
+                     kept(&drive_dir).map_err(internal)?

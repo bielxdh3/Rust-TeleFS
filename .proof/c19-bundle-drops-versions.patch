@@ -1,0 +1,23 @@
+diff --git a/crates/core/src/volume/bundle.rs b/crates/core/src/volume/bundle.rs
+index aa042242..585a2c74 100644
+--- a/crates/core/src/volume/bundle.rs
++++ b/crates/core/src/volume/bundle.rs
+@@ -1559,7 +1559,8 @@ impl<S: RemoteStorage> Volume<S> {
+             );
+             let repoint = format!(
+                 "UPDATE parts AS p SET remote_ref = :new, ref_offset = :to
+-                 WHERE remote_ref = :old AND ref_offset = :from AND {ALIVE}"
++                 WHERE remote_ref = :old AND ref_offset = :from AND {ALIVE}
++                   AND p.node NOT IN (SELECT id FROM nodes WHERE uid >= 'version:' AND uid < 'version;')"
+             );
+             for &(from, to) in &moves {
+                 let (from, to) = (from as i64, to as i64);
+@@ -1575,7 +1576,7 @@ impl<S: RemoteStorage> Volume<S> {
+                 )?;
+             }
+             // the rows of deleted files no longer hold the old document
+-            if moved > 0 {
++            if moved < usize::MAX {
+                 c.execute(
+                     "UPDATE parts SET state = 'obsolete', obsolete_at = ?2
+                      WHERE remote_ref = ?1 AND state = 'live'",

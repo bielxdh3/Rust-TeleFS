@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..06fce585 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -1052,7 +1052,7 @@ fn page(c: &Connection, after: Option<(i64, NodeId)>, skip: u64, limit: usize) -
+     )?;
+     let older = versions.len() > limit;
+     versions.truncate(limit);
+-    Ok((listed(c, versions, true)?, total as u64, older))
++    Ok((listed(c, versions, false)?, total as u64, older))
+ }
+ 
+ /// The file restoring the version `id` would change; `None`: it has to be made again.

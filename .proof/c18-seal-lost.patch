@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..952ad9d6 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -507,8 +507,7 @@ fn copy_parts(c: &Connection, from: &Node, to: NodeId, version: u64) -> Result<(
+                            block_hashes, overhead, content_hash, seal_node, seal_version, ref_offset)
+          SELECT ?3, ?4, idx, offset, len, hash, remote_ref, 'live', block_size, block_hashes,
+                 overhead, content_hash,
+-                CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
+-                CASE WHEN seal_version < 0 THEN version ELSE seal_version END, ref_offset
++                -1, -1, ref_offset
+          FROM parts WHERE node = ?1 AND version = ?2 AND state = 'live'",
+         (from.id as i64, from.version as i64, to as i64, version as i64),
+     )?;

@@ -1,0 +1,15 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..dfe64c0e 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -554,9 +554,7 @@ fn make_root(c: &Connection) -> Result<NodeId> {
+ /// is made when there is none; when the newest version already holds it, that one counts from now.
+ fn keep(c: &Connection, node: &Node, path: &str) -> Result<Option<NodeId>> {
+     let content = pieces(c, node.id, node.version, "live")?;
+-    if content.is_empty() {
+-        return Ok(None);
+-    }
++
+     if let Some(newest) = newest_of(c, node.id, i64::MAX)?
+         && newest.path == path
+         && same(&content_of(c, newest.id)?, &content)

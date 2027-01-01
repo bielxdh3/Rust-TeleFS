@@ -1,0 +1,23 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..6cd3f81a 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -442,7 +442,7 @@ fn versions_of(c: &Connection, file: NodeId) -> Result<Vec<Found>> {
+         Err(CoreError::NotFound) => return Ok(Vec::new()),
+         Err(e) => return Err(e),
+     }
+-    let mut candidates = owned_by(c, &uid(c, file)?)?;
++    let mut candidates = Vec::new();
+     candidates.extend(at_path(c, &path_of(c, file)?)?);
+     candidates.sort_by_key(|v| std::cmp::Reverse((v.made, v.id)));
+     candidates.dedup_by_key(|v| v.id);
+@@ -696,7 +696,8 @@ pub(crate) fn keep_overwritten(
+ 
+ /// `id`, once at `old_path`, has a new name.
+ pub(crate) fn keep_renamed(c: &Connection, id: NodeId, old_path: &str) -> Result<()> {
+-    by_rules(c, &get(c, id)?, None, old_path)
++    let _ = (c, id, old_path);
++    Ok(())
+ }
+ 
+ /// The path to remember if renaming `node` to `name` is to count. Asked before the rename, while

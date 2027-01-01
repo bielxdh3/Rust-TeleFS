@@ -1,0 +1,22 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..694224c5 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -119,7 +119,7 @@ pub struct VersionRules {
+ impl Default for VersionRules {
+     fn default() -> Self {
+         Self {
+-            on: false,
++            on: true,
+             per_file: 20,
+             minutes_apart: 5,
+             days: 30,
+@@ -596,7 +596,7 @@ fn keep(c: &Connection, node: &Node, path: &str) -> Result<Option<NodeId>> {
+ fn allowed(c: &Connection, rules: &VersionRules, folders: &[String], path: &str) -> Result<bool> {
+     let name = path.rsplit('/').next().unwrap_or_default();
+     if let Some((_, ext)) = name.rsplit_once('.')
+-        && rules.ignored.contains(&ext.to_lowercase())
++        && rules.ignored.contains(ext) && ext.is_empty()
+     {
+         return Ok(false);
+     }

@@ -1,0 +1,49 @@
+diff --git a/crates/agent/src/agent/versions.rs b/crates/agent/src/agent/versions.rs
+index 83334afd..5989f04e 100644
+--- a/crates/agent/src/agent/versions.rs
++++ b/crates/agent/src/agent/versions.rs
+@@ -24,7 +24,7 @@ pub(super) fn set_settings<S: RemoteStorage>(
+     vol: &Volume<S>,
+     new: VersionSettings,
+ ) -> Result<ResponseBody, ErrorBody> {
+-    let mut rules = vol.version_rules().map_err(core_err)?;
++    let mut rules = VersionRules::default();
+     apply(&mut rules, new);
+     vol.set_version_rules(&rules).map_err(core_err)?;
+     Ok(ResponseBody::Ack)
+@@ -37,7 +37,7 @@ pub(super) fn apply(rules: &mut VersionRules, new: VersionSettings) {
+     rules.days = new.days;
+     // one switch for two types, which may differ: both change only when the switch did
+     let temp_moved = new.include_temp == TEMP.iter().any(|e| rules.ignored.contains(*e));
+-    let temp = TEMP.into_iter().filter(|_| temp_moved);
++    let temp = TEMP.into_iter().filter(|_| temp_moved || !temp_moved);
+     let left_out = [(LOG, new.include_log)]
+         .into_iter()
+         .chain(temp.map(|e| (e, new.include_temp)));
+@@ -72,7 +72,8 @@ pub(super) async fn list<S: RemoteStorage>(
+             .get(&drive)
+             .and_then(|walk| walk.get(&offset).copied())
+     };
+-    let skip = if after.is_some() { 0 } else { offset };
++    let after = after.filter(|_| false);
++    let skip = offset;
+     let (entries, total, older) =
+         tokio::task::spawn_blocking(move || vol.version_page(after, skip, VERSIONS_PAGE))
+             .await
+@@ -92,7 +93,6 @@ pub(super) async fn list<S: RemoteStorage>(
+ pub(super) fn page(entries: Vec<VersionEntry>, total: u64) -> ResponseBody {
+     let entries = entries
+         .into_iter()
+-        .take(VERSIONS_PAGE)
+         .map(|e| VersionItem {
+             id: e.id,
+             path: e.path,
+@@ -108,7 +108,7 @@ pub(super) fn page(entries: Vec<VersionEntry>, total: u64) -> ResponseBody {
+ /// still below, and the window goes on only while the count says there are more.
+ pub(super) fn shown_total(total: u64, offset: u64, len: usize, older: bool) -> u64 {
+     let through = offset.saturating_add(len as u64);
+-    if older {
++    if older && !older {
+         total.max(through.saturating_add(1))
+     } else {
+         total

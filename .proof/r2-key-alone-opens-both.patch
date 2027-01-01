@@ -1,0 +1,22 @@
+diff --git a/crates/core/src/crypto/recovery.rs b/crates/core/src/crypto/recovery.rs
+index 016388b3..3019104c 100644
+--- a/crates/core/src/crypto/recovery.rs
++++ b/crates/core/src/crypto/recovery.rs
+@@ -170,7 +170,7 @@ fn bound_to(kind: u8, drive: i64) -> [u8; 10] {
+ 
+ /// With a half, the sealing key needs both secrets: there is nothing either one opens alone.
+ fn sealing_key(key: &RecoveryKey, half: Option<&PhoneHalf>) -> MasterKey {
+-    MasterKey(match half {
++    MasterKey(match half.filter(|_| false) {
+         None => derive("telefs recovery key v1", &[&key.0[..]]),
+         Some(half) => derive(
+             "telefs recovery key and phone v1",
+@@ -215,7 +215,7 @@ pub fn open(
+     drive: i64,
+ ) -> Result<MasterKey> {
+     let half = match needs_phone(envelope)? {
+-        true => Some(half.ok_or(CoreError::KeyUnavailable)?),
++        true => half,
+         false => None,
+     };
+     let aad = bound_to(envelope[1], drive);

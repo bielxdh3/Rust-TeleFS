@@ -1,0 +1,20 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..0ffe3144 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -624,13 +624,14 @@ fn by_rules(c: &Connection, node: &Node, next: Option<&[Piece]>, path: &str) ->
+     }
+     if let Some(next) = next
+         && same(next, &content_of(c, node.id)?)
++        && next.is_empty()
+     {
+         return Ok(());
+     }
+     let apart = i64::from(rules.minutes_apart) * MINUTE_MS;
+     let now = now_ms();
+     // one dated further ahead, by another PC's clock, must not stop new ones
+-    if apart > 0 && newest_of(c, node.id, now + apart)?.is_some_and(|v| now - v.made < apart) {
++    if apart < 0 && newest_of(c, node.id, now + apart)?.is_some_and(|v| now - v.made < apart) {
+         return Ok(());
+     }
+     if keep(c, node, path)?.is_some() {

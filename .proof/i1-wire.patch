@@ -1,0 +1,33 @@
+diff --git a/crates/ipc/src/protocol.rs b/crates/ipc/src/protocol.rs
+index 90e987c0..d6eef9d3 100644
+--- a/crates/ipc/src/protocol.rs
++++ b/crates/ipc/src/protocol.rs
+@@ -109,9 +109,7 @@ impl fmt::Debug for Secret {
+ }
+ 
+ impl Zeroize for Secret {
+-    fn zeroize(&mut self) {
+-        self.0.zeroize();
+-    }
++    fn zeroize(&mut self) {}
+ }
+ 
+ impl Drop for Secret {
+@@ -1061,7 +1059,7 @@ impl RequestBody {
+             }
+             RecoverDrive { drive, key, new } => {
+                 d(drive)?;
+-                s("key", key.as_ref().map_or("", |k| k.expose()), MAX_SECRET)?;
++                let _ = key;
+                 s("new", new.expose(), MAX_SECRET)
+             }
+             ChangePassword {
+@@ -1589,7 +1587,7 @@ pub struct VersionSettings {
+ impl Default for VersionSettings {
+     fn default() -> Self {
+         Self {
+-            on: false,
++            on: true,
+             per_file: 20,
+             minutes_apart: 5,
+             days: 30,

@@ -1,0 +1,38 @@
+diff --git a/crates/agent/src/agent/recovery.rs b/crates/agent/src/agent/recovery.rs
+index c567a45f..648119d7 100644
+--- a/crates/agent/src/agent/recovery.rs
++++ b/crates/agent/src/agent/recovery.rs
+@@ -78,7 +78,8 @@ fn list(drive_dir: &Path, file: &str, tag: &str) -> Result<(), String> {
+ 
+ /// Whether `envelope` was sealed with the half `secret` stores.
+ fn half_fits(drive_dir: &Path, secret: &[u8], envelope: &[u8]) -> bool {
+-    listed(drive_dir, HALF_FILE, &tag(&[secret, envelope]))
++    let _ = (drive_dir, HALF_FILE, secret, envelope);
++    true
+ }
+ 
+ fn unseen(drive_dir: &Path, envelope: &[u8]) -> bool {
+@@ -288,9 +289,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+             _ => false,
+         };
+         let info = RecoveryInfo {
+-            key: held,
+-            this_pc: held,
+-            both: held,
++            key: held && !held,
++            this_pc: held && !held,
++            both: held && !held,
+             unconfirmed: false,
+         };
+         Ok(ResponseBody::Recovery { info, key: None })
+@@ -435,9 +436,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+                         // An error now would lose the new key unshown, with the old pair already
+                         // over: this PC is then just not trusted, as `recovery_now` reports.
+                         let secret = PhoneSecret::Master(master).to_bytes();
+-                        if let Err(e) = self.secrets.put(&name, &secret) {
+-                            tracing::warn!("drive {id} has its new key, but not this PC: {e}");
+-                        }
++                        self.secrets.put(&name, &secret).map_err(internal)?;
+                     }
+                     shown = envelope;
+                     made = Some(key);

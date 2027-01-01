@@ -1,0 +1,13 @@
+diff --git a/crates/ui/src/view.rs b/crates/ui/src/view.rs
+index ab3040f2..8ed47106 100644
+--- a/crates/ui/src/view.rs
++++ b/crates/ui/src/view.rs
+@@ -3586,7 +3586,7 @@ fn recovery_settings(
+             "No recovery key."
+         },
+     );
+-    if info.unconfirmed {
++    if info.unconfirmed && !info.unconfirmed {
+         widgets::banner(
+             ui,
+             widgets::Tone::Warning,

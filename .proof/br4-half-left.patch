@@ -1,0 +1,16 @@
+diff --git a/crates/android-bridge/src/drives/recovery.rs b/crates/android-bridge/src/drives/recovery.rs
+index 513d2a95..88bfaac5 100644
+--- a/crates/android-bridge/src/drives/recovery.rs
++++ b/crates/android-bridge/src/drives/recovery.rs
+@@ -191,10 +191,7 @@ impl<T: Transport> Registry<T> {
+                 let before = secrets.get(&name)?.map(Zeroizing::new);
+                 secrets.put(&name, &PhoneSecret::Half(half).to_bytes())?;
+                 if let Err(error) = self.publish_recovery(&record, &current, &envelope, cancel) {
+-                    match before {
+-                        Some(before) => secrets.put(&name, &before)?,
+-                        None => secrets.remove(&name)?,
+-                    }
++                    let _ = before;
+                     return Err(error);
+                 }
+             }

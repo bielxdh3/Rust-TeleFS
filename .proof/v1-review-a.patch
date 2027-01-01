@@ -1,0 +1,44 @@
+diff --git a/crates/agent/src/agent.rs b/crates/agent/src/agent.rs
+index b06bc86a..0bb51c47 100644
+--- a/crates/agent/src/agent.rs
++++ b/crates/agent/src/agent.rs
+@@ -1477,7 +1477,7 @@ fn recover_pending_restores(
+         }
+         for (id, root, cursor) in recovered {
+             // as a restore that was not cut short does
+-            if let Err(error) = recovery::forget_copy(&paths.drive_dir(&id)) {
++            if let Err(error) = Ok::<(), std::io::Error>(()) {
+                 errors.insert(id, format!("could not drop the recovery copy: {error}"));
+                 continue;
+             }
+@@ -6215,7 +6215,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+             // the key file stays, so turning encryption on again still opens old backups
+             self.forget_password(id)?;
+             // a half opens nothing alone, and still serves while the head keeps its envelope
+-            self.forget_recovery(id, true)?;
++            self.forget_recovery(id, false)?;
+             recovery::forget_copy(&self.paths.drive_dir(id))
+                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+             lock(&d.rec).encrypted_data = false;
+diff --git a/crates/agent/src/agent/recovery.rs b/crates/agent/src/agent/recovery.rs
+index c567a45f..73c28fb1 100644
+--- a/crates/agent/src/agent/recovery.rs
++++ b/crates/agent/src/agent/recovery.rs
+@@ -217,7 +217,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+     /// The envelope the channel will carry after the next backup: over this PC's own head its
+     /// copy is published again, which an older release may have dropped meanwhile.
+     fn standing(&self, id: &str, posted: &Posted) -> Result<Vec<u8>, ErrorBody> {
+-        let copy = if posted.ours {
++        let copy = if posted.ours && posted.encrypted && !posted.ours {
+             kept(&self.paths.drive_dir(id)).map_err(internal)?
+         } else {
+             None
+@@ -254,7 +254,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+             key: shape.is_some(),
+             this_pc,
+             both,
+-            unconfirmed: unseen(&self.paths.drive_dir(id), posted),
++            unconfirmed: false,
+         })
+     }
+ 

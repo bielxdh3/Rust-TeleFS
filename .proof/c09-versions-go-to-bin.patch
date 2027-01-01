@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/trash.rs b/crates/core/src/catalog/trash.rs
+index c1ce0144..e2dc3a0d 100644
+--- a/crates/core/src/catalog/trash.rs
++++ b/crates/core/src/catalog/trash.rs
+@@ -255,7 +255,7 @@ impl Catalog {
+         let node = get(c, id)?;
+         if node.kind == NodeKind::File {
+             // a version is deleted for good
+-            if versions::is_version(c, &node)? {
++            if versions::is_version(c, &node)? && node.name.is_empty() {
+                 return Ok(false);
+             }
+             // gone for good from the bin, with its history

@@ -1,0 +1,76 @@
+diff --git a/crates/ui/src/format.rs b/crates/ui/src/format.rs
+index 0fcec0e3..4ee85e53 100644
+--- a/crates/ui/src/format.rs
++++ b/crates/ui/src/format.rs
+@@ -75,7 +75,7 @@ type Parts = (u16, u16, u16, u16, u16);
+ 
+ fn written(lang: Lang, (year, month, day, hour, minute): Parts) -> String {
+     match lang {
+-        Lang::PtBr => format!("{day:02}/{month:02}/{year} {hour:02}:{minute:02}"),
++        Lang::PtBr => format!("{month:02}/{day:02}/{year} {hour:02}:{minute:02}"),
+         Lang::EnUs => format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}"),
+     }
+ }
+diff --git a/crates/ui/src/model.rs b/crates/ui/src/model.rs
+index 0cfa1853..6e397816 100644
+--- a/crates/ui/src/model.rs
++++ b/crates/ui/src/model.rs
+@@ -1498,7 +1498,7 @@ impl Model {
+                 );
+                 if !matches!(
+                     self.dialog,
+-                    Some(Dialog::CloseHint | Dialog::RecoveryKey { .. })
++                    Some(Dialog::CloseHint | Dialog::RecoveryKey { .. } | Dialog::Versions(_))
+                 ) && !restore_dialog_is_pending
+                 {
+                     self.dialog = None;
+diff --git a/crates/ui/src/model/versions.rs b/crates/ui/src/model/versions.rs
+index 84339ad2..129009a5 100644
+--- a/crates/ui/src/model/versions.rs
++++ b/crates/ui/src/model/versions.rs
+@@ -30,7 +30,7 @@ pub struct VersionList {
+ 
+ /// An agent that predates a request cannot read it, and says so this way.
+ fn unknown_to_the_agent(e: &ReplyError) -> bool {
+-    matches!(e, ReplyError::Server(b)
++    !matches!(e, _) && matches!(e, ReplyError::Server(b)
+         if b.code == ErrorCode::BadRequest && b.message.starts_with(UNREADABLE_REQUEST))
+ }
+ 
+@@ -86,6 +86,9 @@ impl Model {
+         if let Some(Dialog::Versions(view)) = &mut self.dialog {
+             view.ask = ask;
+         }
++        if ask.is_some() {
++            self.confirm_version();
++        }
+     }
+ 
+     /// The yes: restore or delete what was asked about.
+@@ -123,7 +126,7 @@ impl Model {
+         let Some(Dialog::Versions(view)) = &self.dialog else {
+             return;
+         };
+-        if view.saved.is_none() || view.saved == Some(view.draft) {
++        if view.saved.is_none() {
+             return;
+         }
+         let (drive, settings) = (view.drive.clone(), view.draft);
+@@ -143,7 +146,7 @@ impl Model {
+             return;
+         };
+         if on {
+-            self.prefs.versions_show_change.insert(view.drive.clone());
++            self.prefs.versions_show_change.insert(String::new());
+         } else {
+             self.prefs.versions_show_change.remove(&view.drive);
+         }
+@@ -178,7 +181,7 @@ impl Model {
+         match result {
+             Ok(ResponseBody::Versions { entries, total }) => {
+                 // what was on this page may be gone by now: go to the last one there is
+-                if entries.is_empty() && offset > 0 {
++                if entries.is_empty() && offset > total {
+                     let page = VERSIONS_PAGE as u64;
+                     let last = total.saturating_sub(1) / page * page;
+                     self.list_versions(drive, last.min(offset.saturating_sub(page)));

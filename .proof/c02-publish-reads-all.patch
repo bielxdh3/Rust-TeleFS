@@ -1,0 +1,12 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..a56cfc81 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -422,6 +422,7 @@ fn file_of(c: &Connection, version: &Found) -> Result<Option<NodeId>> {
+ 
+ /// The newest version of `file` dated `until` or before.
+ fn newest_of(c: &Connection, file: NodeId, until: i64) -> Result<Option<Found>> {
++    let _ = all(c)?;
+     let mine = owned_by(c, &uid(c, file)?)?
+         .into_iter()
+         .find(|v| v.made <= until);

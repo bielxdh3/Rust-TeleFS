@@ -1,0 +1,20 @@
+diff --git a/crates/agent/src/agent/recovery.rs b/crates/agent/src/agent/recovery.rs
+index c567a45f..ee43fa74 100644
+--- a/crates/agent/src/agent/recovery.rs
++++ b/crates/agent/src/agent/recovery.rs
+@@ -394,6 +394,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+                 if !is_both(&posted) {
+                     let secret = PhoneSecret::Master(master).to_bytes();
+                     self.secrets.put(&name, &secret).map_err(internal)?;
++                    ctx.publish_recovery(&posted, &[1]).await?;
+                 } else if self.fitting_half(id, &posted)?.is_none() {
+                     return Err(err(ErrorCode::Conflict, HALF_LOST));
+                 }
+@@ -482,6 +483,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+             Some(key) => {
+                 let half = match secret {
+                     Ok(Some(PhoneSecret::Half(half))) => Some(half),
++                    Ok(None) => return Err(refused(CoreError::KeyUnavailable)),
+                     _ => None,
+                 };
+                 // The channel's envelope, then this PC's copy: an older release drops the first.

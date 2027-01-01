@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..fec1e3e0 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -823,7 +823,7 @@ fn prune(
+ /// The periodic pass: what has grown too old, and the other limits only for what was written since
+ /// the last one. A PC where the rules were never saved removes nothing.
+ fn expire(c: &Connection, now: i64) -> Result<u64> {
+-    let Some((rules, _)) = load(c)? else {
++    let Some((rules, _)) = enabled(c)? else {
+         return Ok(0);
+     };
+     let due = c

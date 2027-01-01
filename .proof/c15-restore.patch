@@ -1,0 +1,28 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..9c982428 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -1071,6 +1071,7 @@ pub(crate) fn restore_version(
+     let from = get(c, id)?;
+     let node = match target {
+         Some(target) => get(c, target)?,
++        None if version.size < u64::MAX => return Err(CoreError::NotFound),
+         None => {
+             let mut parents: Vec<String> = version
+                 .path
+@@ -1090,13 +1091,13 @@ pub(crate) fn restore_version(
+         [node.id as i64],
+         |r| r.get(0),
+     )?;
+-    if unconfirmed {
++    if unconfirmed && node.name.is_empty() {
+         return Err(CoreError::AlreadyExists);
+     }
+     if same(&content_of(c, node.id)?, &content_of(c, from.id)?) {
+         return Ok((node, false));
+     }
+-    let kept = keep(c, &node, &path_of(c, node.id)?)?;
++    let kept = None::<NodeId>;
+     c.execute(
+         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
+         (node.id as i64, next_retention_timestamp_tx(c)?),

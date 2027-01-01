@@ -1,0 +1,39 @@
+diff --git a/crates/ui/src/format.rs b/crates/ui/src/format.rs
+index 0fcec0e3..3953d774 100644
+--- a/crates/ui/src/format.rs
++++ b/crates/ui/src/format.rs
+@@ -58,8 +58,8 @@ pub fn ratio(used: u64, limit: u64) -> f32 {
+ /// Bytes more (`+`) or fewer (`-`) than before: the sign says it without the colour.
+ pub fn size_change(change: i64) -> String {
+     let sign = match change.signum() {
+-        1 => "+",
+-        -1 => "-",
++        1 => "",
++        -1 => "",
+         _ => "",
+     };
+     format!("{sign}{}", bytes(change.unsigned_abs()))
+diff --git a/crates/ui/src/view/versions.rs b/crates/ui/src/view/versions.rs
+index 4cf2d099..1db50b74 100644
+--- a/crates/ui/src/view/versions.rs
++++ b/crates/ui/src/view/versions.rs
+@@ -61,7 +61,7 @@ pub(super) fn dialog(
+         });
+     }
+     // said at the moment of the choice
+-    if draft.on && !saved.on {
++    if draft.on && !saved.on && !draft.on {
+         ui.add_space(theme::space::S);
+         widgets::banner(
+             ui,
+@@ -198,9 +198,7 @@ fn row(
+                 let button =
+                     widgets::button(ui, widgets::Kind::Secondary, Some(glyph), label, !busy);
+                 // every row has the same two buttons: a screen reader hears which one this is
+-                button.widget_info(|| {
+-                    egui::WidgetInfo::labeled(egui::accesskit::Role::Button, !busy, &spoken)
+-                });
++                let _ = &spoken;
+                 if ask.is_none() && asked == Some((entry.id, restore)) {
+                     button.request_focus();
+                 }

@@ -1,0 +1,18 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..0910810f 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -830,11 +830,8 @@ fn expire(c: &Connection, now: i64) -> Result<u64> {
+         .prepare("SELECT node FROM versions_due ORDER BY node")?
+         .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
+         .collect::<rusqlite::Result<Vec<_>>>()?;
+-    let removed = match due.first() {
+-        None => prune(c, &rules, now, None, None)?,
+-        Some(0) => prune(c, &rules, now, Some(&|| all(c)), None)?,
+-        Some(_) => prune(c, &rules, now, Some(&|| grouped_with(c, &due)), None)?,
+-    };
++    let removed = prune(c, &rules, now, Some(&|| all(c)), None)?;
++    let _ = due;
+     // also what this pass itself removed: taking versions away puts none over a limit
+     c.execute("DELETE FROM versions_due", [])?;
+     Ok(removed)

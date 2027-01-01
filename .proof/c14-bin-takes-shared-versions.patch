@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..cb712ae3 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -731,7 +731,7 @@ pub(crate) fn file_gone(c: &Connection, node: &Node) -> Result<()> {
+         }
+     }
+     for version in its {
+-        if file_of(c, &version)?.is_none() {
++        if !version.path.is_empty() {
+             tombstone(c, version.id)?;
+         }
+     }

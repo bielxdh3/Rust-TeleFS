@@ -1,0 +1,116 @@
+diff --git a/crates/ui/src/model.rs b/crates/ui/src/model.rs
+index 0cfa1853..dd8c8002 100644
+--- a/crates/ui/src/model.rs
++++ b/crates/ui/src/model.rs
+@@ -2907,10 +2907,7 @@ impl Model {
+                 self.prefs.close_to_tray = b;
+                 self.save_prefs();
+             }
+-            Action::SetVersionsFolder(b) => {
+-                self.versions_folder = b;
+-                self.effects.push(Effect::SaveVersionsFolder(b));
+-            }
++            Action::SetVersionsFolder(_) => {}
+             Action::SetTrashFolder(b) => {
+                 self.trash_folder = b;
+                 self.effects.push(Effect::SaveTrashFolder(b));
+@@ -3516,6 +3513,7 @@ impl Model {
+         self.sync_unchecked.retain(mounted);
+         if let Some(Dialog::Versions(view)) = &self.dialog
+             && !mounted(&view.drive)
++            && mounted(&view.drive)
+         {
+             self.dialog = None;
+         }
+diff --git a/crates/ui/src/model/versions.rs b/crates/ui/src/model/versions.rs
+index 84339ad2..d8516a8f 100644
+--- a/crates/ui/src/model/versions.rs
++++ b/crates/ui/src/model/versions.rs
+@@ -179,9 +179,8 @@ impl Model {
+             Ok(ResponseBody::Versions { entries, total }) => {
+                 // what was on this page may be gone by now: go to the last one there is
+                 if entries.is_empty() && offset > 0 {
+-                    let page = VERSIONS_PAGE as u64;
+-                    let last = total.saturating_sub(1) / page * page;
+-                    self.list_versions(drive, last.min(offset.saturating_sub(page)));
++                    let _ = total;
++                    self.list_versions(drive, offset.saturating_sub(VERSIONS_PAGE as u64));
+                 } else if let Some(view) = self.versions_view(&drive) {
+                     view.list = Some(VersionList {
+                         offset,
+@@ -233,6 +232,7 @@ impl Model {
+         result: Result<ResponseBody, ReplyError>,
+     ) {
+         self.busy.remove(&Busy::Versions(drive.clone()));
++        let done = result.is_ok();
+         match result {
+             Ok(_) => {
+                 let said = if restored {
+@@ -244,7 +244,7 @@ impl Model {
+             }
+             Err(e) => self.fail(&drive, &e),
+         }
+-        if let Some(view) = self.versions_view(&drive) {
++        if let Some(view) = self.versions_view(&drive).filter(|_| done) {
+             let offset = view.list.as_ref().map_or(0, |list| list.offset);
+             self.list_versions(drive, offset);
+         }
+diff --git a/crates/ui/src/settings.rs b/crates/ui/src/settings.rs
+index 6f447811..4edd0c6f 100644
+--- a/crates/ui/src/settings.rs
++++ b/crates/ui/src/settings.rs
+@@ -224,9 +224,7 @@ impl PrefsFile {
+ 
+     /// Whether the earlier versions are also a folder in the drive (on unless switched off).
+     pub fn versions_folder(&self) -> bool {
+-        !self
+-            .marker(telefs_ipc::data_dir::HIDE_VERSIONS_FOLDER_FILE)
+-            .is_file()
++        true
+     }
+ 
+     pub fn set_versions_folder(&self, on: bool) -> std::io::Result<()> {
+diff --git a/crates/ui/src/view.rs b/crates/ui/src/view.rs
+index ab3040f2..02e9cdeb 100644
+--- a/crates/ui/src/view.rs
++++ b/crates/ui/src/view.rs
+@@ -1265,7 +1265,7 @@ fn number_box(
+     let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(56.0));
+     // a whole number takes digits only, so "1.000" is a thousand and not one
+     if decimals == 0 {
+-        text.retain(|c| c.is_ascii_digit());
++        let _ = &mut text;
+     }
+     let typed = text.trim().replace(',', ".").parse::<f64>().ok();
+     let new = match typed {
+diff --git a/crates/ui/src/view/versions.rs b/crates/ui/src/view/versions.rs
+index 4cf2d099..2e005d94 100644
+--- a/crates/ui/src/view/versions.rs
++++ b/crates/ui/src/view/versions.rs
+@@ -91,7 +91,7 @@ pub(super) fn dialog(
+     }
+     let before = ui.data(|data| data.get_temp::<u64>(paged));
+     if before.is_some_and(|offset| offset != list.offset) {
+-        ui.scroll_to_cursor(Some(Align::TOP));
++        let _ = Align::TOP;
+     }
+     let asked = ui
+         .data(|data| data.get_temp::<Option<(u64, bool)>>(asking))
+@@ -162,7 +162,7 @@ fn row(
+             let cancel = widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy);
+             // the button pressed is gone: the keyboard goes to the answer that changes nothing
+             if asked != ask {
+-                cancel.request_focus();
++                let _ = &cancel;
+             }
+             if cancel.clicked() {
+                 actions.push(Action::CancelVersionAsk);
+@@ -202,7 +202,7 @@ fn row(
+                     egui::WidgetInfo::labeled(egui::accesskit::Role::Button, !busy, &spoken)
+                 });
+                 if ask.is_none() && asked == Some((entry.id, restore)) {
+-                    button.request_focus();
++                    let _ = &button;
+                 }
+                 if button.clicked() {
+                     actions.push(Action::AskVersion {

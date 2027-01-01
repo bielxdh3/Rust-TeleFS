@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/volume/sync.rs b/crates/core/src/volume/sync.rs
+index 5e544616..6a073019 100644
+--- a/crates/core/src/volume/sync.rs
++++ b/crates/core/src/volume/sync.rs
+@@ -709,7 +709,7 @@ impl<S: RemoteStorage> Volume<S> {
+             // versions go first: the other PC holds its reference before it lets the content go
+             let versions = crate::catalog::version_roots(c)?;
+             let later = |r: &Row| !versions.contains(&r.id) && !versions.contains(&r.parent_id);
+-            order.sort_by_key(|r| (later(r), depth(r.id), r.id));
++            order.sort_by_key(|r| (!later(r), depth(r.id), r.id));
+             let (mut records, dirs) = deletions(c)?;
+             for row in order {
+                 records.extend(change(c, row)?);

@@ -1,0 +1,18 @@
+diff --git a/crates/core/src/volume/versions.rs b/crates/core/src/volume/versions.rs
+index 67c6260d..e4895d8f 100644
+--- a/crates/core/src/volume/versions.rs
++++ b/crates/core/src/volume/versions.rs
+@@ -59,12 +59,12 @@ impl<S: RemoteStorage> Volume<S> {
+         let guard = target.map(|id| self.guard(id));
+         // writers take this lock, so nothing changes between the check and the switch
+         let mut state = guard.as_ref().map(|g| lock(g));
++        self.hook("version.restored");
+         let (node, changed) = self
+             .inner
+             .db
+             .tx_durable(|c| restore_version(c, id, target))?;
+         if changed {
+-            self.hook("version.restored");
+             if let Some(state) = state.as_mut() {
+                 state.bump_all();
+             }

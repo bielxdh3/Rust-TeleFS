@@ -1,0 +1,16 @@
+diff --git a/crates/ui/src/view.rs b/crates/ui/src/view.rs
+index ab3040f2..a2cadfd0 100644
+--- a/crates/ui/src/view.rs
++++ b/crates/ui/src/view.rs
+@@ -3639,10 +3639,7 @@ fn recovery_settings(
+             "Recovery can be lost",
+             "If this PC or the written key is lost, a forgotten password cannot be recovered.",
+             |ui| {
+-                let confirm = "Require both";
+-                if widgets::button(ui, widgets::Kind::Danger, None, confirm, !busy).clicked() {
+-                    change(RecoveryChange::RequireBoth(true));
+-                }
++                let _ = (ui, &mut change, busy);
+             },
+         );
+     }

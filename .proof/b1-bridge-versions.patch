@@ -1,0 +1,26 @@
+diff --git a/crates/android-bridge/src/facade.rs b/crates/android-bridge/src/facade.rs
+index 05d8afc3..e6a62b31 100644
+--- a/crates/android-bridge/src/facade.rs
++++ b/crates/android-bridge/src/facade.rs
+@@ -83,7 +83,7 @@ impl<S: RemoteStorage> Drive<S> {
+         if id == ROOT_ID {
+             // the app shows versions in a screen of their own
+             let versions = self.volume.version_folders()?;
+-            children.retain(|child| !versions.contains(&child.id));
++            let _ = versions;
+         }
+         Ok(children
+             .into_iter()
+diff --git a/crates/android-bridge/src/ffi/versions.rs b/crates/android-bridge/src/ffi/versions.rs
+index 23bd21d8..5eaefe2c 100644
+--- a/crates/android-bridge/src/ffi/versions.rs
++++ b/crates/android-bridge/src/ffi/versions.rs
+@@ -81,7 +81,7 @@ impl<S: RemoteStorage> VersionOps for facade::Drive<S> {
+             max_bytes: r.max_bytes,
+             folders: r.folders,
+             ignored: r.ignored.into_iter().collect(),
+-            count_renames: r.count_renames,
++            count_renames: false,
+         })?)
+     }
+ 

@@ -1,0 +1,14 @@
+diff --git a/crates/core/src/volume.rs b/crates/core/src/volume.rs
+index bcce57fc..b6c5613b 100644
+--- a/crates/core/src/volume.rs
++++ b/crates/core/src/volume.rs
+@@ -3802,7 +3802,8 @@ impl<S: RemoteStorage> Volume<S> {
+         self.inner.db.tx(|c| {
+             let obsolete_at = next_retention_timestamp_tx(c)?;
+             let n = c.execute(
+-                "UPDATE parts SET state = 'obsolete', obsolete_at = ?2
++                "UPDATE parts SET state = 'obsolete', obsolete_at = CASE WHEN node IN
++                     (SELECT id FROM nodes WHERE uid >= 'version:' AND uid < 'version;') THEN 0 ELSE ?2 END
+                  WHERE state = 'live'
+                    AND node IN (SELECT id FROM nodes WHERE deleted = 1 AND deleted_at <= ?1)
+                    AND NOT EXISTS (

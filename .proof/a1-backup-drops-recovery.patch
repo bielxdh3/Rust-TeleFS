@@ -1,0 +1,14 @@
+diff --git a/crates/agent/src/agent.rs b/crates/agent/src/agent.rs
+index b06bc86a..3d031346 100644
+--- a/crates/agent/src/agent.rs
++++ b/crates/agent/src/agent.rs
+@@ -1767,7 +1767,8 @@ impl<T: Transport> SnapCtx<T> {
+             Some(envelope) => Some(envelope.to_vec()),
+             None => {
+                 let ours = recovery::head_is_ours(&self.cursor_file, expected_head)?;
+-                recovery::to_publish(&self.drive_dir, posted.as_deref(), ours)?
++                recovery::to_publish(&self.drive_dir, posted.as_deref(), ours)?;
++                Some(Vec::new())
+             }
+         };
+         // until the upload starts, giving up leaves nothing remote that the ledger must cover

@@ -1,0 +1,33 @@
+diff --git a/crates/agent/src/agent.rs b/crates/agent/src/agent.rs
+index b06bc86a..302e7b43 100644
+--- a/crates/agent/src/agent.rs
++++ b/crates/agent/src/agent.rs
+@@ -5562,9 +5562,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+         if let Err(error) = self.forget_password(id) {
+             tracing::warn!("drive {id} removed, its saved password was not: {error:?}");
+         }
+-        if let Err(error) = self.forget_recovery(id, false) {
+-            tracing::warn!("drive {id} removed, its recovery secret was not: {error:?}");
+-        }
+         // the other drives' automatic buffers get this one's part
+         drop(run);
+         self.resize_buffers().await;
+diff --git a/crates/agent/src/agent/recovery.rs b/crates/agent/src/agent/recovery.rs
+index c567a45f..d305518c 100644
+--- a/crates/agent/src/agent/recovery.rs
++++ b/crates/agent/src/agent/recovery.rs
+@@ -350,10 +350,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+         let _one = ctx.lock.lock().await;
+         let queue = ctx.volume.stats().map_err(core_err)?.queue;
+         if queue.pending_bytes != 0 || queue.failed_bytes != 0 || queue.unverified != 0 {
+-            return Err(err(
+-                ErrorCode::Conflict,
+-                "files are still uploading; change this after they finish",
+-            ));
++            return Ok(ResponseBody::Recovery {
++                info: Default::default(),
++                key: None,
++            });
+         }
+         let drive_dir = self.paths.drive_dir(id);
+         let head = self.posted_recovery(&rec).await?;

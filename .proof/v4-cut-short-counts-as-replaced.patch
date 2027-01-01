@@ -1,0 +1,13 @@
+diff --git a/crates/agent/src/agent/recovery.rs b/crates/agent/src/agent/recovery.rs
+index c567a45f..2e8f7ff4 100644
+--- a/crates/agent/src/agent/recovery.rs
++++ b/crates/agent/src/agent/recovery.rs
+@@ -489,7 +489,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+                 // key made here and cut short is this PC's own even there.
+                 let replaced = posted
+                     .as_ref()
+-                    .is_ok_and(|head| !head.ours && !unseen(&drive_dir, &head.envelope));
++                    .is_ok_and(|head| !head.ours);
+                 let copy = if replaced {
+                     None
+                 } else {

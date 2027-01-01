@@ -1,0 +1,48 @@
+diff --git a/crates/ui/src/model.rs b/crates/ui/src/model.rs
+index 0cfa1853..aeb17876 100644
+--- a/crates/ui/src/model.rs
++++ b/crates/ui/src/model.rs
+@@ -1595,7 +1595,7 @@ impl Model {
+             Some(Dialog::RecoveryKey { written: false, .. })
+         );
+         match action {
+-            Action::CloseDialog | Action::CloseRequested if unwritten => {}
++            Action::CloseRequested if unwritten => {}
+             Action::Tray(TrayCommand::Unlock(_) | TrayCommand::Quit) if unwritten => {
+                 self.act(Action::Tray(TrayCommand::Show));
+             }
+@@ -2211,7 +2211,7 @@ impl Model {
+                 }) = &mut self.dialog
+                 {
+                     *error = None;
+-                    if change == RecoveryChange::RequireBoth(true) && !*ask_both {
++                    if change == RecoveryChange::RequireBoth(true) && !*ask_both && *ask_both {
+                         *ask_both = true;
+                         return;
+                     }
+@@ -2261,7 +2261,7 @@ impl Model {
+                 {
+                     // a trusted PC needs no key, unless both are required
+                     let typed = key.0.trim();
+-                    if typed.is_empty() && info.key && (info.both || !info.this_pc) {
++                    if typed.is_empty() {
+                         *error = Some(tr("Enter the recovery key.").into_owned());
+                         return;
+                     }
+@@ -3385,7 +3385,7 @@ impl Model {
+     /// What "Forgot the password?" can use; `None` while nothing of the drive's is set up.
+     pub fn offered_recovery(&self, drive: &str) -> Option<RecoveryInfo> {
+         let (of, info) = self.recovery_offer.as_ref()?;
+-        (of == drive && (info.key || info.this_pc)).then_some(*info)
++        (of == drive).then_some(*info)
+     }
+ 
+     fn on_recovery_status(&mut self, id: DriveId, r: Result<ResponseBody, ReplyError>) {
+@@ -4472,7 +4472,6 @@ impl Model {
+             && matches!(p, Pending::SetEncryption(_, true))
+             && matches!(&err, ReplyError::Server(b) if b.code == ErrorCode::Locked)
+         {
+-            self.ask_recovery(id.clone());
+         }
+         if !in_dialog {
+             self.close_drive_dialog(&id);

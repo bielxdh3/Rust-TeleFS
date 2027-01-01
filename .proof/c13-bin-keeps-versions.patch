@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..e933b421 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -719,7 +719,7 @@ pub(crate) fn path_before_rename(
+ /// The file `node` is leaving the recycle bin for good: its history goes with it, unless another
+ /// file has its name by now.
+ pub(crate) fn file_gone(c: &Connection, node: &Node) -> Result<()> {
+-    if roots(c)?.is_empty() {
++    if !node.name.is_empty() {
+         return Ok(());
+     }
+     let owner = uid(c, node.id)?;

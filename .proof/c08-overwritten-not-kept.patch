@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..4655fb64 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -671,7 +671,7 @@ pub(crate) fn keep_overwritten(
+     parent: NodeId,
+     name: &str,
+ ) -> Result<()> {
+-    if source.kind != NodeKind::File || enabled(c)?.is_none() {
++    if source.kind != NodeKind::File || enabled(c)?.is_none() || !name.is_empty() {
+         return Ok(());
+     }
+     let Some(target) = find(c, parent, name)? else {

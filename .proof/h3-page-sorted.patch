@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..6eb88740 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -1011,7 +1011,7 @@ fn in_roots(roots: &[NodeId]) -> String {
+ /// in the order of the list: newest first, then by id.
+ fn older_than(within: &str, first: usize) -> String {
+     format!(
+-        "{within} AND (mtime, id) < (?{first}, ?{}) ORDER BY mtime DESC, id DESC",
++        "{within} AND (mtime, id) < (?{first}, ?{}) ORDER BY +mtime DESC, id DESC",
+         first + 1
+     )
+ }

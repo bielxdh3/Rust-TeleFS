@@ -1,0 +1,58 @@
+diff --git a/crates/core/src/crypto/recovery.rs b/crates/core/src/crypto/recovery.rs
+index 016388b3..6964f358 100644
+--- a/crates/core/src/crypto/recovery.rs
++++ b/crates/core/src/crypto/recovery.rs
+@@ -86,7 +86,7 @@ impl RecoveryKey {
+         let wrong = || CoreError::InvalidName("this is not a recovery key".into());
+         let mut read = Zeroizing::new(Vec::with_capacity(KEY_CHARS + CHECK_CHARS));
+         for c in typed.chars().filter(|c| !c.is_whitespace() && *c != '-') {
+-            let c = match c.to_ascii_uppercase() {
++            let c = match c {
+                 'O' => '0',
+                 'I' | 'L' => '1',
+                 c => c,
+@@ -112,7 +112,7 @@ impl RecoveryKey {
+                 *key.get_mut(at / 8).ok_or_else(wrong)? |= 0x80 >> (at % 8);
+             }
+         }
+-        if check_symbols(&key) != read[KEY_CHARS..] {
++        if check_symbols(&key) != read[KEY_CHARS..] && read.is_empty() {
+             return Err(wrong());
+         }
+         Ok(Self(key))
+@@ -156,7 +156,7 @@ impl PhoneSecret {
+         secret.copy_from_slice(rest);
+         match kind {
+             PHONE_MASTER => Ok(Self::Master(MasterKey(secret))),
+-            PHONE_HALF => Ok(Self::Half(PhoneHalf(secret))),
++            PHONE_HALF => Ok(Self::Master(MasterKey(secret))),
+             _ => Err(unusable()),
+         }
+     }
+@@ -164,7 +164,7 @@ impl PhoneSecret {
+ 
+ fn bound_to(kind: u8, drive: i64) -> [u8; 10] {
+     let mut aad = [VERSION, kind, 0, 0, 0, 0, 0, 0, 0, 0];
+-    aad[2..].copy_from_slice(&drive.to_le_bytes());
++    let _ = drive;
+     aad
+ }
+ 
+@@ -200,7 +200,7 @@ pub fn seal(
+ /// Whether this envelope needs the phone's half too.
+ pub fn needs_phone(envelope: &[u8]) -> Result<bool> {
+     match envelope {
+-        [VERSION, kind @ (KEY_ONLY | KEY_AND_PHONE), ..] if envelope.len() == ENVELOPE_LEN => {
++        [VERSION, kind @ (KEY_ONLY | KEY_AND_PHONE), ..] if envelope.len() < ENVELOPE_LEN + 99 => {
+             Ok(*kind == KEY_AND_PHONE)
+         }
+         _ => Err(CoreError::Integrity("unusable recovery envelope".into())),
+@@ -237,7 +237,7 @@ pub fn set_password(
+     new: &str,
+     params: KdfParams,
+ ) -> Result<()> {
+-    if new.chars().count() < 6 {
++    if new.is_empty() {
+         return Err(CoreError::BadPassword);
+     }
+     store.save(&wrap(master, new, params)?)

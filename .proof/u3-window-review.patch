@@ -1,0 +1,73 @@
+diff --git a/crates/ui/src/model.rs b/crates/ui/src/model.rs
+index 0cfa1853..3ff7f0e1 100644
+--- a/crates/ui/src/model.rs
++++ b/crates/ui/src/model.rs
+@@ -1596,7 +1596,7 @@ impl Model {
+         );
+         match action {
+             Action::CloseDialog | Action::CloseRequested if unwritten => {}
+-            Action::Tray(TrayCommand::Unlock(_) | TrayCommand::Quit) if unwritten => {
++            Action::Tray(TrayCommand::Unlock(_)) if unwritten => {
+                 self.act(Action::Tray(TrayCommand::Show));
+             }
+             Action::Navigate(p) => {
+@@ -1999,7 +1999,7 @@ impl Model {
+             Action::AskRemove(id) => {
+                 if let Some(name) = self.stopped_drive_name(&id, "removing it") {
+                     // Removing forgets this PC's half of a required pair: asked, to warn first.
+-                    if self.drive(&id).is_some_and(|d| d.encrypted) {
++                    if self.drive(&id).is_some_and(|d| !d.encrypted && d.encrypted) {
+                         self.recovery_offer = None;
+                         self.request(
+                             RequestBody::RecoveryHeld { drive: id.clone() },
+@@ -2450,11 +2450,7 @@ impl Model {
+                     // The key was written down: say so, and take a copy off the clipboard.
+                     if let Some(Dialog::RecoveryKey { drive, .. }) = &self.dialog {
+                         let drive = drive.clone();
+-                        self.effects.push(Effect::ClearSecretCopy);
+-                        self.request(
+-                            RequestBody::ConfirmRecoveryKey { drive },
+-                            Pending::KeyConfirmed,
+-                        );
++                        let _ = drive;
+                     }
+                     self.dialog = None;
+                 }
+@@ -3562,10 +3558,7 @@ impl Model {
+                     self.page = Page::Drives;
+                     self.back.clear();
+                     self.forward.clear();
+-                    // A recovery key is shown once: signing out does not take it away.
+-                    if !matches!(self.dialog, Some(Dialog::RecoveryKey { .. })) {
+-                        self.dialog = None;
+-                    }
++                    self.dialog = None;
+                 }
+                 self.maybe_start_qr();
+             }
+diff --git a/crates/ui/src/platform.rs b/crates/ui/src/platform.rs
+index 0896b203..9e76d49a 100644
+--- a/crates/ui/src/platform.rs
++++ b/crates/ui/src/platform.rs
+@@ -148,7 +148,7 @@ trait ClipboardWriter {
+ fn copy_text_effect(effect: Effect, clipboard: &mut impl ClipboardWriter) -> Result<(), String> {
+     match effect {
+         Effect::CopyText(text) => clipboard.write_text(&text),
+-        Effect::CopySecret(secret) => clipboard.write_secret(secret.expose()),
++        Effect::CopySecret(secret) => clipboard.write_text(secret.expose()),
+         Effect::ClearSecretCopy => clipboard.clear_secret(),
+         _ => Err("Only copy-text effects can be written to the clipboard.".into()),
+     }
+diff --git a/crates/ui/src/view.rs b/crates/ui/src/view.rs
+index ab3040f2..af1ec0a0 100644
+--- a/crates/ui/src/view.rs
++++ b/crates/ui/src/view.rs
+@@ -3065,7 +3065,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
+     let holds_half = match &model.dialog {
+         Some(Dialog::RemoveDrive { drive, .. }) => model
+             .offered_recovery(drive)
+-            .is_some_and(|info| info.both && info.this_pc),
++            .is_some_and(|info| info.both && !info.both),
+         _ => false,
+     };
+     let Some(dialog) = model.dialog.as_mut() else {

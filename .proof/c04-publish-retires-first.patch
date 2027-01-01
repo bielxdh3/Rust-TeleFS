@@ -1,0 +1,18 @@
+diff --git a/crates/core/src/volume.rs b/crates/core/src/volume.rs
+index bcce57fc..7861995f 100644
+--- a/crates/core/src/volume.rs
++++ b/crates/core/src/volume.rs
+@@ -4127,12 +4127,12 @@ pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
+ /// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
+ fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
+     let new = base + 1;
+-    crate::catalog::keep_replaced(c, id, new)?;
+     let obsolete_at = next_retention_timestamp_tx(c)?;
+     c.execute(
+         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
+         (id as i64, obsolete_at),
+     )?;
++    crate::catalog::keep_replaced(c, id, new)?;
+     let live = c.execute(
+         "UPDATE parts SET state = 'live' WHERE node = ?1 AND version = ?2 AND state = 'staged'",
+         (id as i64, new as i64),

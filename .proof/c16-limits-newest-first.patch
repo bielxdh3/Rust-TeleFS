@@ -1,0 +1,22 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..50d956dd 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -804,7 +804,7 @@ fn prune(
+         let versions = due()?;
+         let mut count: HashMap<String, u32> = HashMap::new();
+         let mut seen = HashMap::new();
+-        for version in versions {
++        for version in versions.into_iter().rev() {
+             let of_file = count.entry(group(c, &version, &mut seen)?).or_default();
+             if *of_file >= rules.per_file && protect != Some(version.id) {
+                 tombstone(c, version.id)?;
+@@ -902,7 +902,7 @@ fn fit(c: &Connection, max: u64, protect: Option<NodeId>) -> Result<u64> {
+         [max],
+         |r| r.get(0),
+     )?;
+-    let oldest = format!("SELECT id, size FROM {counted} AND id <> ?2 ORDER BY mtime, id LIMIT 1");
++    let oldest = format!("SELECT id, size FROM {counted} AND id <> ?2 ORDER BY mtime DESC, id DESC LIMIT 1");
+     let protect = protect.map_or(0, |id| id as i64);
+     let mut removed = 0;
+     while total > max {
