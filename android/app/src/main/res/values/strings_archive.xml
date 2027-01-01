@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="archive">Archive</string>
+    <string name="archive_title">Archived</string>
+    <string name="archive_put_back">Put back</string>
+    <string name="archive_nothing">Nothing is archived.</string>
+    <string name="archive_taken_title">Cannot archive yet</string>
+    <string name="archive_taken_text">This drive has a file or folder of yours named “.Archive”. Rename it, then archive.</string>
+    <string name="archive_ok">OK</string>
+</resources>

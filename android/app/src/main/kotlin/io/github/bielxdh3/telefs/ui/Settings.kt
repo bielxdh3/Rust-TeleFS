@@ -59,6 +59,7 @@ import io.github.bielxdh3.telefs.BackupFolder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.PasswordNote
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.openArchive
 import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
 import io.github.bielxdh3.telefs.Thumbnails
 import androidx.compose.foundation.text.KeyboardOptions
@@ -163,6 +164,14 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             Text(
                 stringResource(R.string.trash_title),
                 Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::openTrash)
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
+            HorizontalDivider()
+        }
+        if (state.drive != null) {
+            Text(
+                stringResource(R.string.archive_title),
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { model.openArchive() }
                     .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
             )
             HorizontalDivider()

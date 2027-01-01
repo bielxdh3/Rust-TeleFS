@@ -65,6 +65,8 @@ private fun icon(path: String, width: Float = 1.5f) = ImageVector.Builder("icon"
 ).build()
 
 object Icons {
+    val archive = icon("M3.5 4.5h17V8h-17zM5 8v11.5h14V8M10 12h4")
+    val unarchive = icon("M3.5 4.5h17V8h-17zM5 8v11.5h14V8M12 17v-5.5M9.5 14l2.5-2.5 2.5 2.5")
     // The selected tab draws its icon heavier.
     val folderBold = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z", 2f)
     val uploadBold = icon("M12 16V4.5M7 9l5-5 5 5M5 19.5h14", 2f)

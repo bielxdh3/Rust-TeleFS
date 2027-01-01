@@ -236,6 +236,9 @@ private fun Main(
         Box(Modifier.padding(padding).fillMaxSize()) {
             if (state.viewer != null) ViewerScreen(model, state.viewer)
             else if (state.trash != null) TrashScreen(model, state)
+            else if (state.archive != null) {
+                if (state.file != null) FileScreen(model, state) else ArchivedScreen(model, state)
+            }
             else when (state.tab) {
                 Tab.Home -> HomeScreen(model, state)
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
@@ -243,6 +246,7 @@ private fun Main(
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }
+            if (state.archiveTaken) ArchiveTakenDialog(model)
         }
     }
 }
