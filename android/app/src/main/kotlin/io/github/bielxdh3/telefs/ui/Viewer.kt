@@ -51,6 +51,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.FileNote
+import io.github.bielxdh3.telefs.isImage
 import io.github.bielxdh3.telefs.PLAYABLE
 import io.github.bielxdh3.telefs.TEXT
 import io.github.bielxdh3.telefs.R
@@ -71,13 +73,17 @@ private const val MAX_ENTRIES = 1000
 private const val MAX_TEXT = 256L * 1024
 
 @Composable
-fun ViewerScreen(model: AppModel, copy: File) {
+fun ViewerScreen(model: AppModel, copy: File, note: FileNote?) {
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
             Text(copy.name, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            if (isImage(copy.name)) {
+                IconButton({ model.putOnClipboard(copy) }) { Icon(Icons.copy, stringResource(R.string.copy_image)) }
+            }
             IconButton({ model.onShareReady(copy) }) { Icon(Icons.share, stringResource(R.string.open_elsewhere)) }
         }
+        note?.let { FileNoteText(it) }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (copy.extension.lowercase()) {
                 "pdf" -> Pdf(copy)

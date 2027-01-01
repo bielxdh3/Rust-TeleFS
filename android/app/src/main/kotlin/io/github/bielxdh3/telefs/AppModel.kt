@@ -57,7 +57,7 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
-enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed }
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed, Copied, CopyFailed }
 
 /** How long before the sign-in code can be asked for again, in seconds. */
 const val RESEND_SECONDS = 30
@@ -72,6 +72,9 @@ fun fileKind(name: String) = when (name.substringAfterLast('.', "").lowercase())
     "mp4" -> FileKind.Video
     else -> FileKind.Other
 }
+
+/** The pictures the app can show, which are the ones it can copy. */
+fun isImage(name: String) = name.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif")
 
 /** The three letters drawn on a document thumbnail. */
 fun extensionLabel(name: String) = name.substringAfterLast('.', "").take(3).uppercase()
@@ -1406,6 +1409,9 @@ class AppModel(
 
     var onSignOut: () -> Unit = {}
 
+    /** Puts a copy on the clipboard; throws when it cannot. */
+    var onCopy: (File) -> Unit = {}
+
     /** The share being prepared, null when there is none. Signing out forgets it. */
     private var preparing: Preparing? = null
 
@@ -1505,18 +1511,31 @@ class AppModel(
     var viewing = false
         private set
 
+    /** True when the copy asked for is for the clipboard. */
+    var copying = false
+        private set
+
     fun share() = handOut(view = false)
+
+    /** Copies the open image, through the same copy that is shared. */
+    fun copyImage() = handOut(view = false, clipboard = true)
+
+    fun putOnClipboard(copy: File) {
+        val done = runCatching { onCopy(copy) }.isSuccess
+        set(state.copy(handOutNote = if (done) FileNote.Copied else FileNote.CopyFailed))
+    }
 
     /** Opens the open file in the app the person uses for its kind. */
     fun openWith() = handOut(view = true)
 
-    private fun handOut(view: Boolean) {
+    private fun handOut(view: Boolean, clipboard: Boolean = false) {
         val file = reachable() ?: return
         // The id is the screen's drive's: on another one it is some other file.
         if (!onScreen()) return refuse()
         // Another file does not wait for this copy: asking for it drops this one.
         if (preparing?.file == file.id) return
         viewing = view
+        copying = clipboard
         set(state.copy(handOutNote = null))
         onShare(file)
     }
@@ -1524,6 +1543,11 @@ class AppModel(
     /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
     fun sharing(file: Entry, copy: suspend () -> File) {
         val open = viewing
+        val failed = when {
+            copying -> FileNote.CopyFailed
+            open -> FileNote.OpenFailed
+            else -> FileNote.ShareFailed
+        }
         val mine = Preparing(file.id, open)
         preparing = mine
         set(state)
@@ -1541,7 +1565,7 @@ class AppModel(
                         val ours = viewing && it.extension.lowercase() in VIEWABLE && !hasDefaultApp(it.name)
                         if (ours) set(state.copy(viewer = it)) else onShareReady(it)
                     },
-                    { set(state.copy(handOutNote = if (open) FileNote.OpenFailed else FileNote.ShareFailed)) },
+                    { set(state.copy(handOutNote = failed)) },
                 )
             } finally {
                 // Also when the screens closed while the copy was being made.

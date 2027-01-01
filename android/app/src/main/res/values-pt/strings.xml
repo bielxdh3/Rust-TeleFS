@@ -325,4 +325,16 @@
     <string name="keep_folder_failed">Alguns arquivos não puderam ser mantidos no telefone.</string>
     <string name="remove_download_named">Tirar %1$s da lista</string>
     <string name="code_resent">Código reenviado.</string>
+    <string name="copy_image">Copiar imagem</string>
+    <string name="note_copied">Imagem copiada.</string>
+    <string name="note_copy_failed">Não foi possível copiar a imagem. Tente de novo.</string>
+    <string name="file_details">Detalhes do arquivo</string>
+    <string name="fact_size">Tamanho</string>
+    <string name="fact_date">Data</string>
+    <string name="close">Fechar</string>
+    <plurals name="size_in_bytes">
+        <item quantity="one">%1$s (%2$s byte)</item>
+        <item quantity="many">%1$s (%2$s bytes)</item>
+        <item quantity="other">%1$s (%2$s bytes)</item>
+    </plurals>
 </resources>

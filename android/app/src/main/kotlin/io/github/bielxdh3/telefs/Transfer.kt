@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -216,8 +217,18 @@ fun sendCopy(context: Context, copy: File) {
     }
 }
 
-// shortcut: copies go on the next share, app start or sign-out, not on a timer. A receiver that
-// reads later than SHARE_KEPT_MS finds nothing.
+/** Puts [copy] on the clipboard: the system grants the read to whoever pastes it. */
+fun copyImage(context: Context, copy: File) {
+    if (!copy.isFile) throw FileNotFoundException("The copy is gone")
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.share", copy)
+    // The hour there is to paste it starts now.
+    copy.parentFile?.setLastModified(System.currentTimeMillis())
+    val clip = ClipData(copy.name, arrayOf(mimeType(copy.name)), ClipData.Item(uri))
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+}
+
+// shortcut: copies go on the next share or copy, app start or sign-out, not on a timer. A receiver
+// that reads or pastes later than SHARE_KEPT_MS may find nothing.
 fun deleteShares(context: Context, olderThanMs: Long) {
     val limit = System.currentTimeMillis() - olderThanMs
     shares(context).listFiles()?.filter {
