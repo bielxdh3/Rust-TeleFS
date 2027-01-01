@@ -12,6 +12,7 @@ pub mod login;
 #[cfg(feature = "grammers")]
 pub mod proxy;
 pub mod runtime;
+mod shared_channel;
 #[cfg(feature = "smoke")]
 pub mod smoke;
 pub mod speed;

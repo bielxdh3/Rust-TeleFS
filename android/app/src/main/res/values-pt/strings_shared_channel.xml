@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="drive_delete_in_use">Outro drive deste aparelho guarda arquivos de pastas aqui. Remova-o do aparelho primeiro. Nada foi apagado.</string>
+    <string name="drive_delete_telegram_wait">O Telegram está limitando os pedidos agora. Nada foi apagado; tente de novo em alguns minutos.</string>
 </resources>
