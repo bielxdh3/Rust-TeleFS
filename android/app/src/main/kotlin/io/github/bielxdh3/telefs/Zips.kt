@@ -46,7 +46,7 @@ enum class Refusal { Damaged, Password, TooMany, TooBig, NoSpace, Names, Failed 
 
 class ZipRefused(val reason: Refusal) : IOException(reason.name)
 
-data class ZipItem(
+data class ArchivedItem(
     /** As the archive has it: not safe to use as a path. */
     val name: String,
     val size: Long,
@@ -61,7 +61,7 @@ data class ZipItem(
 }
 
 /** [more]: the archive has more entries than are listed. */
-class ZipListing(val items: List<ZipItem>, val more: Boolean)
+class ZipListing(val items: List<ArchivedItem>, val more: Boolean)
 
 /** The most entries read from an archive. */
 const val MAX_ZIP_ENTRIES = 10_000
@@ -149,7 +149,7 @@ fun listZip(archive: Archive): ZipListing {
     val shift = end - length - start
     if (length < 0 || start < 0 || shift < 0) throw ZipRefused(Refusal.Damaged)
     val index = archive.exactly(end - length, length.toInt())
-    val items = mutableListOf<ZipItem>()
+    val items = mutableListOf<ArchivedItem>()
     var next = 0
     while (next < index.limit()) {
         if (items.size == MAX_ZIP_ENTRIES) return ZipListing(items, true)
@@ -184,7 +184,7 @@ fun listZip(archive: Archive): ZipListing {
             field += 4 + bytes
         }
         if (real < 0 || packed < 0 || offset < 0) throw ZipRefused(Refusal.Damaged)
-        items += ZipItem(
+        items += ArchivedItem(
             unicode ?: name(raw, flags and 0x800 != 0), real, packed, offset + shift,
             index.u16(next + 10), index.u32(next + 16), flags and 1 != 0,
         )
@@ -201,7 +201,7 @@ private const val CHUNK = 64 * 1024
  * The content of [item]. It reads as ended only when exactly what the index says came out, with the
  * right checksum: anything else throws, so that whoever is copying it drops the copy.
  */
-fun entryStream(archive: Archive, item: ZipItem): InputStream {
+fun entryStream(archive: Archive, item: ArchivedItem): InputStream {
     if (item.encrypted) throw ZipRefused(Refusal.Password)
     if (item.method != STORED && item.method != DEFLATED) throw ZipRefused(Refusal.Damaged)
     val header = archive.exactly(item.offset, 30)

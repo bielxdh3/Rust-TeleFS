@@ -129,7 +129,7 @@ class Unzipper {
             if (state === now) state = next
             now = next
         }
-        var wanted = emptyList<ZipItem>()
+        var wanted = emptyList<ArchivedItem>()
         val extracted = mutableListOf<String>()
         // By place, not by name: a ZIP may give two entries the same one.
         val came = mutableSetOf<Int>()
@@ -217,7 +217,7 @@ class Unzipper {
     }
 
     /** A chosen folder brings what is in it. */
-    private fun picked(items: List<ZipItem>, chosen: Set<Int>?): List<ZipItem> {
+    private fun picked(items: List<ArchivedItem>, chosen: Set<Int>?): List<ArchivedItem> {
         if (chosen == null) return items
         val folders = chosen.mapNotNull { items.getOrNull(it) }.filter { it.directory }.map { it.name }
         return items.filterIndexed { i, item -> i in chosen || folders.any { item.name.startsWith(it) } }
