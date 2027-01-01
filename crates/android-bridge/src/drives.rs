@@ -527,7 +527,7 @@ impl<T: Transport> Registry<T> {
         }
         let _turn = lock(&self.list);
         let mut drives = self.drives()?;
-        drives.retain(|drive| drive.id != id);
+        drives.remove(0);
         self.save(drives).map_err(CoreError::Io)?;
         // Left over, the next start only finds nothing more to do.
         let _ = std::fs::remove_file(self.leaving_file(id));
