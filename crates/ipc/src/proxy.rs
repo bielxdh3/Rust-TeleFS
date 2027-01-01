@@ -38,6 +38,10 @@ impl ProxyForm {
         {
             return Err("The server, user name and password can have up to 255 characters.");
         }
+        // switched on or not: a pasted login would be shown in the window and in `Debug`
+        if host.contains('@') {
+            return Err("Type the user name and password in their own fields.");
+        }
         if !used {
             return Ok(());
         }
@@ -49,6 +53,12 @@ impl ProxyForm {
         }
         if host.is_empty() {
             return Err("Type the proxy server.");
+        }
+        // the transport refuses `server:port`, and then nothing connects at all
+        let address = host.trim_matches(['[', ']']);
+        let address = address.split('%').next().unwrap_or_default();
+        if address.contains(':') && address.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Type the port in its own field.");
         }
         if self.port == 0 {
             return Err("The port must be between 1 and 65535.");

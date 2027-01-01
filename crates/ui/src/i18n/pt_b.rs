@@ -211,8 +211,28 @@ pub static PT_B: &[(&str, &str)] = &[
         "O Telegram está limitando os pedidos agora. Nada foi apagado; tente de novo em alguns minutos.",
     ),
     (
-        "Could not reach Telegram. Nothing was deleted.",
-        "Não foi possível falar com o Telegram. Nada foi apagado.",
+        "Could not reach Telegram. Nothing on this PC was deleted; try again.",
+        "Não foi possível falar com o Telegram. Nada foi apagado neste PC; tente de novo.",
+    ),
+    (
+        "another drive keeps folder files in this drive's channel; remove that drive from this PC first: {}",
+        "outro drive guarda arquivos de pastas no canal deste drive; remova aquele drive deste PC primeiro: {}",
+    ),
+    (
+        "The drive's channel is not in this Telegram account: it was already deleted, or it belongs to another account. Some files are only on this PC. Nothing was deleted; delete again to lose them with this PC's copy.",
+        "O canal do drive não está nesta conta do Telegram: ele já foi apagado ou é de outra conta. Há arquivos que só estão neste PC. Nada foi apagado; apague de novo para perdê-los junto com a cópia deste PC.",
+    ),
+    (
+        "could not save the speed limits: {}",
+        "não foi possível salvar os limites de velocidade: {}",
+    ),
+    (
+        "Type the user name and password in their own fields.",
+        "Digite o usuário e a senha nos campos próprios.",
+    ),
+    (
+        "Type the port in its own field.",
+        "Digite a porta no campo próprio.",
     ),
     (
         "Telegram did not delete the drive's channel. Nothing was deleted.",

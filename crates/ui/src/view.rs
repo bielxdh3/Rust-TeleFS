@@ -465,8 +465,21 @@ fn render_login(
     step: LoginStep,
     actions: &mut Vec<Action>,
 ) {
+    // with the proxy recommendation, or its card, taller than the smallest window
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        login_page(ui, model, cache, step, actions);
+    });
+}
+
+fn login_page(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    cache: &ViewCache,
+    step: LoginStep,
+    actions: &mut Vec<Action>,
+) {
     ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.08).max(20.0));
+        ui.add_space((ui.ctx().content_rect().height() * 0.08).max(20.0));
         widgets::brand_mark(ui, 56.0);
         ui.add_space(theme::space::M);
         widgets::title(ui, "Connect your Telegram account", 26.0);
@@ -475,9 +488,7 @@ fn render_login(
         ui.scope(|ui| {
             ui.set_max_width(640.0);
             if model.proxy_panel && model.proxy.is_some() {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    crate::proxy::panel(ui, model, actions);
-                });
+                crate::proxy::panel(ui, model, actions);
                 return;
             }
             crate::proxy::recommend(ui, model, actions);

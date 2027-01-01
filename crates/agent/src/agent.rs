@@ -811,6 +811,9 @@ struct Running<T: Transport> {
     /// Set (under this lock) when the drive leaves the registry: a request that looked the drive
     /// up before that must not bring it back to life.
     removed: bool,
+    /// A deletion was refused once because the channel is not in this account and files are
+    /// only on this PC. Asking again goes on.
+    channel_missing_told: bool,
 }
 
 struct Drive<T: Transport> {
@@ -2469,6 +2472,7 @@ impl<T: Transport> Running<T> {
             last_error: None,
             ram_buffer: false,
             removed: false,
+            channel_missing_told: false,
         }
     }
 
@@ -5584,19 +5588,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let d = self.need_drive(id)?;
         let rec = lock(&d.rec).clone();
         // a volume kept by a refused unmount holds edits that are not sent
-        let in_memory = d.run.lock().await.volume.is_some();
+        let in_memory = {
+            let mut run = d.run.lock().await;
+            // a new confirmation is warned again
+            run.channel_missing_told = false;
+            run.volume.is_some()
+        };
         // a setting that cannot be read may well be on: warn
         let synced = match saved_sync_setting(&sync_file(&self.paths.drive_dir(id))) {
             Ok(saved) => saved.is_some_and(|(on, _)| on),
             Err(_) => true,
         };
-        let root = self.paths.volume_dir(id);
-        let unsent = in_memory
-            || tokio::task::spawn_blocking(move || {
-                has_unconfirmed_local_data(&root).unwrap_or(true)
-            })
-            .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let unsent = self.unsent_files(id, in_memory).await?;
         let linked_folders = rec
             .folder_channels
             .iter()
@@ -5609,6 +5612,35 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             unsent,
             linked_folders,
         })
+    }
+
+    /// Whether some files of a stopped drive are only on this PC. What cannot be read counts.
+    async fn unsent_files(&self, id: &str, in_memory: bool) -> Result<bool, ErrorBody> {
+        let root = self.paths.volume_dir(id);
+        Ok(in_memory
+            || tokio::task::spawn_blocking(move || {
+                has_unconfirmed_local_data(&root).unwrap_or(true)
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?)
+    }
+
+    /// The name of another drive that keeps folder files in `channel`, now or before: a route
+    /// that was changed leaves what was already sent there.
+    fn other_drive_using(&self, id: &str, channel: i64) -> Option<String> {
+        lock(&self.drives)
+            .iter()
+            .filter(|(other, _)| other.as_str() != id)
+            .find_map(|(_, other)| {
+                let rec = lock(&other.rec);
+                let uses = rec
+                    .folder_channels
+                    .values()
+                    .map(|route| route.channel)
+                    .chain(rec.known_channels.iter().copied())
+                    .any(|used| used.id == channel);
+                uses.then(|| rec.name.clone())
+            })
     }
 
     /// Delete the drive's own channel; `true` when it was already gone.
@@ -5671,6 +5703,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 ),
             ));
         }
+        if let Some(other) = self.other_drive_using(id, rec.channel_id) {
+            return Err(err(
+                ErrorCode::Conflict,
+                format!(
+                    "another drive keeps folder files in this drive's channel; remove that \
+                     drive from this PC first: {other}"
+                ),
+            ));
+        }
         let (mut run, deleted) = self
             .off_lock(&d, run, self.delete_own_channel(Self::channel_of(&rec)))
             .await?;
@@ -5680,13 +5721,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telefs_telegram::error::Action::Flood(_) => {
                     "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes."
                 }
+                // the answer may be what was lost: only this PC is sure to be untouched
                 _ if matches!(e, TgError::Io(_)) => {
-                    "Could not reach Telegram. Nothing was deleted."
+                    "Could not reach Telegram. Nothing on this PC was deleted; try again."
                 }
                 _ => "Telegram did not delete the drive's channel. Nothing was deleted.",
             };
             err(ErrorCode::Internal, message)
         })?;
+        // A channel of another account answers like a deleted one: files that are only here
+        // are not dropped before the person has read that.
+        if already_gone
+            && !run.channel_missing_told
+            && self.unsent_files(id, run.volume.is_some()).await?
+        {
+            run.channel_missing_told = true;
+            return Err(err(
+                ErrorCode::Conflict,
+                "The drive's channel is not in this Telegram account: it was already deleted, or it belongs to another account. Some files are only on this PC. Nothing was deleted; delete again to lose them with this PC's copy.",
+            ));
+        }
         // The channel is gone: what was still to be sent has nowhere to go.
         run.removed = true;
         if let Some((token, task)) = run.drain.take() {
