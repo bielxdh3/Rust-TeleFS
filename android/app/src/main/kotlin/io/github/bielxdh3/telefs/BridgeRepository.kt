@@ -98,6 +98,9 @@ class BridgeRepository(
             if (claim() == driveId) close()
             passwords?.remove(driveId)
             (keys as? DriveKeys)?.remove(driveId)
+            // The drive's id is its channel's: added again, it must not find the phone still trusted.
+            recoverySecrets?.remove(recoveryEntry(driveId))
+            recoverySecrets?.remove(mark(driveId))
             forget(driveId)
         } catch (_: Exception) {
             // The bridge takes only its own error from a callback.
@@ -411,6 +414,14 @@ class BridgeRepository(
     override fun cancelRecovery() = synchronized(recovering) { recovering.forEach { it.cancel() } }
 
     private fun mark(drive: String) = "unseen:$drive"
+
+    /** What the engine calls the drive's entry in the same store. */
+    private fun recoveryEntry(drive: String) = "recovery:$drive"
+
+    override fun holdsRecoveryHalf(drive: Int): Boolean {
+        val secrets = recoverySecrets ?: return false
+        return registry.holdsHalf(registry.drives()[drive - 1].id, secrets)
+    }
 
     /**
      * Around a call that may make a key. The engine publishes it before answering, so that it is

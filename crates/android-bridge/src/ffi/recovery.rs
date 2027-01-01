@@ -22,6 +22,7 @@ pub(super) trait RecoveryOps {
         secrets: &dyn SecretStore,
         cancel: &runtime::Cancellation,
     ) -> Result<drives::Recovery>;
+    fn holds_half(&self, id: &str, secrets: &dyn SecretStore) -> Result<bool>;
     fn new_recovery_key(
         &self,
         id: &str,
@@ -74,6 +75,10 @@ impl<T: Transport> RecoveryOps for drives::Registry<T> {
         cancel: &runtime::Cancellation,
     ) -> Result<drives::Recovery> {
         Ok(drives::Registry::recovery(self, id, secrets, cancel)?)
+    }
+
+    fn holds_half(&self, id: &str, secrets: &dyn SecretStore) -> Result<bool> {
+        Ok(drives::Registry::holds_half(self, id, secrets)?)
     }
 
     fn new_recovery_key(
@@ -168,6 +173,11 @@ impl DriveRegistry {
     ) -> Result<drives::Recovery> {
         self.0
             .recovery(&id, &SecretStoreAdapter(secrets), &cancel.0)
+    }
+
+    /// See `Registry::holds_half`.
+    pub fn holds_half(&self, id: String, secrets: Arc<dyn AndroidSecretStore>) -> Result<bool> {
+        self.0.holds_half(&id, &SecretStoreAdapter(secrets))
     }
 
     /// See `Registry::new_recovery_key`. The key is shown once and not kept anywhere.

@@ -45,7 +45,7 @@ private const val WAIT_SECONDS = 3
 fun DriveRemoval(model: AppModel, state: AppState, drive: Drive) {
     var removing by rememberSaveable { mutableStateOf(false) }
     var deleting by rememberSaveable { mutableStateOf(false) }
-    if (removing) RemoveDialog(drive.name, model::removeDrive) { removing = false }
+    if (removing) RemoveDialog(model, drive.name) { removing = false }
     if (deleting) DeleteDialog(model, drive.name) { deleting = false }
     Action(R.string.drive_remove, !state.removing) { removing = true }
     Action(R.string.drive_delete, !state.removing, error = true) { deleting = true }
@@ -81,16 +81,22 @@ private fun Action(label: Int, enabled: Boolean, error: Boolean = false, onClick
 }
 
 @Composable
-private fun RemoveDialog(name: String, onRemove: () -> Unit, onClose: () -> Unit) {
+private fun RemoveDialog(model: AppModel, name: String, onClose: () -> Unit) {
+    val half by produceState(false) { value = model.holdsRecoveryHalf() }
     AlertDialog(
         onDismissRequest = onClose,
         shape = RoundedCornerShape(16.dp),
         title = { Text(stringResource(R.string.drive_remove_title)) },
-        text = { Text(stringResource(R.string.drive_remove_text, name)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.drive_remove_text, name))
+                if (half) Text(stringResource(R.string.recovery_remove_half), color = MaterialTheme.colorScheme.error)
+            }
+        },
         confirmButton = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 MainButton(stringResource(R.string.drive_remove_confirm), {
-                    onRemove()
+                    model.removeDrive()
                     onClose()
                 })
                 OutlineButton(stringResource(R.string.cancel), onClose)
