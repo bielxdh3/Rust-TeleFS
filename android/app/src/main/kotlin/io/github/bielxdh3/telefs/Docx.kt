@@ -27,6 +27,8 @@ data class DocxSpan(
     val link: String? = null,
     /** 1 for raised text, as the 2 of m², -1 for lowered. */
     val script: Int = 0,
+    /** What was here and is not shown; [text] is then empty. */
+    val leftOut: LeftOut? = null,
 )
 
 data class DocxCell(val blocks: List<DocxBlock>, val span: Int)
@@ -38,6 +40,9 @@ sealed interface DocxBlock {
     data class Picture(val entry: String?, val description: String) : DocxBlock
 
     data object PageBreak : DocxBlock
+
+    /** The footnotes and endnotes follow. */
+    data object Notes : DocxBlock
 
     data class Row(val table: Int, val columns: Int, val cells: List<DocxCell>) : DocxBlock
 }

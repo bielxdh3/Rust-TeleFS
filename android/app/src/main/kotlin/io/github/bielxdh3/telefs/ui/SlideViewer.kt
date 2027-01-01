@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.sheets.Missing
 import io.github.bielxdh3.telefs.sheets.Picture
 import io.github.bielxdh3.telefs.sheets.Slide
 import io.github.bielxdh3.telefs.sheets.Table
@@ -83,6 +84,7 @@ private fun Content(file: File, slide: Slide) {
             }
             is Table -> Cells(block)
             is Picture -> Figure(file, block)
+            is Missing -> {}
         }
     }
     if (slide.notes.isNotEmpty()) {

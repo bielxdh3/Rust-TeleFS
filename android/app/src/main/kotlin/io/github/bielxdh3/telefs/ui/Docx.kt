@@ -99,6 +99,7 @@ private fun Block(file: File, block: DocxBlock, scrolls: MutableMap<Int, ScrollS
             val label = stringResource(R.string.docx_page_break)
             HorizontalDivider(Modifier.padding(vertical = 16.dp).semantics { contentDescription = label })
         }
+        DocxBlock.Notes -> {}
         is DocxBlock.Row -> {
             // At least wide enough to read; a table with many columns scrolls sideways.
             val column = maxOf((LocalConfiguration.current.screenWidthDp - 32).dp / block.columns, 96.dp)

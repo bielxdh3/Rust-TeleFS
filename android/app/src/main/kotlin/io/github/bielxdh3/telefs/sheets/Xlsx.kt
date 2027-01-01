@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.sheets
 
+import io.github.bielxdh3.telefs.LeftOut
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -41,6 +42,10 @@ class Sheet(
     val longest: IntArray,
     val merges: List<Merge>,
     val cut: Boolean,
+    val hiddenRows: Set<Int> = emptySet(),
+    val hiddenColumns: Set<Int> = emptySet(),
+    /** What is drawn over the cells and not shown, with the cell it starts at, or "". */
+    val leftOut: List<Pair<LeftOut, String>> = emptyList(),
 ) {
     val columns: Int get() = longest.size
 

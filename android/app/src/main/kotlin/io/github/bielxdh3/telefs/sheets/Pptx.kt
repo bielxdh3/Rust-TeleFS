@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.sheets
 
+import io.github.bielxdh3.telefs.LeftOut
 import io.github.bielxdh3.telefs.letters
 import io.github.bielxdh3.telefs.roman
 import java.io.File
@@ -27,6 +28,8 @@ data class TextBlock(val title: Boolean, val paragraphs: List<Paragraph>) : Bloc
 data class Table(val rows: List<List<String>>) : Block
 
 data class Picture(val part: String, val description: String) : Block
+
+data class Missing(val what: LeftOut) : Block
 
 data class Slide(val blocks: List<Block>, val notes: List<String>)
 

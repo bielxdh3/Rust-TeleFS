@@ -327,4 +327,110 @@ class DocxTest {
         assertEquals(10_000, readDocx(file).size)
         assertTrue("too slow", System.nanoTime() - from < 20_000_000_000)
     }
+
+    /** The text of each paragraph, with what is left out named in brackets. */
+    private fun marked(blocks: List<DocxBlock>) =
+        paragraphs(blocks).map { p -> p.spans.joinToString("") { span -> span.leftOut?.let { "[$it]" } ?: span.text } }
+
+    // The parser holds a whole text or comment in memory before anything can cut it.
+    @Test
+    fun oneHugePieceOfXmlIsRefused() {
+        val long = "x".repeat(5 * 1024 * 1024)
+        refused(writeDocx(folder.newFile(), p(long)))
+        refused(writeDocx(folder.newFile(), "<!--<$long-->" + p("a")))
+        refused(writeDocx(folder.newFile(), """<w:p w:rsidR="$long"/>"""))
+        refused(writeDocx(folder.newFile(), "<w:p/>", styles = "<![CDATA[<$long]]>"))
+    }
+
+    @Test
+    fun aLongButRealTextIsStillRead() {
+        assertEquals(200_000, texts(read(p("x".repeat(200_000)))).sumOf { it.length })
+    }
+
+    private fun m(body: String) = """<m:oMath xmlns:m="m">$body</m:oMath>"""
+    private fun t(text: String) = "<m:r><m:t>$text</m:t></m:r>"
+    private fun e(body: String) = "<m:e>$body</m:e>"
+    private fun sup(base: String, up: String) = "<m:sSup>${e(base)}<m:sup>$up</m:sup></m:sSup>"
+    private fun fraction(over: String, under: String, properties: String = "") =
+        "<m:f>$properties<m:num>$over</m:num><m:den>$under</m:den></m:f>"
+
+    private fun equation(body: String) = marked(read("<w:p>${m(body)}</w:p>")).single()
+
+    // "x squared" read as "x2" is wrong data.
+    @Test
+    fun anEquationKeepsItsPowersIndexesFractionsAndRoots() {
+        assertEquals("x^2", equation(sup(t("x"), t("2"))))
+        assertEquals("(x+1)^(n-1)", equation(sup(t("x+1"), t("n-1"))))
+        assertEquals("x_1", equation("<m:sSub>${e(t("x"))}<m:sub>${t("1")}</m:sub></m:sSub>"))
+        assertEquals("x_1^2", equation("<m:sSubSup>${e(t("x"))}<m:sub>${t("1")}</m:sub><m:sup>${t("2")}</m:sup></m:sSubSup>"))
+        assertEquals("(a+b)/2", equation(fraction(t("a+b"), t("2"))))
+        assertEquals("y=(1/2)x", equation(t("y=") + fraction(t("1"), t("2")) + t("x")))
+        assertEquals("(1/2)^2", equation(sup(fraction(t("1"), t("2")), t("2"))))
+        assertEquals("x^2 3", equation(sup(t("x"), t("2")) + t("3")))
+        assertEquals("√(x+1)", equation("""<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/>${e(t("x+1"))}</m:rad>"""))
+        assertEquals("∛x", equation("<m:rad><m:deg>${t("3")}</m:deg>${e(t("x"))}</m:rad>"))
+        assertEquals("(x+1)", equation("<m:d>${e(t("x+1"))}</m:d>"))
+        assertEquals(
+            "∑_(i=1)^n i",
+            equation("""<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub>${t("i=1")}</m:sub><m:sup>${t("n")}</m:sup>${e(t("i"))}</m:nary>"""),
+        )
+        assertEquals("sin x", equation("<m:func><m:fName>${t("sin")}</m:fName>${e(t("x"))}</m:func>"))
+        assertEquals("[a, b; c, d]", equation("<m:m><m:mr>${e(t("a"))}${e(t("b"))}</m:mr><m:mr>${e(t("c"))}${e(t("d"))}</m:mr></m:m>"))
+    }
+
+    @Test
+    fun anEquationThatCannotBeWrittenInALineSaysSo() {
+        val mark = "[EQUATION]"
+        // A fraction with no bar is a binomial, not a division.
+        assertEquals(mark, equation(fraction(t("n"), t("k"), """<m:fPr><m:type m:val="noBar"/></m:fPr>""")))
+        assertEquals(mark, equation("<m:limUpp>${e(t("a"))}<m:lim>${t("def")}</m:lim></m:limUpp>"))
+        assertEquals(mark, equation(t("a") + "<m:somethingNew>${e(t("b"))}</m:somethingNew>"))
+        assertEquals(listOf("see $mark"), marked(read("""<w:p><w:r><w:t xml:space="preserve">see </w:t></w:r>
+            <m:oMathPara xmlns:m="m"><m:oMath><m:groupChr>${e(t("x"))}</m:groupChr></m:oMath></m:oMathPara></w:p>""")))
+    }
+
+    @Test
+    fun footnotesAndEndnotesAreMarkedAndShownAtTheEnd() {
+        fun ref(kind: String, id: Int) = """<w:r><w:${kind}Reference w:id="$id"/></w:r>"""
+        fun part(kind: String, vararg notes: Pair<Int, String>) = """<w:${kind}s xmlns:w="$W">""" +
+            """<w:$kind w:id="0" w:type="separator">${p("---")}</w:$kind>""" +
+            notes.joinToString("") { (id, text) ->
+                """<w:$kind w:id="$id"><w:p><w:r><w:${kind}Ref/></w:r><w:r><w:t>$text</w:t></w:r></w:p></w:$kind>"""
+            } + "</w:${kind}s>"
+        val blocks = read(
+            """<w:p><w:r><w:t>one</w:t></w:r>${ref("footnote", 2)}</w:p>""" +
+                """<w:p><w:r><w:t>two</w:t></w:r>${ref("endnote", 1)}${ref("footnote", 1)}</w:p>""",
+            extra = mapOf(
+                "word/footnotes.xml" to part("footnote", 1 to "second", 2 to "first").toByteArray(),
+                "word/endnotes.xml" to part("endnote", 1 to "at the end").toByteArray(),
+            ),
+        )
+        assertEquals(listOf("one1", "twoi2", "first", "second", "at the end"), texts(blocks))
+        assertEquals(listOf(null, null, "1", "2", "i"), paragraphs(blocks).map { it.marker })
+        assertEquals(1, paragraphs(blocks).first().spans.last().script)
+        assertEquals(2, blocks.indexOf(DocxBlock.Notes))
+    }
+
+    @Test
+    fun whatIsLeftOutLeavesAMarkWhereItWas() {
+        fun drawing(inside: String) = """<w:r><w:drawing xmlns:a="a" xmlns:c="c" xmlns:dgm="d"><a:graphic>$inside</a:graphic></w:drawing></w:r>"""
+        val text = """<w:r><w:t>a</w:t></w:r>"""
+        val blocks = read(
+            "<w:p>$text${drawing("""<c:chart r:id="c"/>""")}$text</w:p>" +
+                "<w:p>${drawing("""<dgm:relIds r:dm="d"/>""")}</w:p>" +
+                "<w:p>${drawing("<a:wsp/>")}</w:p>" +
+                """<w:altChunk r:id="h"/>""" +
+                """<w:p><w:r><w:pict xmlns:v="v"><v:shape><v:textpath string="banner"/></v:shape></w:pict></w:r></w:p>""",
+        )
+        assertEquals(listOf("a[CHART]a", "[DIAGRAM]", "[OBJECT]", "[OBJECT]", "banner"), marked(blocks))
+    }
+
+    @Test
+    fun aPictureOutsideARunIsNotLost() {
+        val blocks = read(
+            """<w:p><w:drawing xmlns:a="a"><a:blip r:embed="x"/></w:drawing></w:p>""",
+            rels = """<Relationship Id="x" Target="media/a.png"/>""",
+        )
+        assertEquals("word/media/a.png", blocks.filterIsInstance<DocxBlock.Picture>().single().entry)
+    }
 }
