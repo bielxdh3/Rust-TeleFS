@@ -5338,15 +5338,14 @@ async fn ipc_end_to_end_with_events_and_a_shutdown_request() {
         other => panic!("{other:?}"),
     }
     let ResponseBody::Logs { .. } = client
-        .call(RequestBody::Diagnostics {
-            max_lines: 10,
-            cleared: Vec::new(),
-        })
+        .call(RequestBody::Diagnostics { max_lines: 10 })
         .await
         .unwrap()
     else {
         panic!()
     };
+    let cleared = client.call(RequestBody::ClearLogs).await.unwrap();
+    assert_eq!(cleared, ResponseBody::Ack);
     client.call(RequestBody::Shutdown).await.unwrap();
     assert!(fx.agent.shutdown_requested().is_cancelled());
 }

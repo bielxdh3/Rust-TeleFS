@@ -21,37 +21,6 @@ pub const MAX_SECRET: usize = 256;
 pub const MAX_LIST: usize = 512;
 /// Most log lines a client may ask for.
 pub const MAX_LOG_LINES: u32 = 1000;
-/// The most cleared ranges of the log that are remembered.
-pub const MAX_CLEARED_RANGES: usize = 200;
-
-/// The time a log line starts with, if it has one.
-pub fn line_stamp(line: &str) -> Option<&str> {
-    let first = line.split_whitespace().next()?;
-    (first.len() == "2000-01-01T00:00:00.000000Z".len()
-        && first.ends_with('Z')
-        && first.contains('T'))
-    .then_some(first)
-}
-
-/// The lines outside every `cleared` time range (both ends included). A line without a time of
-/// its own goes with the one before.
-pub fn uncleared<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-    cleared: &[(String, String)],
-) -> Vec<&'a str> {
-    let mut hidden = false;
-    lines
-        .into_iter()
-        .filter(|line| {
-            if let Some(at) = line_stamp(line) {
-                hidden = cleared
-                    .iter()
-                    .any(|(from, to)| from.as_str() <= at && at <= to.as_str());
-            }
-            !hidden
-        })
-        .collect()
-}
 /// Size a drive shows in Windows, in binary units (what Explorer displays). It is only what the
 /// system reports: the storage itself has no total limit.
 pub const MIN_DRIVE_SIZE_BYTES: u64 = 1 << 30;
@@ -563,12 +532,12 @@ pub enum RequestBody {
     ListImportedChatDocuments {
         chat_id: i64,
     },
-    /// The last `max_lines` log lines outside the `cleared` time ranges.
+    /// The last `max_lines` log lines.
     Diagnostics {
         max_lines: u32,
-        #[serde(default)]
-        cleared: Vec<(String, String)>,
     },
+    /// Delete everything logged so far; the agent goes on logging.
+    ClearLogs,
     /// Upload a file or folder of this PC straight into a drive, without copying it to the
     /// local cache first. Returns at once; follow it with `ImportStatus`.
     ImportPath {
@@ -845,14 +814,8 @@ impl RequestBody {
                 s("old", old.expose(), MAX_SECRET)?;
                 s("new", new.expose(), MAX_SECRET)
             }
-            Diagnostics { max_lines, .. } if *max_lines > MAX_LOG_LINES => {
+            Diagnostics { max_lines } if *max_lines > MAX_LOG_LINES => {
                 Err(format!("max_lines is above {MAX_LOG_LINES}"))
-            }
-            Diagnostics { cleared, .. }
-                if cleared.len() > MAX_CLEARED_RANGES
-                    || cleared.iter().any(|(a, b)| a.len().max(b.len()) > 32) =>
-            {
-                Err("cleared is too large".into())
             }
             ImportPath {
                 drive,
@@ -887,6 +850,7 @@ impl RequestBody {
             | ListAvailableChats
             | ListImportedChats
             | Diagnostics { .. }
+            | ClearLogs
             | Subscribe
             | Shutdown => Ok(()),
         }
@@ -1518,7 +1482,6 @@ mod tests {
         assert!(
             RequestBody::Diagnostics {
                 max_lines: MAX_LOG_LINES + 1,
-                cleared: Vec::new(),
             }
             .validate()
             .is_err()

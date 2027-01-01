@@ -2357,7 +2357,6 @@ fn diagnostics_fetch_and_copy_the_log() {
         r.sent(),
         vec![RequestBody::Diagnostics {
             max_lines: LOG_LINES,
-            cleared: Vec::new(),
         }]
     );
     r.reply(
@@ -2371,50 +2370,25 @@ fn diagnostics_fetch_and_copy_the_log() {
     assert_eq!(r.effects(), vec![Effect::CopyText("one\ntwo".into())]);
 }
 
-/// Clearing only forgets what was shown: nothing is asked of the agent, which alone touches the
-/// log files, and the choice outlives the window.
 #[test]
-fn cleared_log_lines_stay_out_of_the_view_and_the_copy() {
-    let old = "2000-01-01T00:00:00.000000Z  INFO old".to_owned();
-    let new = "2999-01-01T00:00:00.000000Z  INFO new".to_owned();
-    let file = vec![
-        old.clone(),
-        "  trace of old".into(),
-        new.clone(),
-        "  trace of new".into(),
-    ];
-    let load = |r: &mut Rig, lines: &[String]| {
-        r.act(Action::LoadLogs);
-        r.reply(
-            |b| matches!(b, RequestBody::Diagnostics { .. }),
-            Ok(ResponseBody::Logs {
-                lines: lines.to_vec(),
-            }),
-        );
-    };
+fn clearing_the_log_asks_the_agent_and_copy_takes_what_is_shown() {
     let mut r = Rig::logged_in(vec![]);
-    load(&mut r, &file[..2]);
+    load_logs(&mut r, &["old"]);
     r.mark();
     r.effects();
 
     r.act(Action::ClearLogs);
     assert!(r.m().logs.is_empty());
-    assert!(r.sent().is_empty(), "the files are left alone");
-    let effects = r.effects();
-    let [Effect::SaveSettings(saved)] = &effects[..] else {
-        panic!("only the choice is saved: {effects:?}");
-    };
+    assert_eq!(r.sent(), vec![RequestBody::ClearLogs]);
+    assert!(r.effects().is_empty(), "nothing to remember");
 
-    load(&mut r, &file);
-    assert_eq!(r.m().logs, file[2..]);
+    load_logs(&mut r, &["new", "  trace of new"]);
+    assert_eq!(r.m().logs, ["new", "  trace of new"]);
     r.act(Action::CopyLogs);
-    assert_eq!(r.effects(), vec![Effect::CopyText(file[2..].join("\n"))]);
-
-    // the window is closed and opened again
-    let mut again = Rig::logged_in(vec![]);
-    again.c.model.prefs = saved.clone();
-    load(&mut again, &file);
-    assert_eq!(again.m().logs, file[2..]);
+    assert_eq!(
+        r.effects(),
+        vec![Effect::CopyText("new\n  trace of new".into())]
+    );
 }
 
 #[test]
@@ -3232,6 +3206,15 @@ fn load_from_files(r: &mut Rig, dir: &std::path::Path) {
     );
 }
 
+/// "Clear logs", carried out on `dir` as the agent does it.
+fn clear_on_agent(r: &mut Rig, dir: &std::path::Path) {
+    r.mark();
+    r.act(Action::ClearLogs);
+    assert_eq!(r.sent(), vec![RequestBody::ClearLogs]);
+    telefs_agent::logging::clear(dir).unwrap();
+    r.reply(|b| *b == RequestBody::ClearLogs, Ok(ResponseBody::Ack));
+}
+
 /// Regression (owner, 1.2): "Clear logs" only hid the lines on screen, and "Refresh" brought back
 /// the older ones that had not fitted on it.
 #[test]
@@ -3265,7 +3248,7 @@ fn clearing_deletes_every_logged_line_not_only_those_on_screen() {
     let mut r = Rig::logged_in(vec![]);
     load_from_files(&mut r, dir.path());
     assert_eq!(r.m().logs, today[50..]);
-    r.act(Action::ClearLogs);
+    clear_on_agent(&mut r, dir.path());
     load_from_files(&mut r, dir.path());
     assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
 
@@ -3281,15 +3264,29 @@ fn clearing_deletes_every_logged_line_not_only_those_on_screen() {
 }
 
 #[test]
-fn clearing_removes_only_what_was_shown() {
-    let shown = "2000-01-01T00:00:00.000000Z  INFO shown";
-    // logged before the click, but never on screen
-    let unseen = "2000-01-01T00:00:01.000000Z  INFO unseen";
+fn a_clear_the_agent_could_not_do_is_reported_and_the_log_comes_back() {
     let mut r = Rig::logged_in(vec![]);
-    load_logs(&mut r, &[shown]);
+    load_logs(&mut r, &["kept"]);
     r.act(Action::ClearLogs);
-    load_logs(&mut r, &[shown, unseen]);
-    assert_eq!(r.m().logs, vec![unseen.to_string()]);
+    r.reply(
+        |b| *b == RequestBody::ClearLogs,
+        Err(ReplyError::Server(ErrorBody::new(
+            ErrorCode::Internal,
+            "the log files could not be cleared",
+        ))),
+    );
+    assert_eq!(r.m().toasts.len(), 1);
+    // the next automatic update, with no "Refresh" and no reopening of the page
+    r.c.model.page = Page::About;
+    r.mark();
+    r.advance(10.0);
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: vec!["kept".into()],
+        }),
+    );
+    assert_eq!(r.m().logs, ["kept"]);
 }
 
 #[test]
@@ -3344,10 +3341,10 @@ fn a_cleared_log_stays_empty_until_the_user_asks() {
     answer(&mut r);
     assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
 
-    // "Refresh": the line never shown is there, and the log updates by itself again
+    // "Refresh": what the agent has is shown, and the log updates by itself again
     r.act(Action::LoadLogs);
     answer(&mut r);
-    assert_eq!(r.m().logs, vec![older.to_string()]);
+    assert_eq!(r.m().logs, vec![older.to_string(), shown.to_string()]);
     r.mark();
     r.advance(10.0);
     assert!(asked(&mut r));

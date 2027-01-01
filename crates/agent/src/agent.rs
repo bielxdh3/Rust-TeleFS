@@ -6887,6 +6887,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             body @ Diagnostics { .. } => Ok(ResponseBody::Logs {
                 lines: logging::diagnostics(&self.paths.logs_dir(), &body),
             }),
+            ClearLogs => match logging::clear(&self.paths.logs_dir()) {
+                Ok(()) => Ok(ResponseBody::Ack),
+                Err(e) => {
+                    tracing::warn!("logs not cleared: {e}");
+                    Err(err(
+                        ErrorCode::Internal,
+                        "the log files could not be cleared",
+                    ))
+                }
+            },
             Subscribe => Ok(ResponseBody::Subscribed), // answered by the server loop itself
             Shutdown => {
                 self.prepare_shutdown().await?;

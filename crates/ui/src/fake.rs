@@ -717,7 +717,11 @@ impl FakeAgent {
                     drive,
                 })
             }
-            Diagnostics { max_lines, .. } => {
+            ClearLogs => {
+                s.logs.clear();
+                Ok(ResponseBody::Ack)
+            }
+            Diagnostics { max_lines } => {
                 let n = s.logs.len().saturating_sub(max_lines as usize);
                 Ok(ResponseBody::Logs {
                     lines: s.logs[n..].to_vec(),
