@@ -103,6 +103,24 @@ mod tests {
         assert!(form(&"a".repeat(256), 1).validate(false).is_err());
     }
 
+    /// A login pasted with the address would be shown in the window and in `Debug`; a port there
+    /// would cut every connection, as a server nobody can reach.
+    #[test]
+    fn a_login_or_a_port_in_the_server_field_is_refused() {
+        for host in ["person:word@proxy.example", "person@proxy.example"] {
+            for used in [true, false] {
+                assert!(form(host, 1080).validate(used).is_err(), "{host} {used}");
+            }
+        }
+        for host in ["proxy.example:1080", "10.0.0.1:1080", "[::1]:1080"] {
+            let why = form(host, 1080).validate(true).unwrap_err();
+            assert!(why.contains("port"), "{host}: {why}");
+        }
+        for host in ["::1", "[2001:db8::1]", "fe80::1%12", " [::1] "] {
+            assert_eq!(form(host, 1080).validate(true), Ok(()), "{host}");
+        }
+    }
+
     #[test]
     fn the_wire_check_follows_the_switch_and_the_test_always_checks() {
         let mut typed = form("", 0);

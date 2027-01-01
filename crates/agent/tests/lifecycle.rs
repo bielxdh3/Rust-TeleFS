@@ -11953,6 +11953,109 @@ async fn files_not_sent_yet_are_announced_and_do_not_block_deleting() {
     assert!(!fx.paths.drive_dir(&d.id).exists());
 }
 
+/// A drive with a file that is only on this PC, unmounted.
+async fn drive_with_unsent_file(fx: &Fx) -> String {
+    let d = add(&fx.agent, "v", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaferPowerLoss,
+            buffer_limit_mb: DEFAULT_WRITE_BUFFER_MB,
+            upload_part_size_mb: None,
+        },
+    )
+    .await;
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    fx.transport
+        .fail_next("save_file_part", 1000, TgError::Io("offline".into()));
+    write_file(&volume, "/pending.bin", b"only on this PC").await;
+    drop(volume);
+    unmount(fx, &d.id).await;
+    d.id
+}
+
+/// Telegram cannot tell a channel that is gone from one of another account, so files that were
+/// never sent are not dropped on the first press.
+#[tokio::test]
+async fn unsent_files_are_not_dropped_for_a_channel_this_account_cannot_see() {
+    let fx = fixture(fast(), true).await;
+    let id = drive_with_unsent_file(&fx).await;
+    // to this account the channel is not there
+    fx.transport
+        .delete_channel(channel_of(&fx, &id))
+        .await
+        .unwrap();
+
+    // a dialog opened again warns again
+    for _ in 0..2 {
+        delete_info(&fx, &id).await;
+        let message = refusal(&fx, delete(&id, "v")).await;
+        assert!(message.contains("Nothing was deleted"), "{message}");
+        assert!(fx.paths.volume_dir(&id).exists());
+        assert_eq!(load_drives(&fx.paths.drives_file()).unwrap().len(), 1);
+    }
+
+    // asked again after having read it
+    ok(&fx.agent, delete(&id, "v")).await;
+    assert!(!fx.paths.drive_dir(&id).exists());
+}
+
+/// A folder of one drive may keep its files in another drive's own channel.
+#[tokio::test]
+async fn a_channel_another_drive_keeps_folder_files_in_is_not_deleted() {
+    let fx = fixture(fast(), true).await;
+    let target = add(&fx.agent, "target", "X:").await;
+    let borrower = add(&fx.agent, "borrower", "Y:").await;
+    mount(&fx.agent, &target.id).await;
+    unmount(&fx, &target.id).await;
+    let channel = channel_of(&fx, &target.id);
+    let chat_id = fx
+        .transport
+        .list_dialogs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|dialog| dialog.channel == Some(channel))
+        .unwrap()
+        .id;
+    mount(&fx.agent, &borrower.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Shared").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: borrower.id.clone(),
+            folder: "/Shared".into(),
+            chat_id: Some(chat_id),
+        },
+    )
+    .await;
+    drop(volume);
+    unmount(&fx, &borrower.id).await;
+
+    let message = refusal(&fx, delete(&target.id, "target")).await;
+
+    assert!(message.contains("borrower"), "{message}");
+    assert_eq!(fx.transport.calls("delete_channel"), 0);
+    assert_kept(&fx, &target.id, channel).await;
+}
+
+/// The answer can be lost after Telegram did delete the channel.
+#[tokio::test]
+async fn a_lost_answer_does_not_claim_the_channel_is_still_there() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    fx.transport
+        .fail_next("delete_channel", 1, TgError::Io("reset".into()));
+    let error = fx.agent.handle(delete(&d.id, "v")).await.unwrap_err();
+    assert!(
+        error.message.contains("Nothing on this PC was deleted"),
+        "{}",
+        error.message
+    );
+}
+
 // --- speed limits -------------------------------------------------------------------------------
 
 async fn speed_limits(a: &Ag) -> SpeedSettings {

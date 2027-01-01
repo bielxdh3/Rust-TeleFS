@@ -7824,6 +7824,34 @@ mod tests {
         harness.get_by_label("No log lines loaded.");
     }
 
+    /// With the recommendation on top, the sign-in screen is taller than the smallest window.
+    #[test]
+    fn the_sign_in_screen_scrolls_to_its_end_in_the_smallest_window() {
+        for lang in [Lang::EnUs, Lang::PtBr] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.auth = Some(AuthInfo::LoggedOut);
+            state.model.telegram_unreachable = true;
+            state.model.proxy = Some(Default::default());
+            let link = match lang {
+                Lang::PtBr => "Configurações de proxy",
+                _ => "Proxy settings",
+            };
+            let mut harness = harness_for(state, vec2(860.0, 620.0));
+            harness.hover_at(egui::pos2(430.0, 500.0));
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(20);
+            let bottom = harness.get_by_label(link).rect().bottom();
+            assert!(bottom <= 620.0, "{lang:?}: the link ends at {bottom}");
+        }
+    }
+
     fn speed_settings(
         lang: Lang,
         speed: Option<telefs_ipc::speed::SpeedSettings>,

@@ -4039,6 +4039,26 @@ fn an_older_agent_is_explained_in_the_delete_dialog() {
     assert_eq!(r.m().delete_wait(), None);
 }
 
+#[test]
+fn signing_in_puts_the_proxy_card_away() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    r.act(Action::OpenProxy);
+    assert!(r.m().proxy_panel);
+    r.event(Event::Auth(AuthInfo::LoggedIn));
+    // so that the next sign-out starts at the sign-in screen
+    assert!(!r.m().proxy_panel);
+}
+
+#[test]
+fn a_speed_limit_that_cannot_be_saved_is_said_in_the_persons_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    assert_eq!(
+        super::localized_message("could not save the speed limits: denied"),
+        "não foi possível salvar os limites de velocidade: denied"
+    );
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
 // --- speed limits -------------------------------------------------------------------------------
 
 fn limits(upload_on: bool, upload: u64) -> telefs_ipc::speed::SpeedSettings {
