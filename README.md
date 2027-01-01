@@ -63,7 +63,7 @@ It is an independent rewrite, written entirely in Rust, including the native int
 | Drive in File Explorer | **Yes** | Yes | No (own window; WebDAV optional) |
 | Own Telegram API key | Not needed with the official installer | You create and enter one | You create and enter one |
 
-Based on the public pages and source code of each project on 31 December 2026. Speed was not compared. RAM: median of 3 runs on a GitHub-hosted Windows machine, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2.
+Based on the public pages and source code of each project on 31 December 2026. Speed was not compared. RAM: median of 3 runs on a GitHub-hosted Windows machine, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2. In the same test, reserved memory (private bytes), which is not the same as RAM in use, was higher for TeleFS: 302 MB, against 139 MB for Tele2Drive and 123 MB for Telegram Drive.
 
 ## How it works
 

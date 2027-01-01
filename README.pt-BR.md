@@ -63,7 +63,7 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 | Unidade no Explorador de Arquivos | **Sim** | Sim | Não (janela própria; WebDAV opcional) |
 | Chave de API do Telegram | Dispensada no instalador oficial | Você cria e informa | Você cria e informa |
 
-Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada. RAM: mediana de 3 execuções numa máquina Windows do GitHub, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2.
+Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada. RAM: mediana de 3 execuções numa máquina Windows do GitHub, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2. No mesmo teste, a memória reservada (bytes privados), que não é o mesmo que RAM em uso, foi maior no TeleFS: 302 MB, contra 139 MB do Tele2Drive e 123 MB do Telegram Drive.
 
 ## Como funciona
 
