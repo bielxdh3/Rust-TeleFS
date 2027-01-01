@@ -196,3 +196,58 @@ fn settings_are_kept_and_never_printed() {
     assert!(printed.contains("proxy.example"));
     assert!(!printed.contains("ana") && !printed.contains("hunter2"));
 }
+
+/// A proxy that takes one connection and never closes it, whatever the other side does.
+async fn never_closes() -> ProxySettings {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.read_exact(&mut [0; 3]).await.unwrap();
+        stream.write_all(&[5, 0]).await.unwrap();
+        stream.read_exact(&mut [0; 10]).await.unwrap();
+        stream
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+        drop(stream);
+    });
+    ProxySettings {
+        enabled: true,
+        host: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_that_never_closes_does_not_keep_a_connection_the_client_ended() {
+    let relay = Relay::start(never_closes().await).unwrap();
+    let mut stream = through(&relay, V4).await.unwrap();
+    stream.shutdown().await.unwrap();
+    assert!(closed(&mut stream).await.is_empty());
+}
+
+/// Looking one of these up would send what was pasted, password and all, to the name server.
+#[tokio::test]
+async fn a_server_field_that_is_not_a_server_is_never_looked_up() {
+    for host in [
+        "ana:hunter2@proxy.example",
+        "socks5://proxy.example",
+        "proxy.example:1080:ana:hunter2",
+        "proxy.example:1080",
+    ] {
+        let settings = ProxySettings {
+            enabled: true,
+            host: host.into(),
+            port: 1080,
+            ..Default::default()
+        };
+        assert_eq!(
+            Relay::start(settings).err(),
+            Some(ProxyError::Unreachable),
+            "{host}"
+        );
+    }
+}
