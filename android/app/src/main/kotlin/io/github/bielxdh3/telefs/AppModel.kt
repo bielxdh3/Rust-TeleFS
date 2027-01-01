@@ -203,6 +203,10 @@ data class AppState(
     /** False until the bin was read once: only then is an empty list really empty. */
     val trashRead: Boolean = false,
     val emptyingTrash: Boolean = false,
+    /** The "Archived" screen, while it is on screen. */
+    val archive: ArchiveView? = null,
+    /** Something of the person's own holds the archive's name: nothing can be archived. */
+    val archiveTaken: Boolean = false,
     val downloads: List<Download> = emptyList(),
     /** The open drive's starred files and folders, and the files opened on it. */
     val stars: List<Int> = emptyList(),

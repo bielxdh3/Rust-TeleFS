@@ -956,6 +956,50 @@ class RealAccountTest {
         model.deleteFolder()
     }
 
+    private fun nodeNamed(name: String) = drive.nodes.values.single { it.name == name }
+
+    @Test
+    fun archivingOnARealDriveMovesTheFolderAndHidesIt() {
+        drive.mkdir(1uL, "A")
+        onTheDrive()
+
+        model.archive(setOf(state.entries.single { it.name == "A" }.id))
+
+        assertEquals(emptyList<String>(), names())
+        assertEquals(nodeNamed(".Archive").id, nodeNamed("A").parent)
+    }
+
+    @Test
+    fun aDriveThatOnlyReadsHereArchivesNothing() {
+        drive.mkdir(1uL, "A")
+        registry.synced = SyncState.READ_ONLY
+        onTheDrive()
+
+        model.archive(setOf(state.entries.single { it.name == "A" }.id))
+
+        assertEquals(listOf("A"), drive.nodes.values.map { it.name })
+    }
+
+    @Test
+    fun aFolderAFileIsStillBeingSentIntoSurvivesTheMergeIntoTheArchive() {
+        val archive = drive.mkdir(1uL, ".Archive").id
+        drive.mkdir(archive, ".telefs-archive")
+        val there = drive.mkdir(archive, "A").id
+        val folder = drive.mkdir(1uL, "A").id
+        val inner = drive.mkdir(folder, "inner").id
+        val sends = FakeSends()
+        sends.kept = listOf(SavedSend("new", folder.toInt(), "big.mp4", 1, "src", stopped = true))
+        val sending = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, sends = sends)
+        login.stored = LoginState.LoggedIn
+        sending.start()
+        sending.createDrive()
+
+        sending.archive(setOf(folder.toInt()))
+
+        assertEquals(there, drive.nodes.getValue(inner).parent)
+        assertEquals(1uL, drive.nodes.getValue(folder).parent)
+    }
+
     @Test
     fun theDriveIsSyncedWhenOpenedAndAfterEachChange() {
         onTheDrive()

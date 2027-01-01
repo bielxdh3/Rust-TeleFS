@@ -39,6 +39,14 @@ private class SavedDrive : BackupDrive {
         entries.replaceAll { if (it.name == name) it.copy(parent = into) else it }
     }
 
+    /** As archiving does: the file or folder keeps its number and goes under the marked ".Archive". */
+    fun archive(name: String) {
+        entry(null, ".Archive", folder = true, size = 0)
+        val into = entries.last().id
+        entry(into, ".telefs-archive", folder = true, size = 0)
+        entries.replaceAll { if (it.name == name) it.copy(parent = into) else it }
+    }
+
     fun paths(): List<String> = entries.filter { !it.isFolder }.map { path(it) }.sorted()
 
     private fun path(entry: Entry): String =
@@ -278,5 +286,39 @@ class BackupTest {
 
         assertEquals(0, runBlocking { Backup(phone, Ledger()).run(camera, drive) })
         assertEquals(listOf("Backup/Camera/a.jpg"), drive.paths())
+    }
+
+    @Test
+    fun anArchivedFileIsNotSentAgainEvenWithTheRecordLost() {
+        phone.put("a.jpg", 10)
+        run()
+        drive.archive("Backup")
+
+        assertEquals(0, runBlocking { Backup(phone, Ledger()).run(camera, drive) })
+        assertEquals(listOf(".Archive/Backup/Camera/a.jpg"), drive.paths())
+    }
+
+    @Test
+    fun anArchivedFileIsNotProofForDeletingAnOriginalNeverSent() {
+        phone.put("a.jpg", 10)
+        run()
+        drive.archive("Backup")
+        drive.confirmed = true
+
+        val lost = Ledger()
+        repeat(2) { runBlocking { Backup(phone, lost).run(camera.copy(move = true), drive) } }
+
+        assertEquals(emptyList<String>(), phone.deleted)
+    }
+
+    @Test
+    fun aPhoneFolderNamedLikeTheArchiveDoesNotGoIntoIt() {
+        drive.createFolder(null, "x")
+        drive.archive("x")
+        phone.put("a.jpg", 10)
+
+        runBlocking { Backup(phone, NoBackups).run(camera.copy(name = ".Archive"), drive, root = null) }
+
+        assertEquals(listOf(".Archive (2)/a.jpg"), drive.paths())
     }
 }
