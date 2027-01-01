@@ -994,10 +994,11 @@ class AppModel(
                     download.cancel.close()
                 }
         }
+        // Not allowed to run: the empty document goes, as for any save that fails.
+        val refused: suspend (java.io.OutputStream) -> Unit = { throw java.io.IOException("Not allowed") }
         saving(-1, document, download.plan.name to total) {
             try {
-                // Not allowed to run: the empty document goes, as for any save that fails.
-                save(if (ticket == null) { _ -> throw java.io.IOException("Not allowed") } else write)
+                save(if (ticket == null) refused else write)
             } finally {
                 if (ticket != null) endJob(ticket, JobEnd.Closed.takeUnless { scope.isActive })
             }
