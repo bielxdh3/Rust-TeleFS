@@ -10126,6 +10126,8 @@ async fn the_next_page_of_versions_goes_on_where_the_last_one_ended() {
     let mut rules = vol.version_rules().unwrap();
     rules.on = true;
     rules.minutes_apart = 0;
+    // no limit per file: this needs more versions of one file than a page holds
+    rules.per_file = 0;
     vol.set_version_rules(&rules).unwrap();
     write_file(&vol, "/a.txt", b"one").await;
     settled(&fx.agent, &id).await;

@@ -7,6 +7,9 @@ use telefs_ipc::protocol::{VERSIONS_PAGE, VersionItem};
 /// The largest number the fields take, as on the phone.
 const MOST: u32 = 999_999;
 
+/// [`VersionsView::ask`]: the version waiting for a yes, and whether to restore it.
+type Ask = Option<(u64, bool)>;
+
 pub(super) fn dialog(
     ui: &mut egui::Ui,
     view: &mut VersionsView,
@@ -22,8 +25,8 @@ pub(super) fn dialog(
         return;
     }
     // the page shown last, and what was being asked: the scroll and the keyboard follow them
-    let paged = ui.id().with("versions-page");
-    let asking = ui.id().with("versions-asking");
+    let paged = ui.scope_id().with("versions-page");
+    let asking = ui.scope_id().with("versions-asking");
     if view.saved.is_none() || view.list.is_none() {
         ui.data_mut(|data| data.remove_temp::<u64>(paged));
     }
@@ -133,7 +136,7 @@ fn number_row(ui: &mut egui::Ui, label: &str, value: &mut u32, least: u32, unit:
 fn row(
     ui: &mut egui::Ui,
     entry: &VersionItem,
-    (ask, asked): (Option<(u64, bool)>, Option<(u64, bool)>),
+    (ask, asked): (Ask, Ask),
     busy: bool,
     show_change: bool,
     actions: &mut Vec<Action>,
