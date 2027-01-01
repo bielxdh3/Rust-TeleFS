@@ -20,17 +20,18 @@ pub(crate) fn routed_into(routing: &RemoteRouting, channel: i64) -> bool {
         .any(|used| used.id == channel)
 }
 
-/// What the latest list of another drive says. `opened`: this device has had that drive open, so
-/// its own record of the routes counts too. An encrypted list publishes no routes in clear.
+/// What the latest list of another drive says. `known_here`: this device has had that drive open
+/// and the list is no newer than the one it last restored or published, so its own record of the
+/// routes counts too. An encrypted list publishes no routes in clear.
 pub(crate) fn published_use(
     head: Option<&Head>,
-    opened: bool,
+    known_here: bool,
     channel: i64,
     name: &str,
 ) -> OtherUse {
     match head {
         Some(head) if routed_into(&head.routing, channel) => OtherUse::Used(name.to_owned()),
-        Some(head) if head.encrypted && !opened && head.routing == RemoteRouting::default() => {
+        Some(head) if head.encrypted && !known_here && head.routing == RemoteRouting::default() => {
             OtherUse::Unknown
         }
         _ => OtherUse::Unused,
