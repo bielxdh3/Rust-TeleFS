@@ -2034,9 +2034,8 @@ impl<S: RemoteStorage> Volume<S> {
         let write = self.write_until(h, offset, data, &stop, &mut applied, &mut partial);
         let result = stoppable(token, &stop, write).await;
         if token.is_cancelled() && result.is_err() {
-            // A direct copy whose request Windows gave up on is interrupted: it is gone, and
-            // what it sent is kept. The person's cancel deletes the file or says so.
-            if self.direct_interrupt_node(*id.as_ref().map_err(|_| CoreError::Cancelled)?) {
+            // a direct copy given up is gone whole
+            if self.direct_cancel_node(*id.as_ref().map_err(|_| CoreError::Cancelled)?) {
                 return Err(CoreError::Cancelled);
             }
             if applied > 0 {
@@ -2221,11 +2220,14 @@ impl<S: RemoteStorage> Volume<S> {
             copy.check()?;
             return room.await; // an ordinary file from here on
         }
-        tokio::select! {
+        copy.waiting(true); // what others free counts as progress meanwhile
+        let result = tokio::select! {
             biased;
             () = copy.stopped() => copy.check(),
             r = room => r,
-        }
+        };
+        copy.waiting(false);
+        result
     }
 
     /// [`Volume::fetch_blocks`], which a writer stops waiting for once it is stopped: the

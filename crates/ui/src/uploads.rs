@@ -15,7 +15,7 @@ use egui::{
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
-    DirectWait, DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UPLOAD_PACK_PAGE,
+    DriveId, DriveInfo, DriveUploadProgress, RECENT_FINISHED_MS, UPLOAD_PACK_PAGE,
     UploadFileProgress, UploadFileState, UploadPack, UploadThroughputSample, UploadTotals,
     WriteMode,
 };
@@ -321,10 +321,6 @@ impl UploadsState {
                 {
                     file.bytes_sent = file.bytes_sent.max(previous.bytes_sent);
                 }
-                // what an earlier try left on Telegram is done, and was never sent now
-                if let Some(direct) = file.direct {
-                    file.bytes_sent = file.bytes_sent.max(direct.resumed_bytes);
-                }
                 if is_active(file.state) {
                     self.session.insert(key.clone());
                 }
@@ -609,25 +605,7 @@ fn percent(file: &UploadFileProgress) -> u32 {
     }
 }
 
-/// Why a direct copy is not moving, while it is still going on.
-fn direct_wait(file: &UploadFileProgress) -> Option<(String, Option<u64>)> {
-    let direct = file.direct.filter(|_| is_active(file.state))?;
-    let reason = match direct.wait? {
-        DirectWait::Telegram => "Telegram asked to wait",
-        DirectWait::Network => "Waiting for the internet",
-        DirectWait::Paused => "Paused",
-        DirectWait::OtherCopies => "Waiting behind other copies",
-    };
-    Some((tr(reason).into_owned(), direct.wait_secs_left))
-}
-
 fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
-    if let Some((reason, left)) = direct_wait(file) {
-        return match left {
-            Some(left) => trf("{} · gives up in {}", &[reason, format_duration(left)]),
-            None => reason,
-        };
-    }
     match effective_state(file) {
         UploadFileState::Sending => {
             let step = step_states(file)
@@ -2479,9 +2457,6 @@ fn file_row(
                         .truncate(),
                     );
                 });
-                if file.direct.is_some() {
-                    widgets::badge(ui, "Direct", widgets::Tone::Accent);
-                }
                 caption(ui, &status_line(file, now_ms), TEXT_CAPTION, tones.muted);
                 ui.add_space(10.0);
             });
@@ -2489,15 +2464,7 @@ fn file_row(
     });
     let rect = content.response.rect;
     let response = ui.interact(rect, row_id(ui, key), Sense::click());
-    // the reason, never the running clock: a screen reader would repeat the row every second
-    let mut name = file.name.clone();
-    if file.direct.is_some() {
-        name = format!("{name}, {}", tr("Direct"));
-        if let Some((reason, _)) = direct_wait(file) {
-            name = format!("{name}, {reason}");
-        }
-    }
-    response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, name.as_str()));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, file.name.as_str()));
     let response = response.on_hover_text(file.name.as_str());
     let (fill, stroke) = row_style(selected, response.hovered(), response.has_focus(), tones);
     ui.painter().set(
@@ -2606,9 +2573,6 @@ fn detail_header(
         .truncate(),
     )
     .on_hover_text(file.name.as_str());
-    if file.direct.is_some() {
-        widgets::badge(ui, "Direct", widgets::Tone::Accent);
-    }
     let cancel_label = if detail.canceling {
         "Cancelling..."
     } else {

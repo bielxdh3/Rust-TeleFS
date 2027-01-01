@@ -43,8 +43,6 @@ struct State {
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
     logs: Vec<String>,
-    /// The simulated direct copy of each drive.
-    direct: BTreeMap<DriveId, UploadFileProgress>,
     started: Instant,
     qr_serial: u32,
     next_message: i32,
@@ -134,7 +132,6 @@ impl FakeAgent {
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
             logs: vec!["agent started (fake)".into()],
-            direct: BTreeMap::new(),
             started: Instant::now(),
             qr_serial: 0,
             next_message: 100,
@@ -405,7 +402,6 @@ impl FakeAgent {
                 d.state = DriveState::Stopped;
                 d.mounted_at = None;
                 let d = d.clone();
-                s.direct.remove(&drive);
                 Ok(self.changed(&d))
             }
             AuthStatus => Ok(ResponseBody::Auth(s.auth.clone())),
@@ -457,7 +453,6 @@ impl FakeAgent {
                         d.mounted_at = None;
                     }
                 }
-                s.direct.clear();
                 s.imported_chats.clear();
                 s.folder_channels.clear();
                 Ok(self.set_auth(&mut s, AuthInfo::LoggedOut))
@@ -469,61 +464,19 @@ impl FakeAgent {
                     .filter(|(id, _)| drive.as_ref().is_none_or(|d| d == *id))
                     .map(|(id, t)| DriveTransfers {
                         drive: id.clone(),
-                        stats: TransferInfo {
-                            direct_copies: u64::from(s.direct.contains_key(id)),
-                            ..*t
-                        },
+                        stats: *t,
                     })
                     .collect(),
             }),
-            UploadProgress { drive } => Ok(ResponseBody::UploadProgress {
-                drives: s
-                    .direct
-                    .iter()
-                    .filter(|(id, _)| drive.as_ref().is_none_or(|d| d == *id))
-                    .map(|(id, file)| DriveUploadProgress {
-                        drive: id.clone(),
-                        stats: TransferInfo {
-                            direct_copies: 1,
-                            ..TransferInfo::default()
-                        },
-                        files: vec![file.clone()],
-                        // what an earlier try sent is not speed
-                        sample: UploadThroughputSample {
-                            sampled_at_ms: unix_now() * 1_000,
-                            bytes_per_sec: 0,
-                        },
-                        confirmed_today: 0,
-                        telegram_wait_secs: 0,
-                        omitted: Default::default(),
-                        transfer_since_ms: None,
-                        packs: Vec::new(),
-                    })
-                    .collect(),
-            }),
+            UploadProgress { .. } => Ok(ResponseBody::UploadProgress { drives: vec![] }),
             UploadPackFiles { pack, offset, .. } => Ok(ResponseBody::UploadPackFiles {
                 pack,
                 offset,
                 total: 0,
                 files: vec![],
             }),
-            SetUploadPaused {
-                drive,
-                node,
-                paused,
-                ..
-            } => {
+            SetUploadPaused { drive, .. } => {
                 Self::find(&mut s, &drive)?;
-                if let Some(file) = s.direct.get_mut(&drive).filter(|f| f.node == node) {
-                    file.state = if paused {
-                        UploadFileState::Paused
-                    } else {
-                        UploadFileState::Sending
-                    };
-                    if let Some(direct) = &mut file.direct {
-                        direct.wait = paused.then_some(DirectWait::Paused);
-                    }
-                }
                 Ok(ResponseBody::Ack)
             }
             CancelAllUploads { drive } => {
@@ -554,9 +507,6 @@ impl FakeAgent {
                 ..
             } => {
                 Self::find(&mut s, &drive)?;
-                if s.direct.get(&drive).is_some_and(|f| f.node == node) {
-                    s.direct.remove(&drive);
-                }
                 Ok(ResponseBody::UploadCancelled {
                     node,
                     publication_id,
@@ -678,11 +628,6 @@ impl FakeAgent {
             SetDirectUpload { drive, on } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.direct_upload = on;
-                // there is no Explorer here: a copy starts at once, part of it already sent
-                if on && s.drives[i].state == DriveState::Mounted {
-                    s.transfers.entry(drive.clone()).or_default();
-                    s.direct.insert(drive, direct_copy());
-                }
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),
@@ -915,31 +860,6 @@ impl FakeAgent {
             Subscribe => Ok(ResponseBody::Subscribed),
             Shutdown => Ok(ResponseBody::Ack),
         }
-    }
-}
-
-fn direct_copy() -> UploadFileProgress {
-    UploadFileProgress {
-        node: 900,
-        publication_id: [9; 16],
-        path: "/video.mkv".into(),
-        name: "video.mkv".into(),
-        size: 2 * GB,
-        part_size_bytes: 32 << 20,
-        total_parts: 60,
-        confirmed_parts: 15,
-        in_flight_parts: 4,
-        started_at_ms: Some(unix_now() * 1_000),
-        finished_at_ms: None,
-        bytes_sent: GB / 2,
-        state: UploadFileState::Sending,
-        retries: 0,
-        error: None,
-        direct: Some(DirectTransfer {
-            wait: None,
-            wait_secs_left: None,
-            resumed_bytes: GB / 2,
-        }),
     }
 }
 
