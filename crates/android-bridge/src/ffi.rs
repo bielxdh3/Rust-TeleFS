@@ -1232,6 +1232,8 @@ impl TelegramSecretStore for SecretStoreAdapter {
 pub struct AndroidBackend {
     login: Arc<Login>,
     drives: Arc<DriveRegistry>,
+    pub(crate) transport: Arc<GrammersTransport>,
+    pub(crate) secrets: Arc<dyn TelegramSecretStore>,
 }
 
 #[cfg(feature = "grammers")]
@@ -1269,11 +1271,17 @@ impl AndroidBackend {
         let login = Login::wrap(login::Login::new(
             transport.clone(),
             credentials,
-            secrets,
+            secrets.clone(),
             clock,
         ));
-        let drives = DriveRegistry::wrap(drives::Registry::new(data_dir, transport, device));
-        Ok(Arc::new(Self { login, drives }))
+        let drives =
+            DriveRegistry::wrap(drives::Registry::new(data_dir, transport.clone(), device));
+        Ok(Arc::new(Self {
+            login,
+            drives,
+            transport,
+            secrets,
+        }))
     }
 
     pub fn login(&self) -> Arc<Login> {

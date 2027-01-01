@@ -1334,6 +1334,10 @@ class AppModel(
 
     fun applySpeedLimits(prefs: SharedPreferences) = storage { repository.applySpeedLimits(prefs) }
 
+    val proxies get() = repository.proxies
+
+    fun saveProxy(proxy: Proxy) = storage { repository.proxies.save(proxy) }
+
     /** Changing the cache deletes files: not on the main thread. */
     private fun storage(act: () -> Unit) {
         scope.launch { withContext(io) { runCatching(act) } }
