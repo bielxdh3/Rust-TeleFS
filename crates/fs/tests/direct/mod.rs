@@ -241,16 +241,19 @@ fn a_write_answered_long_after_and_after_a_cancel_completes_once() {
         let path = path.clone();
         move || {
             let mut file = fs::File::create(path).unwrap();
-            let _ = tx.send(file.write_all(b"held"));
+            let began = Instant::now();
+            let _ = tx.send((file.write_all(b"held"), began.elapsed()));
         }
     });
     wait_held(&mut fx, 1);
     // SAFETY: the thread handle is valid until the handle is dropped.
-    unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
+    let cancelled = unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
     std::thread::sleep(Duration::from_secs(75));
-    assert!(running(&written), "the write ended with no answer");
+    if let Ok((ended, after)) = written.try_recv() {
+        panic!("ended with no answer: {ended:?} after {after:?}, CancelSynchronousIo={cancelled}");
+    }
     fx.ask("release 0", "RELEASED");
-    done(&written).unwrap();
+    done(&written).0.unwrap();
     writer.join().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"held");
     assert!(fx.finish().0);

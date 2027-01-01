@@ -353,9 +353,9 @@ fn file_operation(source: &[u16], into: &[u16], moving: bool, flags: u32) -> Str
             }
         }
         let set_flags: SetFlags = method(op, 5);
-        let transfer: Transfer = method(op, if moving { 13 } else { 15 });
-        let perform: Perform = method(op, 20);
-        let aborted: Aborted = method(op, 21);
+        let transfer: Transfer = method(op, if moving { 14 } else { 16 });
+        let perform: Perform = method(op, 21);
+        let aborted: Aborted = method(op, 22);
         set_flags(op, flags);
         let queued = transfer(op, from, to, std::ptr::null(), std::ptr::null_mut());
         if queued < 0 {
