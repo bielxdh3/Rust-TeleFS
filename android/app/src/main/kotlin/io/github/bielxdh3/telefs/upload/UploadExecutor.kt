@@ -12,7 +12,7 @@ interface UploadExecutor {
 
     /**
      * `Drive.run_uploads`: one pass over every job that is due. Cancelling the coroutine must cancel
-     * the bridge's `Cancellation`, which requeues what was on its way. False: [maySend] said no.
+     * the bridge's `Cancellation`, which requeues what was on its way. False: [maySend] said no, or the drive is held.
      */
     suspend fun runUploads(maySend: () -> Boolean): Boolean
 

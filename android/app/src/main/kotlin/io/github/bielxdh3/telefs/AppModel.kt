@@ -1311,6 +1311,8 @@ class AppModel(
                 // Out of reach says nothing new about the drive's file list.
                 val newerDrive = savedByNewer(synced.exceptionOrNull()) || synced.isFailure && state.newerDrive
                 set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, newerDrive = newerDrive, catalogError = failed, trash = trash, trashRead = trashRead))
+                // The service leaves a drive held by a newer list: what is queued starts again.
+                if (synced.isSuccess) foregrounded()
                 dropMovedOut()
                 // On its own only off mobile data.
                 if (!metered()) keepMarked()
