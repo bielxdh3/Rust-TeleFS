@@ -20,8 +20,8 @@ class UnzipTest {
     private val unzip = Unzipper()
 
     private fun extract(zip: File, chosen: Set<Int>? = null, room: Long = Long.MAX_VALUE, name: String = "notes.zip"): Unzipping {
-        unzip.start(name)
-        runBlocking { unzip.run({ FileArchive(zip) }, drive, null, chosen) { room } }
+        val extraction = unzip.start(name)
+        runBlocking { unzip.run(extraction, { FileArchive(zip) }, drive, null, chosen) { room } }
         return unzip.state!!
     }
 
