@@ -75,13 +75,13 @@ data class Playback(val queue: PlayQueue, val loaded: Int, val playing: Boolean 
     val pending get() = queue.current != loaded
 }
 
-internal val AUDIO = setOf("mp3", "m4a", "ogg", "wav", "flac")
-internal val VIDEO = setOf("mp4", "webm", "mkv", "3gp")
+internal val AUDIO = setOf("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac")
+internal val VIDEO = setOf("mp4", "m4v", "mov", "webm", "mkv", "3gp")
 
 /** True for audio, false for video, null for what is not played here. */
 private fun audio(name: String): Boolean? {
     val extension = name.substringAfterLast('.', "").lowercase()
-    return if (extension in PLAYABLE) extension in AUDIO else null
+    return if (extension in AUDIO) true else if (extension in VIDEO) false else null
 }
 
 /** The files of [file]'s kind in its folder, in the order the screen shows them. */
