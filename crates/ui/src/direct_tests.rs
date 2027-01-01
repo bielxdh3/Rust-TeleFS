@@ -540,3 +540,26 @@ fn the_errors_of_a_direct_copy_are_said_in_both_languages() {
         "O drive fica somente para leitura até o login ser confirmado"
     );
 }
+
+#[test]
+fn the_notice_of_a_file_that_left_direct_mode_is_said_in_both_languages() {
+    for (lang, words) in [
+        (
+            Lang::EnUs,
+            "film.mkv was not written from start to end, so it is sent in the background instead of directly.",
+        ),
+        (
+            Lang::PtBr,
+            "film.mkv não foi gravado do começo ao fim, então é enviado em segundo plano em vez de direto.",
+        ),
+    ] {
+        let mut state = ui(lang);
+        crate::i18n::set_lang(lang);
+        state.model.handle(Incoming::Event(Event::Notice {
+            drive: Some("a".into()),
+            message: format!("{DIRECT_LEFT}film.mkv"),
+        }));
+        let harness = window(state);
+        assert!(shows(&harness, words), "{words}");
+    }
+}
