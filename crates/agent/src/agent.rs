@@ -62,6 +62,8 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod recovery;
+
 type Vol<T> = Volume<TelegramStorage<T>>;
 
 #[derive(Serialize, Deserialize)]
@@ -1726,12 +1728,23 @@ impl<T: Transport> SnapCtx<T> {
     /// only once the publication has retired the oldest snapshot.
     async fn publish(&self) -> Result<SnapshotPublish, String> {
         let _one = self.lock.lock().await;
+        self.publish_held(None).await
+    }
+
+    /// [`SnapCtx::publish`] with `lock` already held. `replacement` is a recovery envelope to
+    /// publish in place of the head's (empty for none).
+    async fn publish_held(&self, replacement: Option<&[u8]>) -> Result<SnapshotPublish, String> {
         let envelope = key_envelope(&self.drive_dir).map_err(|e| e.message)?;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
             .with_key_envelope(envelope)
             .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
-        let latest = store.latest().await.map_err(|e| e.to_string())?;
+        let latest = store
+            .latest_with_recovery()
+            .await
+            .map_err(|e| e.to_string())?;
+        let (latest, posted) =
+            latest.map_or((None, None), |(head, envelope)| (Some(head), envelope));
         if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
             return Ok(SnapshotPublish::Conflict(conflict));
         }
@@ -1744,6 +1757,16 @@ impl<T: Transport> SnapCtx<T> {
         let ledger = before.exporting(snapshots::now_ms());
         ledger.save(&self.ledger)?;
         let expected_head = latest.as_ref().map(|(id, _)| *id);
+        let recovery = match replacement {
+            Some(envelope) => Some(envelope.to_vec()),
+            None => {
+                // a head this PC posted has its catalog recorded, one it only followed does not
+                let cursor = load_snapshot_cursor(&self.cursor_file)?;
+                let ours = expected_head.is_none()
+                    || cursor.head_message_id == expected_head && cursor.catalog_hash.is_some();
+                recovery::to_publish(&self.drive_dir, posted.as_deref(), ours)?
+            }
+        };
         // until the upload starts, giving up leaves nothing remote that the ledger must cover
         let prepared = self
             .export_for_publish(ledger.floor(), sync_position_before, expected_head)
@@ -1755,7 +1778,9 @@ impl<T: Transport> SnapCtx<T> {
                 return other.map(|_| SnapshotPublish::Postponed);
             }
         };
-        let store = store.with_sync_position(sync_position);
+        let store = store
+            .with_sync_position(sync_position)
+            .with_recovery(recovery);
         let routing = self.backup_routing();
         let head = match store
             .publish_if_head(&bytes, export_ms, routing, expected_head)
@@ -5531,6 +5556,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Err(error) = self.forget_password(id) {
             tracing::warn!("drive {id} removed, its saved password was not: {error:?}");
         }
+        if let Err(error) = self.forget_recovery(id, false) {
+            tracing::warn!("drive {id} removed, its recovery secret was not: {error:?}");
+        }
         // the other drives' automatic buffers get this one's part
         drop(run);
         self.resize_buffers().await;
@@ -6180,6 +6208,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             run.key = None;
             // the key file stays, so turning encryption on again still opens old backups
             self.forget_password(id)?;
+            self.forget_recovery(id, false)?;
+            recovery::forget_copy(&self.paths.drive_dir(id))
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             lock(&d.rec).encrypted_data = false;
         }
         lock(&d.rec).encrypted = enabled;
@@ -6446,6 +6477,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         set_routes(&mut lock(&d.rec));
         install_routes(&d, None);
+        recovery::forget_copy(&self.paths.drive_dir(id))
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         save_snapshot_cursor(
             &self.paths.drive_dir(id).join(BACKUP_CURSOR),
             &SnapshotCursor {
@@ -6774,6 +6807,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let ids: Vec<_> = lock(&self.drives).keys().cloned().collect();
                 for id in ids {
                     self.forget_password(&id)?;
+                    self.forget_recovery(&id, true)?;
                 }
                 let outcome = self.auth.logout().await;
                 self.signed_out
@@ -7228,6 +7262,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 drop(run);
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Drive(self.info(&d).await))
+            }
+            GetRecovery { drive } => self.recovery_info(&drive).await,
+            SetRecovery {
+                drive,
+                password,
+                change,
+            } => self.set_recovery(&drive, &password, change).await,
+            RecoverDrive { drive, key, new } => {
+                self.recover_drive(&drive, key.as_ref(), &new).await
             }
             SnapshotNow { drive } => self.snapshot_now(&drive).await,
             RestoreCatalog { drive } => self.restore_catalog(&drive).await,

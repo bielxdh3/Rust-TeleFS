@@ -17,6 +17,9 @@ interface MarkStore {
 
     /** The files let go one by one: their folder does not copy them again. */
     var left: List<String>
+
+    /** The copies a kept folder made: they go when their file leaves it. */
+    var followed: List<String>
 }
 
 class MemoryMarks : MarkStore {
@@ -26,6 +29,7 @@ class MemoryMarks : MarkStore {
     override var folders = emptyList<String>()
     override var kept = emptyList<String>()
     override var left = emptyList<String>()
+    override var followed = emptyList<String>()
 }
 
 class PrefMarks(context: Context) : MarkStore {
@@ -50,6 +54,10 @@ class PrefMarks(context: Context) : MarkStore {
     override var left
         get() = read("leftFiles")
         set(value) = write("leftFiles", value)
+
+    override var followed
+        get() = read("followedFiles")
+        set(value) = write("followedFiles", value)
 
     override var downloads
         get() = read("downloads")
@@ -82,7 +90,11 @@ fun AppState.filesIn(folder: Int): List<Entry> {
     // Looked up once: a search of the list for every step of every file stalls a huge folder.
     val parents = entries.associate { it.id to it.parent }
     val above = { at: Int -> parents[at] }
-    return live().filter { !it.isFolder && generateSequence(it.parent, above).any { at -> at == folder } }
+    // Not live(): a kept folder that was archived keeps its files.
+    val gone = binned(entries)
+    return entries.filter {
+        !it.isFolder && it.id !in gone && generateSequence(it.parent, above).any { at -> at == folder }
+    }
 }
 
 /** In the order they were starred; what is gone from the drive is left out. */

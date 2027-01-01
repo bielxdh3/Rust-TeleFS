@@ -94,10 +94,11 @@ trait ClipboardWriter {
 }
 
 fn copy_text_effect(effect: Effect, clipboard: &mut impl ClipboardWriter) -> Result<(), String> {
-    let Effect::CopyText(text) = effect else {
-        return Err("Only copy-text effects can be written to the clipboard.".into());
-    };
-    clipboard.write_text(&text)
+    match effect {
+        Effect::CopyText(text) => clipboard.write_text(&text),
+        Effect::CopySecret(secret) => clipboard.write_text(secret.expose()),
+        _ => Err("Only copy-text effects can be written to the clipboard.".into()),
+    }
 }
 
 #[cfg(windows)]
@@ -702,7 +703,7 @@ impl PlatformRuntime {
             Effect::PickMountFolder => {
                 pick_mount_folder().map(|path| path.map(PlatformOutput::MountFolder))
             }
-            Effect::CopyText(text) => {
+            effect @ (Effect::CopyText(_) | Effect::CopySecret(_)) => {
                 #[cfg(windows)]
                 let mut clipboard = WindowsClipboardWriter {
                     // SAFETY: perform runs on the UI thread while its TeleFS window is active.
@@ -713,7 +714,7 @@ impl PlatformRuntime {
                 #[cfg(not(windows))]
                 let mut clipboard = EguiClipboardWriter { ctx: &self.ctx };
 
-                copy_text_effect(Effect::CopyText(text), &mut clipboard).map(|()| None)
+                copy_text_effect(effect, &mut clipboard).map(|()| None)
             }
             Effect::SetAutostart(enabled) => self
                 .autostart_effect(enabled)

@@ -84,6 +84,7 @@ import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.NEW_DRIVE_NAME
 import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.archive
 import io.github.bielxdh3.telefs.fileKind
 import io.github.bielxdh3.telefs.filesIn
 import io.github.bielxdh3.telefs.formatSize
@@ -336,6 +337,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             IconButton(model::clearSelection) { Icon(Icons.close, stringResource(R.string.cancel)) }
             Title("${state.selected.size}", Modifier.weight(1f))
             IconButton({ movingChosen = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+            IconButton({ model.archive(state.selected) }) { Icon(Icons.archive, stringResource(R.string.archive)) }
             IconButton({ deletingChosen = true }) { Icon(Icons.trash, stringResource(R.string.delete_confirm)) }
         } else Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.folder != null) {
@@ -362,6 +364,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 if (!state.readOnly) {
                     IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
                     IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+                    IconButton({ model.archive(setOf(state.folder!!.id)) }) {
+                        Icon(Icons.archive, stringResource(R.string.archive))
+                    }
                     IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
                 }
             }

@@ -59,6 +59,35 @@ fn a_mistyped_recovery_key_is_refused() {
     assert!(refused(""));
 }
 
+/// The check is 20 bits: about one mistake in a million gets through, and then fails to open.
+#[test]
+fn the_check_catches_a_single_typo_and_a_swap_of_neighbours() {
+    let mut missed = 0;
+    for seed in 0..200u8 {
+        let key = RecoveryKey(Zeroizing::new(std::array::from_fn(|i| {
+            (i as u8).wrapping_mul(31).wrapping_add(seed)
+        })));
+        let text = key.text().replace('-', "").into_bytes();
+        let typos = (0..text.len()).flat_map(|at| ALPHABET.bytes().map(move |c| (at, c)));
+        let typos = typos.map(|(at, c)| {
+            let mut typed = text.clone();
+            typed[at] = c;
+            typed
+        });
+        let swaps = (1..text.len()).map(|at| {
+            let mut typed = text.clone();
+            typed.swap(at - 1, at);
+            typed
+        });
+        for typed in typos.chain(swaps).filter(|typed| *typed != text) {
+            let typed = String::from_utf8(typed).unwrap();
+            missed += u32::from(RecoveryKey::parse(&typed).is_ok());
+        }
+    }
+    // About 360 000 mistakes, on fixed keys.
+    assert!(missed <= 3, "{missed} mistakes were read as keys");
+}
+
 #[test]
 fn the_recovery_key_alone_opens_its_envelope_and_no_other_key_does() {
     let (master, key) = (master(), fixed_key());

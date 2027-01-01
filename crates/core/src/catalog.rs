@@ -714,7 +714,18 @@ impl Catalog {
         new_name: &str,
         replace: bool,
     ) -> Result<(Node, Option<NodeId>)> {
-        self.db.tx(|c| rename(c, id, new_parent, new_name, replace))
+        self.db.tx(|c| {
+            let before = get(c, id)?;
+            if replace {
+                versions::keep_overwritten(c, &before, new_parent, new_name)?;
+            }
+            let old_path = versions::path_before_rename(c, &before, new_name)?;
+            let done = rename(c, id, new_parent, new_name, replace)?;
+            if let Some(old_path) = old_path {
+                versions::keep_renamed(c, id, &old_path)?;
+            }
+            Ok(done)
+        })
     }
 
     /// Logical delete. Non-empty directories fail with `NotEmpty`.
@@ -919,6 +930,9 @@ pub(crate) fn set_size_tx(c: &Connection, id: NodeId, size: u64) -> Result<()> {
 mod trash;
 pub use trash::TRASH_DIR;
 pub(crate) use trash::{holds_trash, in_trash, is_trash_uid, restore};
+mod versions;
+pub use versions::{VERSIONS_DIR, VersionEntry, VersionRules};
+pub(crate) use versions::{keep_replaced, restore_version, roots as version_roots, version_target};
 
 #[cfg(test)]
 mod tests;

@@ -298,6 +298,8 @@ mod sync_gate;
 mod sync_merge;
 mod trash;
 mod upload_progress;
+mod versions;
+pub use crate::catalog::{VersionEntry, VersionRules};
 pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 
 use crate::stream::PartHashes;
@@ -3784,6 +3786,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn purge_tombstones(&self) -> Result<u64> {
         if self.require_writable().is_ok() {
             self.expire_trash(now_ms())?;
+            self.expire_versions(now_ms())?;
         }
         let cutoff = now_ms()
             - self
@@ -4120,6 +4123,7 @@ pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
 /// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
     let new = base + 1;
+    crate::catalog::keep_replaced(c, id, new)?;
     let obsolete_at = next_retention_timestamp_tx(c)?;
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
@@ -4181,3 +4185,5 @@ fn clean_blocks(c: &Connection, id: NodeId, version: u64, size: u64) -> Result<V
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod versions_tests;

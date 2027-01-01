@@ -1426,4 +1426,103 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("and {} more", "e mais {}"),
     ("ask Windows to wait", "pedir ao Windows para esperar"),
+    ("Password recovery", "Recuperação da senha"),
+    ("Your recovery key", "Sua chave de recuperação"),
+    ("Recovery key", "Chave de recuperação"),
+    ("A recovery key is set up.", "Há uma chave de recuperação."),
+    ("No recovery key.", "Sem chave de recuperação."),
+    ("Create recovery key", "Criar chave de recuperação"),
+    ("Replace recovery key", "Trocar a chave de recuperação"),
+    ("Remove recovery key", "Remover a chave de recuperação"),
+    (
+        "This PC can set a new password",
+        "Este PC pode definir uma nova senha",
+    ),
+    (
+        "Require the key and this PC together",
+        "Exigir a chave e este PC juntos",
+    ),
+    ("Recovery can be lost", "A recuperação pode ser perdida"),
+    (
+        "If this PC or the written key is lost, a forgotten password cannot be recovered.",
+        "Se este PC ou a chave anotada se perder, uma senha esquecida não poderá ser recuperada.",
+    ),
+    ("Require both", "Exigir os dois"),
+    (
+        "Password recovery updated.",
+        "Recuperação da senha atualizada.",
+    ),
+    ("Write it down now", "Anote agora"),
+    ("It is shown only this once.", "Ela aparece só desta vez."),
+    ("I wrote it down", "Anotei a chave"),
+    ("copy the recovery key", "copiar a chave de recuperação"),
+    ("Forgot the password?", "Esqueceu a senha?"),
+    ("Set a new password", "Definir uma nova senha"),
+    (
+        "This PC sets the new password.",
+        "Este PC define a nova senha.",
+    ),
+    (
+        "Leave empty to use this PC",
+        "Deixe vazio para usar este PC",
+    ),
+    ("14 groups of 4 characters", "14 grupos de 4 caracteres"),
+    (
+        "This drive also needs the PC that was set up for it.",
+        "Este drive também precisa do PC que foi configurado para isso.",
+    ),
+    ("Enter the recovery key.", "Digite a chave de recuperação."),
+    (
+        "{} has its new password. Telegram gets it with the drive's next backup.",
+        "{} está com a nova senha. O Telegram a recebe no próximo backup do drive.",
+    ),
+    (
+        "files are still uploading; change this after they finish",
+        "ainda há arquivos sendo enviados; mude isto depois que terminarem",
+    ),
+    (
+        "turn off requiring both first",
+        "desative primeiro a exigência dos dois",
+    ),
+    (
+        "this PC no longer has its half of the recovery; turn the requirement off and on again",
+        "este PC não tem mais a sua metade da recuperação; desative a exigência e ative de novo",
+    ),
+    (
+        "the channel did not take the change; try again",
+        "o canal não aceitou a mudança; tente de novo",
+    ),
+    (
+        "a password needs at least 6 characters",
+        "a senha precisa de pelo menos 6 caracteres",
+    ),
+    (
+        "this is not a recovery key",
+        "isto não é uma chave de recuperação",
+    ),
+    (
+        "no recovery key is set up for this drive",
+        "este drive não tem chave de recuperação",
+    ),
+    (
+        "this PC cannot set a new password by itself",
+        "este PC não pode definir uma nova senha sozinho",
+    ),
+    (
+        "unmount the drive before setting a new password",
+        "desmonte o drive antes de definir uma nova senha",
+    ),
+    (
+        "that recovery key does not open this drive",
+        "essa chave de recuperação não abre este drive",
+    ),
+    (
+        "this drive also needs the PC that was set up for it",
+        "este drive também precisa do PC que foi configurado para isso",
+    ),
+    (
+        "the drive's recovery data is damaged",
+        "os dados de recuperação do drive estão danificados",
+    ),
+    ("Close", "Fechar"),
 ];

@@ -9,11 +9,12 @@ use telefs_core::catalog::ROOT_ID;
 use telefs_core::crypto::recovery::{PhoneSecret, RecoveryKey, needs_phone};
 use telefs_core::crypto::{MemoryKeyStore, unlock_key};
 use telefs_telegram::error::TgError;
-use telefs_telegram::secrets::{MemorySecretStore, SecretStore};
+use telefs_telegram::secrets::{MemorySecretStore, SecretError, SecretStore};
 use telefs_telegram::snapshot::{Head, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::{ChannelRef, Transport};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const HEAD: &str = "telefs:1 head ";
@@ -483,4 +484,142 @@ fn a_drive_without_a_password_has_nothing_to_recover() {
     assert_eq!(code(set_up), ErrorCode::WrongState);
     let recover = drives.recover(id, &keys, &secrets, None, SECOND, &cancel);
     assert_eq!(code(recover), ErrorCode::WrongState);
+}
+
+/// Blocks until the fake has the call it was told to pause.
+fn until(reached: &Notify) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(reached.notified());
+}
+
+/// A secret store that still reads and removes, but no longer writes.
+struct FullSecretStore<'a>(&'a MemorySecretStore);
+
+impl SecretStore for FullSecretStore<'_> {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        self.0.get(key)
+    }
+
+    fn put(&self, _: &str, _: &[u8]) -> Result<(), SecretError> {
+        Err(SecretError::Io("full".into()))
+    }
+
+    fn remove(&self, key: &str) -> Result<(), SecretError> {
+        self.0.remove(key)
+    }
+}
+
+#[test]
+fn a_set_up_cancelled_after_the_channel_has_it_is_undone_by_the_next_sync() {
+    let phone = Phone::new();
+    let id = &phone.record.id;
+    let cut = Cancellation::new();
+    // The head before last is being deleted: the new one is pinned, and not yet noted here.
+    let (reached, _release) = phone.fake.pause_next_call("delete_messages");
+    std::thread::scope(|scope| {
+        let set_up = scope.spawn(|| {
+            phone
+                .drives
+                .new_recovery_key(id, &phone.keys, &phone.secrets, FIRST, &cut)
+        });
+        until(&reached);
+        cut.cancel();
+        assert_eq!(code(set_up.join().unwrap()), ErrorCode::Cancelled);
+    });
+
+    phone.drives.sync(id, &phone.cancel).unwrap();
+    // The key was never shown, so it does not stay on.
+    assert_eq!(phone.status(), on(false, false, false));
+    // And the head is still this phone's to replace.
+    phone
+        .drives
+        .change_password(id, &phone.keys, FIRST, SECOND, &phone.cancel)
+        .unwrap();
+    assert_eq!(phone.opens_elsewhere(SECOND), Ok(()));
+}
+
+#[test]
+fn a_sync_during_a_set_up_does_not_put_the_old_envelope_back() {
+    let phone = Phone::new();
+    let id = &phone.record.id;
+    let (retiring, retire) = phone.fake.pause_next_call("delete_messages");
+    let key = std::thread::scope(|scope| {
+        let set_up = scope.spawn(|| phone.new_key(FIRST));
+        until(&retiring);
+        // Next come the look at what was just posted, and the check that it is what was sent.
+        let (posted, go_on) = phone.fake.pause_next_call("pinned_messages");
+        retire.notify_one();
+        until(&posted);
+        let (checking, check) = phone.fake.pause_next_call("pinned_messages");
+        go_on.notify_one();
+        until(&checking);
+        // The app syncs on its own meanwhile.
+        phone.drives.sync(id, &Cancellation::new()).unwrap();
+        check.notify_one();
+        set_up.join().unwrap().unwrap()
+    });
+
+    assert_eq!(phone.status(), on(true, false, false));
+    assert!(phone.recover(Some(&key), SECOND).unwrap());
+}
+
+#[test]
+fn a_new_key_is_returned_although_the_phone_cannot_be_trusted_again() {
+    let phone = Phone::new();
+    phone.require_both(FIRST, true).unwrap();
+    let full = FullSecretStore(&phone.secrets);
+    // The channel already has the new key and the old pair is over: losing it here would
+    // leave recovery on with nothing that opens it.
+    let key = phone
+        .drives
+        .require_both(
+            &phone.record.id,
+            &phone.keys,
+            &full,
+            FIRST,
+            false,
+            &phone.cancel,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(phone.status(), on(true, false, false));
+    let empty = MemorySecretStore::new();
+    assert!(phone.recover_with(&empty, Some(&key), SECOND).unwrap());
+}
+
+#[test]
+fn a_damaged_phone_entry_does_not_hide_the_recovery_key() {
+    let phone = Phone::new();
+    let key = phone.new_key(FIRST).unwrap();
+    let entry = format!("recovery:{}", phone.record.id);
+    phone.secrets.put(&entry, b"damaged").unwrap();
+
+    // The app offers "forgot password" by this answer.
+    assert_eq!(phone.status(), on(true, false, false));
+    let second = phone.new_key(FIRST).unwrap();
+    assert_ne!(key, second);
+    assert!(phone.recover(Some(&second), SECOND).unwrap());
+}
+
+#[tokio::test]
+async fn the_phone_keeps_its_half_while_the_envelope_kept_here_needs_it() {
+    let phone = Phone::new();
+    let key = phone.require_both(FIRST, true).unwrap().unwrap();
+    // An older release of this phone dropped the field; it is put back by the next sync.
+    let older = phone.publish_as_an_older_release().await;
+    let published = phone
+        .dir
+        .path()
+        .join("a/drives")
+        .join(&phone.record.id)
+        .join("published");
+    std::fs::write(published, older.to_string()).unwrap();
+    assert_eq!(code(phone.trust(FIRST, false)), ErrorCode::WrongState);
+
+    phone.drives.sync(&phone.record.id, &phone.cancel).unwrap();
+    assert_eq!(phone.status(), on(true, true, true));
+    assert!(phone.recover(Some(&key), SECOND).unwrap());
 }

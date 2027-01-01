@@ -14,5 +14,6 @@ pub mod runtime;
 pub mod smoke;
 pub mod transfer;
 pub mod uploads;
+mod versions;
 
 uniffi::setup_scaffolding!();

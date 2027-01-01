@@ -338,6 +338,48 @@ class BackgroundBackupTest {
     }
 
     @Test
+    fun aFolderKeptOfflineHasTheJobWithFolderBackupOff() {
+        PrefMarks(app).folders = listOf("open/1")
+
+        BackgroundBackup.ensure(app)
+        assertEquals(1, jobs.size)
+
+        BackgroundBackup.set(app, false)
+        assertEquals(1, jobs.size)
+    }
+
+    @Test
+    fun aRunFetchesWhatIsNewInAFolderKeptOffline() {
+        drives.open(drives.drives[0], null)
+        drives.createFolder(null, "Trip")
+        drives.entries += Entry(2, "new.jpg", 1, false, 3, LocalDate.EPOCH, false)
+        val marks = MemoryMarks().apply { folders = listOf("open/1") }
+        val copied = mutableSetOf<Int>()
+        val kept = object : KeptFiles {
+            override fun has(drive: String, file: Entry) = file.id in copied
+
+            override suspend fun keep(drive: String, file: Entry) {
+                copied += file.id
+            }
+
+            override fun drop(drive: String, file: Entry) = Unit
+
+            override fun clear() = Unit
+        }
+
+        runBlocking {
+            BackgroundBackup.run(
+                { true },
+                {
+                    AppModel(drives, login = SignedIn(LoginState.LoggedIn), backups = NoBackups, phone = camera, marks = marks, kept = kept, newCancellation = ::QuietCancellation)
+                },
+            ) { queuesSent++ }
+        }
+
+        assertEquals(setOf(2), copied)
+    }
+
+    @Test
     fun aJobTheSystemDroppedIsPutBack() {
         BackgroundBackup.set(app, true)
         app.getSystemService(JobScheduler::class.java).cancelAll()

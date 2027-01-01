@@ -60,6 +60,11 @@ import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.FileNote
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.archive
+import io.github.bielxdh3.telefs.archiveRoot
+import io.github.bielxdh3.telefs.archived
+import io.github.bielxdh3.telefs.deleteArchived
+import io.github.bielxdh3.telefs.putBack
 import io.github.bielxdh3.telefs.extensionLabel
 import io.github.bielxdh3.telefs.fileKind
 import io.github.bielxdh3.telefs.formatSize
@@ -152,6 +157,7 @@ fun FileScreen(model: AppModel, state: AppState) {
     var deleting by rememberSaveable { mutableStateOf(false) }
     var moving by rememberSaveable { mutableStateOf(false) }
     var warning by rememberSaveable { mutableStateOf(false) }
+    val held = file.id in archived(state.entries)
     if (warning) {
         ConfirmDialog(
             stringResource(R.string.keep_offline),
@@ -179,7 +185,7 @@ fun FileScreen(model: AppModel, state: AppState) {
                     MainButton(stringResource(R.string.delete_file_keep), { deleting = false })
                     OutlineButton(
                         stringResource(R.string.delete_confirm),
-                        { model.deleteFile(file.id) },
+                        { if (held) model.deleteArchived(file.id) else model.deleteFile(file.id) },
                         MaterialTheme.colorScheme.error,
                     )
                 }
@@ -198,11 +204,20 @@ fun FileScreen(model: AppModel, state: AppState) {
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
-            StarButton(model, state, file.id)
+            if (!held) StarButton(model, state, file.id)
             VersionsButton(model, state, file)
             if (!state.readOnly) {
-                IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
-                IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+                if (held) {
+                    IconButton({ model.putBack(file.id) }) {
+                        Icon(Icons.unarchive, stringResource(R.string.archive_put_back))
+                    }
+                } else {
+                    IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
+                    IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+                    IconButton({ model.archive(setOf(file.id)) }) {
+                        Icon(Icons.archive, stringResource(R.string.archive))
+                    }
+                }
                 IconButton({ deleting = true }) { Icon(Icons.trash, stringResource(R.string.delete_file)) }
             }
         }
@@ -255,8 +270,10 @@ fun FileScreen(model: AppModel, state: AppState) {
                 )
             }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                val parent = state.entries.find { it.id == file.parent }?.name
-                val drive = stringResource(R.string.my_drive)
+                // The archive's own folder is not named: the screen's name stands for it.
+                val top = archiveRoot(state.entries)?.id
+                val parent = state.entries.find { it.id == file.parent && it.id != top }?.name
+                val drive = stringResource(if (held) R.string.archive_title else R.string.my_drive)
                 Fact(R.string.fact_folder, if (parent == null) drive else "$drive / $parent")
                 val kind = fileKind(file.name)
                 Fact(

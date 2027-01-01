@@ -9,7 +9,7 @@ use crate::error::{BridgeError, ErrorCode};
 use crate::facade::Drive;
 use crate::runtime::{Cancellation, wait};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -119,6 +119,9 @@ pub enum SyncState {
 
 /// The head message this phone last posted, so that it never replaces anyone else's.
 const PUBLISHED_FILE: &str = "published";
+/// The head being posted, by [`posting`]. With the answer lost, or the call cut short, the channel
+/// has it and [`PUBLISHED_FILE`] does not say so.
+const PUBLISHING_FILE: &str = "publishing";
 /// What that head's catalog held.
 const FINGERPRINT_FILE: &str = "fingerprint";
 /// The drive password's hint chosen here; empty once taken away.
@@ -128,11 +131,19 @@ const DEVICE_FILE: &str = "device";
 /// The catalog is an untouched copy of the PC's: it may be thrown away and restored anew.
 const MIRROR_FILE: &str = "mirror";
 
+/// What names a head before it has a message id: its catalog's time and the head it goes over.
+fn posting(taken_ms: i64, over: Option<i32>) -> String {
+    format!("{taken_ms} {}", over.unwrap_or_default())
+}
+
 fn head_is_ours(folder: &Path, latest: Option<&(i32, Head)>) -> bool {
-    let ours = std::fs::read_to_string(folder.join(PUBLISHED_FILE))
-        .ok()
-        .and_then(|id| id.parse::<i32>().ok());
-    latest.is_none_or(|(id, _)| Some(*id) == ours)
+    let Some((id, head)) = latest else {
+        return true;
+    };
+    let noted = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+    let over = head.prev.as_ref().map(|(id, _)| *id);
+    noted(PUBLISHED_FILE).and_then(|it| it.parse::<i32>().ok()) == Some(*id)
+        || noted(PUBLISHING_FILE) == Some(posting(head.snapshot.taken_ms, over))
 }
 
 /// The phone may change a drive whose head is its own, or one the PC keeps in sync.
@@ -155,6 +166,8 @@ pub struct Registry<T: Transport> {
     list: Mutex<()>,
     /// Only one password is derived at a time (Argon2id takes 64 MiB).
     deriving: Mutex<()>,
+    /// Drives whose recovery is being set up: until then only the set-up publishes their head.
+    setting_up: Mutex<HashSet<String>>,
     verify_uploads: AtomicBool,
     read_cache_limit: AtomicU64,
 }
@@ -178,6 +191,7 @@ impl<T: Transport> Registry<T> {
             opening: Mutex::default(),
             list: Mutex::default(),
             deriving: Mutex::default(),
+            setting_up: Mutex::default(),
             verify_uploads: AtomicBool::new(true),
             read_cache_limit: AtomicU64::new(DEFAULT_READ_CACHE),
         }
@@ -752,6 +766,10 @@ impl<T: Transport> Registry<T> {
             .or_default()
             .clone();
         let _turn = wait(cancellable(&token, gate.lock()))?;
+        // It would put back the envelope that the set-up is replacing.
+        if replacement.is_none() && lock(&self.setting_up).contains(id) {
+            return Ok(SyncState::Waiting);
+        }
         let folder = self.dir.join("drives").join(id);
         let store = SnapshotStore::new(storage.clone(), key.clone());
         let latest = wait(cancellable(&token, store.latest_with_recovery()))?;
@@ -825,6 +843,12 @@ impl<T: Transport> Registry<T> {
             .with_recovery(wanted)
             .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
+        // The head there is this phone's: say so by its id before the note moves to the next.
+        if let Some(id) = expected {
+            write_atomic(&folder, PUBLISHED_FILE, id.to_string().as_bytes()).map_err(io)?;
+        }
+        let note = posting(taken_ms, expected);
+        write_atomic(&folder, PUBLISHING_FILE, note.as_bytes()).map_err(io)?;
         let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);
         let head = match wait(cancellable(&token, publishing))? {
             Ok(head) => head,

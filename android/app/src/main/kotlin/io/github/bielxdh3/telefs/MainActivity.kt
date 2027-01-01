@@ -201,6 +201,8 @@ class MainActivity : ComponentActivity() {
                 viewModel.model.backUp()
                 viewModel.updater(this).shown(true)
             } else if (event == Lifecycle.Event.ON_STOP) {
+                // A folder switched to offline while the app was open needs the job.
+                BackgroundBackup.ensure(this)
                 viewModel.updater(this).shown(false)
             }
         })
