@@ -1522,7 +1522,9 @@ class AppModel(
         fun say(note: RemoveNote) = set(state.copy(removing = false, removeNote = note))
         // A copy still being written would land after the drive's data was dropped.
         // A recovery set-up still running would keep a secret for a drive already gone.
-        if (asking || backingUp || writing > 0 || state.keeping != null || recovery.busy) return say(RemoveNote.Busy)
+        // So would what a ZIP or an extraction is writing.
+        val atWork = asking || backingUp || writing > 0 || unzip.running || zipping != null
+        if (atWork || state.keeping != null || recovery.busy) return say(RemoveNote.Busy)
         val key = repository.driveKey(drive)
         if (!everywhere && key != null && sends.load().any { it.drive == key }) return say(RemoveNote.Unsent)
         asking = true
@@ -1599,7 +1601,7 @@ class AppModel(
                 backupFolders = emptyList(), backupUnreadable = emptySet(), stars = emptyList(),
                 keptFolders = emptyList(), unkept = emptySet(), opened = emptyList(), tab = Tab.Home,
                 removing = false, removeNote = null, passwordNote = null, renameFailed = false, readOnly = false,
-                catalogError = false,
+                catalogError = false, zipNote = null,
             ),
         )
         onUploadAction(false)

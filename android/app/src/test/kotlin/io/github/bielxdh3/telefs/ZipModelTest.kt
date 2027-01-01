@@ -74,6 +74,41 @@ class ZipModelTest {
     private fun made() = drive.made.mapValues { zipNames(it.value) }
 
     @Test
+    fun aDriveIsNotTakenOffWhileAZipIsMadeInIt() {
+        val notes = mutableListOf<RemoveNote?>()
+        drive.read = {
+            model.removeDrive()
+            notes += model.state.removeNote
+            model.deleteDrive()
+            notes += model.state.removeNote
+            ByteArrayInputStream(ByteArray(it.size.toInt()))
+        }
+        model.makeZip(setOf(1))
+
+        assertEquals(listOf(RemoveNote.Busy, RemoveNote.Busy), notes)
+    }
+
+    /** The note names a file of that drive. */
+    @Test
+    fun whyAZipWasNotMadeGoesWithItsDrive() {
+        drive.read = { throw IOException("gone") }
+        val model = AppModel(
+            repository = object : Repository by drive {
+                override fun removeDrive(id: Int, forget: (String) -> Unit) = Unit
+            },
+            phone = phone,
+            room = { room },
+        )
+        model.qrScanned()
+        model.openDrive(1)
+        model.makeZip(setOf(1))
+        assertEquals("Trip/a.txt", model.state.zipNote?.path)
+
+        model.removeDrive()
+        assertNull(model.state.zipNote)
+    }
+
+    @Test
     fun aFolderIsZippedBesideItself() {
         model.makeZip(setOf(1))
 
