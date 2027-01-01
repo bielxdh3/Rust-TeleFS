@@ -263,9 +263,9 @@ class BridgeRepository(
         val file = drive.createFile(node(parent), name)
         var complete = false
         val key = openId.orEmpty()
-        var noted: Long? = null
+        var noted: String? = null
         try {
-            noted = file.stat().id.toLong().also { halfCopies.begin(key, it) }
+            noted = file.stat().id.toString().also { halfCopies.begin(key, it) }
             Cancellation().use { cancel ->
                 val buffer = ByteArray(CHUNK)
                 var offset = 0uL

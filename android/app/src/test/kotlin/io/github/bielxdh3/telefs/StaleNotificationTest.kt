@@ -50,4 +50,20 @@ class StaleNotificationTest {
             manager.activeNotifications.none { it.id == 1 }
         }
     }
+
+    /** Posted beside the uploads, it is an ordinary one: it stays when the process is killed. */
+    @Test
+    fun openingTheAppRemovesAJobsNotificationLeftByAProcessThatDied() {
+        LiveJobs.jobs.clear()
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.notify(4, Notification.Builder(context, "zip").setSmallIcon(R.drawable.ic_upload_notification).build())
+
+        Robolectric.buildActivity(MainActivity::class.java).setup()
+
+        rule.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            manager.activeNotifications.none { it.id == 4 }
+        }
+    }
 }
