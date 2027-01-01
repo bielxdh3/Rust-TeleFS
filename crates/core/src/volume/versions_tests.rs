@@ -17,6 +17,10 @@ impl Fx {
             part_size: 1024,
             block_size: 256,
             purge_grace: Duration::ZERO,
+            queue: QueueConfig {
+                retry_base: Duration::ZERO,
+                max_attempts: 4,
+            },
             ..VolumeConfig::default()
         };
         Volume::open(&self.dir.path().join("vol"), self.storage.clone(), cfg).unwrap()

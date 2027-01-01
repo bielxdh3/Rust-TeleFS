@@ -38,8 +38,9 @@ when a program saves by replacing the file.
 
 No version is made for content Telegram never confirmed (versions are copies of published parts
 only), for identical content, for an ignored type (`log`, `tmp`, `temp`), outside the chosen
-folders, for an empty file, for files in the recycle bin or in `/.Versions`, or within the minimum
-time since the last one. That last rule keeps the older content and skips those in between.
+folders, for an empty file, for files in `/.Versions`, or within the minimum time since the last
+one. That last rule keeps the older content and skips those in between. An upload that finishes
+after its file went to the recycle bin still keeps what it replaced, under the path the file had.
 
 Identical means the same length and the same hashes, part by part. Content sent with a different
 part size counts as different.

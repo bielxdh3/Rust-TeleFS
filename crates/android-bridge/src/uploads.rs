@@ -55,7 +55,9 @@ impl<S: RemoteStorage> Drive<S> {
         // Old files leave the recycle bin whether or not anything may be sent now. A drive that is
         // only read is refused, and keeps them.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let _ = self.expire_trash(now.map_or(0, |d| d.as_millis() as i64));
+        let now = now.map_or(0, |d| d.as_millis() as i64);
+        let _ = self.expire_trash(now);
+        let _ = self.expire_versions(now);
         if !may_send() {
             return Ok(false);
         }
