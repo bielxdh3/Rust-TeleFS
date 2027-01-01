@@ -263,12 +263,33 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     }
     val context = LocalContext.current
     val unnamed = stringResource(R.string.phone_folder)
+    var sending by rememberSaveable { mutableStateOf<Pair<String, String>?>(null) }
+    var zipping by rememberSaveable { mutableStateOf(false) }
+    if (zipping) {
+        // The chosen ones, or the folder that is open.
+        val ids = state.selected.ifEmpty { setOfNotNull(state.folderId) }
+        if (ids.isEmpty()) zipping = false else ZipDialog(model, state, ids) { zipping = false }
+    }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
         if (tree == null) return@rememberLauncherForActivityResult
         // Kept past a restart: a large file is sent in parts, read again later.
         context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
-        model.sendFolder(tree.toString(), name.ifBlank { unnamed })
+        sending = tree.toString() to name.ifBlank { unnamed }
+    }
+    sending?.let { (tree, name) ->
+        SendFolderDialog(
+            onFiles = {
+                sending = null
+                model.sendFolder(tree, name)
+            },
+            onZip = {
+                sending = null
+                model.zipFolder(tree, name)
+            },
+            onClose = { sending = null },
+            busy = state.zip != null,
+        )
     }
     if (state.deletingFolder && folder != null) {
         AlertDialog(
@@ -335,6 +356,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         if (choosing) Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(model::clearSelection) { Icon(Icons.close, stringResource(R.string.cancel)) }
             Title("${state.selected.size}", Modifier.weight(1f))
+            if (!state.demo) ZipButton { zipping = true }
             IconButton({ movingChosen = true }) { Icon(Icons.move, stringResource(R.string.move)) }
             IconButton({ deletingChosen = true }) { Icon(Icons.trash, stringResource(R.string.delete_confirm)) }
         } else Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -359,6 +381,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
         if (!choosing && state.folder != null && !state.catalogError) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                 StarButton(model, state, state.folder!!.id)
+                if (!state.demo) ZipButton { zipping = true }
                 if (!state.readOnly) {
                     IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
                     IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }

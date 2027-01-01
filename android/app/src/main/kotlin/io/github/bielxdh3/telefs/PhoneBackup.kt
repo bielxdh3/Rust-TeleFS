@@ -42,9 +42,15 @@ class PrefBackups(app: Context) : BackupStore {
 
 /** The folders the person granted through the system's picker. */
 class TreeFolders(private val app: Context) : PhoneFolders {
-    override fun files(tree: String): List<PhoneFile> {
+    override fun files(tree: String) = walk(tree, false).first
+
+    override fun everything(tree: String) = walk(tree, true)
+
+    /** With [whole], a folder inside that does not list fails the walk instead of looking empty. */
+    private fun walk(tree: String, whole: Boolean): Pair<List<PhoneFile>, List<String>> {
         val root = Uri.parse(tree)
         val found = mutableListOf<PhoneFile>()
+        val folders = mutableListOf<String>()
         fun list(document: String, under: String) {
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(root, document)
             val wanted = arrayOf(
@@ -56,7 +62,7 @@ class TreeFolders(private val app: Context) : PhoneFolders {
             )
             val listing = app.contentResolver.query(children, wanted, null, null, null)
             // Nothing at all from the folder itself is not an empty folder: its card or provider is gone.
-            if (listing == null && under.isEmpty()) throw IOException("The folder did not list")
+            if (listing == null && (whole || under.isEmpty())) throw IOException("The folder did not list")
             listing?.use {
                 while (it.moveToNext()) {
                     val id = it.getString(0)
@@ -64,6 +70,7 @@ class TreeFolders(private val app: Context) : PhoneFolders {
                     val name = it.getString(1).orEmpty().replace('/', '_')
                     if (name.isBlank() || name == "." || name == "..") continue
                     if (it.getString(2) == Columns.MIME_TYPE_DIR) {
+                        folders += under + name
                         list(id, "$under$name/")
                     } else {
                         val uri = DocumentsContract.buildDocumentUriUsingTree(root, id).toString()
@@ -73,7 +80,7 @@ class TreeFolders(private val app: Context) : PhoneFolders {
             }
         }
         list(DocumentsContract.getTreeDocumentId(root), "")
-        return found
+        return found to folders
     }
 
     override fun delete(source: String) {

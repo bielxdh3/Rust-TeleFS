@@ -15,8 +15,8 @@ internal fun zipNames(bytes: ByteArray) =
     ZipInputStream(ByteArrayInputStream(bytes)).use { zip -> generateSequence { zip.nextEntry?.name }.toList() }
 
 /** A drive held in memory, which keeps only the files that were copied to the end. */
-internal class ZipDrive : Repository {
-    override val drives = listOf(Drive(1, "Casa"))
+internal class ZipDrive(name: String = "Casa") : Repository {
+    override val drives = listOf(Drive(1, name))
     val list = mutableListOf<Entry>()
     val made = mutableMapOf<String, ByteArray>()
     var read: (Entry) -> InputStream = { ByteArrayInputStream(ByteArray(it.size.toInt())) }
@@ -98,6 +98,21 @@ class ZipModelTest {
 
         assertEquals(mapOf("Casa.zip" to listOf("Trip/", "Trip/a.txt", "b.txt")), made())
         assertEquals(listOf("Trip", "a.txt", "b.txt", "Casa.zip"), drive.list.map { it.name })
+    }
+
+    @Test
+    fun aZipNamedAfterADriveGetsANameTheDriveTakes() {
+        val named = ZipDrive("Casa: fotos?").apply {
+            add(1, "a.txt")
+            add(2, "b.txt")
+        }
+        AppModel(repository = named).apply {
+            qrScanned()
+            openDrive(1)
+            makeZip(setOf(1, 2))
+        }
+
+        assertEquals(setOf("Casa_ fotos_.zip"), named.made.keys)
     }
 
     @Test

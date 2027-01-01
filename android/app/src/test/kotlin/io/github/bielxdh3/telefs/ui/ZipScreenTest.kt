@@ -90,7 +90,7 @@ class ZipScreenTest {
         rule.onNodeWithText("Cancel").assertExists()
 
         state = AppState(zipNote = ZipNote("Trip/a.txt"))
-        rule.onNodeWithText("ZIP not made: could not read Trip/a.txt whole.").assertExists()
+        rule.onNodeWithText("ZIP not made: Trip/a.txt changed or could not be read.").assertExists()
 
         state = AppState(zipNote = ZipNote(missing = 5L * 1024 * 1024))
         rule.onNodeWithText("Not enough space for the ZIP: 5.0 MB missing.").assertExists()

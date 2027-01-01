@@ -77,7 +77,7 @@ private const val ROOT = "Backup"
 private const val SETTLED_MS = 10_000L
 
 /** Android's media store renames what the gallery deletes, and what an app has not finished saving. */
-private fun passing(path: String) =
+internal fun passing(path: String) =
     path.split('/').any { it.startsWith(".trashed-") || it.startsWith(".pending-") }
 
 /** The ids of the recycle bin's folder and of all in it. A deleted file keeps its number there. */
