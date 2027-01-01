@@ -43,3 +43,7 @@ jobs:
         if: always()
         shell: bash
         run: cargo test --release -p telefs-telegram publication
+      - name: New tests (chart hover)
+        if: always()
+        shell: bash
+        run: cargo test --release -p telefs-ui hovering
