@@ -9,6 +9,7 @@
     <string name="versions_max">Most space in MB (empty: no limit)</string>
     <string name="versions_folders">Folders</string>
     <string name="versions_whole_drive">Whole drive</string>
+    <string name="versions_folder_binned">Folder in the recycle bin</string>
     <string name="versions_renames">Count renames</string>
     <string name="versions_include_log">Include .log files</string>
     <string name="versions_include_tmp">Include .tmp and .temp files</string>

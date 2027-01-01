@@ -1,7 +1,8 @@
 //! Setting a new password without the old one: see docs/rust/RECOVERY.md.
 
 use super::{
-    DriveRecord, Registry, Result, SyncState, cancellable, lock, restore_error, write_atomic,
+    DriveRecord, Registry, Result, SyncState, cancellable, head_is_ours, lock, restore_error,
+    write_atomic,
 };
 use crate::error::ErrorCode;
 use crate::runtime::{Cancellation, wait};
@@ -302,13 +303,22 @@ impl<T: Transport> Registry<T> {
 
     /// The envelope of the channel's head, empty for none.
     fn posted_recovery(&self, record: &DriveRecord, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        Ok(self.posted_head(record, cancel)?.0)
+    }
+
+    /// [`Registry::posted_recovery`], and whether that head is this phone's (or there is none).
+    fn posted_head(
+        &self,
+        record: &DriveRecord,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<u8>, bool)> {
         let storage = self.storage(channel_of(record), &self.volume_config());
         let store = SnapshotStore::new(storage, None);
         let latest = wait(cancellable(cancel, store.latest_with_recovery()))?;
         let latest = latest.map_err(restore_error)?;
-        Ok(latest
-            .and_then(|(_, envelope)| envelope)
-            .unwrap_or_default())
+        let (head, envelope) = latest.map_or((None, None), |(head, it)| (Some(head), it));
+        let ours = head_is_ours(&self.folder(&record.id), head.as_ref());
+        Ok((envelope.unwrap_or_default(), ours))
     }
 
     /// Only the phone that publishes the drive's head sets recovery up, and with nothing left
@@ -365,11 +375,16 @@ impl<T: Transport> Registry<T> {
         cancel: &CancellationToken,
     ) -> Result<MasterKey> {
         let key = RecoveryKey::parse(typed)?;
-        // The channel's envelope, then this phone's copy: an older release drops the first.
-        let posted = self.posted_recovery(record, cancel);
-        let copy = kept(&self.folder(&record.id))?;
+        // The channel's envelope, then this phone's copy: an older release drops the first. Not
+        // over another device's head, where a replaced or removed key stays so.
+        let posted = self.posted_head(record, cancel);
+        let copy = match posted {
+            Ok((_, false)) => None,
+            _ => kept(&self.folder(&record.id))?,
+        };
         let mut refused = None;
-        let envelopes = posted.as_ref().ok().into_iter().chain(copy.as_ref());
+        let envelopes = posted.as_ref().ok().map(|(envelope, _)| envelope);
+        let envelopes = envelopes.into_iter().chain(copy.as_ref());
         for envelope in envelopes.filter(|envelope| !envelope.is_empty()) {
             match open_envelope(envelope, &key, half, record.channel_id) {
                 Ok(master) => return Ok(master),

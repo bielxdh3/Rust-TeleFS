@@ -203,6 +203,25 @@ class VersionsScreenTest {
         rule.onNodeWithText("Fotos, Projetos").assertExists()
     }
 
+    /**
+     * The engine still holds a chosen folder that is in the recycle bin, and keeps versions only under
+     * where it was: such a folder is not among the listed ones, and that is not the whole drive.
+     */
+    @Test
+    fun aChosenFolderInTheRecycleBinIsNotTheWholeDrive() {
+        fake.setVersionRules(VersionRules(on = true, folders = listOf(99)))
+        settings()
+        rule.onNodeWithText("Whole drive").assertDoesNotExist()
+        rule.onNodeWithText("Folder in the recycle bin").performScrollTo().assertExists()
+
+        rule.onNodeWithText("Folders").performScrollTo().performClick()
+        switch("Folder in the recycle bin").performScrollTo().assertIsOn().performClick()
+        rule.onNodeWithText("Done").performClick()
+
+        assertEquals(emptyList<Int>(), fake.versionRules().folders)
+        rule.onNodeWithText("Whole drive").assertExists()
+    }
+
     @Test
     fun theAdvancedPartIsAllOff() {
         settings()

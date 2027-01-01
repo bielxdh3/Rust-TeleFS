@@ -45,8 +45,53 @@ pub(crate) const INDEXES: &str = concat!(
     a_version!(),
     "; CREATE INDEX IF NOT EXISTS nodes_version_age ON nodes(mtime, id, parent, size) WHERE ",
     a_version!(),
-    ";"
+    "; CREATE INDEX IF NOT EXISTS nodes_version_size ON nodes(size, mtime, id, parent) WHERE ",
+    a_version!(),
+    ";",
+    // What was written since the last periodic pass, which is all that can have put versions over
+    // a count or size limit since. 0: anything may have. Kept by triggers, so that an older
+    // release's writes count too; noted only once the rules were saved. No `OR IGNORE`: a trigger
+    // takes the conflict clause of the statement that fired it. Every node gets a uid by an update,
+    // so another uid only matters where versions are left under the old one.
+    "CREATE TABLE IF NOT EXISTS versions_due(node INTEGER PRIMARY KEY);
+     INSERT INTO versions_due SELECT 0 WHERE NOT EXISTS
+         (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'versions_due_new')
+         AND NOT EXISTS (SELECT 1 FROM versions_due WHERE node = 0);
+     CREATE TRIGGER IF NOT EXISTS versions_due_new AFTER INSERT ON nodes
+     WHEN EXISTS (SELECT 1 FROM meta_text WHERE key = 'versions') BEGIN
+         INSERT INTO versions_due SELECT NEW.id
+             WHERE NOT EXISTS (SELECT 1 FROM versions_due WHERE node = NEW.id);
+     END;
+     CREATE TRIGGER IF NOT EXISTS versions_due_node
+     AFTER UPDATE OF parent, name_key, deleted, uid, size ON nodes
+     WHEN (OLD.parent IS NOT NEW.parent OR OLD.name_key <> NEW.name_key
+             OR OLD.deleted <> NEW.deleted OR OLD.uid <> NEW.uid
+             OR (OLD.size <> NEW.size AND NEW.uid >= 'version:' AND NEW.uid < 'version;'))
+         AND EXISTS (SELECT 1 FROM meta_text WHERE key = 'versions') BEGIN
+         -- a folder takes the paths of what is in it along
+         INSERT INTO versions_due SELECT n FROM (SELECT CASE
+                 WHEN NEW.kind = 0 AND (OLD.parent IS NOT NEW.parent
+                     OR OLD.name_key <> NEW.name_key OR OLD.deleted <> NEW.deleted) THEN 0
+                 WHEN OLD.uid <> NEW.uid AND EXISTS (SELECT 1 FROM nodes WHERE ",
+    a_version!(),
+    " AND ",
+    owner!(),
+    " = OLD.uid) THEN 0
+                 ELSE NEW.id END AS n)
+             WHERE NOT EXISTS (SELECT 1 FROM versions_due WHERE node = n);
+     END;
+     CREATE TRIGGER IF NOT EXISTS versions_due_rules_new AFTER INSERT ON meta_text
+     WHEN NEW.key = 'versions' BEGIN
+         INSERT INTO versions_due SELECT 0
+             WHERE NOT EXISTS (SELECT 1 FROM versions_due WHERE node = 0);
+     END;
+     CREATE TRIGGER IF NOT EXISTS versions_due_rules AFTER UPDATE ON meta_text
+     WHEN NEW.key = 'versions' BEGIN
+         INSERT INTO versions_due SELECT 0
+             WHERE NOT EXISTS (SELECT 1 FROM versions_due WHERE node = 0);
+     END;"
 );
+const BY_SIZE: &str = "nodes INDEXED BY nodes_version_size";
 const BY_KEY: &str = "nodes INDEXED BY nodes_version_key";
 const BY_OWNER: &str = "nodes INDEXED BY nodes_version_owner";
 const BY_AGE: &str = "nodes INDEXED BY nodes_version_age";
@@ -320,6 +365,8 @@ fn select(
     })?;
     for row in rows {
         let (id, parent, uid, size, made) = row?;
+        #[cfg(test)]
+        tests::READ.set(tests::READ.get() + 1);
         let mut fields = uid.splitn(5, ':').skip(3);
         if roots.contains(&parent)
             && let (Some(path), Some(owner)) = (fields.next(), fields.next())
@@ -588,7 +635,7 @@ fn by_rules(c: &Connection, node: &Node, next: Option<&[Piece]>, path: &str) -> 
         return Ok(());
     }
     if keep(c, node, path)?.is_some() {
-        prune(c, &rules, now_ms(), Some(node.id), None)?;
+        prune(c, &rules, now_ms(), Some(&|| versions_of(c, node.id)), None)?;
     }
     Ok(())
 }
@@ -713,14 +760,18 @@ fn group(
     Ok(group)
 }
 
+/// Gives the versions the limit per file is to look at.
+type Counted<'a> = &'a dyn Fn() -> Result<Vec<Found>>;
+
 /// Remove what the limits no longer allow, the oldest first. `protect` stays whatever they say.
-/// With `of`, the limit per file is applied to that file only, the one a new version can have put
-/// over it, so that publishing costs the same however many versions the drive holds.
+/// Without `due`, only age: nothing can have gone over another limit. `due` holds whole files, the
+/// ones that can be over the limit per file, so that publishing costs the same however many
+/// versions the drive holds.
 fn prune(
     c: &Connection,
     rules: &VersionRules,
     now: i64,
-    of: Option<NodeId>,
+    due: Option<Counted>,
     protect: Option<NodeId>,
 ) -> Result<u64> {
     // too old, or too large ever to fit: these go first and push nothing else out
@@ -729,11 +780,13 @@ fn prune(
         days => now - i64::from(days) * DAY_MS,
     };
     let mut gone = select(c, BY_AGE, "mtime <= ?1", [cutoff])?;
-    if let Some(max) = rules.max_bytes {
+    if due.is_some()
+        && let Some(max) = rules.max_bytes
+    {
         let max = i64::try_from(max).unwrap_or(i64::MAX);
         gone.extend(select(
             c,
-            BY_AGE,
+            BY_SIZE,
             "size > ?1 AND mtime > ?2",
             [max, cutoff],
         )?);
@@ -745,11 +798,11 @@ fn prune(
             removed += 1;
         }
     }
+    let Some(due) = due else {
+        return Ok(removed);
+    };
     if rules.per_file > 0 {
-        let versions = match of {
-            Some(file) => versions_of(c, file)?,
-            None => all(c)?,
-        };
+        let versions = due()?;
         let mut count: HashMap<String, u32> = HashMap::new();
         let mut seen = HashMap::new();
         for version in versions {
@@ -766,6 +819,70 @@ fn prune(
         removed += fit(c, max, protect)?;
     }
     Ok(removed)
+}
+
+/// The periodic pass: what has grown too old, and the other limits only for what was written since
+/// the last one. A PC where the rules were never saved removes nothing.
+fn expire(c: &Connection, now: i64) -> Result<u64> {
+    let Some((rules, _)) = load(c)? else {
+        return Ok(0);
+    };
+    let due = c
+        .prepare("SELECT node FROM versions_due ORDER BY node")?
+        .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let removed = match due.first() {
+        None => prune(c, &rules, now, None, None)?,
+        Some(0) => prune(c, &rules, now, Some(&|| all(c)), None)?,
+        Some(_) => prune(c, &rules, now, Some(&|| grouped_with(c, &due)), None)?,
+    };
+    // also what this pass itself removed: taking versions away puts none over a limit
+    c.execute("DELETE FROM versions_due", [])?;
+    Ok(removed)
+}
+
+/// Every version, newest first, of each file or name that one of `nodes` is a version or a file of.
+fn grouped_with(c: &Connection, nodes: &[NodeId]) -> Result<Vec<Found>> {
+    let mut near = Vec::new();
+    for &id in nodes {
+        let node: Option<(String, bool)> = c
+            .query_row(
+                "SELECT uid, deleted FROM nodes WHERE id = ?1 AND kind = 1",
+                [id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((uid, deleted)) = node else {
+            continue;
+        };
+        near.extend(owned_by(c, &uid)?);
+        if !deleted {
+            near.extend(select(c, "nodes", "id = ?1", [id as i64])?);
+            near.extend(at_path(c, &path_of(c, id)?)?);
+        }
+    }
+    let mut seen = HashMap::new();
+    let mut groups = BTreeSet::new();
+    let mut out = Vec::new();
+    for version in near {
+        let key = group(c, &version, &mut seen)?;
+        if !groups.insert(key.clone()) {
+            continue;
+        }
+        match file_of(c, &version)? {
+            Some(file) => out.extend(versions_of(c, file)?),
+            None => {
+                for other in at_path(c, &key)? {
+                    if group(c, &other, &mut seen)? == key {
+                        out.push(other);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|v| std::cmp::Reverse((v.made, v.id)));
+    out.dedup_by_key(|v| v.id);
+    Ok(out)
 }
 
 /// Remove the oldest until all the versions together take `max` bytes or less.
@@ -887,7 +1004,7 @@ pub(crate) fn restore_version(
     )?;
     Cache::forget_tx(c, node.id)?;
     if let Some((rules, _)) = load(c)? {
-        prune(c, &rules, now_ms(), Some(node.id), kept)?;
+        prune(c, &rules, now_ms(), Some(&|| versions_of(c, node.id)), kept)?;
     }
     Ok((get(c, node.id)?, true))
 }
@@ -925,12 +1042,9 @@ impl Catalog {
         })
     }
 
-    /// Apply the limits at `now`. A PC where the rules were never saved removes nothing.
+    /// Apply the limits at `now`.
     pub(crate) fn expire_versions(&self, now: i64) -> Result<u64> {
-        self.db.tx(|c| match load(c)? {
-            Some((rules, _)) => prune(c, &rules, now, None, None),
-            None => Ok(0),
-        })
+        self.db.tx(|c| expire(c, now))
     }
 
     pub(crate) fn version_folders(&self) -> Result<Vec<NodeId>> {
@@ -941,6 +1055,154 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Db;
+
+    thread_local! {
+        /// Versions read from the catalog by this thread.
+        pub(super) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn open() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("catalog.db")).unwrap();
+        (dir, db)
+    }
+
+    fn keep_up_to(db: &Db, per_file: u32) {
+        let rules = VersionRules {
+            on: true,
+            per_file,
+            max_bytes: Some(1 << 40),
+            ..VersionRules::default()
+        };
+        db.tx(|c| save(c, &rules)).unwrap();
+    }
+
+    /// Give the file another content and keep it as a version, past any limit.
+    fn add_version(c: &Connection, file: NodeId) -> Result<()> {
+        let id = file as i64;
+        c.execute("DELETE FROM parts WHERE node = ?1", [id])?;
+        c.execute(
+            "UPDATE nodes SET version = version + 1, size = 3 WHERE id = ?1",
+            [id],
+        )?;
+        c.execute(
+            "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state)
+             SELECT id, version, 0, 0, 3, randomblob(32), hex(randomblob(8)), 'live'
+             FROM nodes WHERE id = ?1",
+            [id],
+        )?;
+        keep(c, &get(c, file)?, &path_of(c, file)?)?;
+        Ok(())
+    }
+
+    fn file_with(db: &Db, name: &str, versions: usize) -> NodeId {
+        db.tx(|c| {
+            let file = create(c, ROOT_ID, name)?.id;
+            for _ in 0..versions {
+                add_version(c, file)?;
+            }
+            Ok(file)
+        })
+        .unwrap()
+    }
+
+    /// One periodic pass: the versions it removed, and how many it read.
+    fn pass(db: &Db) -> (u64, usize) {
+        READ.set(0);
+        let removed = db.tx(|c| expire(c, now_ms())).unwrap();
+        (removed, READ.get())
+    }
+
+    #[test]
+    fn a_pass_with_nothing_due_reads_no_version() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 3);
+        for i in 0..20 {
+            file_with(&db, &format!("f{i}"), 3);
+        }
+        assert_eq!(pass(&db).0, 0);
+
+        assert_eq!(pass(&db), (0, 0));
+    }
+
+    #[test]
+    fn a_pass_after_a_change_reads_only_the_files_that_changed() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 3);
+        let files: Vec<NodeId> = (0..20)
+            .map(|i| file_with(&db, &format!("f{i}"), 3))
+            .collect();
+        pass(&db);
+
+        db.tx(|c| add_version(c, files[7])).unwrap();
+
+        let (removed, read) = pass(&db);
+        assert_eq!(removed, 1);
+        assert!(read <= 20, "{read}");
+    }
+
+    #[test]
+    fn a_lowered_limit_applies_to_every_file_at_the_next_pass() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 3);
+        for i in 0..4 {
+            file_with(&db, &format!("f{i}"), 3);
+        }
+        assert_eq!(pass(&db).0, 0);
+
+        keep_up_to(&db, 1);
+
+        assert_eq!(pass(&db).0, 8);
+    }
+
+    /// A deleted file's history goes with the name: a file that takes it joins the two.
+    #[test]
+    fn a_file_that_takes_a_name_with_history_is_limited_with_it() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 3);
+        let gone = file_with(&db, "a", 2);
+        db.tx(|c| tombstone(c, gone)).unwrap();
+        let file = file_with(&db, "b", 2);
+        assert_eq!(pass(&db).0, 0);
+
+        db.tx(|c| {
+            c.execute(
+                "UPDATE nodes SET name = 'a', name_key = ?2 WHERE id = ?1",
+                (file as i64, name_key("a")),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(pass(&db).0, 1);
+    }
+
+    /// Removed, a file leaves the versions made under its old name to that name.
+    #[test]
+    fn a_removed_file_leaves_its_history_to_be_limited_by_name() {
+        let (_dir, db) = open();
+        keep_up_to(&db, 3);
+        let gone = file_with(&db, "d", 2);
+        db.tx(|c| tombstone(c, gone)).unwrap();
+        // two versions made as "d", by a file that is "a" by now
+        let file = file_with(&db, "d", 0);
+        db.tx(|c| {
+            add_version(c, file)?;
+            add_version(c, file)?;
+            c.execute(
+                "UPDATE nodes SET name = 'a', name_key = ?2 WHERE id = ?1",
+                (file as i64, name_key("a")),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pass(&db).0, 0);
+
+        db.tx(|c| tombstone(c, file)).unwrap();
+
+        assert_eq!(pass(&db).0, 1);
+    }
 
     /// What a publication asks about versions is answered by a search of an index, not a scan.
     #[test]
@@ -952,6 +1214,11 @@ mod tests {
                 (BY_OWNER, concat!(owner!(), " = ?1"), "nodes_version_owner"),
                 (BY_KEY, concat!(key!(), " = ?1"), "nodes_version_key"),
                 (BY_AGE, "mtime <= ?1", "nodes_version_age"),
+                (
+                    "nodes INDEXED BY nodes_version_size",
+                    "size > ?1",
+                    "nodes_version_size",
+                ),
             ] {
                 let plan: String = c.query_row(
                     &format!("EXPLAIN QUERY PLAN {}", query(from, condition)),
@@ -961,6 +1228,16 @@ mod tests {
                 let search = format!("SEARCH nodes USING INDEX {index} (");
                 assert!(plan.starts_with(&search), "{plan}");
             }
+            // one changed version at a time, by its id
+            let plan: String = c.query_row(
+                &format!("EXPLAIN QUERY PLAN {}", query("nodes", "id = ?1")),
+                [1],
+                |r| r.get(3),
+            )?;
+            assert!(
+                plan.starts_with("SEARCH nodes USING INTEGER PRIMARY KEY"),
+                "{plan}"
+            );
             Ok(())
         })
         .unwrap();

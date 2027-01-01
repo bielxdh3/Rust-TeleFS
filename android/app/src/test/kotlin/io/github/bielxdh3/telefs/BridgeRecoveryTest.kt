@@ -190,6 +190,15 @@ class BridgeRecoveryTest {
     }
 
     @Test
+    fun requiringBothWithTheAnswerLostStaysUnseenAfterTheAppDies() {
+        registry.fails = "network_transient"
+        assertThrows(BridgeException.Failed::class.java) { repository.requireBoth(1, "pw", true) }
+        registry.fails = null
+
+        assertTrue(connect().recovery(1).unseen)
+    }
+
+    @Test
     fun requiringWhatIsAlreadyRequiredMarksNothing() {
         registry.newKey = null
 
