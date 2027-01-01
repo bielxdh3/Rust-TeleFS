@@ -93,8 +93,11 @@ class LockActivityTest {
     }
 
     // Android 10's biometric prompt cannot be relied on for the screen lock without a biometric.
+    // The activity builds the real engine, so this needs a class loader of its own, which the extra
+    // package gives it: UniFFI's callback tables are one per process and answer the loader that set
+    // them last, and a loader another test had used is no longer that one.
     @Test
-    @Config(sdk = [29])
+    @Config(sdk = [29], instrumentedPackages = ["io.github.bielxdh3.telefs.ownloader"])
     fun onAndroid10TheScreenLockIsAskedForOnTheSystemsOwnScreen() {
         turnTheLockOn()
         val activity = open().get()
