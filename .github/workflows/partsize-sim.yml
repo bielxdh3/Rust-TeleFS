@@ -1,0 +1,35 @@
+name: partsize-sim
+
+# The upload part size comparison (no account, modelled Telegram). It takes minutes, so it runs
+# only when the simulation itself changes.
+on:
+  push:
+    branches: ["rust/**"]
+    paths:
+      - "crates/telegram/tests/partsize_sim/**"
+      - ".github/workflows/partsize-sim.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: partsize-sim-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked -p telefs-telegram --test partsize_sim part_size_report -- --nocapture
+        env:
+          TELEFS_SIM: "1"
+          TELEFS_SIM_OUT: ${{ runner.temp }}/partsize-sim.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: partsize-sim
+          path: ${{ runner.temp }}/partsize-sim.md
+          if-no-files-found: error
