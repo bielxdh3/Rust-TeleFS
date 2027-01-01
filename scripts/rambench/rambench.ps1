@@ -28,24 +28,6 @@ Invoke-WebRequest "https://github.com/$($a.repo)/releases/download/$($a.tag)/$($
 $summary.sha256 = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 if ($summary.sha256 -ne $a.sha256) { throw "SHA256 mismatch: $($summary.sha256)" }
 
-# The installed program is whatever the new Start menu shortcut points to.
-$menus = [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms')
-$before = @(Get-ChildItem $menus -Recurse -Filter *.lnk | ForEach-Object FullName)
-$installer = Start-Process $setup -ArgumentList '/S' -PassThru
-$null = $installer.Handle
-if (-not $installer.WaitForExit(600000)) { Save-Summary 'installer timed out'; exit 0 }
-if ($installer.ExitCode -ne 0) { Save-Summary "installer failed with exit code $($installer.ExitCode)"; exit 0 }
-$shell = New-Object -ComObject WScript.Shell
-$targets = @(Get-ChildItem $menus -Recurse -Filter *.lnk | Where-Object { $before -notcontains $_.FullName } |
-    ForEach-Object { $shell.CreateShortcut($_.FullName).TargetPath } |
-    Where-Object { $_ -like '*.exe' -and (Split-Path $_ -Leaf) -notmatch '^unins' })
-if (-not $targets) { Save-Summary 'installed, but no Start menu shortcut found'; exit 0 }
-$exe = $targets[0]
-$dir = Split-Path $exe
-Write-Host "Launching $exe"
-Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$dir\*" } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
 Add-Type @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
 public static class Win {
@@ -56,6 +38,26 @@ public static class Win {
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, Callback c, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, StringBuilder s, uint flags, uint ms, out IntPtr r);
+    static string Text(IntPtr h) {
+        var s = new StringBuilder(2048); IntPtr r;
+        SendMessageTimeout(h, 0x000D, (IntPtr)s.Capacity, s, 2, 1000, out r); // WM_GETTEXT
+        return s.ToString();
+    }
+    // Every visible window with the text of its controls: what a stuck installer is asking.
+    public static List<string> Dump() {
+        var list = new List<string>();
+        EnumWindows((h, l) => {
+            if (!IsWindowVisible(h)) return true;
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            var texts = new List<string> { Text(h) };
+            EnumChildWindows(h, (c, x) => { var t = Text(c); if (t.Length > 0) texts.Add(t); return true; }, IntPtr.Zero);
+            list.Add(pid + "|" + string.Join(" / ", texts));
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
     public static List<string> Visible() {
         var list = new List<string>();
         EnumWindows((h, l) => {
@@ -70,6 +72,49 @@ public static class Win {
 }
 '@
 
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+function Save-Screen($name) {
+    try {
+        $b = [Windows.Forms.SystemInformation]::VirtualScreen
+        $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+        [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+        $bmp.Save("$((Get-Item $out).FullName)\$name-$App-$Run.png")
+    } catch { Write-Warning "no screenshot: $_" }
+}
+
+# The installed program is whatever the new Start menu shortcut points to.
+$menus = [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('CommonPrograms')
+$before = @(Get-ChildItem $menus -Recurse -Filter *.lnk | ForEach-Object FullName)
+$installer = Start-Process $setup -ArgumentList '/S' -PassThru
+$null = $installer.Handle
+if (-not $installer.WaitForExit(240000)) {
+    $stuck = @{ $installer.Id = $installer.StartTime.AddSeconds(-1) }
+    $all = Get-CimInstance Win32_Process
+    Update-Tree $stuck $all "$env:RUNNER_TEMP\no-install-dir"
+    $report = @('--- installer processes')
+    $report += $all | Where-Object { $stuck.ContainsKey([int]$_.ProcessId) } | ForEach-Object { "$($_.ProcessId) <- $($_.ParentProcessId) $($_.CommandLine)" }
+    $report += '--- visible windows (pid|texts)'
+    $report += [Win]::Dump()
+    $report += '--- files'
+    $report += "$env:SystemDrive\telefs-preferences.exe", "$env:SystemDrive\write-buffer-mb.txt", "$env:LOCALAPPDATA\Programs\TeleFS", "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll" |
+        ForEach-Object { "$_ exists=$(Test-Path $_)" }
+    $report | Out-String -Width 400 | Tee-Object "$out\installer-stuck-$App-$Run.txt" | Write-Host
+    Save-Screen 'installer'
+    Save-Summary 'installer timed out'
+    exit 0
+}
+if ($installer.ExitCode -ne 0) { Save-Summary "installer failed with exit code $($installer.ExitCode)"; exit 0 }
+$shell = New-Object -ComObject WScript.Shell
+$targets = @(Get-ChildItem $menus -Recurse -Filter *.lnk | Where-Object { $before -notcontains $_.FullName } |
+    ForEach-Object { $shell.CreateShortcut($_.FullName).TargetPath } |
+    Where-Object { $_ -like '*.exe' -and (Split-Path $_ -Leaf) -notmatch '^unins' })
+if (-not $targets) { Save-Summary 'installed, but no Start menu shortcut found'; exit 0 }
+$exe = $targets[0]
+$dir = Split-Path $exe
+Write-Host "Launching $exe"
+Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$dir\*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 $root = Start-Process $exe -WorkingDirectory $dir -PassThru
 $seen = @{ $root.Id = $root.StartTime.AddSeconds(-1) }
 $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -80,13 +125,7 @@ while ($clock.Elapsed.TotalSeconds -lt $WaitSeconds) {
 $processes = Get-CimInstance Win32_Process
 Update-Tree $seen $processes $dir
 
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-try {
-    $b = [Windows.Forms.SystemInformation]::VirtualScreen
-    $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
-    [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
-    $bmp.Save("$((Get-Item $out).FullName)\screen-$App-$Run.png")
-} catch { Write-Warning "no screenshot: $_" }
+Save-Screen 'screen'
 
 $memory = @{}
 Get-CimInstance Win32_PerfRawData_PerfProc_Process | ForEach-Object { $memory[[int]$_.IDProcess] = $_ }
