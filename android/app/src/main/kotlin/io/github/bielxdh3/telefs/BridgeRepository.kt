@@ -68,7 +68,18 @@ class BridgeRepository(
      * A drive's place in the list names it. Removing one moves the later ones up, so whatever was
      * read by place is read again.
      */
-    private fun listed(index: Int, record: DriveRecord) = Drive(index + 1, record.name, record.encrypted)
+    private fun listed(index: Int, record: DriveRecord) = Drive(
+        index + 1, record.name,
+        // A removed password locks nothing, though the drive's old files stay encrypted.
+        record.encrypted && !record.passwordRemoved, record.passwordRemoved,
+    )
+
+    /** Whether drive [id] has had its password removed; the one kept for it is then forgotten. */
+    private fun passwordGone(id: String): Boolean {
+        val gone = registry.drives().any { it.id == id && it.passwordRemoved }
+        if (gone) passwords?.remove(id)
+        return gone
+    }
 
     override val drives: List<Drive> get() = registry.drives().mapIndexed(::listed)
 
@@ -156,6 +167,24 @@ class BridgeRepository(
         passwords?.put(record, password)
     }
 
+    override fun removePassword(drive: Int, password: String) {
+        val record = registry.drives()[drive - 1].id
+        // Open with the password until now: opened again with none.
+        fun reopen() {
+            if (openId == record) runCatching { open(drives[drive - 1], null) }
+        }
+        try {
+            recoveryCall(drive) { id, secrets, cancel -> registry.removePassword(id, password, keys, secrets, cancel) }
+        } catch (failure: BridgeException.Failed) {
+            // It may be only the answer that was lost.
+            if (passwordGone(record)) reopen()
+            throw failure
+        }
+        passwords?.remove(record)
+        recoverySecrets?.remove(mark(record))
+        reopen()
+    }
+
     override fun drivePasswordHint(id: Int): String? =
         Cancellation().use { registry.passwordHint(registry.drives()[id - 1].id, it) }
 
@@ -165,16 +194,18 @@ class BridgeRepository(
     override fun open(drive: Drive, password: String?) {
         val turn = asked.incrementAndGet()
         val id = registry.drives()[drive.id - 1].id
-        val secret = password ?: passwords?.get(id)
+        val secret = if (passwordGone(id)) null else password ?: passwords?.get(id)
         val opened = try {
             Cancellation().use {
                 if (secret == null) registry.open(id, it) else registry.openEncrypted(id, secret, keys, it)
             }
         } catch (failure: BridgeException.Failed) {
+            // Found removed by this very call: it opens with none.
+            if (secret != null && passwordGone(id)) return open(drive, null)
             if (failure.code == "bad_password") passwords?.remove(id)
             throw failure
         }
-        if (secret != null) passwords?.put(id, secret)
+        if (secret != null && !passwordGone(id)) passwords?.put(id, secret)
         synchronized(asked) {
             if (turn != asked.get()) return
             open = opened
@@ -351,7 +382,10 @@ class BridgeRepository(
 
     override fun sync(): Boolean {
         val id = openId ?: return false
-        return Cancellation().use { registry.sync(id, it) } == SyncState.READ_ONLY
+        val state = Cancellation().use { registry.sync(id, it) }
+        // It can be removed on another device.
+        passwordGone(id)
+        return state == SyncState.READ_ONLY
     }
 
     override fun setVerifyUploads(on: Boolean) = registry.setVerifyUploads(on)

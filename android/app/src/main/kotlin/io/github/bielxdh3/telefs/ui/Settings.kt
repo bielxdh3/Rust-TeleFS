@@ -126,7 +126,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
             HorizontalDivider()
         }
-        if (!state.demo && state.drive != null && !state.readOnly) {
+        if (!state.demo && state.drive != null && !state.readOnly && !state.drive.passwordRemoved) {
             var choosing by rememberSaveable { mutableStateOf(false) }
             val encrypted = state.drive.encrypted
             val label = stringResource(if (encrypted) R.string.password_change else R.string.password_add)
@@ -140,7 +140,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
             Text(
                 label,
-                Modifier.fillMaxWidth().clickable(role = Role.Button) { choosing = true }
+                Modifier.fillMaxWidth().clickable(!model.removal.busy, role = Role.Button) { choosing = true }
                     .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
             )
             state.passwordNote?.let {
@@ -160,6 +160,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
             HorizontalDivider()
         }
+        RemovePasswordSettings(model, state)
         RecoverySettings(model, state)
         if (!state.demo && state.drive != null && !state.readOnly) {
             Text(

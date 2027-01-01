@@ -338,8 +338,34 @@ class AppModel(
     val versions = VersionsModel(repository, scope, copies) {
         if (onScreen()) repository.held().takeIf { onScreen() } else null
     }
-    val recovery = RecoveryModel(repository, scope, copies)
-    val removal = RemovePasswordModel()
+    val recovery = RecoveryModel(repository, scope, copies) { id ->
+        // Refused because the password is gone: said as that, and the screens follow.
+        if (id in followRemoval()) removal.say(id, RemovalNote.Gone)
+    }
+    val removal: RemovePasswordModel = RemovePasswordModel(repository, scope, copies) { it in followRemoval() }
+
+    /**
+     * Reads which drives have had their password removed, here or on another device, and the screens
+     * follow. Answers with their ids.
+     */
+    private fun followRemoval(): Set<Int> {
+        val listed = runCatching { repository.drives }.getOrDefault(emptyList())
+        val gone = listed.filter { it.passwordRemoved }.mapTo(mutableSetOf()) { it.id }
+        fun Drive.now() = if (id in gone) copy(encrypted = false, passwordRemoved = true) else this
+        val drive = state.drive?.now()
+        val drives = state.drives.map { it.now() }
+        if (drive == state.drive && drives == state.drives) return gone
+        val mine = drive != state.drive
+        set(
+            state.copy(
+                drive = drive, drives = drives, switchingFrom = state.switchingFrom?.now(),
+                passwordNote = state.passwordNote.takeUnless { mine },
+            ),
+        )
+        // Nothing is left to ask for.
+        if (mine && state.screen == Screen.DrivePassword && drive != null) enter(drive)
+        return gone
+    }
 
     /** The drive's file has an earlier content again. */
     fun versionRestored(version: Version) {
@@ -687,7 +713,7 @@ class AppModel(
     }
 
     /** Something here is at work on the open drive. */
-    val busy get() = asking || refreshing > 0 || backingUp || state.keeping != null || sending.values.any { it.cancel != null }
+    val busy get() = asking || removal.busy || refreshing > 0 || backingUp || state.keeping != null || sending.values.any { it.cancel != null }
 
     /**
      * Whether the drive open now is the one on the screen. A background run may have opened another:
@@ -707,6 +733,7 @@ class AppModel(
 
     /** Opens the drive on the screen again when another one was opened behind it. */
     fun reclaim() {
+        followRemoval()
         val drive = state.drive ?: return
         if (state.screen != Screen.Main || login == null || asking) return
         val key = repository.driveKey(drive) ?: return
@@ -1187,7 +1214,12 @@ class AppModel(
                     )
                 },
                 {
-                    val note = when ((it as? BridgeException.Failed)?.code) {
+                    val code = (it as? BridgeException.Failed)?.code
+                    // Removed on another device meanwhile: there is none left to set or change.
+                    if ((code == "password_removed" || code == "wrong_state") && drive.id in followRemoval()) {
+                        return@fold removal.say(drive.id, RemovalNote.Gone)
+                    }
+                    val note = when (code) {
                         "bad_password" -> PasswordNote.Wrong
                         "read_only" -> PasswordNote.OnPc
                         "unsupported_schema" -> PasswordNote.Newer
@@ -1248,7 +1280,7 @@ class AppModel(
         fun say(note: RemoveNote) = set(state.copy(removing = false, removeNote = note))
         // A copy still being written would land after the drive's data was dropped.
         // A recovery set-up still running would keep a secret for a drive already gone.
-        if (asking || backingUp || writing > 0 || state.keeping != null || recovery.busy) return say(RemoveNote.Busy)
+        if (asking || backingUp || writing > 0 || state.keeping != null || recovery.busy || removal.busy) return say(RemoveNote.Busy)
         val key = repository.driveKey(drive)
         if (!everywhere && key != null && sends.load().any { it.drive == key }) return say(RemoveNote.Unsent)
         asking = true
@@ -1320,6 +1352,7 @@ class AppModel(
         opening = null
         // Read by the drive's number, which is the next one's now.
         recovery.clear()
+        removal.clear()
         set(
             state.copy(
                 screen = Screen.Drives, drives = repository.drives, drive = null, switchingFrom = null,
@@ -1372,6 +1405,7 @@ class AppModel(
     }
 
     fun openDrive(id: Int) {
+        followRemoval()
         val drive = state.drives.find { it.id == id } ?: return
         opening = null
         if (drive.encrypted && !repository.opensAlone(drive)) {
@@ -1490,7 +1524,7 @@ class AppModel(
             refreshing++
             try {
                 val done = attempt { act() }
-                if (session0 !== mine || state.drive != drive) return@launch
+                if (session0 !== mine || state.drive?.id != drive?.id) return@launch
                 // Another drive's list is not to be shown as this one's.
                 if (!onScreen()) return@launch if (done.isFailure) refuse() else reclaim()
                 // Out of reach, it is tried again after the next change.
@@ -1498,7 +1532,7 @@ class AppModel(
                 val readOnly = synced.getOrDefault(state.readOnly)
                 val read = attempt { repository.entries }
                 val bin = if (state.trash == null) null else attempt { repository.trash() }
-                if (session0 !== mine || state.drive != drive) return@launch
+                if (session0 !== mine || state.drive?.id != drive?.id) return@launch
                 if (!onScreen()) return@launch reclaim()
                 val entries = read.map(::onPhone).getOrDefault(state.entries)
                 val failed = done.isFailure || read.isFailure || bin?.isFailure == true
@@ -1511,6 +1545,7 @@ class AppModel(
                 // Out of reach says nothing new about the drive's file list.
                 val newerDrive = savedByNewer(synced.exceptionOrNull()) || synced.isFailure && state.newerDrive
                 set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, newerDrive = newerDrive, catalogError = failed, trash = trash, trashRead = trashRead))
+                followRemoval()
                 // The service leaves a drive held by a newer list: what is queued starts again.
                 if (synced.isSuccess) foregrounded()
                 dropMovedOut()
@@ -2041,6 +2076,7 @@ class AppModel(
     fun signOut() {
         dropAccountCopies()
         recovery.clear()
+        removal.clear()
         place = null
         preparing = null
         search = null
@@ -2329,7 +2365,7 @@ class AppModel(
         scope.launch {
             val files = withContext(io) { read() }
             // Signed out, on another drive or the folder deleted while the providers were answering.
-            if (files.isEmpty() || session0 !== mine || state.screen != Screen.Main || state.drive != drive) return@launch
+            if (files.isEmpty() || session0 !== mine || state.screen != Screen.Main || state.drive?.id != drive?.id) return@launch
             if (folder != null && state.entries.none { it.id == folder }) return@launch
             resumePaused()
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
@@ -2338,7 +2374,7 @@ class AppModel(
             if (clashes.isEmpty()) return@launch sendPicked(files, folder, mine, Duplicate.KeepBoth)
             answer = { choice ->
                 // Signed out or on another drive while the question was open.
-                if (session0 === mine && state.drive == drive) sendPicked(files, folder, mine, choice)
+                if (session0 === mine && state.drive?.id == drive?.id) sendPicked(files, folder, mine, choice)
             }
             set(state.copy(duplicates = clashes))
         }
@@ -2568,7 +2604,7 @@ class AppModel(
             // On a real drive the cancelled file is deleted with it.
             if (login != null) change()
             // Signed out, on another drive or its folder deleted while the executor was at work.
-            val there = session0 === mine && state.screen == Screen.Main && state.drive == drive &&
+            val there = session0 === mine && state.screen == Screen.Main && state.drive?.id == drive?.id &&
                 (upload.folder == null || state.entries.any { it.id == upload.folder })
             if (there && executor is FakeUploadExecutor) set(state.copy(cancelled = upload))
         }

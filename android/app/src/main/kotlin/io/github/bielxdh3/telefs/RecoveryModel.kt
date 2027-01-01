@@ -23,6 +23,8 @@ class RecoveryModel(
     private val repository: Repository,
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher,
+    /** A call about this drive was refused. */
+    private val refused: (Int) -> Unit = {},
 ) {
     val supported get() = repository.recoversPasswords
 
@@ -86,6 +88,7 @@ class RecoveryModel(
             else -> RecoveryNote.Failed
         }
         noted = drive to note
+        refused(drive)
     }
 
     /** [act] answers with a new key when there is one to show. */

@@ -76,7 +76,9 @@ class DriveDocuments(
 
     private fun remote(drive: String): RemoteDrive {
         // Asked every time: a grant handed out earlier must not outlast hiding or signing out.
-        if (records().none { it.id == drive }) throw FileNotFoundException(drive)
+        val record = records().find { it.id == drive } ?: throw FileNotFoundException(drive)
+        // Removed, it opens with none, and the one kept for it goes.
+        if (record.passwordRemoved) passwords?.remove(drive)
         val password = passwords?.get(drive)
         return Cancellation().use {
             if (password == null) registry.open(drive, it) else registry.openEncrypted(drive, password, keys, it)
