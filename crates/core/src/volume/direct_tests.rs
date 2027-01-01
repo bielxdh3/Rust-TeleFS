@@ -291,6 +291,27 @@ async fn more_copies_than_parts_share_them_and_none_waits_for_another_to_end() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn direct_copies_fit_a_write_buffer_smaller_than_four_parts() {
+    let mut fx = Fx::new(true);
+    fx.cfg.staging_limit = Some(2 * PART);
+    let v = fx.open();
+    let data = content(LEN, 30);
+    let some = 3 * CHUNK;
+    let mut handles = Vec::new();
+    for i in 0..DIRECT_PARTS {
+        let h = begin(&v, &format!("/{i}"), LEN).await;
+        write_range(&v, h, &data, 0, some).await.unwrap();
+        handles.push(h);
+    }
+    for (i, h) in handles.into_iter().enumerate() {
+        write_range(&v, h, &data, some, LEN).await.unwrap();
+        assert!(v.direct_finish(h, &never()).await.unwrap());
+        v.close(h).unwrap();
+        assert_eq!(read_back(&v, &format!("/{i}"), LEN).await, data);
+    }
+}
+
 // ---------- what is kept working ----------
 
 #[tokio::test(start_paused = true)]
