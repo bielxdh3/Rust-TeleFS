@@ -102,9 +102,9 @@ private const val SAMPLE_SECONDS = 5
 private const val MOST_OPENED = 100
 
 /** What the app shows without another app. */
-val PLAYABLE = setOf("mp4", "webm", "mkv", "3gp", "mp3", "m4a", "ogg", "wav", "flac")
+val PLAYABLE = setOf("mp4", "m4v", "mov", "webm", "mkv", "3gp", "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac")
 val TEXT = setOf("txt", "md", "log", "csv")
-private val VIEWABLE = setOf("jpg", "jpeg", "png", "webp", "gif", "pdf", "zip") + TEXT + PLAYABLE
+private val VIEWABLE = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "pdf", "zip") + TEXT + PLAYABLE
 
 /** A file in the recycle bin; [path] is where it was. */
 data class Trashed(val id: Int, val path: String, val size: Long)

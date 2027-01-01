@@ -125,19 +125,32 @@ fn set_state(c: &Connection, node: NodeId, state: JobState) -> Result<()> {
 }
 
 /// Runs once per uploaded file, so it must find the next due job without reading the queue.
+/// Packaged files go first (the highest `send_rank`), then the others, largest first. The two are
+/// looked up apart so that the size limits seek in the index instead of walking past jobs.
 const CLAIM_NEXT: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
-                   AND j.paused = 0 AND j.next_attempt_at <= ?1
-                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
-                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     WHERE node = COALESCE(
+         (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+              AND j.send_rank = 9223372036854775807 AND j.paused = 0 AND j.next_attempt_at <= ?1
+              AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1),
+         (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+              AND j.send_rank <= MIN(?2, 9223372036854775806) AND j.paused = 0
+              AND j.next_attempt_at <= ?1
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1))
      RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
 /// [`CLAIM_NEXT`] for a worker that leaves files of `?3` bytes or less to another one.
 const CLAIM_ABOVE: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
-                   AND j.paused = 0 AND j.next_attempt_at <= ?1
-                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
-                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) > ?3
-                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     WHERE node = COALESCE(
+         (SELECT j.node FROM upload_jobs j WHERE ?3 < 1048576 AND j.state = 'queued'
+              AND j.blocked = 0 AND j.send_rank = 9223372036854775807 AND j.paused = 0
+              AND j.next_attempt_at <= ?1
+              AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
+              AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) > ?3
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1),
+         (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+              AND j.send_rank <= MIN(?2, 9223372036854775806) AND j.send_rank > ?3
+              AND j.paused = 0 AND j.next_attempt_at <= ?1
+          ORDER BY j.send_rank DESC, j.next_attempt_at, j.node LIMIT 1))
      RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
 
 impl Queue {
@@ -156,11 +169,12 @@ impl Queue {
         let upload_id = UploadId::new_random()?;
         let at = now_ms();
         c.execute(
-            "INSERT INTO upload_jobs(node, state, updated_at, upload_id, first_byte_at)
-             VALUES (?1, 'staged', ?2, ?3, ?2)
+            "INSERT INTO upload_jobs(node, state, updated_at, upload_id, first_byte_at, paused)
+             VALUES (?1, 'staged', ?2, ?3, ?2,
+                 COALESCE((SELECT value FROM meta WHERE key = 'uploads_paused'), 0))
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
                  last_error = NULL, updated_at = ?2, upload_id = ?3, first_byte_at = ?2,
-                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = 0,
+                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = excluded.paused,
                  pack = CASE WHEN state = 'failed' THEN pack END
              WHERE state IN ('remote_confirmed', 'failed')",
             (node as i64, at, upload_id.as_bytes().as_slice()),
@@ -266,6 +280,9 @@ impl Queue {
     /// Resume every paused job, or only those of package `pack`; a failed one starts over.
     pub(crate) fn resume(&self, pack: Option<u64>) -> Result<u64> {
         self.db.tx_durable(|c| {
+            if pack.is_none() {
+                c.execute("DELETE FROM meta WHERE key = 'uploads_paused'", [])?;
+            }
             Ok(c.execute(
                 "UPDATE upload_jobs SET paused = 0,
                      state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
@@ -280,9 +297,14 @@ impl Queue {
         })
     }
 
-    /// Persistently pause every active upload and return the nodes whose state changed.
+    /// Persistently pause every active upload, and every one staged from now on until
+    /// `resume(None)` or a cancel of all; returns the nodes whose state changed.
     pub(crate) fn pause_all(&self) -> Result<Vec<NodeId>> {
         self.db.tx_durable(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('uploads_paused', 1)",
+                [],
+            )?;
             let mut statement = c.prepare(
                 "UPDATE upload_jobs SET paused = 1, updated_at = ?1
                  WHERE paused = 0 AND state IN ('staged', 'queued', 'uploading')

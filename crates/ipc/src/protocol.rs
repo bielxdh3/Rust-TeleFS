@@ -21,6 +21,37 @@ pub const MAX_SECRET: usize = 256;
 pub const MAX_LIST: usize = 512;
 /// Most log lines a client may ask for.
 pub const MAX_LOG_LINES: u32 = 1000;
+/// The most cleared ranges of the log that are remembered.
+pub const MAX_CLEARED_RANGES: usize = 200;
+
+/// The time a log line starts with, if it has one.
+pub fn line_stamp(line: &str) -> Option<&str> {
+    let first = line.split_whitespace().next()?;
+    (first.len() == "2000-01-01T00:00:00.000000Z".len()
+        && first.ends_with('Z')
+        && first.contains('T'))
+    .then_some(first)
+}
+
+/// The lines outside every `cleared` time range (both ends included). A line without a time of
+/// its own goes with the one before.
+pub fn uncleared<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    cleared: &[(String, String)],
+) -> Vec<&'a str> {
+    let mut hidden = false;
+    lines
+        .into_iter()
+        .filter(|line| {
+            if let Some(at) = line_stamp(line) {
+                hidden = cleared
+                    .iter()
+                    .any(|(from, to)| from.as_str() <= at && at <= to.as_str());
+            }
+            !hidden
+        })
+        .collect()
+}
 /// Size a drive shows in Windows, in binary units (what Explorer displays). It is only what the
 /// system reports: the storage itself has no total limit.
 pub const MIN_DRIVE_SIZE_BYTES: u64 = 1 << 30;
@@ -428,6 +459,10 @@ pub enum RequestBody {
         drive: Option<DriveId>,
     },
     /// Resume all paused uploads on one drive, or across all mounted drives.
+    /// The user has seen the list of lost files.
+    DismissLostFiles {
+        drive: DriveId,
+    },
     ResumeAllUploads {
         drive: Option<DriveId>,
     },
@@ -607,8 +642,11 @@ pub enum RequestBody {
     ListImportedChatDocuments {
         chat_id: i64,
     },
+    /// The last `max_lines` log lines outside the `cleared` time ranges.
     Diagnostics {
         max_lines: u32,
+        #[serde(default)]
+        cleared: Vec<(String, String)>,
     },
     /// Upload a file or folder of this PC straight into a drive, without copying it to the
     /// local cache first. Returns at once; follow it with `ImportStatus`.
@@ -827,7 +865,9 @@ impl RequestBody {
             | PauseAllUploads { drive }
             | ResumeAllUploads { drive }
             | CancelAllUploads { drive } => drive.as_deref().map_or(Ok(()), d),
-            UploadPackFiles { drive, .. } | ResumeUploadPack { drive, .. } => d(drive),
+            UploadPackFiles { drive, .. }
+            | ResumeUploadPack { drive, .. }
+            | DismissLostFiles { drive } => d(drive),
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;
@@ -924,8 +964,14 @@ impl RequestBody {
                 s("old", old.expose(), MAX_SECRET)?;
                 s("new", new.expose(), MAX_SECRET)
             }
-            Diagnostics { max_lines } if *max_lines > MAX_LOG_LINES => {
+            Diagnostics { max_lines, .. } if *max_lines > MAX_LOG_LINES => {
                 Err(format!("max_lines is above {MAX_LOG_LINES}"))
+            }
+            Diagnostics { cleared, .. }
+                if cleared.len() > MAX_CLEARED_RANGES
+                    || cleared.iter().any(|(a, b)| a.len().max(b.len()) > 32) =>
+            {
+                Err("cleared is too large".into())
             }
             ImportPath {
                 drive,
@@ -1058,6 +1104,17 @@ pub struct DriveInfo {
     /// What the person wrote to remember the drive's password by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_hint: Option<String>,
+    /// Files a restart lost because they were only in memory, until the user dismisses them.
+    #[serde(default)]
+    pub lost: Box<LostFiles>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LostFiles {
+    /// The first of them; `total` counts them all.
+    pub paths: Vec<String>,
+    pub total: u64,
 }
 
 /// Where Telegram sends a login code.
@@ -1148,6 +1205,9 @@ pub struct TransferInfo {
     /// Cumulative bytes TeleFS wrote locally for the upload queue (same caveat).
     #[serde(default)]
     pub local_write_staging_bytes: u64,
+    /// Unpublished files whose bytes exist only in RAM: stopping the agent loses them.
+    #[serde(default)]
+    pub ram_only_files: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1635,7 +1695,8 @@ mod tests {
         );
         assert!(
             RequestBody::Diagnostics {
-                max_lines: MAX_LOG_LINES + 1
+                max_lines: MAX_LOG_LINES + 1,
+                cleared: Vec::new(),
             }
             .validate()
             .is_err()
@@ -1895,6 +1956,7 @@ mod wire_tests {
             partly_unmounted: false,
             sync_setting_damaged: false,
             password_hint: None,
+            lost: Default::default(),
         }
     }
 
