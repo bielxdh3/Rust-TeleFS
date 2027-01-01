@@ -9,6 +9,7 @@ import java.io.InputStream
 import java.time.Instant
 import java.time.ZoneId
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.runBlocking
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
@@ -183,6 +184,31 @@ class BridgeRepository(
 
     override fun createFolder(parent: Int?, name: String) {
         drive().mkdir(node(parent), name)
+    }
+
+    override fun newFolder(parent: Int?, name: String) = drive().mkdir(node(parent), name).id.toInt()
+
+    override fun archive(id: Int): Archive {
+        val file = drive().open(id.toULong())
+        val bytes = file.stat().size.toLong()
+        val cancel = Cancellation()
+        return object : Archive {
+            override val size = bytes
+
+            override fun read(offset: Long, length: Int) =
+                runBlocking { file.readAt(offset.toULong(), minOf(length, CHUNK).toUInt(), cancel) }
+
+            // It may be asked while the archive is being closed.
+            override fun cancel() {
+                runCatching { cancel.cancel() }
+            }
+
+            override fun close() {
+                cancel.close()
+                runCatching { file.closeFile() }
+                file.close()
+            }
+        }
     }
 
     override fun rename(id: Int, name: String) {

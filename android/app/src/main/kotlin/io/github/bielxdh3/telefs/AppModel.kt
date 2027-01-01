@@ -622,7 +622,7 @@ class AppModel(
     }
 
     /** Something here is at work on the open drive. */
-    val busy get() = asking || backingUp || state.keeping != null || sending.values.any { it.cancel != null }
+    val busy get() = asking || backingUp || unzip.running || state.keeping != null || sending.values.any { it.cancel != null }
 
     /**
      * Whether the drive open now is the one on the screen. A background run may have opened another:
@@ -671,8 +671,31 @@ class AppModel(
         }
     }
 
+    val unzip = Unzipper()
+
+    /** The drive file [id], to list what is in it. Reaches Telegram: not for the main thread. */
+    fun archive(id: Int): Archive = repository.held().archive(id)
+
+    /** Extracts [chosen] entries of the ZIP [file], or all, into a new folder beside it. */
+    fun extract(file: Entry, chosen: Set<Int>? = null, open: ((Repository) -> Archive)? = null) {
+        if (state.screen != Screen.Main || state.demo || state.readOnly || unzip.running) return
+        if (!onScreen()) return refuse()
+        // Held: switching drives meanwhile does not send the rest to another one.
+        val held = repository.held()
+        val mine = session0
+        unzip.start(file.name)
+        scope.launch {
+            attempt { unzip.run({ open?.invoke(held) ?: held.archive(file.id) }, held, file.parent, chosen, room) }
+            if (session0 !== mine) return@launch
+            change()
+            queue()
+            onUploadAction(true)
+        }
+    }
+
     /** This model is going away: what it is sending stops where it is, to go on another time. */
     fun halt() {
+        unzip.stop()
         for (send in sending.values) send.cancel?.pause()
     }
 
@@ -1337,6 +1360,7 @@ class AppModel(
     /** Back to the list of drives, still signed in: the queue is left alone. */
     fun switchDrive() {
         if (state.screen != Screen.Main) return
+        unzip.stop()
         preparing = null
         set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, opening = false, cancelled = null, addNote = null, searchFailed = false, unkept = emptySet()))
         discover()
@@ -1673,6 +1697,7 @@ class AppModel(
     }
 
     fun signOut() {
+        unzip.close()
         dropAccountCopies()
         place = null
         preparing = null
