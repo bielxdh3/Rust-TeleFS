@@ -37,10 +37,17 @@ pub(super) fn attempt() -> Option<Arc<Attempt>> {
 }
 
 /// Run `work` as part of `attempt`.
-pub(super) async fn within<T>(attempt: Option<Arc<Attempt>>, work: impl Future<Output = T>) -> T {
-    match attempt {
-        Some(attempt) => ATTEMPT.scope(attempt, work).await,
-        None => work.await,
+pub(super) fn within<T>(
+    attempt: Option<Arc<Attempt>>,
+    work: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    // boxed here and in `unless_stalled`, so that no layer holds the upload itself inline
+    let work = Box::pin(work);
+    async move {
+        match attempt {
+            Some(attempt) => ATTEMPT.scope(attempt, work).await,
+            None => work.await,
+        }
     }
 }
 
@@ -102,27 +109,31 @@ impl<S: RemoteStorage> Volume<S> {
     /// Run `work`, an upload, for as long as it moves: `None` once a whole [`ATTEMPT_BUDGET`]
     /// passed without progress. With nothing on the wire the attempt is waiting for its turn, and
     /// what others move counts for it, as that is what brings the turn closer.
-    pub(super) async fn unless_stalled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+    pub(super) fn unless_stalled<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> impl Future<Output = Option<T>> {
         let attempt = Arc::<Attempt>::default();
-        let work = ATTEMPT.scope(attempt.clone(), work);
-        tokio::pin!(work);
-        let mark = || {
-            let others = match attempt.on_wire.load(Ordering::Relaxed) {
-                0 => self.inner.moved.load(Ordering::Relaxed),
-                _ => 0,
+        let mut work = Box::pin(ATTEMPT.scope(attempt.clone(), work));
+        async move {
+            let mark = || {
+                let others = match attempt.on_wire.load(Ordering::Relaxed) {
+                    0 => self.inner.moved.load(Ordering::Relaxed),
+                    _ => 0,
+                };
+                (attempt.moved.load(Ordering::Relaxed), others)
             };
-            (attempt.moved.load(Ordering::Relaxed), others)
-        };
-        let (mut seen, mut since) = (mark(), Instant::now());
-        loop {
-            if let Ok(done) = tokio::time::timeout(LOOK_EVERY, &mut work).await {
-                return Some(done);
-            }
-            let now = mark();
-            if now != seen {
-                (seen, since) = (now, Instant::now());
-            } else if since.elapsed() >= ATTEMPT_BUDGET {
-                return None;
+            let (mut seen, mut since) = (mark(), Instant::now());
+            loop {
+                if let Ok(done) = tokio::time::timeout(LOOK_EVERY, &mut work).await {
+                    return Some(done);
+                }
+                let now = mark();
+                if now != seen {
+                    (seen, since) = (now, Instant::now());
+                } else if since.elapsed() >= ATTEMPT_BUDGET {
+                    return None;
+                }
             }
         }
     }

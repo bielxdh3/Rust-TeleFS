@@ -287,6 +287,8 @@ impl<S: RemoteStorage> Drop for Claim<S> {
 
 mod bundle;
 mod dirty;
+#[cfg(test)]
+mod future_sizes;
 mod import;
 mod offline;
 mod preview;
@@ -606,14 +608,14 @@ impl<S> Drop for PartialWrite<S> {
 /// Hashes what is read through it.
 struct Hashed<R> {
     inner: R,
-    hash: blake3::Hasher,
+    hash: Box<blake3::Hasher>,
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> Hashed<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            hash: blake3::Hasher::new(),
+            hash: Box::default(),
         }
     }
 
@@ -823,19 +825,22 @@ fn ensure_running(stop: &CancellationToken) -> Result<()> {
 
 /// Run `operation`, which watches `stop`, and cancel `stop` once `token` is. The operation is not
 /// dropped: it unwinds by itself, so no claim or reservation is left behind.
-async fn stoppable<T>(
+fn stoppable<T>(
     token: &CancellationToken,
     stop: &CancellationToken,
     operation: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::pin!(operation);
-    tokio::select! {
-        biased;
-        () = token.cancelled() => {
-            stop.cancel();
-            operation.await
+) -> impl Future<Output = Result<T>> {
+    // boxed before the async block: an `async fn` would hold it twice, as argument and as local
+    let mut operation = Box::pin(operation);
+    async move {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                stop.cancel();
+                operation.await
+            }
+            result = &mut operation => result,
         }
-        result = &mut operation => result,
     }
 }
 
@@ -1913,7 +1918,7 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|_| CoreError::Cancelled)?;
-                self.inner.storage.get_range(remote, start, want).await?
+                Box::pin(self.inner.storage.get_range(remote, start, want)).await?
             };
             if data.len() as u64 != want {
                 return Err(CoreError::Integrity(format!(
@@ -2361,10 +2366,14 @@ impl<S: RemoteStorage> Volume<S> {
                 .acquire()
                 .await
                 .map_err(|_| CoreError::Cancelled)?;
-            self.inner
-                .storage
-                .get_range(&p.remote, p.ref_offset + start, end - start)
-                .await?
+            // The backend's get and put futures are boxed: their size is the backend's own, and
+            // every layer above would otherwise carry it.
+            Box::pin(
+                self.inner
+                    .storage
+                    .get_range(&p.remote, p.ref_offset + start, end - start),
+            )
+            .await?
         };
         if data.len() as u64 != end - start {
             return Err(CoreError::Integrity(format!(
@@ -2724,7 +2733,7 @@ impl<S: RemoteStorage> Volume<S> {
         // the lookup is on the wire as much as the send: hung, it is cut while others move
         let _wire = self.on_wire();
         if dispatched_before {
-            match self.inner.storage.settle_part_upload(upload_id).await {
+            match Box::pin(self.inner.storage.settle_part_upload(upload_id)).await {
                 Ok(Some(remote)) => {
                     let mut sent = Hashed::new(reader);
                     sent.drain().await?;
@@ -2763,14 +2772,11 @@ impl<S: RemoteStorage> Volume<S> {
             wire: &wire,
         };
         if !self.verifying() {
-            return storage
-                .put_part_with_id_to(namespace, upload_id, len, reader)
-                .await;
+            return Box::pin(storage.put_part_with_id_to(namespace, upload_id, len, reader)).await;
         }
         let mut sent = Hashed::new(reader);
-        let remote = storage
-            .put_part_with_id_to(namespace, upload_id, len, &mut sent)
-            .await?;
+        let remote =
+            Box::pin(storage.put_part_with_id_to(namespace, upload_id, len, &mut sent)).await?;
         // a backend that already held the part may not have read it
         sent.drain().await?;
         let hash = sent.hash.finalize();
@@ -2788,7 +2794,7 @@ impl<S: RemoteStorage> Volume<S> {
         expected: &[u8],
     ) -> std::result::Result<(), StorageError> {
         const STEP: u64 = 4 << 20;
-        let mut hash = blake3::Hasher::new();
+        let mut hash = Box::<blake3::Hasher>::default();
         let mut at = 0;
         while at < len {
             let want = STEP.min(len - at);
@@ -2799,9 +2805,7 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|e| StorageError::transient(e.to_string()))?;
-                self.inner
-                    .storage
-                    .get_range(remote, offset + at, want)
+                Box::pin(self.inner.storage.get_range(remote, offset + at, want))
                     .await
                     // not knowing is no reason to give the file up: it is asked again
                     .map_err(|e| StorageError::transient(e.to_string()))?
