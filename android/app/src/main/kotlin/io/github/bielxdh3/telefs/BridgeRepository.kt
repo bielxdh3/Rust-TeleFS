@@ -239,9 +239,11 @@ class BridgeRepository(
 
     override fun destination(): Destination {
         val drive = drive()
+        // Taken with the drive: one kept while another is opened still notes its own.
+        val key = openId.orEmpty()
         return object : Destination {
             override suspend fun add(parent: Int?, name: String, source: InputStream) =
-                copy(drive, parent, name, source)
+                copy(drive, key, parent, name, source)
 
             override suspend fun send(
                 parent: Int?,
@@ -259,13 +261,12 @@ class BridgeRepository(
     }
 
     /** Copies [source] onto [drive], which keeps it on the phone and queues it for upload. */
-    private suspend fun copy(drive: RemoteDrive, parent: Int?, name: String, source: InputStream) {
+    private suspend fun copy(drive: RemoteDrive, key: String, parent: Int?, name: String, source: InputStream) {
         val file = drive.createFile(node(parent), name)
         var complete = false
-        val key = openId.orEmpty()
-        var noted: Long? = null
+        var noted: String? = null
         try {
-            noted = file.stat().id.toLong().also { halfCopies.begin(key, it) }
+            noted = drive.uid(file.stat().id).also { halfCopies.begin(key, it) }
             Cancellation().use { cancel ->
                 val buffer = ByteArray(CHUNK)
                 var offset = 0uL
@@ -276,15 +277,17 @@ class BridgeRepository(
                     offset += read.toULong()
                 }
             }
+            // Forgotten before it is closed: closing does not write it through, so after a power loss
+            // a whole file is doubted too, and a note left on it would have it removed.
+            noted?.let { halfCopies.end(key, it) }
             file.closeFile()
             complete = true
-            noted?.let { halfCopies.end(key, it) }
         } finally {
-            // Half a copy is not the file the user picked.
+            // Half a copy is not the file the user picked. Not closed first: that would queue it as whole.
             if (!complete) {
-                runCatching { file.closeFile() }
+                val removed = runCatching { drive.purge(file.stat().id) }.isSuccess
                 // Not removed: it stays noted, for the next opening.
-                if (runCatching { drive.purge(file.stat().id) }.isSuccess) noted?.let { halfCopies.end(key, it) }
+                noted?.let { if (removed) halfCopies.end(key, it) else halfCopies.begin(key, it) }
             }
             file.close()
         }

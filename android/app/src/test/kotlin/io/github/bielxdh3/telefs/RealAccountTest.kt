@@ -161,6 +161,8 @@ internal class FakeDrive : RemoteDrive(NoHandle) {
 
     override fun open(id: ULong): OpenFile = FakeFile(nodes.getValue(id))
 
+    override fun uid(id: ULong) = "$id"
+
     val sent = mutableListOf<Pair<LocalFile, String>>()
 
     override suspend fun importFile(
