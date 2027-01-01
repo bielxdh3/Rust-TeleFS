@@ -893,7 +893,7 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
             && matches!(sh.vol.fstat(c.handle), Ok(n) if n.size == 0)
         {
             match sh.vol.direct_begin(c.handle, new_size) {
-                Ok(direct) => c.direct.store(direct, Ordering::Release),
+                Ok(_) => {}
                 Err(e) => return st_on_open_file(&e),
             }
         }

@@ -217,7 +217,6 @@ macro_rules! fx {
 }
 
 mod direct;
-mod probe;
 
 fn filetime(unix_ms: u64) -> FILETIME {
     let ticks = 116_444_736_000_000_000u64 + unix_ms * 10_000;
