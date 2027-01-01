@@ -50,14 +50,17 @@ It is an independent rewrite, written entirely in Rust, including the native int
 
 ## Why TeleFS
 
-| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) |
-|---|---|---|
-| Saves your SSD (TBW) while uploading | **Yes, by default:** the copy goes into RAM. It is fast while the file fits the buffer (1 GB, less on PCs with little RAM); beyond that it runs at upload speed. Until Telegram confirms, keep the PC on | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache |
-| Installer download | **about 13 MB** | about 138 MB |
-| Built with | Rust, native interface | JavaScript, Electron, rclone |
-| Optional encryption | XChaCha20-Poly1305: a tampered file is detected | AES-256-CTR: file contents are not authenticated |
-| Interface language | English and Portuguese | English |
-| Systems | Windows | Windows; macOS and Linux built from source |
+| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Telegram Drive](https://github.com/caamer20/Telegram-Drive) |
+|---|---|---|---|
+| Saves your SSD (TBW) while uploading | **Yes, by default:** the copy goes into RAM. It is fast while the file fits the buffer (1 GB, less on PCs with little RAM); beyond that it runs at upload speed. Until Telegram confirms, keep the PC on | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache | Uploads from the original files; no drive in File Explorer (WebDAV optional) |
+| Installer download | **about 13 MB** | about 138 MB | about 35 MB |
+| Built with | Rust, native interface | JavaScript, Electron, rclone | Rust and Tauri (web interface) |
+| Optional encryption | XChaCha20-Poly1305: a tampered file is detected | AES-256-CTR: file contents are not authenticated | XChaCha20-Poly1305 (beta, not audited) |
+| Interface language | English and Portuguese | English | **24 languages** |
+| Systems | Windows | Windows; macOS and Linux built from source | **Windows, macOS, Linux, Android, Google TV** |
+| Drive in File Explorer | **Yes** | Yes | No (own window; WebDAV optional) |
+| Previews, media player, sharing links | No | Not checked | **Yes** |
+| Own Telegram API key | Not needed with the official installer | You create and enter one | You create and enter one |
 
 Based on the public pages and source code of each project on 31 December 2026. Speed was not compared.
 
