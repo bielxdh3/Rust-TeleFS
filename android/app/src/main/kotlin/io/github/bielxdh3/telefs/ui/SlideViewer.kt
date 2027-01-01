@@ -29,7 +29,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.LeftOut
+import io.github.bielxdh3.telefs.NO_EQUATION
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.sheets.Missing
 import io.github.bielxdh3.telefs.sheets.Picture
 import io.github.bielxdh3.telefs.sheets.Slide
 import io.github.bielxdh3.telefs.sheets.Table
@@ -69,26 +72,30 @@ internal fun Presentation(file: File) {
 
 @Composable
 private fun Content(file: File, slide: Slide) {
+    val names = leftOutNames()
+    fun marked(text: String) = text.replace(NO_EQUATION, "[${names.getValue(LeftOut.EQUATION)}]")
     for (block in slide.blocks) {
         when (block) {
             is TextBlock -> Column {
                 val style = if (block.title) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyLarge
                 for (paragraph in block.paragraphs) {
+                    val text = marked(paragraph.text)
                     Text(
-                        if (paragraph.marker.isEmpty()) paragraph.text else "${paragraph.marker} ${paragraph.text}",
+                        if (paragraph.marker.isEmpty()) text else "${paragraph.marker} $text",
                         Modifier.padding(start = (paragraph.level * 16).dp),
                         style = style,
                     )
                 }
             }
-            is Table -> Cells(block)
+            is Table -> Cells(Table(block.rows.map { row -> row.map(::marked) }))
             is Picture -> Figure(file, block)
+            is Missing -> Text("[${names.getValue(block.what)}]", style = MaterialTheme.typography.bodySmall)
         }
     }
     if (slide.notes.isNotEmpty()) {
         HorizontalDivider()
         Text(stringResource(R.string.slide_notes), style = MaterialTheme.typography.labelLarge)
-        for (note in slide.notes) Text(note, style = MaterialTheme.typography.bodyMedium)
+        for (note in slide.notes) Text(marked(note), style = MaterialTheme.typography.bodyMedium)
     }
 }
 

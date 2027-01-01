@@ -110,4 +110,23 @@ class NumberFormatTest {
         assertEquals("-5 kg", show(-5.0, weight))
         assertEquals("(2.5)", show(-2.5, "General;(General)"))
     }
+
+    // Excel counts a 29 February 1900, and a file made with it holds that day as 60.
+    @Test
+    fun serial60IsTheDayExcelShows() {
+        assertEquals("1900-02-29", show(60.0, "yyyy-mm-dd"))
+        assertEquals("29/02/1900", show(60.0, builtInFormat(14), br))
+        assertEquals("Wed 29 Feb", show(60.5, "ddd d mmm"))
+        assertEquals("1904-03-01", show(60.0, "yyyy-mm-dd", from1904 = true))
+    }
+
+    @Test
+    fun aNegativeNumberUnderConditionsKeepsItsFormatAndItsSign() {
+        assertEquals("-5.00", show(-5.0, "[<=100]0.00;0"))
+        assertEquals("-20.0", show(-20.0, "[<-10]0.0;0"))
+        assertEquals("down 5", show(-5.0, "[Red][<0]\"down \"0;0"))
+        assertEquals("(5)", show(-5.0, "[>=0]0;(0)"))
+        assertEquals("-5 kg", show(-5.0, "[>=1000]0,\" t\";0\" kg\""))
+        assertEquals("0", show(-0.2, "[<=100]0;0.0"))
+    }
 }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="leftout_chart">Gráfico não mostrado</string>
+    <string name="leftout_diagram">SmartArt não mostrado</string>
+    <string name="leftout_equation">Equação não mostrada</string>
+    <string name="leftout_object">Objeto não mostrado</string>
+    <string name="leftout_picture">Imagem não mostrada</string>
+    <string name="leftout_text_box">Caixa de texto não mostrada</string>
+    <string name="leftout_at">%1$s (%2$s)</string>
+    <string name="leftout_hidden">Esta planilha tem linhas ou colunas ocultas.</string>
+    <string name="leftout_notes">Notas</string>
+</resources>
