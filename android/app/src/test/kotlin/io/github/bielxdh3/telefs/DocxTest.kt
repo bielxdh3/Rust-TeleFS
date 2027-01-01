@@ -425,6 +425,17 @@ class DocxTest {
         assertEquals(listOf("a[CHART]a", "[DIAGRAM]", "[OBJECT]", "[OBJECT]", "banner"), marked(blocks))
     }
 
+    // Word's old equations are a field with no stored result: nothing at all would be shown.
+    @Test
+    fun anOldEquationFieldLeavesAMark() {
+        fun mark(type: String) = """<w:r><w:fldChar w:fldCharType="$type"/></w:r>"""
+        val blocks = read(
+            "<w:p>${mark("begin")}<w:r><w:instrText> EQ \\f(1,2) </w:instrText></w:r>${mark("end")}</w:p>" +
+                """<w:p><w:fldSimple w:instr=" EQ \r(2,x) "/></w:p>""",
+        )
+        assertEquals(listOf("[EQUATION]", "[EQUATION]"), marked(blocks))
+    }
+
     @Test
     fun aPictureOutsideARunIsNotLost() {
         val blocks = read(
