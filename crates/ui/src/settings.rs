@@ -105,6 +105,7 @@ impl Default for UiPrefs {
             ),
             logs_cleared: Vec::new(),
             notify_upload_failures: true,
+            versions_show_change: std::collections::BTreeSet::new(),
         }
     }
 }

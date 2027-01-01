@@ -48,7 +48,7 @@ pub(super) fn forget_copy(drive_dir: &Path) -> std::io::Result<()> {
 }
 
 fn tag(parts: &[&[u8]]) -> String {
-    let mut hash = blake3::Hasher::new_derive_key("telefs recovery tag v1");
+    let mut hash = blake3::Hasher::new_derive_key("telefs-recovery-tag-v1");
     for part in parts {
         hash.update(part);
     }
