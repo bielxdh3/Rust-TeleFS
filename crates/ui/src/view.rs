@@ -1583,6 +1583,17 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             {
                 actions.push(Action::AskRemove(id.clone()));
             }
+            if widgets::button(
+                ui,
+                widgets::Kind::Danger,
+                Some(widgets::icon::DELETE),
+                "Delete from Telegram",
+                !busy,
+            )
+            .clicked()
+            {
+                actions.push(Action::AskDelete(id.clone()));
+            }
         });
         if drive.state != DriveState::Mounted && model.env.winfsp == WinFsp::Missing {
             widgets::small_muted(ui, "Mounting is unavailable until WinFsp is installed.");
@@ -3014,6 +3025,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         _ => false,
     };
     let in_memory = model.total_transfers().ram_only_files;
+    let delete_wait = model.delete_wait();
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3057,6 +3069,15 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.");
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
+                    }
+                    Dialog::DeleteDrive {
+                        name,
+                        typed,
+                        info,
+                        error,
+                        ..
+                    } => {
+                        delete_drive_dialog(ui, name, typed, info.as_ref(), error.as_deref(), delete_wait, busy, actions);
                     }
                     Dialog::ClearCache { name, .. } => {
                         widgets::muted(ui, tf!("Clear the cache of {}?", name));
@@ -3591,10 +3612,75 @@ fn form_letter(target: &forms::MountTarget) -> Option<char> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn delete_drive_dialog(
+    ui: &mut egui::Ui,
+    name: &str,
+    typed: &mut String,
+    info: Option<&crate::model::DeleteInfo>,
+    error: Option<&str>,
+    wait: Option<u64>,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    widgets::muted(ui, tf!("Delete {}? There is no undo.", name));
+    ui.add_space(theme::space::S);
+    if let Some(info) = info {
+        widgets::small_muted(
+            ui,
+            if info.synced {
+                "This erases the drive on Telegram and for every device it is synced with."
+            } else {
+                "This erases the drive and all its files, on Telegram and on this computer."
+            },
+        );
+        if info.unsent {
+            widgets::small_muted(ui, "Files not sent yet are lost too.");
+        }
+        if !info.linked_folders.is_empty() {
+            widgets::small_muted(
+                ui,
+                tf!(
+                    "The channels linked to these folders stay on Telegram: {}",
+                    info.linked_folders.join(", ")
+                ),
+            );
+        }
+        ui.add_space(theme::space::M);
+        widgets::field(ui, "Type the drive's name", typed, name, false, 128);
+    } else if error.is_none() {
+        widgets::small_muted(ui, "Checking the drive…");
+    }
+    if let Some(error) = error {
+        error_message(ui, error);
+    }
+    // the countdown has to move without the mouse doing so
+    if wait.is_some_and(|secs| secs > 0) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    let label = match wait {
+        Some(secs) if secs > 0 => tf!("Delete drive ({})", secs),
+        _ => tr("Delete drive").into_owned(),
+    };
+    let ready = wait == Some(0) && typed.trim() == name.trim() && !busy;
+    ui.add_space(theme::space::L);
+    ui.horizontal(|ui| {
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy).clicked() {
+            actions.push(Action::CloseDialog);
+        }
+        let label = if busy { "Working…" } else { &label };
+        if widgets::button(ui, widgets::Kind::Danger, None, label, ready).clicked() {
+            actions.push(Action::ConfirmDelete);
+        }
+    });
+}
+
 fn dialog_title(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::AddDrive(_) => "Add a drive",
         Dialog::RemoveDrive { .. } => "Remove drive",
+        Dialog::DeleteDrive { .. } => "Delete drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
         Dialog::KeepOffline { .. } => "Keep offline",
@@ -3619,6 +3705,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
     let key = match dialog {
         Dialog::AddDrive(_) => Busy::AddDrive,
         Dialog::RemoveDrive { drive, .. }
+        | Dialog::DeleteDrive { drive, .. }
         | Dialog::ClearCache { drive, .. }
         | Dialog::DriveSettings { drive, .. }
         | Dialog::Unlock { drive, .. }
@@ -7357,6 +7444,61 @@ mod tests {
         harness.get_by_label_contains(
             "Só este computador é afetado: o drive sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o drive de novo.",
         );
+    }
+
+    fn delete_dialog(synced: bool, unsent: bool, linked: &[&str], wait: u64) -> TestUi {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::DeleteDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+            typed: "Archive".into(),
+            info: Some(crate::model::DeleteInfo {
+                synced,
+                unsent,
+                linked_folders: linked.iter().map(|f| (*f).to_owned()).collect(),
+            }),
+            ready_at: Some(state.model.now + std::time::Duration::from_secs(wait)),
+            error: None,
+        });
+        state
+    }
+
+    #[test]
+    fn the_delete_confirmation_says_what_is_lost() {
+        let state = delete_dialog(true, true, &["/Photos", "/Docs"], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("for every device it is synced with");
+        harness.get_by_label_contains("Files not sent yet are lost too.");
+        harness.get_by_label_contains("stay on Telegram: /Photos, /Docs");
+
+        let state = delete_dialog(false, false, &[], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("There is no undo.");
+        for absent in ["every device", "Files not sent yet", "stay on Telegram:"] {
+            assert_eq!(
+                harness.query_all_by_label_contains(absent).count(),
+                0,
+                "{absent}"
+            );
+        }
+
+        let state = pt(delete_dialog(true, true, &[], 0));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("em todos os aparelhos com que ele é sincronizado");
+        harness.get_by_label_contains("Os arquivos que ainda não foram enviados também se perdem.");
+    }
+
+    #[test]
+    fn the_delete_button_shows_its_countdown_and_unlocks() {
+        let locked = harness_for(delete_dialog(false, false, &[], 3), vec2(1_080.0, 1_100.0));
+        let button =
+            locked.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive (3)");
+        assert!(button.accesskit_node().is_disabled());
+
+        let open = harness_for(delete_dialog(false, false, &[], 0), vec2(1_080.0, 1_100.0));
+        let button = open.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive");
+        assert!(!button.accesskit_node().is_disabled());
     }
 
     fn min_window_pt(page: Page, drives: Vec<DriveInfo>) -> Harness<'static, TestUi> {

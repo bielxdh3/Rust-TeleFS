@@ -2108,6 +2108,24 @@ mod trash_listing_tests {
     }
 }
 
+/// Delete the folders; the ones that stay are returned with why.
+async fn remove_dirs(folders: Vec<PathBuf>) -> Vec<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut failures = Vec::new();
+        for dir in folders {
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    failures.push(format!("{}: {e}", dir.display()));
+                }
+                _ => {}
+            }
+        }
+        failures
+    })
+    .await
+    .unwrap_or_else(|e| vec![e.to_string()])
+}
+
 /// Files of an imported chat the window lists, newest first.
 const LISTED_DOCUMENTS: usize = 2000;
 
@@ -5535,20 +5553,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drop(run);
         self.resize_buffers().await;
         // Telegram is never touched: only this PC's own copy of the drive goes away.
-        let failures = tokio::task::spawn_blocking(move || {
-            let mut failures = Vec::new();
-            for dir in folders {
-                match std::fs::remove_dir_all(&dir) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        failures.push(format!("{}: {e}", dir.display()));
-                    }
-                    _ => {}
-                }
-            }
-            failures
-        })
-        .await
-        .unwrap_or_default();
+        let failures = remove_dirs(folders).await;
         if !failures.is_empty() {
             let message = format!(
                 "could not delete the local files of the removed drive: {}",
@@ -5558,6 +5563,173 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.emit(Event::Notice {
                 drive: None,
                 message,
+            });
+        }
+        Ok(ResponseBody::Ack)
+    }
+
+    /// What the confirmation of a deletion has to say. Nothing here goes to Telegram.
+    async fn delete_drive_info(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        let rec = lock(&d.rec).clone();
+        // a volume kept by a refused unmount holds edits that are not sent
+        let in_memory = d.run.lock().await.volume.is_some();
+        // a setting that cannot be read may well be on: warn
+        let synced = match saved_sync_setting(&sync_file(&self.paths.drive_dir(id))) {
+            Ok(saved) => saved.is_some_and(|(on, _)| on),
+            Err(_) => true,
+        };
+        let root = self.paths.volume_dir(id);
+        let unsent = in_memory
+            || tokio::task::spawn_blocking(move || {
+                has_unconfirmed_local_data(&root).unwrap_or(true)
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let linked_folders = rec
+            .folder_channels
+            .iter()
+            .filter(|(_, route)| route.channel.id != rec.channel_id)
+            .map(|(folder, _)| format!("/{folder}"))
+            .collect();
+        Ok(ResponseBody::DeleteDriveInfo {
+            drive: rec.id,
+            synced,
+            unsent,
+            linked_folders,
+        })
+    }
+
+    /// Delete the drive's own channel; `true` when it was already gone.
+    async fn delete_own_channel(&self, channel: ChannelRef) -> Result<bool, TgError> {
+        let Err(error) = self.transport.delete_channel(channel).await else {
+            return Ok(false);
+        };
+        // A deleted channel answers like one this account cannot reach: it is gone only if the
+        // account's own channels no longer have it.
+        if matches!(
+            error.name(),
+            Some("CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_FORBIDDEN")
+        ) {
+            let own = self.transport.owned_channels().await?;
+            if own.iter().all(|info| info.channel.id != channel.id) {
+                return Ok(true);
+            }
+        }
+        Err(error)
+    }
+
+    /// Delete the drive on Telegram, then everything of it on this PC. There is no undo.
+    /// Telegram comes first: if it does not agree, nothing here is touched. The drive's record
+    /// goes last, so that trying again finishes a deletion that was cut short. Linked channels
+    /// and imported chats are never deleted.
+    async fn delete_drive(&self, id: &str, name: &str) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let d = self.need_drive(id)?;
+        let _lifecycle = d.lifecycle.lock().await;
+        let run = d.run.lock().await;
+        if run.removed {
+            return Err(err(ErrorCode::NotFound, "no such drive"));
+        }
+        self.ensure_available()?;
+        if run.active() {
+            return Err(err(ErrorCode::Conflict, "unmount the drive first"));
+        }
+        let rec = lock(&d.rec).clone();
+        if name.trim() != rec.name.trim() {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "the typed name is not the drive's name",
+            ));
+        }
+        let folders = local_data_dirs(&self.paths.root().join("drives"), &rec.options, id)
+            .map_err(|m| err(ErrorCode::Internal, m))?;
+        self.ensure_upgraded(
+            id,
+            "the drive is not upgraded yet; free disk space and restart TeleFS to delete it",
+        )?;
+        if let Some(folder) = only_copy_elsewhere(&self.paths.drive_dir(id))
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        {
+            return Err(err(
+                ErrorCode::Conflict,
+                format!(
+                    "copy your files with the older TeleFS version, delete this folder, then \
+                     delete the drive: {}",
+                    folder.display()
+                ),
+            ));
+        }
+        let (mut run, deleted) = self
+            .off_lock(&d, run, self.delete_own_channel(Self::channel_of(&rec)))
+            .await?;
+        let already_gone = deleted.map_err(|e| {
+            tracing::warn!("deleting the channel of drive {id} failed: {e}");
+            let message = match classify(&e) {
+                telefs_telegram::error::Action::Flood(_) => {
+                    "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes."
+                }
+                _ if matches!(e, TgError::Io(_)) => {
+                    "Could not reach Telegram. Nothing was deleted."
+                }
+                _ => "Telegram did not delete the drive's channel. Nothing was deleted.",
+            };
+            err(ErrorCode::Internal, message)
+        })?;
+        // The channel is gone: what was still to be sent has nowhere to go.
+        run.removed = true;
+        if let Some((token, task)) = run.drain.take() {
+            token.cancel();
+            task.abort();
+            let _ = task.await;
+        }
+        for task in std::mem::take(&mut run.tasks) {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(cancel) = run.cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = run.storage_cancel.take() {
+            cancel.cancel();
+        }
+        let volume = run.volume.take();
+        run.storage = None;
+        run.sync_send_gate = None;
+        run.provisional = None;
+        drop(run);
+        if let Some(volume) = volume {
+            volume.stop_part_uploads(Duration::ZERO).await;
+        }
+        let failures = remove_dirs(folders).await;
+        if !failures.is_empty() {
+            // kept in the list, to be deleted again
+            d.run.lock().await.removed = false;
+            return Err(err(
+                ErrorCode::Internal,
+                format!(
+                    "could not delete the local files of the drive: {}",
+                    failures.join("; ")
+                ),
+            ));
+        }
+        let removed = lock(&self.drives).remove(id);
+        if let Err(e) = self.save() {
+            d.run.lock().await.removed = false;
+            if let Some(removed) = removed {
+                lock(&self.drives).insert(id.to_owned(), removed);
+            }
+            return Err(e);
+        }
+        if let Err(error) = self.forget_password(id) {
+            tracing::warn!("drive {id} deleted, its saved password was not: {error:?}");
+        }
+        self.resize_buffers().await;
+        if already_gone {
+            // it may be in another account: do not let this pass for a deletion there
+            self.emit(Event::Notice {
+                drive: None,
+                message: "The drive's channel was not in this Telegram account, so only this PC's copy was deleted.".into(),
             });
         }
         Ok(ResponseBody::Ack)
@@ -6645,6 +6817,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             AddDrive(a) => self.add_drive(a).await,
             RemoveDrive { drive } => self.remove_drive(&drive).await,
+            DeleteDriveInfo { drive } => self.delete_drive_info(&drive).await,
+            DeleteDrive { drive, name } => self.delete_drive(&drive, &name).await,
             Mount { drive } => {
                 let d = self.need_drive(&drive)?;
                 self.do_mount(&d, false).await?;

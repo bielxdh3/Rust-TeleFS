@@ -43,6 +43,7 @@ const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
 const LOGS_EVERY: Duration = Duration::from_secs(2);
 /// The agent syncs mapped folders on its own and sends no event, so their page asks again.
 const FOLDER_ROUTES_EVERY: Duration = Duration::from_secs(5);
+const DELETE_UNLOCK_AFTER: Duration = Duration::from_secs(3);
 const COPY_CONFIRMATION_DURATION: Duration = Duration::from_secs(2);
 /// Delay preference writes until the interface-size slider has settled.
 const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -250,12 +251,30 @@ pub struct Environment {
     pub pc_memory_bytes: Option<u64>,
 }
 
+/// What the confirmation of a deletion says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteInfo {
+    pub synced: bool,
+    pub unsent: bool,
+    pub linked_folders: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     AddDrive(AddDriveForm),
     RemoveDrive {
         drive: DriveId,
         name: String,
+    },
+    DeleteDrive {
+        drive: DriveId,
+        name: String,
+        typed: String,
+        /// `None` until the agent has said what is at stake.
+        info: Option<DeleteInfo>,
+        /// When the confirm button unlocks.
+        ready_at: Option<Instant>,
+        error: Option<String>,
     },
     ClearCache {
         drive: DriveId,
@@ -444,6 +463,8 @@ pub enum Action {
     Unmount(DriveId),
     OpenDrive(DriveId),
     AskRemove(DriveId),
+    AskDelete(DriveId),
+    ConfirmDelete,
     ConfirmRemove,
     AskClearCache(DriveId),
     ConfirmClearCache,
@@ -617,6 +638,8 @@ enum Pending {
     Unmount(DriveId),
     UnmountForRestore(DriveId),
     Remove(DriveId),
+    DeleteInfo(DriveId),
+    Delete(DriveId),
     ClearCache(DriveId),
     SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16),
@@ -667,6 +690,7 @@ impl Pending {
                 | Self::Unmount(_)
                 | Self::UnmountForRestore(_)
                 | Self::Remove(_)
+                | Self::Delete(_)
                 | Self::ClearCache(_)
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
@@ -909,6 +933,8 @@ pub(crate) fn localized_message(message: &str) -> String {
         "could not install the remote catalog: {}",
         "could not install the restored catalog (the current one is kept): {}",
         "could not delete the local files of the removed drive: {}",
+        "could not delete the local files of the drive: {}",
+        "copy your files with the older TeleFS version, delete this folder, then delete the drive: {}",
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
         "Watched folder: {}",
@@ -1922,6 +1948,41 @@ impl Model {
                         &id,
                         RequestBody::RemoveDrive { drive: id.clone() },
                         Pending::Remove(id.clone()),
+                    );
+                }
+            }
+            Action::AskDelete(id) => {
+                if let Some(name) = self.stopped_drive_name(&id, "deleting it") {
+                    self.dialog = Some(Dialog::DeleteDrive {
+                        drive: id.clone(),
+                        name,
+                        typed: String::new(),
+                        info: None,
+                        ready_at: None,
+                        error: None,
+                    });
+                    self.request(
+                        RequestBody::DeleteDriveInfo { drive: id.clone() },
+                        Pending::DeleteInfo(id),
+                    );
+                }
+            }
+            Action::ConfirmDelete => {
+                let unlocked = self.delete_wait() == Some(0);
+                if let Some(Dialog::DeleteDrive {
+                    drive, name, typed, ..
+                }) = &self.dialog
+                    && unlocked
+                    && typed.trim() == name.trim()
+                {
+                    let (id, name) = (drive.clone(), typed.clone());
+                    self.drive_request(
+                        &id,
+                        RequestBody::DeleteDrive {
+                            drive: id.clone(),
+                            name,
+                        },
+                        Pending::Delete(id.clone()),
                     );
                 }
             }
@@ -3144,6 +3205,25 @@ impl Model {
             .map_or_else(|| id.to_owned(), |d| d.name.clone())
     }
 
+    fn forget_drive(&mut self, id: &str) {
+        self.drives.retain(|d| d.id != id);
+        self.transfers.remove(id);
+        self.unverified.remove(id);
+        self.trash.remove(id);
+    }
+
+    /// Seconds until the deletion's confirm button unlocks; 0 once it has.
+    pub fn delete_wait(&self) -> Option<u64> {
+        let Some(Dialog::DeleteDrive {
+            ready_at: Some(at), ..
+        }) = &self.dialog
+        else {
+            return None;
+        };
+        let left = at.saturating_duration_since(self.now);
+        Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+    }
+
     /// The drive's name if it is not mounted; otherwise explain why `what` has to wait.
     fn stopped_drive_name(&mut self, id: &str, what: &str) -> Option<String> {
         let d = self.drive(id)?;
@@ -3169,6 +3249,7 @@ impl Model {
             Some(Dialog::AddDrive(_)) => self.is_busy(&Busy::AddDrive),
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::DeleteDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
@@ -3556,6 +3637,7 @@ impl Model {
                 | Pending::Unmount(_)
                 | Pending::UnmountForRestore(_)
                 | Pending::Remove(_)
+                | Pending::Delete(_)
                 | Pending::ClearCache(_)
                 | Pending::SetStorage(..)
                 | Pending::Unlock(_)
@@ -3563,6 +3645,45 @@ impl Model {
                 | Pending::ChangePassword(_)),
                 r,
             ) => self.on_drive_reply(p, r),
+            (Pending::DeleteInfo(id), r) => {
+                let unlock_at = self.now + DELETE_UNLOCK_AFTER;
+                if let Some(Dialog::DeleteDrive {
+                    drive,
+                    info,
+                    ready_at,
+                    error,
+                    ..
+                }) = &mut self.dialog
+                    && *drive == id
+                {
+                    match r {
+                        Ok(ResponseBody::DeleteDriveInfo {
+                            synced,
+                            unsent,
+                            linked_folders,
+                            ..
+                        }) => {
+                            *info = Some(DeleteInfo {
+                                synced,
+                                unsent,
+                                linked_folders,
+                            });
+                            // the 3 seconds start when the warnings are on the screen
+                            *ready_at = Some(unlock_at);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            // an older agent does not know the request
+                            *error = Some(match e {
+                                ReplyError::Server(e) if e.code == ErrorCode::BadRequest => {
+                                    "The running TeleFS is older than this window. Restart TeleFS and try again.".to_owned()
+                                }
+                                e => e.message().to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
             (Pending::DriveWriteBuffer(id, mb), r) => match r {
                 Ok(_) => {
                     if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
@@ -4010,6 +4131,7 @@ impl Model {
             | Pending::Unmount(id)
             | Pending::UnmountForRestore(id)
             | Pending::Remove(id)
+            | Pending::Delete(id)
             | Pending::ClearCache(id)
             | Pending::SetStorage(id, ..)
             | Pending::Unlock(id)
@@ -4051,11 +4173,12 @@ impl Model {
                     Pending::Unmount(_) => tf!("{} was unmounted.", name),
                     Pending::UnmountForRestore(_) => String::new(),
                     Pending::Remove(_) => {
-                        self.drives.retain(|d| d.id != id);
-                        self.transfers.remove(&id);
-                        self.unverified.remove(&id);
-                        self.trash.remove(&id);
+                        self.forget_drive(&id);
                         tf!("{} was removed from this PC.", name)
+                    }
+                    Pending::Delete(_) => {
+                        self.forget_drive(&id);
+                        tf!("{} was deleted.", name)
                     }
                     Pending::SetStorage(_, options) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
@@ -4101,6 +4224,10 @@ impl Model {
         };
         // Errors of a dialog's request stay in the dialog; others go to the card and a toast.
         let in_dialog = match (&p, &mut self.dialog) {
+            (Pending::Delete(_), Some(Dialog::DeleteDrive { error, .. })) => {
+                *error = Some(err.message().to_owned());
+                true
+            }
             (Pending::Unlock(_), Some(Dialog::Unlock { error, .. })) => {
                 *error = Some(locked_or(&err, "Wrong password. Try again."));
                 true
@@ -4150,6 +4277,7 @@ impl Model {
         let matches = match &self.dialog {
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::DeleteDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::Trash { drive, .. }
                 | Dialog::KeepOffline { drive, .. }

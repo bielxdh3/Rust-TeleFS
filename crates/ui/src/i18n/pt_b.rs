@@ -159,6 +159,69 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
+    ("Delete from Telegram", "Apagar do Telegram"),
+    ("Delete drive", "Apagar drive"),
+    ("Delete drive ({})", "Apagar drive ({})"),
+    (
+        "Delete {}? There is no undo.",
+        "Apagar {}? Não dá para desfazer.",
+    ),
+    (
+        "This erases the drive on Telegram and for every device it is synced with.",
+        "Isto apaga o drive no Telegram e em todos os aparelhos com que ele é sincronizado.",
+    ),
+    (
+        "This erases the drive and all its files, on Telegram and on this computer.",
+        "Isto apaga o drive e todos os arquivos dele, no Telegram e neste computador.",
+    ),
+    (
+        "Files not sent yet are lost too.",
+        "Os arquivos que ainda não foram enviados também se perdem.",
+    ),
+    (
+        "The channels linked to these folders stay on Telegram: {}",
+        "Os canais vinculados a estas pastas continuam no Telegram: {}",
+    ),
+    ("Type the drive's name", "Digite o nome do drive"),
+    ("Checking the drive…", "Verificando o drive…"),
+    ("deleting it", "apagá-lo"),
+    ("{} was deleted.", "{} foi apagado."),
+    (
+        "The running TeleFS is older than this window. Restart TeleFS and try again.",
+        "O TeleFS em execução é mais antigo que esta janela. Reinicie o TeleFS e tente de novo.",
+    ),
+    (
+        "could not delete the local files of the drive: {}",
+        "não foi possível apagar os arquivos locais do drive: {}",
+    ),
+    (
+        "copy your files with the older TeleFS version, delete this folder, then delete the drive: {}",
+        "copie seus arquivos com a versão anterior do TeleFS, apague esta pasta e depois apague o drive: {}",
+    ),
+    (
+        "the drive is not upgraded yet; free disk space and restart TeleFS to delete it",
+        "o drive ainda não foi atualizado; libere espaço em disco e reinicie o TeleFS para apagá-lo",
+    ),
+    (
+        "the typed name is not the drive's name",
+        "o nome digitado não é o nome do drive",
+    ),
+    (
+        "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes.",
+        "O Telegram está limitando os pedidos agora. Nada foi apagado; tente de novo em alguns minutos.",
+    ),
+    (
+        "Could not reach Telegram. Nothing was deleted.",
+        "Não foi possível falar com o Telegram. Nada foi apagado.",
+    ),
+    (
+        "Telegram did not delete the drive's channel. Nothing was deleted.",
+        "O Telegram não apagou o canal do drive. Nada foi apagado.",
+    ),
+    (
+        "The drive's channel was not in this Telegram account, so only this PC's copy was deleted.",
+        "O canal do drive não estava nesta conta do Telegram, então só a cópia deste PC foi apagada.",
+    ),
     (
         "Remove {} from this computer?",
         "Remover {} deste computador?",

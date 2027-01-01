@@ -308,6 +308,30 @@ impl FakeAgent {
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
             }
+            DeleteDriveInfo { drive } => {
+                let i = Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::DeleteDriveInfo {
+                    drive: s.drives[i].id.clone(),
+                    synced: false,
+                    unsent: false,
+                    linked_folders: Vec::new(),
+                })
+            }
+            DeleteDrive { drive, name } => {
+                let i = Self::find(&mut s, &drive)?;
+                if s.drives[i].state == DriveState::Mounted {
+                    return Err(err(ErrorCode::Conflict, "unmount the drive first"));
+                }
+                if s.drives[i].name.trim() != name.trim() {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "the typed name is not the drive's name",
+                    ));
+                }
+                s.drives.remove(i);
+                s.transfers.remove(&drive);
+                Ok(ResponseBody::Ack)
+            }
             RemoveDrive { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 if s.drives[i].state == DriveState::Mounted {
