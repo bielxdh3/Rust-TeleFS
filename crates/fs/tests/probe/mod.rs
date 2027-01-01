@@ -173,6 +173,10 @@ fn robocopy(moving: bool, source: &Path, into: &Path) -> Command {
 
 /// Copies (or moves) `source` into the folder `into`; what the program reports.
 fn run_program(program: Program, moving: bool, source: &Path, into: &Path) -> String {
+    report(
+        &format!("start {program:?} moving={moving} {}", source.display()),
+        &[],
+    );
     let target = into.join(source.file_name().unwrap());
     match program {
         Program::CopyFileEx => {
@@ -219,7 +223,7 @@ fn run_program(program: Program, moving: bool, source: &Path, into: &Path) -> St
                 None => "did not finish in 120 s".into(),
             }
         }
-        Program::Shell => shell_op(source, into, moving, SILENT),
+        Program::Shell => shell_op(source, into, moving, SILENT).1.recv().unwrap(),
     }
 }
 
@@ -261,18 +265,63 @@ type Transfer = unsafe extern "system" fn(
 type Perform = unsafe extern "system" fn(*mut c_void) -> i32;
 type Aborted = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
 
-/// The shell's own copy engine (`IFileOperation`), which Explorer uses. Vtable slots follow
-/// `shobjidl_core.h`: 2 Release, 5 SetOperationFlags, 13 MoveItem, 15 CopyItem,
-/// 20 PerformOperations, 21 GetAnyOperationsAborted.
-fn shell_op(source: &Path, into: &Path, moving: bool, flags: u32) -> String {
-    let (source, into) = (wide(source), wide(into));
+const SHELL_CHILD: &str = "TELEFS_SHELL_CHILD";
+
+/// The shell's own copy engine (`IFileOperation`), which Explorer uses, in a process of its own: a
+/// crash or a hang in it must not stop the measurements. Its process id (its windows are its own)
+/// and what it says.
+fn shell_op(source: &Path, into: &Path, moving: bool, flags: u32) -> (u32, Receiver<String>) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "probe::shell_child", "--nocapture"])
+        .env(
+            SHELL_CHILD,
+            format!("{}|{}|{moving}|{flags}", source.display(), into.display()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(120);
+        while child.try_wait().ok().flatten().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let said = child.wait_with_output().map_or_else(
+            |error| format!("no shell process: {error}"),
+            |out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                match text.split_once("SHELL ") {
+                    Some((_, said)) => said.lines().next().unwrap_or_default().to_owned(),
+                    None => format!("the shell process ended with {}", out.status),
+                }
+            },
+        );
+        let _ = tx.send(said);
+    });
+    (pid, rx)
+}
+
+/// The process [`shell_op`] starts; nothing to do in an ordinary test run.
+#[test]
+fn shell_child() {
+    let Ok(spec) = std::env::var(SHELL_CHILD) else {
+        return;
+    };
+    let words: Vec<&str> = spec.split('|').collect();
+    let (source, into) = (wide(Path::new(words[0])), wide(Path::new(words[1])));
+    let moving = words[2] == "true";
+    let flags = words[3].parse().unwrap();
     // SAFETY: COM is set up and torn down on this thread, around the calls that use it.
-    unsafe {
+    let said = unsafe {
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as _);
         let said = file_operation(&source, &into, moving, flags);
         CoUninitialize();
         said
-    }
+    };
+    println!("SHELL {said}");
 }
 
 /// One copy or move; `source` and `into` are NUL-terminated.
@@ -323,8 +372,8 @@ fn file_operation(source: &[u16], into: &[u16], moving: bool, flags: u32) -> Str
     }
 }
 
-/// What this process's windows show (UI Automation), pressing "Cancel" in the first that has one.
-fn windows_of_this_process() -> Vec<String> {
+/// What a process's windows show (UI Automation), pressing "Cancel" in the first that has one.
+fn windows_of(pid: u32) -> Vec<String> {
     let script = format!(
         "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes\n\
          $a = [System.Windows.Automation.AutomationElement]\n\
@@ -340,7 +389,7 @@ fn windows_of_this_process() -> Vec<String> {
              try {{ $i.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); '  pressed Cancel' }} catch {{ '  cannot press: ' + $_ }}\n\
              break }} }}\n\
          }}",
-        std::process::id()
+        pid
     );
     match ps_run(&script, 60) {
         Some(out) => {
@@ -686,14 +735,10 @@ fn measure_what_explorer_shows() {
         let plain = answer(&start(Program::CopyFileEx, false, &from, &fx.root), 30);
         let from = source.file("shown.bin", BIG);
         fx.rule(&format!("write {BIG} 1 fail {status}"));
-        let (tx, rx) = channel();
-        let (src, into) = (from.clone(), fx.root.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(shell_op(&src, &into, false, WITH_UI));
-        });
+        let (pid, rx) = shell_op(&from, &fx.root, false, WITH_UI);
         std::thread::sleep(Duration::from_secs(4));
         let mut lines = vec![format!("CopyFileEx: {plain}")];
-        lines.extend(windows_of_this_process());
+        lines.extend(windows_of(pid));
         lines.push(format!("shell: {}", answer(&rx, 15)));
         lines.push(state(&fx.p("shown.bin"), &from));
         report(&format!("status {status} on the last write"), &lines);
@@ -710,16 +755,12 @@ fn cancel_in_the_window(title: &str, min_end: &str) {
     let source = Source::new();
     let from = source.file("window.bin", BIG);
     fx.rule(&format!("write {min_end} 1 park"));
-    let (tx, rx) = channel();
-    let (src, into) = (from.clone(), fx.root.clone());
-    std::thread::spawn(move || {
-        let _ = tx.send(shell_op(&src, &into, false, WITH_UI));
-    });
+    let (pid, rx) = shell_op(&from, &fx.root, false, WITH_UI);
     let mut lines = vec![format!("held: {}", fx.wait_held(1))];
     std::thread::sleep(Duration::from_secs(6));
-    lines.extend(windows_of_this_process());
+    lines.extend(windows_of(pid));
     lines.push(format!("5 s after: {}", answer(&rx, 5)));
-    lines.extend(windows_of_this_process());
+    lines.extend(windows_of(pid));
     lines.push(format!("the drive holds {} call(s)", fx.held()));
     lines.extend(fx.log());
     fx.release("0");

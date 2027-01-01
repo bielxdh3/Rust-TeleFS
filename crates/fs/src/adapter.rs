@@ -685,7 +685,9 @@ unsafe extern "C" fn write<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
-        let seen = probed(sh, "write", c, offset + u64::from(len), || {
+        // an append arrives as offset u64::MAX
+        let end = offset.saturating_add(u64::from(len));
+        let seen = probed(sh, "write", c, end, || {
             format!("off={offset} len={len} to_end={to_end} constrained={constrained}")
         });
         let later = match seen {
