@@ -23,8 +23,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -46,6 +48,7 @@ import io.github.bielxdh3.telefs.TEXT
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.upright
 import java.io.File
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -54,6 +57,9 @@ private const val MAX_SIDE = 2048
 
 /** The most of a text file that is shown. */
 private const val MAX_TEXT = 256L * 1024
+
+/** Where the viewer reads the file: the screen is given the model's, so a test says when a read is done. */
+private val LocalReads = staticCompositionLocalOf<CoroutineDispatcher> { Dispatchers.IO }
 
 @Composable
 fun ViewerScreen(model: AppModel, copy: File, state: AppState = model.state, note: FileNote? = state.handOutNote) {
@@ -71,18 +77,20 @@ fun ViewerScreen(model: AppModel, copy: File, state: AppState = model.state, not
         // The player says itself what it could not open.
         note?.takeIf { state.playback == null }?.let { FileNoteText(it) }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            when (copy.extension.lowercase()) {
-                "pdf" -> Pdf(copy)
-                "zip" -> ZipList(model, model.state.file, { FileArchive(copy) })
-                "docx" -> Word(copy)
-                // The old format has no reader here.
-                "doc" -> Unreadable()
-                "xlsx" -> Spreadsheet(copy)
-                "pptx" -> Presentation(copy)
-                "xls", "ppt" -> Unreadable()
-                in TEXT -> Plain(copy)
-                in PLAYABLE -> Player(model, copy, state)
-                else -> Photo(copy)
+            CompositionLocalProvider(LocalReads provides model.copies) {
+                when (copy.extension.lowercase()) {
+                    "pdf" -> Pdf(copy)
+                    "zip" -> ZipList(model, model.state.file, { FileArchive(copy) })
+                    "docx" -> Word(copy)
+                    // The old format has no reader here.
+                    "doc" -> Unreadable()
+                    "xlsx" -> Spreadsheet(copy)
+                    "pptx" -> Presentation(copy)
+                    "xls", "ppt" -> Unreadable()
+                    in TEXT -> Plain(copy)
+                    in PLAYABLE -> Player(model, copy, state)
+                    else -> Photo(copy)
+                }
             }
         }
     }
@@ -90,8 +98,10 @@ fun ViewerScreen(model: AppModel, copy: File, state: AppState = model.state, not
 
 /** Null while reading; a failure when the file cannot be shown. */
 @Composable
-internal fun <T> read(key: Any, work: () -> T): Result<T>? =
-    produceState<Result<T>?>(null, key) { value = withContext(Dispatchers.IO) { runCatching(work) } }.value
+internal fun <T> read(key: Any, work: () -> T): Result<T>? {
+    val on = LocalReads.current
+    return produceState<Result<T>?>(null, key) { value = withContext(on) { runCatching(work) } }.value
+}
 
 @Composable
 internal fun Unreadable() = Text(stringResource(R.string.cannot_show), Modifier.padding(16.dp))

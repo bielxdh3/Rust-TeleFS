@@ -48,7 +48,6 @@ import io.github.bielxdh3.telefs.ZipListing
 import io.github.bielxdh3.telefs.ZipRefused
 import io.github.bielxdh3.telefs.formatSize
 import io.github.bielxdh3.telefs.listZip
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private fun message(reason: Refusal) = when (reason) {
@@ -65,7 +64,7 @@ private fun message(reason: Refusal) = when (reason) {
 @Composable
 fun ZipList(model: AppModel, file: Entry?, open: () -> Archive, onExtract: () -> Unit = {}) {
     val listing = produceState<Result<ZipListing>?>(null, file?.id) {
-        value = withContext(Dispatchers.IO) { runCatching { open().use(::listZip) } }
+        value = withContext(model.copies) { runCatching { open().use(::listZip) } }
     }.value ?: return
     val locale = LocalConfiguration.current.locales[0]
     var chosen by rememberSaveable(file?.id) { mutableStateOf(IntArray(0)) }
