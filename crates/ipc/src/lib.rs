@@ -9,6 +9,7 @@ pub mod conn;
 pub mod data_dir;
 pub mod frame;
 pub mod protocol;
+pub mod speed;
 pub mod start_error;
 pub mod write_buffer;
 

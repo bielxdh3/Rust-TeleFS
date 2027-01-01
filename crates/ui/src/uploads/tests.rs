@@ -3487,3 +3487,52 @@ fn the_list_shows_what_is_being_sent_then_waiting_then_finished_largest_first() 
     .map(top);
     assert!(tops.is_sorted_by(|above, below| above < below), "{tops:?}");
 }
+
+fn limited_state(upload_limit: u64, bytes_per_sec: u64) -> UploadsState {
+    let mut state = sample_state();
+    state.history = SpeedHistory::default();
+    state.history.push(sample(120_000, bytes_per_sec), 120_000);
+    state.upload_limit = upload_limit;
+    state
+}
+
+#[test]
+fn a_limited_transfer_between_chunks_is_not_shown_as_idle() {
+    for (lang, limited, caption, parts) in [
+        (Lang::EnUs, "Limited", "Limit: 0.5 MB/s", "1 of 4 parts"),
+        (Lang::PtBr, "Limitado", "Limite: 0,5 MB/s", "1 de 4 partes"),
+    ] {
+        set_lang(lang);
+        let harness = harness_with(1_280.0, limited_state(500_000, 0));
+        harness.get_by_label(limited);
+        harness.get_by_label(caption);
+        // the sending step names no speed of zero
+        assert!(
+            harness.query_all_by_label_contains(parts).count() > 0,
+            "{lang:?}"
+        );
+        let with_speed = format!("{parts} ·");
+        assert_eq!(
+            harness.query_all_by_label_contains(&with_speed).count(),
+            0,
+            "{lang:?}"
+        );
+        assert!(harness.query_by_label("Idle").is_none(), "{lang:?}");
+        assert!(harness.query_by_label("Parado").is_none(), "{lang:?}");
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn the_limit_is_named_only_while_there_is_one() {
+    set_lang(Lang::EnUs);
+    let harness = harness_with(1_280.0, limited_state(2_000_000, 1_900_000));
+    harness.get_by_label("Limit: 2 MB/s");
+    assert!(
+        harness.query_by_label("Limited").is_none(),
+        "it has a speed"
+    );
+    let harness = harness_with(1_280.0, limited_state(0, 0));
+    assert!(harness.query_by_label("Limited").is_none());
+    assert!(harness.query_by_label_contains("Limit:").is_none());
+}

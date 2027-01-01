@@ -12,5 +12,6 @@ pub mod logging;
 pub mod mounter;
 pub mod schedule;
 pub mod snapshots;
+mod speed;
 
 pub use agent::{Agent, AgentDeps, Timings};

@@ -31,6 +31,7 @@ struct State {
     auth: AuthInfo,
     require_2fa: bool,
     drives: Vec<DriveInfo>,
+    speed: telefs_ipc::speed::SpeedSettings,
     available_chats: Vec<ChatInfo>,
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
@@ -119,6 +120,7 @@ impl FakeAgent {
                 },
             ],
             imported_chats: BTreeMap::new(),
+            speed: Default::default(),
             folder_channels: BTreeMap::new(),
             kept: Default::default(),
             compressed: Default::default(),
@@ -307,6 +309,14 @@ impl FakeAgent {
                 };
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
+            }
+            GetSpeedLimits => Ok(ResponseBody::SpeedLimits { limits: s.speed }),
+            SetSpeedLimits { limits } => {
+                limits
+                    .validate()
+                    .map_err(|e| err(ErrorCode::BadRequest, &e))?;
+                s.speed = limits;
+                Ok(ResponseBody::Ack)
             }
             DeleteDriveInfo { drive } => {
                 let i = Self::find(&mut s, &drive)?;

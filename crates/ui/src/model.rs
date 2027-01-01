@@ -559,6 +559,7 @@ pub enum Action {
     /// First-run screen done: remember it, and start with Windows unless the person opted out.
     FinishSetup,
     SetWriteMode(WriteMode),
+    SetSpeedLimits(telefs_ipc::speed::SpeedSettings),
     SetWriteBufferMb(u16),
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
@@ -619,6 +620,8 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Status,
+    SpeedLimits,
+    SetSpeedLimits,
     DismissLostFiles,
     ListDrives,
     Transfers,
@@ -825,6 +828,9 @@ fn date_start(text: &str, lang: Lang) -> Option<i64> {
 
 #[derive(Debug)]
 pub struct Model {
+    /// The agent's speed limits; `None` until it says, and with an agent that has none.
+    pub speed: Option<telefs_ipc::speed::SpeedSettings>,
+    speed_asked: bool,
     /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
     /// Read every upload back before reporting it done.
@@ -1058,6 +1064,8 @@ impl Model {
             trash_folder: true,
             now,
             unix_now,
+            speed: None,
+            speed_asked: false,
             connection: Connection::Connecting,
             agent: None,
             auth: None,
@@ -1409,6 +1417,9 @@ impl Model {
                 self.busy.retain(Busy::keep_after_disconnect);
                 self.agent_start_tried = false;
                 self.login.qr_started = false;
+                // another agent may answer now, older or newer
+                self.set_speed(None);
+                self.speed_asked = false;
                 self.last_refresh = self.now;
                 self.request(RequestBody::Status, Pending::Status);
                 self.request(RequestBody::ListDrives, Pending::ListDrives);
@@ -2799,6 +2810,14 @@ impl Model {
                     self.effects.push(Effect::EnableAutostartByDefault);
                 }
             }
+            Action::SetSpeedLimits(limits) => {
+                // shown at once, so that a second change starts from the first one
+                self.set_speed(Some(limits));
+                self.request(
+                    RequestBody::SetSpeedLimits { limits },
+                    Pending::SetSpeedLimits,
+                );
+            }
             Action::SetWriteMode(mode) => {
                 self.set_write_settings(mode, self.prefs.write_buffer_mb);
             }
@@ -2986,6 +3005,11 @@ impl Model {
     }
 
     // --- internals ----------------------------------------------------------------------------
+
+    fn set_speed(&mut self, speed: Option<telefs_ipc::speed::SpeedSettings>) {
+        self.speed = speed;
+        self.uploads.upload_limit = speed.map_or(0, |limits| limits.upload.rate());
+    }
 
     fn request(&mut self, body: RequestBody, p: Pending) -> Tag {
         let tag = self.next_tag;
@@ -3490,6 +3514,22 @@ impl Model {
             (Pending::Status, Ok(ResponseBody::Status(s))) => {
                 self.set_auth(s.auth.clone());
                 self.agent = Some(s);
+                if !self.speed_asked {
+                    self.speed_asked = true;
+                    self.request(RequestBody::GetSpeedLimits, Pending::SpeedLimits);
+                }
+            }
+            // an older agent refuses the request, and then there is nothing to show
+            (Pending::SpeedLimits, r) => {
+                if let Ok(ResponseBody::SpeedLimits { limits }) = r {
+                    self.set_speed(Some(limits));
+                }
+            }
+            (Pending::SetSpeedLimits, r) => {
+                if let Err(e) = r {
+                    self.toast(ToastKind::Error, e.message().to_owned());
+                    self.request(RequestBody::GetSpeedLimits, Pending::SpeedLimits);
+                }
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
                 self.drives = drives.into_iter().map(as_shown).collect();
