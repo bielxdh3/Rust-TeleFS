@@ -186,4 +186,13 @@ fn settings_are_kept_and_never_printed() {
     let printed = format!("{settings:?}");
     assert!(printed.contains("proxy.example") && printed.contains("1080"));
     assert!(!printed.contains("ana maria") && !printed.contains("s3 "));
+
+    // a whole address pasted into the server field
+    let pasted = ProxySettings {
+        host: "socks5://ana:hunter2@proxy.example".into(),
+        ..settings
+    };
+    let printed = format!("{pasted:?}");
+    assert!(printed.contains("proxy.example"));
+    assert!(!printed.contains("ana") && !printed.contains("hunter2"));
 }
