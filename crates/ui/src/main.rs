@@ -166,6 +166,9 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => {}
             }
+            if std::env::var_os("TELEFS_PROBE_HEAP").is_some() {
+                descriptor.required_limits.max_non_sampler_bindings = 65_536;
+            }
             descriptor
         });
     }

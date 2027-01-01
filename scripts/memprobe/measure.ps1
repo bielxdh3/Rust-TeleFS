@@ -37,23 +37,15 @@ Invoke-WebRequest https://download.sysinternals.com/files/VMMap.zip -OutFile "$e
 Expand-Archive "$env:RUNNER_TEMP\vmmap.zip" "$env:RUNNER_TEMP\vmmap" -Force
 $vmmap = "$env:RUNNER_TEMP\vmmap\vmmap64.exe"
 
-$release = Join-Path $env:RUNNER_TEMP 'TeleFS-Setup-x64-1.0.1-unsigned.exe'
-Invoke-WebRequest 'https://github.com/bielxdh3/Rust-TeleFS/releases/download/v1.0.1/TeleFS-Setup-x64-1.0.1-unsigned.exe' -OutFile $release
-if ((Get-FileHash $release -Algorithm SHA256).Hash -ne '821cafbd95d64eb260d166f351c9e8d8a391f228c850fa3afd4eb26cf6c0b6ca') { throw 'SHA256 mismatch' }
-$setup = Start-Process $release -ArgumentList '/S' -PassThru
-$null = $setup.Handle
-if (-not $setup.WaitForExit(240000) -or $setup.ExitCode -ne 0) { throw 'TeleFS 1.0.1 setup failed' }
-$v101 = "$env:LOCALAPPDATA\Programs\TeleFS\telefs.exe"
 $probe = (Resolve-Path target\release\telefs.exe).Path
 
 $variants = @(
-    @{ name = 'v101';      exe = $v101;  mem = '';    args = @() }
-    @{ name = 'v12';       exe = $probe; mem = '';    args = @() }
-    @{ name = 'v12-low';   exe = $probe; mem = 'low'; args = @() }
-    @{ name = 'v12-big';   exe = $probe; mem = 'big'; args = @() }
-    @{ name = 'v12-tray';  exe = $probe; mem = '';    args = @('--background') }
-    @{ name = 'v12-tray-low'; exe = $probe; mem = 'low'; args = @('--background') }
+    @{ name = 'v12';               mem = '';    heap = '';  args = @() }
+    @{ name = 'v12-heap';          mem = '';    heap = '1'; args = @() }
+    @{ name = 'v12-low-heap';      mem = 'low'; heap = '1'; args = @() }
+    @{ name = 'v12-low-heap-tray'; mem = 'low'; heap = '1'; args = @('--background') }
 )
+foreach ($v in $variants) { $v.exe = $probe }
 $rows = @()
 foreach ($run in 1..3) {
     foreach ($v in $variants) {
@@ -61,6 +53,7 @@ foreach ($run in 1..3) {
         Start-Sleep 3
         $id = "$($v.name)-$run"
         $env:TELEFS_PROBE_MEM = $v.mem
+        $env:TELEFS_PROBE_HEAP = $v.heap
         $env:TELEFS_PROBE_REPORT = "$out\allocator-$id.txt"
         $start = @{ FilePath = $v.exe; WorkingDirectory = (Split-Path $v.exe); PassThru = $true }
         if ($v.args) { $start.ArgumentList = $v.args }
@@ -100,4 +93,4 @@ foreach ($run in 1..3) {
 }
 $rows | Export-Csv "$out\summary.csv" -NoTypeInformation
 $rows | Format-Table -AutoSize | Out-String -Width 250 | Write-Host
-Get-Content "$out\allocator-v12-1.txt" -ErrorAction SilentlyContinue | Select-Object -First 80 | Write-Host
+Get-Content "$out\allocator-v12-low-heap-1.txt" -ErrorAction SilentlyContinue | Select-Object -First 80 | Write-Host
