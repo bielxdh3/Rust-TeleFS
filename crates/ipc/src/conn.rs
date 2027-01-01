@@ -127,7 +127,7 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
                     let id = value.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
                     let (out, shutdown_request) = match serde_json::from_value::<Request>(value) {
                         Err(e) => (
-                            Err(ErrorBody::new(ErrorCode::BadRequest, format!("bad request: {e}"))),
+                            Err(ErrorBody::new(ErrorCode::BadRequest, format!("{UNREADABLE_REQUEST} {e}"))),
                             false,
                         ),
                         Ok(r) if r.v != PROTOCOL_VERSION => (

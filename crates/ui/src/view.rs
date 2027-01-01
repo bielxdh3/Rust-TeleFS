@@ -1239,6 +1239,8 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
+mod versions;
+
 /// Technical settings, closed until asked for.
 fn advanced(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     // a fixed id: a change of language must not close an open section
@@ -1584,6 +1586,18 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 .clicked()
             {
                 actions.push(Action::OpenTrash(id.clone()));
+            }
+            if drive.state == DriveState::Mounted
+                && widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::DOCUMENT),
+                    "Versions",
+                    !busy,
+                )
+                .clicked()
+            {
+                actions.push(Action::OpenVersions(id.clone()));
             }
             if widgets::button(
                 ui,
@@ -3033,6 +3047,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         }
         _ => false,
     };
+    let show_change = matches!(
+        &model.dialog,
+        Some(Dialog::Versions(view)) if model.prefs.versions_show_change.contains(&view.drive)
+    );
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3170,6 +3188,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 }
                             }
                         }
+                    }
+                    Dialog::Versions(view) => {
+                        versions::dialog(ui, view, busy, show_change, actions);
                     }
                     Dialog::DriveSettings {
                         drive,
@@ -3758,6 +3779,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::RemoveDrive { .. } => "Remove drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
+        Dialog::Versions(_) => "Earlier versions",
         Dialog::KeepOffline { .. } => "Keep offline",
         Dialog::WatchFolder { .. } => "Watched folder",
         Dialog::DriveSettings { .. } => "Drive settings",
@@ -3795,6 +3817,10 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::WatchFolder { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
+        Dialog::Versions(view) => {
+            return busy.contains(&Busy::Versions(view.drive.clone()))
+                || busy.contains(&Busy::VersionSettings(view.drive.clone()));
+        }
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
@@ -7096,7 +7122,9 @@ mod tests {
         let mut harness = harness_for(versions_state(false, false), vec2(1_080.0, 1_100.0));
         assert_eq!(harness.query_all_by_label(WARNING).count(), 0);
         assert_eq!(harness.query_all_by_label("Save").count(), 0);
-        harness.get_by_label("Keep earlier versions").click();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, "Keep earlier versions")
+            .click();
         harness.run_steps(4);
         assert!(harness.query_all_by_label(WARNING).count() > 0);
         harness.get_by_label("Save");
