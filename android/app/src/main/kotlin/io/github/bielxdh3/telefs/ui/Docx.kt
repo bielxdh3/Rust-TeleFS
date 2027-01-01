@@ -144,7 +144,8 @@ private fun Paragraph(paragraph: DocxBlock.Paragraph, ask: (String) -> Unit) {
         3 -> type.titleMedium
         else -> type.titleSmall
     }
-    val modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+    // As wide as its text and no wider: a tap beside a link is not on it.
+    val modifier = Modifier.padding(vertical = 4.dp)
     val spoken = if (paragraph.heading > 0) Modifier.semantics { heading() } else Modifier
     val marker = paragraph.marker
     if (marker == null && paragraph.level == 0) {

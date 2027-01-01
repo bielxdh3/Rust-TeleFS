@@ -15,6 +15,7 @@ private const val MAX_DEPTH = 100
 /** A paragraph longer than this is shown in pieces: one huge text would stall the screen. */
 private const val MAX_PIECE = 10_000
 private const val MAX_COLUMNS = 63
+private const val MAX_ROW = 100
 private const val MAX_NUMBER = 32_767
 
 data class DocxSpan(
@@ -273,9 +274,13 @@ private class Reader(
         val grid = node.child("tblGrid")?.children?.count { it.name == "gridCol" } ?: 0
         val columns = maxOf(grid, rows.maxOfOrNull { row -> row.sumOf { it.span } } ?: 0).coerceIn(1, MAX_COLUMNS)
         for (cells in rows) {
-            // A page laid out as one big cell is listed as it is, so that it stays lazy.
-            val whole = cells.singleOrNull()?.blocks?.takeIf { it.size > 50 }
-            if (whole != null) out += whole else out += DocxBlock.Row(id, columns, cells)
+            // A row is one item of the screen's list. One that holds a whole page layout is listed
+            // as its paragraphs instead, so that it stays lazy.
+            if (cells.sumOf { it.blocks.size } > MAX_ROW) {
+                cells.forEach { out += it.blocks }
+            } else {
+                out += DocxBlock.Row(id, columns, cells)
+            }
         }
     }
 
