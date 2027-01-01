@@ -5,6 +5,7 @@
 //! [`Cancellation::cancel`]. The calls that are not `suspend` touch the SQLite catalog, so the app
 //! makes them off the main thread.
 
+mod recovery;
 mod transfer;
 
 pub use transfer::{LocalFile, TransferProgress};
@@ -18,13 +19,14 @@ use telefs_core::crypto::KeyStore;
 use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_telegram::auth::AuthState;
+use telefs_telegram::secrets::{SecretError, SecretStore as TelegramSecretStore};
 use telefs_telegram::transport::Transport;
 use zeroize::Zeroizing;
 
 #[cfg(feature = "grammers")]
 use telefs_telegram::grammers_impl::{GrammersTransport, MemSession};
 #[cfg(feature = "grammers")]
-use telefs_telegram::secrets::{ApiCreds, SecretError, SecretStore as TelegramSecretStore};
+use telefs_telegram::secrets::ApiCreds;
 
 #[uniffi::export]
 pub fn bridge_version() -> String {
@@ -826,7 +828,7 @@ impl KeyStore for DriveKeyStoreAdapter {
     }
 }
 
-trait DriveRegistryOps: Send + Sync {
+trait DriveRegistryOps: Send + Sync + recovery::RecoveryOps {
     fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
     fn add(&self, record: drives::DriveRecord) -> Result<()>;
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
@@ -1118,10 +1120,8 @@ impl DriveRegistry {
     }
 }
 
-#[cfg(feature = "grammers")]
 struct SecretStoreAdapter(Arc<dyn AndroidSecretStore>);
 
-#[cfg(feature = "grammers")]
 impl TelegramSecretStore for SecretStoreAdapter {
     fn get(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, SecretError> {
         self.0

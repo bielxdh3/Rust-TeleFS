@@ -32,6 +32,10 @@ use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
+mod recovery;
+
+pub use recovery::Recovery;
+
 const LIST_VERSION: u32 = 1;
 const DEFAULT_READ_CACHE: u64 = 2 << 30;
 
@@ -717,6 +721,17 @@ impl<T: Transport> Registry<T> {
     /// phone's also gets a new one, so that the files are found after a reinstall. A head
     /// somebody else posted is never replaced.
     pub fn sync(&self, id: &str, cancel: &Cancellation) -> Result<SyncState> {
+        self.sync_with(id, None, cancel)
+    }
+
+    /// [`Registry::sync`]; `replacement` is a recovery envelope to publish in place of the one
+    /// kept here (empty for none), whether or not anything else changed.
+    fn sync_with(
+        &self,
+        id: &str,
+        replacement: Option<&[u8]>,
+        cancel: &Cancellation,
+    ) -> Result<SyncState> {
         let (volume, storage, key, envelope, read_only) = {
             let open = lock(&self.open);
             let opened = open.get(id).ok_or(ErrorCode::NotFound)?;
@@ -739,7 +754,9 @@ impl<T: Transport> Registry<T> {
         let _turn = wait(cancellable(&token, gate.lock()))?;
         let folder = self.dir.join("drives").join(id);
         let store = SnapshotStore::new(storage.clone(), key.clone());
-        let latest = wait(cancellable(&token, store.latest()))?.map_err(restore_error)?;
+        let latest = wait(cancellable(&token, store.latest_with_recovery()))?;
+        let (latest, posted) = (latest.map_err(restore_error)?)
+            .map_or((None, None), |(head, envelope)| (Some(head), envelope));
         if !may_change(&folder, latest.as_ref()) {
             return Ok(SyncState::ReadOnly);
         }
@@ -788,7 +805,14 @@ impl<T: Transport> Registry<T> {
             .map(|b| format!("{b:02x}"))
             .collect();
         let last = std::fs::read_to_string(folder.join(FINGERPRINT_FILE)).ok();
-        if latest.is_some() && last.as_deref() == Some(&fingerprint) {
+        let wanted = match replacement {
+            Some(envelope) => Some(envelope.to_vec()),
+            None => recovery::kept(&folder)?,
+        };
+        // A release that does not know the field dropped it: put it back.
+        let dropped = (wanted.as_ref()).is_some_and(|wanted| *wanted != posted.unwrap_or_default());
+        let unchanged = latest.is_some() && last.as_deref() == Some(&fingerprint);
+        if unchanged && !dropped && replacement.is_none() {
             return Ok(SyncState::UpToDate);
         }
         let routing = RemoteRouting {
@@ -798,6 +822,7 @@ impl<T: Transport> Registry<T> {
         let store = store
             .with_key_envelope(envelope)
             .with_password_hint(chosen)
+            .with_recovery(wanted)
             .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
         let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);

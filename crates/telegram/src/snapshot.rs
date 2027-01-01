@@ -253,11 +253,26 @@ impl Head {
     }
 }
 
+/// A head message's JSON: the [`Head`] and what was added to it since, which an older release
+/// drops when it publishes. Beside `Head` rather than in it, so that code building one is as it was.
+#[derive(Serialize, Deserialize)]
+struct Posted {
+    #[serde(flatten)]
+    head: Head,
+    /// The master key sealed for recovery without the password: `telefs_core::crypto::recovery`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<Vec<u8>>,
+}
+
+/// A head message, and the recovery envelope it carries.
+pub type HeadAndRecovery = ((i32, Head), Option<Vec<u8>>);
+
 pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
     password_hint: Option<String>,
+    recovery: Option<Vec<u8>>,
     sync_position: Option<i64>,
     trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
@@ -274,6 +289,7 @@ impl<T: Transport> SnapshotStore<T> {
             key,
             key_envelope: None,
             password_hint: None,
+            recovery: None,
             sync_position: None,
             trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
@@ -295,6 +311,12 @@ impl<T: Transport> SnapshotStore<T> {
     /// `None` keeps the hint the current head has; an empty one takes it away.
     pub fn with_password_hint(mut self, password_hint: Option<String>) -> Self {
         self.password_hint = password_hint;
+        self
+    }
+
+    /// `None` keeps the recovery envelope the current head has; an empty one takes it away.
+    pub fn with_recovery(mut self, recovery: Option<Vec<u8>>) -> Self {
+        self.recovery = recovery;
         self
     }
 
@@ -333,10 +355,19 @@ impl<T: Transport> SnapshotStore<T> {
 
     /// The head message the channel currently points at, with its message id.
     pub async fn latest(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
+        Ok((self.latest_posted().await?).map(|(id, posted)| (id, posted.head)))
+    }
+
+    /// [`SnapshotStore::latest`], with the recovery envelope that head carries.
+    pub async fn latest_with_recovery(&self) -> Result<Option<HeadAndRecovery>, SnapshotError> {
+        Ok((self.latest_posted().await?).map(|(id, posted)| ((id, posted.head), posted.recovery)))
+    }
+
+    async fn latest_posted(&self) -> Result<Option<(i32, Posted)>, SnapshotError> {
         Ok(self.heads().await?.into_iter().next())
     }
 
-    async fn heads(&self) -> Result<Vec<(i32, Head)>, SnapshotError> {
+    async fn heads(&self) -> Result<Vec<(i32, Posted)>, SnapshotError> {
         let t = self.storage.transport();
         // Anyone may pin other messages afterwards: take the newest pinned message that is a head.
         let pinned = t.pinned_messages(self.storage.channel()).await?;
@@ -346,15 +377,15 @@ impl<T: Transport> SnapshotStore<T> {
                 let head = m
                     .text
                     .strip_prefix(HEAD_PREFIX)
-                    .and_then(|j| serde_json::from_str::<Head>(j).ok())
-                    .filter(|h| h.v == 1 || h.v == 2)?;
+                    .and_then(|j| serde_json::from_str::<Posted>(j).ok())
+                    .filter(|p| p.head.v == 1 || p.head.v == 2)?;
                 Some((m.id, head))
             })
             .collect();
         let mut parents = HashSet::new();
         if heads
             .iter()
-            .any(|(_, head)| !parents.insert(head.prev.as_ref().map(|(id, _)| *id)))
+            .any(|(_, p)| !parents.insert(p.head.prev.as_ref().map(|(id, _)| *id)))
         {
             return Err(SnapshotError::HeadChanged);
         }
@@ -375,7 +406,7 @@ impl<T: Transport> SnapshotStore<T> {
         taken_ms: i64,
         routing: RemoteRouting,
     ) -> Result<Head, SnapshotError> {
-        let current = self.latest().await?;
+        let current = self.latest_posted().await?;
         self.publish_from_current(catalog_db, taken_ms, routing, current)
             .await
     }
@@ -389,7 +420,7 @@ impl<T: Transport> SnapshotStore<T> {
         routing: RemoteRouting,
         expected_head_id: Option<i32>,
     ) -> Result<Head, SnapshotError> {
-        let current = self.latest().await?;
+        let current = self.latest_posted().await?;
         if current.as_ref().map(|(id, _)| *id) != expected_head_id {
             return Err(SnapshotError::HeadChanged);
         }
@@ -402,7 +433,7 @@ impl<T: Transport> SnapshotStore<T> {
         catalog_db: &[u8],
         taken_ms: i64,
         routing: RemoteRouting,
-        current: Option<(i32, Head)>,
+        current: Option<(i32, Posted)>,
     ) -> Result<Head, SnapshotError> {
         let doc = encode_payload(catalog_db, &routing, self.key.as_ref())?;
         let (msg, b3) = self
@@ -414,9 +445,12 @@ impl<T: Transport> SnapshotStore<T> {
             let _ = self.storage.delete_message(msg.id).await;
             return Err(SnapshotError::HeadChanged);
         }
+        let recovery = (self.recovery.clone())
+            .or_else(|| current.as_ref()?.1.recovery.clone())
+            .filter(|envelope| self.key.is_some() && !envelope.is_empty());
         let head = Head {
             v: 2,
-            seq: current.as_ref().map_or(1, |(_, h)| h.seq + 1),
+            seq: current.as_ref().map_or(1, |(_, p)| p.head.seq + 1),
             time: (self.clock)(),
             snapshot: SnapshotRef {
                 msg: msg.id,
@@ -426,7 +460,7 @@ impl<T: Transport> SnapshotStore<T> {
             },
             sync_position: self.sync_position,
             encrypted: self.key.is_some(),
-            prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
+            prev: (current.as_ref()).map(|(id, p)| (*id, p.head.snapshot.clone())),
             routing: if self.key.is_some() {
                 RemoteRouting::default()
             } else {
@@ -434,16 +468,18 @@ impl<T: Transport> SnapshotStore<T> {
             },
             prev_routing: current
                 .as_ref()
-                .map_or_else(RemoteRouting::default, |(_, head)| head.routing.clone()),
+                .map_or_else(RemoteRouting::default, |(_, p)| p.head.routing.clone()),
             key_envelope: self.key_envelope.clone(),
             password_hint: (self.password_hint.clone())
-                .or_else(|| current.as_ref()?.1.password_hint.clone())
+                .or_else(|| current.as_ref()?.1.head.password_hint.clone())
                 .filter(|hint| self.key.is_some() && !hint.is_empty()),
         };
+        let posted = Posted { head, recovery };
         let text = format!(
             "{HEAD_PREFIX}{}",
-            serde_json::to_string(&head).map_err(|e| TgError::Other(e.to_string()))?
+            serde_json::to_string(&posted).map_err(|e| TgError::Other(e.to_string()))?
         );
+        let head = posted.head;
         debug_assert!(text.starts_with(CAPTION_TAG));
         let t = self.storage.transport();
         let ch = self.storage.channel();
@@ -457,10 +493,11 @@ impl<T: Transport> SnapshotStore<T> {
             .iter()
             .filter(|(_, candidate)| match current.as_ref().map(|(id, _)| *id) {
                 Some(previous) => candidate
+                    .head
                     .prev
                     .as_ref()
                     .is_some_and(|(id, _)| *id == previous),
-                None => candidate.prev.is_none(),
+                None => candidate.head.prev.is_none(),
             })
             .count();
         if pinned_heads.first().map(|(id, _)| *id) != Some(head_msg.id)
@@ -469,7 +506,7 @@ impl<T: Transport> SnapshotStore<T> {
             return Err(SnapshotError::HeadChangedAfterPin);
         }
         // retire what is now two generations old; failures only leave extra messages behind
-        if let Some((old_head, old_snapshot)) = current.and_then(|(_, h)| h.prev) {
+        if let Some((old_head, old_snapshot)) = current.and_then(|(_, p)| p.head.prev) {
             let _ = self.storage.delete_message(old_head).await;
             let _ = self.storage.delete_message(old_snapshot.msg).await;
         }
