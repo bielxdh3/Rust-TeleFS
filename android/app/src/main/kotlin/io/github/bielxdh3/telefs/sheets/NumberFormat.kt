@@ -91,35 +91,47 @@ fun formatNumber(value: Double, code: String, from1904: Boolean, locale: Locale)
         val date = DateTimeFormatterBuilder
             .getLocalizedDateTimePattern(FormatStyle.SHORT, null, IsoChronology.INSTANCE, locale)
             .replace(Regex("y+"), "yyyy")
-        return format(moment, if (code == SHORT_DATE) date else "$date H:mm", locale)
+        val day = if (ghost(value, from1904)) date.replace(Regex("d+"), "'29'") else date
+        return format(moment, if (code == SHORT_DATE) day else "$day H:mm", locale)
     }
     val sections = sections(code)
     val conditions = CONDITION.findAll(code).toList()
-    var negative = value < 0 && sections.size >= 2
-    val section = if (conditions.isNotEmpty()) {
-        // shortcut: a negative number under conditions is shown plain; Excel's sign rules for it are
-        // many, take them on when a file needs them.
-        if (value < 0) return general(value, locale)
-        negative = false
-        conditional(value, code, sections) ?: return general(value, locale)
-    } else {
-        when {
-            negative -> sections[1]
-            value == 0.0 && sections.size >= 3 -> sections[2]
-            else -> sections[0]
-        }
+    if (conditions.isNotEmpty()) {
+        val section = conditional(value, code, sections) ?: return general(value, locale)
+        if (value >= 0) return render(value, value, section, from1904, locale)
+        if (section.any(::isDate)) return general(value, locale)
+        val shown = render(-value, -value, section, from1904, locale)
+        // The section says the sign itself: it is for negatives alone, or writes a mark before the digits.
+        val condition = CONDITION.find(code.split(';')[sections.indexOf(section)])
+        val negatives = condition != null && condition.groupValues[1].startsWith("<") &&
+            condition.groupValues[2].toDoubleOrNull() == 0.0
+        val written = section.takeWhile { it.literal || it.char !in "0#?" }.any { it.char in "-(" }
+        return if (negatives || written || shown.none { it in '1'..'9' }) shown else "-$shown"
     }
+    val negative = value < 0 && sections.size >= 2
+    val section = when {
+        negative -> sections[1]
+        value == 0.0 && sections.size >= 3 -> sections[2]
+        else -> sections[0]
+    }
+    return render(value, if (negative) abs(value) else value, section, from1904, locale)
+}
+
+private fun isDate(piece: Piece) = !piece.literal && piece.char.lowercaseChar() in "ymdhs"
+
+/** [value] in [section]; [size] is what digits are written: without the sign when the section has it. */
+private fun render(value: Double, size: Double, section: List<Piece>, from1904: Boolean, locale: Locale): String {
     val bare = section.filter { !it.literal }.joinToString("") { it.char.toString() }.trim()
     val word = (0..section.size - 7).firstOrNull { from ->
         (0 until 7).all { !section[from + it].literal && section[from + it].char.lowercaseChar() == "general"[it] }
     }
     return when {
         // The words around "General" are a unit or brackets: kept.
-        word != null -> section.take(word).text() + general(if (negative) abs(value) else value, locale) +
+        word != null -> section.take(word).text() + general(size, locale) +
             section.drop(word + 7).text()
         bare == "@" -> general(value, locale)
-        section.any { !it.literal && it.char.lowercaseChar() in "ymdhs" } -> date(value, section, from1904, locale)
-        else -> number(if (negative) abs(value) else value, section, locale) ?: general(value, locale)
+        section.any(::isDate) -> date(value, section, from1904, locale)
+        else -> number(size, section, locale) ?: general(value, locale)
     }
 }
 
@@ -263,6 +275,10 @@ private fun moment(value: Double, from1904: Boolean, fractions: Boolean): LocalD
     return day.atStartOfDay().plusNanos(millis % 86_400_000 * 1_000_000)
 }
 
+/** The 29 February 1900 of the 1900 calendar, whose moment is the 28th: only its number differs. */
+private fun ghost(value: Double, from1904: Boolean) =
+    !from1904 && value >= 60 && moment(value, false, false)?.toLocalDate() == LocalDate.of(1900, 2, 28)
+
 private fun format(moment: LocalDateTime, pattern: String, locale: Locale): String =
     DateTimeFormatter.ofPattern(pattern, locale).format(moment)
 
@@ -318,7 +334,8 @@ private fun date(value: Double, section: List<Piece>, from1904: Boolean, locale:
                 minutes -> "m".repeat(length)
                 else -> "M".repeat(minOf(length, 5))
             }
-            result.append(format(moment, pattern, locale))
+            val unreal = char == 'd' && length <= 2 && ghost(value, from1904)
+            result.append(if (unreal) "29" else format(moment, pattern, locale))
             seen += length
             at = end
         } else {
