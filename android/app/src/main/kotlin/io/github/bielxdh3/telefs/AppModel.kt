@@ -57,6 +57,8 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
+enum class RemoveNote { Unsent, Unreachable, Busy, Failed }
+
 enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed }
 
 /** How long before the sign-in code can be asked for again, in seconds. */
@@ -195,6 +197,7 @@ data class AppState(
     val addNote: DriveNote? = null,
     val searchFailed: Boolean = false,
     val renameFailed: Boolean = false,
+    val removeNote: RemoveNote? = null,
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
@@ -1134,6 +1137,10 @@ class AppModel(
             result.fold({ done() }, { set(state.copy(renameFailed = true)) })
         }
     }
+
+    fun removeDrive() = Unit
+
+    fun deleteDrive() = Unit
 
     private val thumbnails = object : android.util.LruCache<List<Any?>, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: List<Any?>, value: Bitmap) = value.byteCount

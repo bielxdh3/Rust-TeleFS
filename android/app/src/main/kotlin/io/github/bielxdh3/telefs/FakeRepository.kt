@@ -50,6 +50,8 @@ interface Repository {
     /** Whether other devices have drive [id] too. Asks Telegram: not for the main thread. */
     fun driveShared(id: Int): Boolean = false
 
+    fun removeDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
+
     /** Whether the open drive's channel has everything changed here. */
     fun upToDate(): Boolean = false
 
