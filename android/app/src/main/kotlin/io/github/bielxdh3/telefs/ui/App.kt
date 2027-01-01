@@ -125,6 +125,9 @@ fun App(
                     if (state.connectionFailed) ConnectionError(model) else SignInScreen(model, state)
                 }
             } }
+            // Over whatever screen: a new key is not lost to leaving the drive while it was made.
+            if (!lock.locked) RecoveryKeyDialog(model.recovery)
+            if (state.proxyUnsaved && !lock.locked) ProxyUnsaved(model::proxyUnsavedRead)
             }
             }
         }
@@ -236,8 +239,11 @@ private fun Main(
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
-            if (state.viewer != null) ViewerScreen(model, state.viewer)
+            if (state.viewer != null) ViewerScreen(model, state.viewer, state, state.handOutNote)
             else if (state.trash != null) TrashScreen(model, state)
+            else if (state.archive != null) {
+                if (state.file != null) FileScreen(model, state) else ArchivedScreen(model, state)
+            }
             else when (state.tab) {
                 Tab.Home -> HomeScreen(model, state)
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
@@ -245,6 +251,7 @@ private fun Main(
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }
+            if (state.archiveTaken) ArchiveTakenDialog(model)
         }
     }
 }

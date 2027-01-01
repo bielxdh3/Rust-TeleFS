@@ -159,6 +159,89 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
+    ("Delete from Telegram", "Apagar do Telegram"),
+    ("Delete drive", "Apagar drive"),
+    ("Delete drive ({})", "Apagar drive ({})"),
+    (
+        "Delete {}? There is no undo.",
+        "Apagar {}? Não dá para desfazer.",
+    ),
+    (
+        "This erases the drive on Telegram and for every device it is synced with.",
+        "Isto apaga o drive no Telegram e em todos os aparelhos com que ele é sincronizado.",
+    ),
+    (
+        "This erases the drive and all its files, on Telegram and on this computer.",
+        "Isto apaga o drive e todos os arquivos dele, no Telegram e neste computador.",
+    ),
+    (
+        "Files not sent yet are lost too.",
+        "Os arquivos que ainda não foram enviados também se perdem.",
+    ),
+    (
+        "The channels linked to these folders stay on Telegram: {}",
+        "Os canais vinculados a estas pastas continuam no Telegram: {}",
+    ),
+    ("Type the drive's name", "Digite o nome do drive"),
+    ("Checking the drive…", "Verificando o drive…"),
+    ("deleting it", "apagá-lo"),
+    ("{} was deleted.", "{} foi apagado."),
+    (
+        "The running TeleFS is older than this window. Restart TeleFS and try again.",
+        "O TeleFS em execução é mais antigo que esta janela. Reinicie o TeleFS e tente de novo.",
+    ),
+    (
+        "could not delete the local files of the drive: {}",
+        "não foi possível apagar os arquivos locais do drive: {}",
+    ),
+    (
+        "copy your files with the older TeleFS version, delete this folder, then delete the drive: {}",
+        "copie seus arquivos com a versão anterior do TeleFS, apague esta pasta e depois apague o drive: {}",
+    ),
+    (
+        "the drive is not upgraded yet; free disk space and restart TeleFS to delete it",
+        "o drive ainda não foi atualizado; libere espaço em disco e reinicie o TeleFS para apagá-lo",
+    ),
+    (
+        "the typed name is not the drive's name",
+        "o nome digitado não é o nome do drive",
+    ),
+    (
+        "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes.",
+        "O Telegram está limitando os pedidos agora. Nada foi apagado; tente de novo em alguns minutos.",
+    ),
+    (
+        "Could not reach Telegram. Nothing on this PC was deleted; try again.",
+        "Não foi possível falar com o Telegram. Nada foi apagado neste PC; tente de novo.",
+    ),
+    (
+        "another drive keeps folder files in this drive's channel; remove that drive from this PC first: {}",
+        "outro drive guarda arquivos de pastas no canal deste drive; remova aquele drive deste PC primeiro: {}",
+    ),
+    (
+        "The drive's channel is not in this Telegram account: it was already deleted, or it belongs to another account. Some files are only on this PC. Nothing was deleted; delete again to lose them with this PC's copy.",
+        "O canal do drive não está nesta conta do Telegram: ele já foi apagado ou é de outra conta. Há arquivos que só estão neste PC. Nada foi apagado; apague de novo para perdê-los junto com a cópia deste PC.",
+    ),
+    (
+        "could not save the speed limits: {}",
+        "não foi possível salvar os limites de velocidade: {}",
+    ),
+    (
+        "Type the user name and password in their own fields.",
+        "Digite o usuário e a senha nos campos próprios.",
+    ),
+    (
+        "Type the port in its own field.",
+        "Digite a porta no campo próprio.",
+    ),
+    (
+        "Telegram did not delete the drive's channel. Nothing was deleted.",
+        "O Telegram não apagou o canal do drive. Nada foi apagado.",
+    ),
+    (
+        "The drive's channel was not in this Telegram account, so only this PC's copy was deleted.",
+        "O canal do drive não estava nesta conta do Telegram, então só a cópia deste PC foi apagada.",
+    ),
     (
         "Remove {} from this computer?",
         "Remover {} deste computador?",
@@ -1002,6 +1085,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Mostrar a pasta da lixeira no drive",
     ),
     (
+        "Show the earlier versions folder in the drive",
+        "Mostrar a pasta das versões anteriores no drive",
+    ),
+    (
         "That folder is on a hard disk (HD): opening files is slower.",
         "Essa pasta está em um HD: abrir arquivos fica mais lento.",
     ),
@@ -1426,4 +1513,252 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("and {} more", "e mais {}"),
     ("ask Windows to wait", "pedir ao Windows para esperar"),
+    ("Password recovery", "Recuperação da senha"),
+    ("Your recovery key", "Sua chave de recuperação"),
+    ("Recovery key", "Chave de recuperação"),
+    ("A recovery key is set up.", "Há uma chave de recuperação."),
+    ("No recovery key.", "Sem chave de recuperação."),
+    ("Create recovery key", "Criar chave de recuperação"),
+    ("Replace recovery key", "Trocar a chave de recuperação"),
+    ("Remove recovery key", "Remover a chave de recuperação"),
+    (
+        "This PC can set a new password",
+        "Este PC pode definir uma nova senha",
+    ),
+    (
+        "Require the key and this PC together",
+        "Exigir a chave e este PC juntos",
+    ),
+    ("Recovery can be lost", "A recuperação pode ser perdida"),
+    (
+        "If this PC or the written key is lost, a forgotten password cannot be recovered.",
+        "Se este PC ou a chave anotada se perder, uma senha esquecida não poderá ser recuperada.",
+    ),
+    ("Require both", "Exigir os dois"),
+    (
+        "Password recovery updated.",
+        "Recuperação da senha atualizada.",
+    ),
+    ("Write it down now", "Anote agora"),
+    ("It is shown only this once.", "Ela aparece só desta vez."),
+    ("I wrote it down", "Anotei a chave"),
+    ("copy the recovery key", "copiar a chave de recuperação"),
+    ("clear the clipboard", "limpar a área de transferência"),
+    (
+        "This PC holds half of the password recovery",
+        "Este PC guarda metade da recuperação da senha",
+    ),
+    (
+        "Removing the drive destroys it, and a forgotten password can no longer be recovered.",
+        "Remover o drive apaga essa metade, e uma senha esquecida não poderá mais ser recuperada.",
+    ),
+    (
+        "The recovery key was never confirmed as written down",
+        "Ninguém confirmou que anotou a chave de recuperação",
+    ),
+    (
+        "If you do not have it, replace it.",
+        "Se você não a tem, troque-a.",
+    ),
+    ("Forgot the password?", "Esqueceu a senha?"),
+    ("Set a new password", "Definir uma nova senha"),
+    (
+        "This PC sets the new password.",
+        "Este PC define a nova senha.",
+    ),
+    (
+        "Leave empty to use this PC",
+        "Deixe vazio para usar este PC",
+    ),
+    ("14 groups of 4 characters", "14 grupos de 4 caracteres"),
+    (
+        "This drive also needs the PC that was set up for it.",
+        "Este drive também precisa do PC que foi configurado para isso.",
+    ),
+    ("Enter the recovery key.", "Digite a chave de recuperação."),
+    (
+        "{} has its new password. Telegram gets it with the drive's next backup.",
+        "{} está com a nova senha. O Telegram a recebe no próximo backup do drive.",
+    ),
+    (
+        "files are still uploading; change this after they finish",
+        "ainda há arquivos sendo enviados; mude isto depois que terminarem",
+    ),
+    (
+        "turn off requiring both first",
+        "desative primeiro a exigência dos dois",
+    ),
+    (
+        "this PC no longer has its half of the recovery; turn the requirement off and on again",
+        "este PC não tem mais a sua metade da recuperação; desative a exigência e ative de novo",
+    ),
+    (
+        "the channel did not take the change; try again",
+        "o canal não aceitou a mudança; tente de novo",
+    ),
+    (
+        "a password needs at least 6 characters",
+        "a senha precisa de pelo menos 6 caracteres",
+    ),
+    (
+        "this is not a recovery key",
+        "isto não é uma chave de recuperação",
+    ),
+    (
+        "no recovery key is set up for this drive",
+        "este drive não tem chave de recuperação",
+    ),
+    (
+        "this PC cannot set a new password by itself",
+        "este PC não pode definir uma nova senha sozinho",
+    ),
+    (
+        "unmount the drive before setting a new password",
+        "desmonte o drive antes de definir uma nova senha",
+    ),
+    (
+        "that recovery key does not open this drive",
+        "essa chave de recuperação não abre este drive",
+    ),
+    (
+        "this drive also needs the PC that was set up for it",
+        "este drive também precisa do PC que foi configurado para isso",
+    ),
+    (
+        "the drive's recovery data is damaged",
+        "os dados de recuperação do drive estão danificados",
+    ),
+    ("Versions", "Versões"),
+    ("Earlier versions", "Versões anteriores"),
+    ("Keep earlier versions", "Guardar versões anteriores"),
+    (
+        "The recycle bin can fill up fast with earlier versions.",
+        "A lixeira pode encher rápido com as versões anteriores.",
+    ),
+    ("Versions per file", "Versões por arquivo"),
+    ("Time between versions", "Tempo entre versões"),
+    ("Keep them for", "Guardar por"),
+    ("versions", "versões"),
+    ("minutes", "minutos"),
+    ("Include .log files", "Incluir arquivos .log"),
+    (
+        "Include .tmp and .temp files",
+        "Incluir arquivos .tmp e .temp",
+    ),
+    ("Show the size difference", "Mostrar a diferença de tamanho"),
+    ("No earlier versions.", "Nenhuma versão anterior."),
+    ("Delete", "Excluir"),
+    ("Save", "Salvar"),
+    ("Saved.", "Salvo."),
+    ("Newer", "Mais novas"),
+    ("Older", "Mais antigas"),
+    ("{}–{} of {}", "{}–{} de {}"),
+    (
+        "Restore this version? What the file holds now becomes a version.",
+        "Restaurar esta versão? O conteúdo atual do arquivo vira uma versão.",
+    ),
+    (
+        "Delete this version for good?",
+        "Excluir esta versão de vez?",
+    ),
+    ("Restore {} from {}", "Restaurar {} de {}"),
+    ("Delete {} from {}", "Excluir {} de {}"),
+    (
+        "{} more than the version before",
+        "{} a mais que a versão anterior",
+    ),
+    (
+        "{} less than the version before",
+        "{} a menos que a versão anterior",
+    ),
+    ("The version was restored.", "A versão foi restaurada."),
+    ("The version was deleted.", "A versão foi excluída."),
+    (
+        "The TeleFS agent that is running is older and has no earlier versions. Stop it and open TeleFS again.",
+        "O agente do TeleFS em execução é mais antigo e não tem versões anteriores. Pare-o e abra o TeleFS de novo.",
+    ),
+    (
+        "this file is still being sent; restore it after the upload ends",
+        "este arquivo ainda está sendo enviado; restaure depois que o envio terminar",
+    ),
+    ("Close", "Fechar"),
+    ("Proxy", "Proxy"),
+    ("Proxy settings", "Configurações de proxy"),
+    ("Use a SOCKS5 proxy", "Usar um proxy SOCKS5"),
+    ("Server", "Servidor"),
+    ("Port", "Porta"),
+    ("User name (optional)", "Usuário (opcional)"),
+    ("Password (optional)", "Senha (opcional)"),
+    ("Saved", "Salva"),
+    ("Test", "Testar"),
+    ("Testing…", "Testando…"),
+    ("Back", "Voltar"),
+    ("Set up a proxy", "Configurar um proxy"),
+    ("Proxy settings saved.", "Configurações de proxy salvas."),
+    ("Telegram does not answer", "O Telegram não responde"),
+    (
+        "There is an internet connection, so this network may be blocking Telegram. A proxy may help.",
+        "Há conexão com a internet, então esta rede pode estar bloqueando o Telegram. Um proxy pode ajudar.",
+    ),
+    (
+        "The proxy works: Telegram answered.",
+        "O proxy funciona: o Telegram respondeu.",
+    ),
+    (
+        "The proxy cannot be reached. Check the server and the port.",
+        "Não foi possível alcançar o proxy. Confira o servidor e a porta.",
+    ),
+    (
+        "The proxy refused the user name or password.",
+        "O proxy recusou o usuário ou a senha.",
+    ),
+    (
+        "The proxy answers, but Telegram does not answer through it.",
+        "O proxy responde, mas o Telegram não responde através dele.",
+    ),
+    (
+        "The server, user name and password can have up to 255 characters.",
+        "O servidor, o usuário e a senha podem ter até 255 caracteres.",
+    ),
+    (
+        "Only a SOCKS5 proxy works. MTProto (tg://proxy) and HTTP proxies are not supported.",
+        "Só proxy SOCKS5 funciona. Proxies MTProto (tg://proxy) e HTTP não são suportados.",
+    ),
+    ("Type the proxy server.", "Digite o servidor do proxy."),
+    (
+        "The port must be between 1 and 65535.",
+        "A porta deve ficar entre 1 e 65535.",
+    ),
+    (
+        "This connection cannot use a proxy.",
+        "Esta conexão não pode usar um proxy.",
+    ),
+    (
+        "Could not save the proxy settings.",
+        "Não foi possível salvar as configurações de proxy.",
+    ),
+    (
+        "This PC could not start the proxy. Nothing connects to Telegram until it is changed or turned off.",
+        "Este PC não conseguiu iniciar o proxy. Nada se conecta ao Telegram até ele ser alterado ou desligado.",
+    ),
+    (
+        "This PC could not start the proxy test.",
+        "Este PC não conseguiu iniciar o teste do proxy.",
+    ),
+    ("Speed limit", "Limite de velocidade"),
+    ("Limit upload speed", "Limitar a velocidade de envio"),
+    ("Limit download speed", "Limitar a velocidade de download"),
+    ("Upload limit", "Limite de envio"),
+    ("Download limit", "Limite de download"),
+    ("Type a number of MB/s.", "Digite um número em MB/s."),
+    (
+        "The lowest limit is 0.1 MB/s.",
+        "O menor limite é 0,1 MB/s.",
+    ),
+    (
+        "The highest limit is 10000 MB/s.",
+        "O maior limite é 10000 MB/s.",
+    ),
+    ("Limited", "Limitado"),
+    ("Limit: {} MB/s", "Limite: {} MB/s"),
 ];

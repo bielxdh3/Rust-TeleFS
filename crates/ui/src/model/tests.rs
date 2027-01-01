@@ -4,7 +4,7 @@ use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
     AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatImportOptions, ChatInfo, ChatKind,
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, DriveTransfers, ErrorBody, FolderChannelInfo,
-    FolderSyncState, ImportedChatInfo, UpdateInfo, WriteMode,
+    FolderSyncState, ImportedChatInfo, RecoveryChange, RecoveryInfo, UpdateInfo, WriteMode,
 };
 use telefs_ipc::protocol::{CacheRetention, RetentionUnit};
 
@@ -3166,6 +3166,246 @@ fn a_recycle_bin_that_cannot_be_listed_does_not_stay_loading() {
     assert_eq!(r.m().dialog, None, "the listing was lost with the agent");
 }
 
+fn version(id: u64) -> telefs_ipc::protocol::VersionItem {
+    telefs_ipc::protocol::VersionItem {
+        id,
+        path: format!("/{id}.txt"),
+        size: 1,
+        saved_ms: 0,
+        change: None,
+    }
+}
+
+fn versions_view(r: &Rig) -> &VersionsView {
+    match &r.m().dialog {
+        Some(Dialog::Versions(view)) => view,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The versions window of `d1`, with its settings and `ids` listed.
+fn open_versions(ids: &[u64], total: u64) -> Rig {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenVersions("d1".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![
+            RequestBody::GetVersionSettings { drive: "d1".into() },
+            RequestBody::ListVersions {
+                drive: "d1".into(),
+                offset: 0
+            },
+        ]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::GetVersionSettings { .. }),
+        Ok(ResponseBody::VersionSettings(Default::default())),
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::ListVersions { .. }),
+        Ok(ResponseBody::Versions {
+            entries: ids.iter().copied().map(version).collect(),
+            total,
+        }),
+    );
+    r
+}
+
+#[test]
+fn version_settings_are_sent_only_when_saved() {
+    let mut r = open_versions(&[], 0);
+    let on = telefs_ipc::protocol::VersionSettings {
+        on: true,
+        ..Default::default()
+    };
+    r.act(Action::SaveVersionSettings);
+    assert_eq!(r.take_sent(), vec![], "nothing was changed");
+    if let Some(Dialog::Versions(view)) = &mut r.c.model.dialog {
+        view.draft = on;
+    }
+    r.act(Action::SaveVersionSettings);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::SetVersionSettings {
+            drive: "d1".into(),
+            settings: on
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetVersionSettings { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(versions_view(&r).saved, Some(on));
+}
+
+#[test]
+fn a_version_is_restored_or_deleted_only_after_asking() {
+    for restore in [true, false] {
+        let mut r = open_versions(&[7, 8], 2);
+        r.act(Action::AskVersion { id: 7, restore });
+        assert_eq!(r.take_sent(), vec![]);
+        r.act(Action::CancelVersionAsk);
+        r.act(Action::ConfirmVersion);
+        assert_eq!(r.take_sent(), vec![], "the question was withdrawn");
+        r.act(Action::AskVersion { id: 7, restore });
+        r.act(Action::ConfirmVersion);
+        let drive = "d1".to_owned();
+        let asked = if restore {
+            RequestBody::RestoreVersion { drive, id: 7 }
+        } else {
+            RequestBody::DeleteVersion { drive, id: 7 }
+        };
+        assert_eq!(r.take_sent(), vec![asked.clone()]);
+        r.reply(|b| *b == asked, Ok(ResponseBody::Ack));
+        // the list on the drive changed, so it is read again
+        assert_eq!(
+            r.take_sent(),
+            vec![RequestBody::ListVersions {
+                drive: "d1".into(),
+                offset: 0
+            }]
+        );
+    }
+}
+
+#[test]
+fn versions_are_read_a_page_at_a_time() {
+    let mut r = open_versions(&[1], VERSIONS_PAGE as u64 + 1);
+    let next = VERSIONS_PAGE as u64;
+    r.act(Action::VersionsPage(next));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListVersions {
+            drive: "d1".into(),
+            offset: next
+        }]
+    );
+    // the only version of that page was deleted meanwhile
+    r.reply(
+        |b| matches!(b, RequestBody::ListVersions { offset, .. } if *offset > 0),
+        Ok(ResponseBody::Versions {
+            entries: vec![],
+            total: next,
+        }),
+    );
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListVersions {
+            drive: "d1".into(),
+            offset: 0
+        }]
+    );
+}
+
+#[test]
+fn an_older_agent_is_told_apart_from_a_failure() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenVersions("d1".into()));
+    let old = || {
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `list_versions`",
+        )
+    };
+    r.reply(
+        |b| matches!(b, RequestBody::GetVersionSettings { .. }),
+        old(),
+    );
+    r.reply(|b| matches!(b, RequestBody::ListVersions { .. }), old());
+    assert!(versions_view(&r).unsupported);
+    assert!(r.toast_texts().is_empty());
+    r.act(Action::CloseDialog);
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn versions_that_cannot_be_read_do_not_stay_loading() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenVersions("d1".into()));
+    r.incoming(Incoming::Disconnected {
+        reason: "gone".into(),
+    });
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn a_restore_or_delete_that_failed_reads_the_list_again() {
+    for restore in [true, false] {
+        let mut r = open_versions(&[7], 1);
+        r.act(Action::AskVersion { id: 7, restore });
+        r.act(Action::ConfirmVersion);
+        r.take_sent();
+        // gone meanwhile: the limits, or another PC
+        r.reply(
+            |b| {
+                matches!(
+                    b,
+                    RequestBody::RestoreVersion { .. } | RequestBody::DeleteVersion { .. }
+                )
+            },
+            server(ErrorCode::NotFound, "not found"),
+        );
+        assert_eq!(
+            r.take_sent(),
+            vec![RequestBody::ListVersions {
+                drive: "d1".into(),
+                offset: 0
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_list_that_shrank_goes_straight_to_its_last_page() {
+    let page = VERSIONS_PAGE as u64;
+    let mut r = open_versions(&[1], page * 9);
+    r.act(Action::VersionsPage(page * 8));
+    r.take_sent();
+    r.reply(
+        |b| matches!(b, RequestBody::ListVersions { .. }),
+        Ok(ResponseBody::Versions {
+            entries: vec![],
+            total: page + 5,
+        }),
+    );
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListVersions {
+            drive: "d1".into(),
+            offset: page
+        }]
+    );
+}
+
+#[test]
+fn the_versions_window_closes_when_its_drive_is_unmounted() {
+    let mut r = open_versions(&[1], 1);
+    r.incoming(Incoming::Event(Event::Drive(drive(
+        "d1",
+        DriveState::Stopped,
+    ))));
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn the_versions_folder_switch_is_saved_on_this_pc() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    assert!(r.m().versions_folder, "shown by default");
+    r.act(Action::SetVersionsFolder(false));
+    assert!(!r.m().versions_folder);
+    assert!(r.effects().contains(&Effect::SaveVersionsFolder(false)));
+}
+
+#[test]
+fn the_size_difference_is_chosen_for_each_drive() {
+    let mut r = open_versions(&[], 0);
+    assert!(!r.m().prefs.versions_show_change.contains("d1"));
+    r.act(Action::SetShowVersionChange(true));
+    assert!(r.m().prefs.versions_show_change.contains("d1"));
+    r.act(Action::SetShowVersionChange(false));
+    assert!(r.m().prefs.versions_show_change.is_empty());
+}
+
 #[test]
 fn the_new_login_errors_are_said_in_words() {
     for (name, words) in [
@@ -3932,5 +4172,526 @@ fn dismissing_the_lost_files_tells_the_agent() {
     assert!(
         r.sent()
             .contains(&RequestBody::DismissLostFiles { drive: "d1".into() })
+    );
+}
+
+fn encrypted(state: DriveState) -> DriveInfo {
+    DriveInfo {
+        encrypted: true,
+        ..drive("d1", state)
+    }
+}
+
+fn recovery_of(key: bool, this_pc: bool, both: bool) -> RecoveryInfo {
+    RecoveryInfo {
+        key,
+        this_pc,
+        both,
+        unconfirmed: false,
+    }
+}
+
+fn recovery_reply(info: RecoveryInfo, made: Option<&str>) -> Result<ResponseBody, ReplyError> {
+    Ok(ResponseBody::Recovery {
+        info,
+        key: made.map(Secret::new),
+    })
+}
+
+fn get_recovery() -> RequestBody {
+    RequestBody::GetRecovery { drive: "d1".into() }
+}
+
+fn set_recovery(change: RecoveryChange) -> RequestBody {
+    RequestBody::SetRecovery {
+        drive: "d1".into(),
+        password: Secret::new("the password"),
+        change,
+    }
+}
+
+fn type_password(r: &mut Rig) {
+    let Some(Dialog::Recovery { password, .. }) = &mut r.c.model.dialog else {
+        panic!("{:?}", r.c.model.dialog)
+    };
+    *password = SecretText("the password".into());
+}
+
+/// The settings of a mounted drive's recovery, with what the agent says is on.
+fn recovery_settings(info: RecoveryInfo) -> Rig {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Mounted)]);
+    r.act(Action::AskRecovery("d1".into()));
+    assert_eq!(r.take_sent(), vec![get_recovery()]);
+    r.reply(|b| *b == get_recovery(), recovery_reply(info, None));
+    r
+}
+
+#[test]
+fn a_recovery_key_is_shown_once_and_stays_until_it_was_written_down() {
+    let mut r = recovery_settings(recovery_of(false, false, false));
+    r.act(Action::SubmitRecovery(RecoveryChange::NewKey));
+    assert!(r.sent().is_empty(), "every set-up needs the password");
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Recovery { error: Some(_), .. })
+    ));
+    type_password(&mut r);
+    r.act(Action::SubmitRecovery(RecoveryChange::NewKey));
+    assert_eq!(r.take_sent(), vec![set_recovery(RecoveryChange::NewKey)]);
+    r.reply(
+        |b| matches!(b, RequestBody::SetRecovery { .. }),
+        recovery_reply(recovery_of(true, false, false), Some("AAAA-BBBB")),
+    );
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::RecoveryKey { written: false, .. })
+    ));
+    assert!(!format!("{:?}", r.m()).contains("AAAA-BBBB"));
+
+    // Not lost to Cancel, to the window's X, or to the agent going away.
+    r.effects();
+    r.act(Action::CloseDialog);
+    r.act(Action::CloseRequested);
+    assert!(r.effects().is_empty(), "the window stays open");
+    r.incoming(Incoming::Disconnected { reason: "x".into() });
+    assert!(matches!(&r.m().dialog, Some(Dialog::RecoveryKey { .. })));
+    r.act(Action::CopyRecoveryKey);
+    let copied = Effect::CopySecret(Secret::new("AAAA-BBBB"));
+    assert!(r.effects().contains(&copied));
+
+    let Some(Dialog::RecoveryKey { written, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *written = true;
+    r.act(Action::CloseDialog);
+    assert_eq!(r.m().dialog, None);
+}
+
+#[test]
+fn requiring_both_warns_before_anything_is_sent() {
+    let mut r = recovery_settings(recovery_of(true, true, false));
+    type_password(&mut r);
+    let both = RecoveryChange::RequireBoth(true);
+    r.act(Action::SubmitRecovery(both));
+    assert!(r.sent().is_empty());
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Recovery { ask_both: true, .. })
+    ));
+    r.act(Action::SubmitRecovery(both));
+    assert_eq!(r.take_sent(), vec![set_recovery(both)]);
+    r.reply(
+        |b| matches!(b, RequestBody::SetRecovery { .. }),
+        server(ErrorCode::Locked, "wrong password"),
+    );
+    let Some(Dialog::Recovery {
+        password,
+        error: Some(error),
+        ..
+    }) = &r.m().dialog
+    else {
+        panic!("{:?}", r.m().dialog)
+    };
+    assert!(error.contains("current password"), "{error}");
+    assert!(password.is_empty(), "a refused password is wiped");
+}
+
+#[test]
+fn a_forgotten_password_is_offered_only_when_recovery_is_set_up() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Locked)]);
+    r.act(Action::AskUnlock("d1".into()));
+    assert_eq!(r.take_sent(), vec![get_recovery()]);
+    let nothing = recovery_of(false, false, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(nothing, None));
+    assert_eq!(r.m().offered_recovery("d1"), None);
+
+    r.act(Action::CloseDialog);
+    r.act(Action::AskUnlock("d1".into()));
+    let key_only = recovery_of(true, false, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(key_only, None));
+    assert_eq!(r.m().offered_recovery("d1"), Some(key_only));
+    r.act(Action::AskRecover("d1".into()));
+    r.mark();
+
+    let fill = |r: &mut Rig, k: &str, n: &str, c: &str| {
+        let Some(Dialog::Recover {
+            key, new, confirm, ..
+        }) = &mut r.c.model.dialog
+        else {
+            panic!("{:?}", r.c.model.dialog)
+        };
+        *key = SecretText(k.into());
+        *new = SecretText(n.into());
+        *confirm = SecretText(c.into());
+    };
+    for (key, new, confirm) in [
+        ("", "new password", "new password"),
+        ("the key", "short", "short"),
+        ("the key", "new password", "other password"),
+    ] {
+        fill(&mut r, key, new, confirm);
+        r.act(Action::SubmitRecover);
+        assert!(r.sent().is_empty(), "{key:?} {new:?} {confirm:?}");
+    }
+    fill(&mut r, "the key", "new password", "new password");
+    r.act(Action::SubmitRecover);
+    let recover = RequestBody::RecoverDrive {
+        drive: "d1".into(),
+        key: Some(Secret::new("the key")),
+        new: Secret::new("new password"),
+    };
+    assert_eq!(r.take_sent(), vec![recover]);
+    let sent = |b: &RequestBody| matches!(b, RequestBody::RecoverDrive { .. });
+    r.reply(
+        sent,
+        server(
+            ErrorCode::Locked,
+            "that recovery key does not open this drive",
+        ),
+    );
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Recover { error: Some(_), .. })
+    ));
+
+    fill(&mut r, "the key", "new password", "new password");
+    r.act(Action::SubmitRecover);
+    r.reply(
+        sent,
+        Ok(ResponseBody::Drive(encrypted(DriveState::Stopped))),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.m().drives[0].state, DriveState::Stopped);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Success);
+}
+
+#[test]
+fn a_pc_that_is_trusted_needs_no_recovery_key() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Locked)]);
+    r.act(Action::AskUnlock("d1".into()));
+    let this_pc = recovery_of(false, true, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(this_pc, None));
+    r.act(Action::AskRecover("d1".into()));
+    r.mark();
+    let Some(Dialog::Recover { new, confirm, .. }) = &mut r.c.model.dialog else {
+        panic!("{:?}", r.c.model.dialog)
+    };
+    *new = SecretText("new password".into());
+    *confirm = SecretText("new password".into());
+    r.act(Action::SubmitRecover);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: None,
+            new: Secret::new("new password"),
+        }]
+    );
+}
+
+#[test]
+fn a_password_that_does_not_open_an_adopted_drive_offers_recovery() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskEnableEncryption("d1".into()));
+    let Some(Dialog::EnableEncryption {
+        password,
+        confirm,
+        understood,
+        ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    *password = SecretText("not the password".into());
+    *confirm = SecretText("not the password".into());
+    *understood = true;
+    r.act(Action::SubmitEnableEncryption);
+    r.mark();
+    r.reply(
+        |b| matches!(b, RequestBody::SetEncryption { .. }),
+        server(ErrorCode::Locked, "wrong password"),
+    );
+    assert_eq!(r.take_sent(), vec![get_recovery()]);
+    let key_only = recovery_of(true, false, false);
+    r.reply(|b| *b == get_recovery(), recovery_reply(key_only, None));
+    assert_eq!(r.m().offered_recovery("d1"), Some(key_only));
+}
+
+#[test]
+fn removing_a_drive_asks_whether_this_pc_holds_half_of_its_recovery() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Stopped)]);
+    r.act(Action::AskRemove("d1".into()));
+    let held = RequestBody::RecoveryHeld { drive: "d1".into() };
+    assert_eq!(r.take_sent(), vec![held.clone()]);
+    let half = recovery_of(true, true, true);
+    r.reply(|b| *b == held, recovery_reply(half, None));
+    assert_eq!(r.m().offered_recovery("d1"), Some(half));
+}
+
+/// The recovery key dialog of a drive, not yet written down.
+fn unwritten_key() -> Rig {
+    let mut r = recovery_settings(recovery_of(false, false, false));
+    type_password(&mut r);
+    r.act(Action::SubmitRecovery(RecoveryChange::NewKey));
+    r.reply(
+        |b| matches!(b, RequestBody::SetRecovery { .. }),
+        recovery_reply(recovery_of(true, false, false), Some("AAAA-BBBB")),
+    );
+    r.mark();
+    r.effects();
+    r
+}
+
+#[test]
+fn done_says_the_key_was_written_down_and_takes_it_off_the_clipboard() {
+    let mut r = unwritten_key();
+    r.act(Action::CopyRecoveryKey);
+    r.effects();
+    let Some(Dialog::RecoveryKey { written, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *written = true;
+    r.act(Action::CloseDialog);
+    let confirm = RequestBody::ConfirmRecoveryKey { drive: "d1".into() };
+    assert_eq!(r.take_sent(), vec![confirm]);
+    assert!(r.effects().contains(&Effect::ClearSecretCopy));
+}
+
+#[test]
+fn neither_the_tray_nor_a_sign_out_takes_an_unwritten_key_away() {
+    let mut r = unwritten_key();
+    r.act(Action::Tray(TrayCommand::Quit));
+    assert!(
+        matches!(r.m().dialog, Some(Dialog::RecoveryKey { .. })),
+        "{:?}",
+        r.m().dialog
+    );
+    r.incoming(Incoming::Event(Event::Auth(AuthInfo::LoggedOut)));
+    assert!(
+        matches!(r.m().dialog, Some(Dialog::RecoveryKey { .. })),
+        "{:?}",
+        r.m().dialog
+    );
+}
+
+fn delete_dialog(r: &Rig) -> (&str, &Option<DeleteInfo>, &Option<String>) {
+    match &r.m().dialog {
+        Some(Dialog::DeleteDrive {
+            drive, info, error, ..
+        }) => (drive, info, error),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn type_name(r: &mut Rig, text: &str) {
+    let Some(Dialog::DeleteDrive { typed, .. }) = &mut r.c.model.dialog else {
+        panic!("{:?}", r.m().dialog)
+    };
+    *typed = text.into();
+}
+
+#[test]
+fn deleting_asks_the_agent_what_is_at_stake_and_waits_for_the_name_and_three_seconds() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::AskDelete("d1".into()));
+    assert_eq!(r.m().dialog, None, "a mounted drive is unmounted first");
+    r.act(Action::AskDelete("d2".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::DeleteDriveInfo { drive: "d2".into() }]
+    );
+    assert_eq!(r.m().delete_wait(), None, "nothing is known yet");
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDriveInfo { .. }),
+        Ok(ResponseBody::DeleteDriveInfo {
+            drive: "d2".into(),
+            synced: true,
+            unsent: true,
+            linked_folders: vec!["/Archive".into()],
+        }),
+    );
+    assert_eq!(
+        delete_dialog(&r).1,
+        &Some(DeleteInfo {
+            synced: true,
+            unsent: true,
+            linked_folders: vec!["/Archive".into()],
+        })
+    );
+
+    type_name(&mut r, "Drive d2");
+    r.act(Action::ConfirmDelete);
+    r.advance(2.9);
+    r.act(Action::ConfirmDelete);
+    assert!(r.sent().is_empty(), "the button is locked for 3 seconds");
+    assert_eq!(r.m().delete_wait(), Some(1));
+
+    r.advance(0.2);
+    assert_eq!(r.m().delete_wait(), Some(0));
+    type_name(&mut r, "drive d2");
+    r.act(Action::ConfirmDelete);
+    assert!(r.sent().is_empty(), "the name has to match");
+
+    type_name(&mut r, "Drive d2");
+    r.act(Action::ConfirmDelete);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::DeleteDrive {
+            drive: "d2".into(),
+            name: "Drive d2".into()
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDrive { .. }),
+        server(ErrorCode::Internal, "no answer"),
+    );
+    assert_eq!(delete_dialog(&r).2.as_deref(), Some("no answer"));
+    assert!(r.m().drive("d2").is_some());
+
+    r.act(Action::ConfirmDelete);
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDrive { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(r.m().drive("d2").is_none());
+    assert!(r.m().drive("d1").is_some());
+}
+
+#[test]
+fn an_older_agent_is_explained_in_the_delete_dialog() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskDelete("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::DeleteDriveInfo { .. }),
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `delete_drive_info`",
+        ),
+    );
+    let (drive, info, error) = delete_dialog(&r);
+    assert_eq!((drive, info), ("d1", &None));
+    assert!(error.as_deref().unwrap().contains("older"), "{error:?}");
+    assert_eq!(r.m().delete_wait(), None);
+}
+
+#[test]
+fn signing_in_puts_the_proxy_card_away() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    r.act(Action::OpenProxy);
+    assert!(r.m().proxy_panel);
+    r.event(Event::Auth(AuthInfo::LoggedIn));
+    // so that the next sign-out starts at the sign-in screen
+    assert!(!r.m().proxy_panel);
+}
+
+#[test]
+fn a_speed_limit_that_cannot_be_saved_is_said_in_the_persons_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    assert_eq!(
+        super::localized_message("could not save the speed limits: denied"),
+        "não foi possível salvar os limites de velocidade: denied"
+    );
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+// --- speed limits -------------------------------------------------------------------------------
+
+fn limits(upload_on: bool, upload: u64) -> telefs_ipc::speed::SpeedSettings {
+    telefs_ipc::speed::SpeedSettings {
+        upload: telefs_ipc::speed::SpeedLimit {
+            on: upload_on,
+            bytes_per_sec: upload,
+        },
+        ..Default::default()
+    }
+}
+
+/// Connected, with the agent's answer about its limits still to come.
+fn asking_for_limits() -> Rig {
+    let mut r = Rig::new();
+    r.incoming(Incoming::Connected);
+    r.reply(
+        |b| *b == RequestBody::Status,
+        Ok(ResponseBody::Status(status(AuthInfo::LoggedIn))),
+    );
+    assert!(r.sent().contains(&RequestBody::GetSpeedLimits));
+    r
+}
+
+#[test]
+fn the_speed_limits_come_from_the_agent() {
+    let mut r = asking_for_limits();
+    assert_eq!(r.m().speed, None, "nothing is shown before the agent says");
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits {
+            limits: limits(true, 2_000_000),
+        }),
+    );
+    assert_eq!(r.m().speed, Some(limits(true, 2_000_000)));
+    assert_eq!(r.m().uploads.upload_limit, 2_000_000);
+}
+
+#[test]
+fn an_older_agent_has_no_speed_limits_and_nothing_is_said() {
+    let mut r = asking_for_limits();
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `get_speed_limits`",
+        ),
+    );
+    assert_eq!(r.m().speed, None);
+    assert!(r.toast_texts().is_empty(), "{:?}", r.toast_texts());
+}
+
+#[test]
+fn a_new_limit_shows_at_once_and_a_refused_one_is_asked_again() {
+    let mut r = asking_for_limits();
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits {
+            limits: limits(false, 1_000_000),
+        }),
+    );
+    r.mark();
+    let chosen = limits(true, 500_000);
+    r.act(Action::SetSpeedLimits(chosen));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::SetSpeedLimits { limits: chosen }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetSpeedLimits { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().speed, Some(chosen));
+    assert_eq!(r.m().uploads.upload_limit, 500_000);
+
+    r.act(Action::SetSpeedLimits(limits(false, 500_000)));
+    r.reply(
+        |b| matches!(b, RequestBody::SetSpeedLimits { limits } if !limits.upload.on),
+        server(ErrorCode::Internal, "disk full"),
+    );
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits { limits: chosen }),
+    );
+    assert_eq!(
+        r.m().speed,
+        Some(chosen),
+        "what the agent holds stays shown"
+    );
+    assert!(
+        r.toast_texts()
+            .iter()
+            .any(|(kind, text)| *kind == ToastKind::Error && text.contains("disk full")),
+        "{:?}",
+        r.toast_texts()
     );
 }

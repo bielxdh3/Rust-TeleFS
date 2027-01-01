@@ -17,16 +17,20 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 });
 
 /// Run a core or Telegram operation on the bridge's runtime and wait for it from any executor.
-pub(crate) async fn run<T: Send + 'static, E: Send + 'static>(
+pub(crate) fn run<T: Send + 'static, E: Send + 'static>(
     operation: impl Future<Output = Result<T, E>> + Send + 'static,
-) -> Result<T, BridgeError>
+) -> impl Future<Output = Result<T, BridgeError>>
 where
     BridgeError: From<E>,
 {
-    match RUNTIME.spawn(operation).await {
-        Ok(result) => Ok(result?),
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(_) => Err(ErrorCode::Cancelled.into()),
+    // boxed at once: the caller waits on a pointer, not on a copy of the whole operation
+    let operation = Box::pin(operation);
+    async move {
+        match RUNTIME.spawn(operation).await {
+            Ok(result) => Ok(result?),
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(ErrorCode::Cancelled.into()),
+        }
     }
 }
 

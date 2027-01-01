@@ -19,7 +19,7 @@ fn days(c: &Connection) -> Result<i64> {
 }
 
 /// Names from below the root down to `id`.
-fn names(c: &Connection, id: NodeId) -> Result<Vec<String>> {
+pub(super) fn names(c: &Connection, id: NodeId) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut node = get(c, id)?;
     let trashed = in_trash(c, id)?;
@@ -119,7 +119,7 @@ fn numbered(name: &str, n: u32, dir: bool) -> String {
     stem + &tail
 }
 
-fn free_name(c: &Connection, parent: NodeId, name: &str) -> Result<String> {
+pub(super) fn free_name(c: &Connection, parent: NodeId, name: &str) -> Result<String> {
     let mut n = 0;
     loop {
         let candidate = numbered(name, n, false);
@@ -132,7 +132,7 @@ fn free_name(c: &Connection, parent: NodeId, name: &str) -> Result<String> {
 
 /// The folder `path` below the root, made as needed; a file in the way is stepped around. Trash
 /// folders get a uid that every PC derives alike, so sync sees one folder.
-fn folders(c: &Connection, path: &[String]) -> Result<NodeId> {
+pub(super) fn folders(c: &Connection, path: &[String]) -> Result<NodeId> {
     let mut at = ROOT_ID;
     let mut key = String::new();
     for name in path {
@@ -253,6 +253,17 @@ impl Catalog {
         within: Option<(NodeId, NodeId)>,
     ) -> Result<bool> {
         let node = get(c, id)?;
+        if node.kind == NodeKind::File {
+            // a version is deleted for good
+            if versions::is_version(c, &node)? {
+                return Ok(false);
+            }
+            // gone for good from the bin, with its history
+            if in_trash(c, id)? {
+                versions::file_gone(c, &node)?;
+                return Ok(false);
+            }
+        }
         // never published and empty or still arriving (a cancelled copy): nothing to keep
         let nothing: bool = c.query_row(
             "SELECT version = 0 AND (size = 0 OR content_lost <> 0) FROM nodes WHERE id = ?1",
@@ -273,9 +284,6 @@ impl Catalog {
                 };
                 at = get(c, folder)?.parent;
             }
-        }
-        if in_trash(c, id)? {
-            return Ok(false);
         }
         let mut path = names(c, id)?;
         path.pop();

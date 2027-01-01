@@ -31,6 +31,13 @@ class PrefBackups(app: Context) : BackupStore {
             prefs.edit().putString("folders", list.toString()).apply()
         }
 
+    override fun forget(drive: String) {
+        super.forget(drive)
+        val edit = prefs.edit()
+        prefs.all.keys.filter { it.startsWith("sent\n$drive\n") }.forEach { edit.remove(it) }
+        edit.apply()
+    }
+
     private fun key(folder: BackupFolder, path: String) = "sent\n${folder.drive}\n${folder.tree}\n$path"
 
     override fun sent(folder: BackupFolder, path: String) = prefs.getString(key(folder, path), null)

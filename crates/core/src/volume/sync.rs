@@ -613,8 +613,17 @@ impl<S: RemoteStorage> Volume<S> {
     /// How many files and folders are conflict copies waiting to be looked at.
     pub fn sync_conflicts(&self) -> Result<u64> {
         self.inner.db.with(|c| {
+            // earlier versions of a conflict copy are not something to look at
+            let versions: Vec<String> = crate::catalog::version_roots(c)?
+                .iter()
+                .map(u64::to_string)
+                .collect();
             Ok(c.query_row(
-                "SELECT COUNT(*) FROM nodes WHERE deleted = 0 AND name LIKE '% (conflict from %'",
+                &format!(
+                    "SELECT COUNT(*) FROM nodes WHERE deleted = 0 AND name LIKE '% (conflict from %'
+                       AND parent NOT IN ({})",
+                    versions.join(",")
+                ),
                 [],
                 |r| r.get::<_, i64>(0),
             )? as u64)
@@ -697,7 +706,10 @@ impl<S: RemoteStorage> Volume<S> {
                 level
             };
             let mut order: Vec<&Row> = rows.iter().collect();
-            order.sort_by_key(|r| (depth(r.id), r.id));
+            // versions go first: the other PC holds its reference before it lets the content go
+            let versions = crate::catalog::version_roots(c)?;
+            let later = |r: &Row| !versions.contains(&r.id) && !versions.contains(&r.parent_id);
+            order.sort_by_key(|r| (later(r), depth(r.id), r.id));
             let (mut records, dirs) = deletions(c)?;
             for row in order {
                 records.extend(change(c, row)?);

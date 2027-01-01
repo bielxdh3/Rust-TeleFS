@@ -32,13 +32,14 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "signal", "macros"] }
 tokio-util.workspace = true
 getrandom.workspace = true
+zeroize.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tracing-appender = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 telefs-fs = { path = "../fs", version = "1.2.0" }
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time"] }
 
 [dev-dependencies]
 rusqlite.workspace = true

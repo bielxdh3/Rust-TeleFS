@@ -59,6 +59,7 @@ import io.github.bielxdh3.telefs.BackupFolder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.PasswordNote
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.openArchive
 import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
 import io.github.bielxdh3.telefs.Thumbnails
 import androidx.compose.foundation.text.KeyboardOptions
@@ -158,6 +159,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             }
             HorizontalDivider()
         }
+        RecoverySettings(model, state)
         if (!state.demo && state.drive != null && !state.readOnly) {
             Text(
                 stringResource(R.string.trash_title),
@@ -166,9 +168,20 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             )
             HorizontalDivider()
         }
+        if (state.drive != null) {
+            Text(
+                stringResource(R.string.archive_title),
+                Modifier.fillMaxWidth().clickable(role = Role.Button) { model.openArchive() }
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
+            HorizontalDivider()
+        }
         if (!state.demo && state.drive != null) {
             PrefRow(prefs, MainActivity.TRASH_FOLDER, true, R.string.trash_folder) { model.refreshDrive() }
         }
+        EarlierVersionsRow(model, state)
+        VersionSettings(model, state)
+        state.drive?.let { DriveRemoval(model, state, it) }
         Section(stringResource(R.string.theme))
         Choices(
             listOf("" to R.string.follow_phone, "light" to R.string.theme_light, "dark" to R.string.theme_dark),
@@ -200,6 +213,8 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 PrefRow(prefs, MainActivity.COMPRESS_OFFLINE, false, R.string.compress_offline)
             }
         }
+        if (!state.demo) SpeedLimits(prefs) { model.applySpeedLimits(prefs) }
+        if (!state.demo) ProxyRow(model)
         // Nothing can be sent to a drive that only reads.
         if (!state.demo && !state.readOnly) {
             val unnamed = stringResource(R.string.phone_folder)
@@ -344,7 +359,7 @@ private fun SignOutDialog(model: AppModel, lost: Int) {
 }
 
 @Composable
-private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, label: Int, changed: () -> Unit = {}) {
+internal fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, label: Int, changed: () -> Unit = {}) {
     var on by remember { mutableStateOf(prefs.getBoolean(key, default)) }
     Row(
         Modifier.fillMaxWidth()
@@ -405,7 +420,7 @@ private fun ReadCache(prefs: SharedPreferences, model: AppModel) {
 
 /** Technical settings, closed until asked for. */
 @Composable
-private fun Advanced(content: @Composable () -> Unit) {
+internal fun Advanced(content: @Composable () -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().clickable(role = Role.Button) { open = !open }

@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs
 
+import android.content.SharedPreferences
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Semaphore
 import android.graphics.Bitmap
@@ -19,8 +20,12 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlin.coroutines.ContinuationInterceptor
+import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -61,7 +66,10 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
-enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed }
+/** Why the open drive was not removed or deleted. */
+enum class RemoveNote { Unsent, Unreachable, Busy, Failed }
+
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed, Copied, CopyFailed }
 
 /** How long before the sign-in code can be asked for again, in seconds. */
 const val RESEND_SECONDS = 30
@@ -76,6 +84,9 @@ fun fileKind(name: String) = when (name.substringAfterLast('.', "").lowercase())
     "mp4" -> FileKind.Video
     else -> FileKind.Other
 }
+
+/** The pictures the app can show, which are the ones it can copy. */
+fun isImage(name: String) = name.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif")
 
 /** The three letters drawn on a document thumbnail. */
 fun extensionLabel(name: String) = name.substringAfterLast('.', "").take(3).uppercase()
@@ -199,6 +210,9 @@ data class AppState(
     val addNote: DriveNote? = null,
     val searchFailed: Boolean = false,
     val renameFailed: Boolean = false,
+    /** The open drive is being removed or deleted. */
+    val removing: Boolean = false,
+    val removeNote: RemoveNote? = null,
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
@@ -207,6 +221,10 @@ data class AppState(
     /** False until the bin was read once: only then is an empty list really empty. */
     val trashRead: Boolean = false,
     val emptyingTrash: Boolean = false,
+    /** The "Archived" screen, while it is on screen. */
+    val archive: ArchiveView? = null,
+    /** Something of the person's own holds the archive's name: nothing can be archived. */
+    val archiveTaken: Boolean = false,
     val downloads: List<Download> = emptyList(),
     /** The open drive's starred files and folders, and the files opened on it. */
     val stars: List<Int> = emptyList(),
@@ -216,11 +234,15 @@ data class AppState(
     val unkept: Set<Int> = emptySet(),
     /** The open file was tapped in the gallery: back leads there. */
     val fromGallery: Boolean = false,
+    /** The player's queue, while a file plays in [viewer]. */
+    val playback: Playback? = null,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
     val zip: ZipWork? = null,
     val zipNote: ZipNote? = null,
     /** Jobs cut off before their end, until dismissed. */
     val zipEnded: List<EndedJob> = emptyList(),
+    /** The last proxy change could not be saved. */
+    val proxyUnsaved: Boolean = false,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -271,7 +293,8 @@ data class AppState(
         val wanted = query.trim()
         // Deleted from a search, a file already in the recycle bin would be gone for good.
         val shown = if (wanted.isEmpty()) {
-            entries.filter { it.parent == folderId }
+            val archiveFolder = archiveRoot(entries)?.id
+            entries.filter { it.parent == folderId && it.id != archiveFolder }
         } else {
             val sought = folded(wanted)
             live().filter { sought in folded(it.name) }
@@ -288,6 +311,8 @@ class AppModel(
     private val io: CoroutineDispatcher = Dispatchers.Unconfined,
     /** Copying a file takes long: not on [io], where the queue would wait for it. */
     private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
+    /** Saving the proxy, one save at a time: never behind the network calls that hold [io]. */
+    private val proxyIo: CoroutineDispatcher = Dispatchers.Unconfined,
     /** The Telegram sign-in; null in the demonstration. */
     private val login: Login? = null,
     /** The free bytes where a picked file is copied to. */
@@ -308,9 +333,31 @@ class AppModel(
     private val clock: () -> Long = System::currentTimeMillis,
     private val newCancellation: () -> Cancellation = { Cancellation() },
     private val jobs: JobWatch = NoJobWatch,
+    /** Milliseconds that only go forward, for the player's sleep timer. */
+    private val uptime: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val random: Random = Random.Default,
 ) {
     var state = signedOut()
         private set
+
+    val versions = VersionsModel(repository, scope, copies) {
+        if (onScreen()) repository.held().takeIf { onScreen() } else null
+    }
+    val recovery = RecoveryModel(repository, scope, copies)
+
+    /** The drive's file has an earlier content again. */
+    fun versionRestored(version: Version) {
+        if (login != null) return refreshDrive()
+        val restored = state.entries.map { if (!it.isFolder && it.name == version.name) it.copy(size = version.size) else it }
+        set(state.copy(entries = restored))
+    }
+
+    /** The drive whose password was just recovered, opened with the new one. */
+    fun openRecovered(id: Int, password: String) {
+        // Left meanwhile, it is not brought back.
+        val drive = state.drive?.takeIf { it.id == id && state.screen == Screen.DrivePassword } ?: return
+        if (login != null) open(drive, password) else show(drive, catalogs[drive.id] ?: repository.entries)
+    }
 
     private fun signedOut() =
         AppState(
@@ -382,7 +429,7 @@ class AppModel(
 
     private fun send(id: Int, into: Destination, on: Repository = repository.held(), open: () -> Int) {
         val send = sending[id] ?: return
-        if (send.cancel != null) return
+        if (send.cancel != null || send.saved.drive == leaving) return
         if (send.saved.stopped) {
             send.saved = send.saved.copy(stopped = false)
             keepSend(send.saved)
@@ -543,7 +590,7 @@ class AppModel(
         val there = backups.folders.filter { it.drive == drive }
         // Picked again to give access back: nothing to add, but it can be read now.
         if (there.any { it.tree == tree }) return backUp()
-        val free = freeName(name, there.map { it.name.lowercase() }.toSet())
+        val free = freeName(name, there.map { nameKey(it.name) }.toSet())
         backups.folders = backups.folders + BackupFolder(drive, tree, free)
         showBackups()
         backUp()
@@ -567,7 +614,7 @@ class AppModel(
     }
 
     fun backUp() {
-        if (state.screen != Screen.Main || state.readOnly || login == null || backingUp || !onScreen()) return
+        if (state.screen != Screen.Main || state.readOnly || state.removing || login == null || backingUp || !onScreen()) return
         val drive = repository.openDrive ?: return
         if (backups.folders.none { it.drive == drive }) return
         backingUp = true
@@ -740,11 +787,11 @@ class AppModel(
         val into = state.folderId
         val mine = session0
         select(Tab.Uploads)
-        scope.launch {
+        writes send@{
             // The system's picker answers before the app is shown again.
             val back = takenBack()
-            if (session0 !== mine) return@launch
-            if (!back) return@launch setCatalogError(true)
+            if (session0 !== mine) return@send
+            if (!back) return@send setCatalogError(true)
             val target = backupDrive(drive)
             val sent = attempt {
                 // No record kept: what the drive already has, by name and size, is not sent again.
@@ -754,7 +801,7 @@ class AppModel(
                 })
                 if (walk.failed > 0) throw java.io.IOException("Some files did not go")
             }
-            if (session0 !== mine) return@launch
+            if (session0 !== mine) return@send
             change { sent.getOrThrow() }
             queue()
             onUploadAction(true)
@@ -1091,9 +1138,21 @@ class AppModel(
         openDrive(session[1].toInt())
     }
 
-    private fun set(next: AppState) {
+    private fun set(wanted: AppState) {
+        var next = wanted
+        // Leaving the player ends its queue, and the file still being fetched for it is not shown.
+        if (next.viewer == null && next.playback != null) {
+            preparing = null
+            next = next.copy(playback = null)
+        }
         // The spinner is the open file's own: another file's copy does not show on it.
         val new = next.copy(opening = preparing?.let { it.view && it.file == next.fileId } == true)
+        // A copy only the player read goes once the player is past it, or a long queue fills the phone.
+        val played = state.viewer?.takeIf { state.playback != null && it != next.viewer && it != lent }
+        if (played != null) {
+            played.delete()
+            played.parentFile?.delete()
+        }
         // Progress is not written, so this changes only when the list or a status does.
         // shortcut: the last 50; Android caps the lasting permissions an app holds.
         val listedDownloads = new.downloads.takeLast(50).map(::savedLine)
@@ -1433,6 +1492,114 @@ class AppModel(
         }
     }
 
+    /** The key of the drive being removed or deleted: nothing of it starts meanwhile. */
+    private var leaving: String? = null
+
+    /** Share copies and what else the activity holds of a drive that is gone. */
+    var onDriveGone: () -> Unit = {}
+
+    /** Whether other devices have the open drive; when that cannot be known, they may. */
+    suspend fun driveShared(): Boolean {
+        val id = state.drive?.id ?: return true
+        return withContext(io) { runCatching { repository.driveShared(id) }.getOrDefault(true) }
+    }
+
+    /** Takes the open drive off this phone; Telegram keeps it. */
+    fun removeDrive() = takeDown(everywhere = false)
+
+    /** Deletes the open drive from Telegram and from this phone. There is no undo. */
+    fun deleteDrive() = takeDown(everywhere = true)
+
+    private fun takeDown(everywhere: Boolean) {
+        val drive = state.drive ?: return
+        if (state.screen != Screen.Main || state.removing) return
+        fun say(note: RemoveNote) = set(state.copy(removing = false, removeNote = note))
+        // A copy still being written would land after the drive's data was dropped.
+        if (asking || backingUp || writing > 0 || state.keeping != null) return say(RemoveNote.Busy)
+        val key = repository.driveKey(drive)
+        if (!everywhere && key != null && sends.load().any { it.drive == key }) return say(RemoveNote.Unsent)
+        asking = true
+        leaving = key
+        // Stopped, not cancelled: if Telegram refuses, they go on from where they were.
+        for ((id, send) in sending) {
+            val cancel = send.cancel ?: continue
+            if (send.saved.drive != key) continue
+            paused[id] = cancel
+            cancel.pause()
+        }
+        set(state.copy(removing = true, removeNote = null))
+        val mine = session0
+        scope.launch {
+            val result = attempt {
+                if (everywhere) {
+                    repository.deleteDrive(drive.id, ::dropDriveData)
+                } else {
+                    repository.removeDrive(drive.id, ::dropDriveData)
+                }
+            }
+            asking = false
+            leaving = null
+            if (session0 !== mine) return@launch
+            result.fold(
+                { left(key) },
+                { failure ->
+                    say(
+                        when ((failure as? BridgeException.Failed)?.code) {
+                            "unsent" -> RemoveNote.Unsent
+                            "network_timeout", "network_transient" -> RemoveNote.Unreachable
+                            else -> RemoveNote.Failed
+                        },
+                    )
+                    resumeInterrupted()
+                },
+            )
+        }
+    }
+
+    /** What the app keeps of drive [key] outside the bridge: called while it is being removed. */
+    private fun dropDriveData(key: String) {
+        sends.save(sends.load().filterNot { it.drive == key })
+        backups.forget(key)
+        fun others(all: List<String>) = all.filterNot { it.startsWith("$key/") }
+        marks.stars = others(marks.stars)
+        marks.opened = others(marks.opened)
+        marks.folders = others(marks.folders)
+        marks.kept = others(marks.kept)
+        marks.left = others(marks.left)
+        kept.clear(key)
+        onDriveGone()
+    }
+
+    /** The open drive is gone: back to the list of those that are left. */
+    private fun left(key: String?) {
+        if (key != null) sending.values.removeAll { it.saved.drive == key }
+        picked.removeAll { it.startsWith("$key/") }
+        // A drive's number is its place in the list, which the later ones now take over.
+        numbering = Any()
+        catalogs.clear()
+        listed.clear()
+        watched.clear()
+        place = null
+        preparing = null
+        opening = null
+        set(
+            state.copy(
+                screen = Screen.Drives, drives = repository.drives, drive = null, switchingFrom = null,
+                entries = emptyList(), folderId = null, fileId = null, viewer = null, query = "",
+                selected = emptySet(), uploads = emptyList(), cancelId = null, cancelled = null, trash = null,
+                backupFolders = emptyList(), backupUnreadable = emptySet(), stars = emptyList(),
+                keptFolders = emptyList(), unkept = emptySet(), opened = emptyList(), tab = Tab.Home,
+                removing = false, removeNote = null, passwordNote = null, renameFailed = false, readOnly = false,
+                catalogError = false,
+            ),
+        )
+        onUploadAction(false)
+        discover()
+    }
+
+    /** Which drive each number means: new once one is removed. */
+    private var numbering = Any()
+
     private val thumbnails = object : android.util.LruCache<List<Any?>, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: List<Any?>, value: Bitmap) = value.byteCount
     }
@@ -1449,7 +1616,7 @@ class AppModel(
         val mine = session0
         val entry = state.entries.find { it.id == id }
         // With its size and time of change: a file written again has another picture.
-        val key = listOf(mine, drive, id, entry?.size, entry?.changedMs)
+        val key = listOf(mine, numbering, drive, id, entry?.size, entry?.changedMs)
         val mode = thumbnailMode()
         if (mode == Thumbnails.OFF) return null
         thumbnails.get(key)?.let { return it }
@@ -1486,6 +1653,23 @@ class AppModel(
     fun setReadCacheSize(gigabytes: Int) = storage { repository.setReadCacheLimit(cacheBytes(gigabytes)) }
 
     fun clearReadCache() = storage { repository.clearReadCache() }
+
+    fun applySpeedLimits(prefs: SharedPreferences) = storage { repository.applySpeedLimits(prefs) }
+
+    val proxies get() = repository.proxies
+
+    fun saveProxy(proxy: Proxy) {
+        scope.launch {
+            val unsaved = withContext(proxyIo) {
+                val saving = runCatching { repository.proxies.save(proxy) }
+                // A proxy that was kept and cannot be used fails too: that one is not lost.
+                saving.isFailure && runCatching { repository.proxies.load() }.getOrNull() != proxy
+            }
+            set(state.copy(proxyUnsaved = unsaved))
+        }
+    }
+
+    fun proxyUnsavedRead() = set(state.copy(proxyUnsaved = false))
 
     /** Changing the cache deletes files: not on the main thread. */
     private fun storage(act: () -> Unit) {
@@ -1582,7 +1766,8 @@ class AppModel(
                 val trash = state.trash?.let { bin?.getOrNull() ?: it }
                 val trashRead = state.trashRead || bin?.isSuccess == true
                 // The open folder may be gone: hidden by a setting, or removed on another device.
-                val folderId = state.folderId?.takeIf { id -> entries.any { it.id == id } }
+                val away = archived(entries)
+                val folderId = state.folderId?.takeIf { id -> id !in away && entries.any { it.id == id } }
                 set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
                 dropMovedOut()
                 // On its own only off mobile data.
@@ -1603,7 +1788,8 @@ class AppModel(
         val kept = place?.takeIf { it.size > 2 && it[1] == "${drive.id}" }
         place = null
         // What is no longer there is left out.
-        val folder = entries.find { it.isFolder && "${it.id}" == kept?.get(2) }?.id
+        val away = archived(entries)
+        val folder = entries.find { it.isFolder && it.id !in away && "${it.id}" == kept?.get(2) }?.id
         val file = entries.find { !it.isFolder && it.parent == folder && "${it.id}" == kept?.get(3) }?.id
         set(
             state.copy(
@@ -1612,6 +1798,8 @@ class AppModel(
                 readOnly = false,
                 trash = null,
                 emptyingTrash = false,
+                archive = null,
+                archiveTaken = false,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Home,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
@@ -1655,10 +1843,14 @@ class AppModel(
     private fun folderOf(upload: Int) = (executor as? FakeUploadExecutor)?.folderOf(upload)
 
     fun openFile(id: Int) {
+        markOpened(id)
+        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null, fromGallery = false)))
+    }
+
+    private fun markOpened(id: Int) {
         val prefix = markPrefix()
         val rest = marks.opened.filterNot { it.startsWith("$prefix$id/") }
         marks.opened = listOf("$prefix$id/${LocalDate.now().toEpochDay()}") + rest.take(MOST_OPENED)
-        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null, fromGallery = false)))
     }
 
     /** A file is shown in its folder, so that back leads there. */
@@ -1711,11 +1903,23 @@ class AppModel(
 
     var onSignOut: () -> Unit = {}
 
-    /** The share being prepared, null when there is none. Signing out forgets it. */
+    /** Puts a copy on the clipboard; throws when it cannot. */
+    var onCopy: (File) -> Unit = {}
+
+    /** The copy being made, null when there is none. One no longer wanted stops being fetched. */
     private var preparing: Preparing? = null
+        set(value) {
+            if (field !== value) field?.job?.cancel()
+            field = value
+        }
+
+    /** The copy on screen that another app was given. */
+    private var lent: File? = null
 
     /** The copy being made: of which file, and whether to look at it here. */
-    private class Preparing(val file: Int, val view: Boolean)
+    private class Preparing(val file: Int, val view: Boolean) {
+        var job: Job? = null
+    }
 
     /** The drive [AppState.entries] belongs to, also while another one is being chosen. */
     private val listedDrive get() = (state.switchingFrom ?: state.drive)?.id
@@ -1773,6 +1977,13 @@ class AppModel(
     private var nextDownload = state.downloads.size + 1
 
     init {
+        // Before any list of drives is read: finishing a removal moves the later ones up.
+        runCatching {
+            repository.finishRemovals { key ->
+                dropDriveData(key)
+                sending.values.removeAll { it.saved.drive == key }
+            }
+        }
         val cutOff = state.downloads.filter { it.cutOff }
         if (cutOff.isNotEmpty()) {
             scope.launch {
@@ -1815,43 +2026,77 @@ class AppModel(
     var viewing = false
         private set
 
+    /** True when the copy asked for is for the clipboard. */
+    var copying = false
+        private set
+
     fun share() = handOut(view = false)
+
+    /** Copies the open image, through the same copy that is shared. */
+    fun copyImage() = handOut(view = false, clipboard = true)
+
+    fun putOnClipboard(copy: File) {
+        val done = runCatching { onCopy(copy) }.isSuccess
+        set(state.copy(handOutNote = if (done) FileNote.Copied else FileNote.CopyFailed))
+    }
+
+    /** Gives the copy on screen to another app: from then on it is that app's to read. */
+    fun openElsewhere(copy: File) {
+        lent = copy
+        onShareReady(copy)
+    }
 
     /** Opens the open file in the app the person uses for its kind. */
     fun openWith() = handOut(view = true)
 
-    private fun handOut(view: Boolean) {
+    private fun handOut(view: Boolean, clipboard: Boolean = false) {
         val file = reachable() ?: return
         // The id is the screen's drive's: on another one it is some other file.
         if (!onScreen()) return refuse()
         // Another file does not wait for this copy: asking for it drops this one.
         if (preparing?.file == file.id) return
         viewing = view
+        copying = clipboard
         set(state.copy(handOutNote = null))
         onShare(file)
     }
 
     /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
+    @OptIn(DelicateCoroutinesApi::class)
     fun sharing(file: Entry, copy: suspend () -> File) {
         val open = viewing
+        // The next file of the player's queue stays in the player.
+        val queued = open && state.playback != null
+        val failed = when {
+            copying -> FileNote.CopyFailed
+            open -> FileNote.OpenFailed
+            else -> FileNote.ShareFailed
+        }
         val mine = Preparing(file.id, open)
         preparing = mine
         set(state)
-        scope.launch {
+        // Atomic: a copy dropped before it could start still reaches the clean-up below.
+        mine.job = scope.launch(start = CoroutineStart.ATOMIC) {
             var made: File? = null
             var handedOut = false
             try {
-                val result = attempt { copy().also { made = it } }
+                // Entered even when already unwanted, and waited for: whatever it made is then known
+                // here and deleted. One that suspends is stopped by the cancel it starts with.
+                val result = coroutineScope {
+                    async(copies, CoroutineStart.ATOMIC) { runCatching { copy().also { made = it } } }.await()
+                }
                 if (preparing !== mine || state.fileId != file.id) return@launch
                 result.fold(
                     {
                         handedOut = true
                         // Kept until the next share, start or sign-out removes old copies.
                         // The person's own app wins; ours is for when there is none.
-                        val ours = viewing && it.extension.lowercase() in VIEWABLE && !hasDefaultApp(it.name)
-                        if (ours) set(state.copy(viewer = it)) else onShareReady(it)
+                        val extension = it.extension.lowercase()
+                        val ours = queued || viewing && extension in VIEWABLE && !hasDefaultApp(it.name)
+                        if (ours) set(state.copy(viewer = it, playback = playbackOf(file, extension)))
+                        else onShareReady(it)
                     },
-                    { set(state.copy(handOutNote = if (open) FileNote.OpenFailed else FileNote.ShareFailed)) },
+                    { set(state.copy(handOutNote = failed)) },
                 )
             } finally {
                 // Also when the screens closed while the copy was being made.
@@ -1862,6 +2107,64 @@ class AppModel(
                 }
             }
         }
+    }
+
+    /** The queue behind the copy of [file] about to be shown; null when it is not one to play. */
+    private fun playbackOf(file: Entry, extension: String): Playback? = when {
+        extension !in PLAYABLE -> null
+        else -> state.playback?.copy(loaded = file.id)
+            ?: Playback(PlayQueue(state.queueFor(file), file.id), file.id)
+    }
+
+    private fun playback(change: (Playback) -> Playback) {
+        val now = state.playback ?: return
+        set(state.copy(playback = change(now)))
+    }
+
+    fun setPlaying(playing: Boolean) = playback { it.copy(playing = playing) }
+
+    fun toggleShuffle() = playback { it.copy(queue = it.queue.shuffle(!it.queue.shuffled, random)) }
+
+    fun cycleRepeat() = playback { it.copy(queue = it.queue.cycleRepeat()) }
+
+    fun setSleep(choice: Sleep) = playback { it.copy(queue = it.queue.sleep(choice, uptime())) }
+
+    fun playNext() = skip { it.next(random) }
+
+    fun playPrevious() = skip { it.previous() }
+
+    private fun skip(move: (PlayQueue) -> PlayQueue?) {
+        val queue = state.playback?.queue?.keep(state.live().mapTo(HashSet()) { it.id }) ?: return
+        turnTo(move(queue) ?: return)
+    }
+
+    /** The file being played came to its end. True when it is to start over. */
+    fun playbackEnded(): Boolean {
+        val playback = state.playback ?: return false
+        val (queue, plays) = playback.queue.keep(state.live().mapTo(HashSet()) { it.id }).ended(random)
+        if (plays && queue.current != playback.loaded) {
+            turnTo(queue)
+            return false
+        }
+        set(state.copy(playback = playback.copy(queue = queue, playing = plays)))
+        return plays
+    }
+
+    /** Plays the file [queue] is on, fetching it as opening it would: only now that its turn came. */
+    private fun turnTo(queue: PlayQueue) {
+        val playback = state.playback ?: return
+        val file = state.entries.find { it.id == queue.current } ?: return
+        // The copy on screen, asked for again: nothing to fetch.
+        if (file.id == playback.loaded) {
+            preparing = null
+        } else {
+            markOpened(file.id)
+        }
+        set(marked(state.copy(fileId = file.id, saveNote = null, handOutNote = null, playback = playback.copy(queue = queue, playing = true))))
+        if (file.id == playback.loaded) return
+        openWith()
+        // Nothing was asked for: there is nowhere to fetch it from now.
+        if (preparing?.file != file.id && state.playback?.pending == true) set(state.copy(handOutNote = FileNote.OpenFailed))
     }
 
     private suspend fun <T> attempt(work: suspend () -> T): Result<T> = try {
@@ -1916,7 +2219,7 @@ class AppModel(
     /** [wanted] in the open folder, numbered if the name is taken there. */
     private fun nameIn(parent: Int?, wanted: String, but: Int? = null) = freeName(
         wanted.trim(),
-        state.entries.filter { it.parent == parent && it.id != but }.map { it.name.lowercase() }.toSet(),
+        state.entries.filter { it.parent == parent && it.id != but }.map { nameKey(it.name) }.toSet(),
     )
 
     private fun valid(name: String) = name.isNotBlank() && '/' !in name
@@ -1935,6 +2238,20 @@ class AppModel(
         if (state.fileId == id) set(state.copy(folderId = parent))
         if (login != null) return edit { move(id, parent, free) }
         set(state.copy(entries = state.entries.map { if (it.id == id) it.copy(parent = parent, name = free) else it }))
+    }
+
+    internal fun update(next: (AppState) -> AppState) = set(next(state))
+
+    /** Moves things in or out of the archive (Archive.kt); [act] gets the folders still being sent into. */
+    internal fun rearrange(act: Repository.(Set<Int>) -> Unit) {
+        if (state.readOnly) return
+        val queued = state.uploads.filter { it.status != UploadStatus.Done && onOpenDrive(it.drive) }.map { it.folder }
+        val inParts = sending.values.filter { it.saved.drive == repository.openDrive }.map { it.saved.parent }
+        val receiving = (queued + inParts).filterNotNull().toSet()
+        if (login != null) return edit { act(receiving) }
+        val demo = MemoryDrive(state.entries) { nextId++ }
+        demo.act(receiving)
+        set(state.copy(entries = demo.entries))
     }
 
     fun createFolder(name: String) {
@@ -1988,6 +2305,7 @@ class AppModel(
         jobs.dismiss()
         asked = null
         dropAccountCopies()
+        recovery.clear()
         place = null
         preparing = null
         search = null
@@ -2004,7 +2322,8 @@ class AppModel(
         scope.launch { attempt { newCancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
+    // A file opened from "Archived" closes with it.
+    fun select(tab: Tab) = set(state.copy(tab = tab, removeNote = null, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false, archive = null, fileId = state.fileId.takeIf { state.archive == null }))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = "", selected = emptySet()))
 
@@ -2018,6 +2337,8 @@ class AppModel(
     private val picked = mutableSetOf<String>()
 
     fun keepOffline(id: Int, keep: Boolean) {
+        // A copy finishing after the drive's were cleared would stay on the phone.
+        if (state.removing) return
         if (!onScreen()) return reclaim()
         val drive = repository.openDrive ?: return
         val file = state.entries.find { it.id == id && !it.isFolder } ?: return
@@ -2082,8 +2403,11 @@ class AppModel(
         val chosen = marks.kept.toSet()
         val followed = marks.followed.toSet() +
             state.entries.filter { it.onPhone && "$prefix${it.id}" in inside }.map { "$prefix${it.id}" }
-        // Only what is still listed, outside the recycle bin: a deleted file keeps its copy.
-        val out = state.live().filter { !it.isFolder && "$prefix${it.id}".let { m -> m in followed && m !in inside } }
+        // Outside the recycle bin only: a deleted file keeps its copy. An archived one has left the folder.
+        val bin = binned(state.entries)
+        val out = state.entries.filter {
+            !it.isFolder && it.id !in bin && "$prefix${it.id}".let { m -> m in followed && m !in inside }
+        }
         out.filter { "$prefix${it.id}" !in chosen }.forEach { kept.drop(drive, it) }
         val left = out.mapTo(mutableSetOf()) { "$prefix${it.id}" }
         marks.followed = (followed - left - chosen).toList()
@@ -2108,7 +2432,7 @@ class AppModel(
      */
     private fun keepMarked(failed: Set<Int> = emptySet()) {
         val drive = repository.openDrive ?: return
-        if (state.offline || state.keeping != null || !onScreen()) return
+        if (state.offline || state.removing || state.keeping != null || !onScreen()) return
         val prefix = markPrefix()
         val file = wanted().firstOrNull {
             !it.onPhone && it.id !in failed && (!metered() || "$prefix${it.id}" in picked)
@@ -2155,9 +2479,9 @@ class AppModel(
         set(state.copy(selected = emptySet()))
         if (state.readOnly || chosen.isEmpty()) return
         // Named together, so that two of them of one name do not clash.
-        val taken = state.entries.filter { it.parent == parent }.map { it.name.lowercase() }.toMutableSet()
+        val taken = state.entries.filter { it.parent == parent }.map { nameKey(it.name) }.toMutableSet()
         val names = chosen.associate { entry ->
-            entry.id to freeName(entry.name, taken).also { taken += it.lowercase() }
+            entry.id to freeName(entry.name, taken).also { taken += nameKey(it) }
         }
         if (login != null) return edit { for ((id, name) in names) move(id, parent, name) }
         set(state.copy(entries = state.entries.map { e -> names[e.id]?.let { e.copy(parent = parent, name = it) } ?: e }))
@@ -2209,7 +2533,7 @@ class AppModel(
             Screen.Phone -> false
             Screen.Drives -> state.switchingFrom != null
             Screen.Main ->
-                state.tab != Tab.Home || state.trash != null || state.selected.isNotEmpty()
+                state.tab != Tab.Home || state.trash != null || state.archive != null || state.selected.isNotEmpty()
             else -> true
         }
 
@@ -2231,6 +2555,7 @@ class AppModel(
             state.screen != Screen.Main -> show(Screen.Phone)
             state.viewer != null -> set(state.copy(viewer = null))
             state.trash != null -> set(state.copy(trash = null, emptyingTrash = false))
+            state.archive != null -> archiveBack()
             state.tab == Tab.Files && state.fileId != null && state.fromGallery ->
                 set(state.copy(tab = Tab.Gallery, fileId = null, fromGallery = false, saveNote = null, handOutNote = null))
             state.tab == Tab.Files && state.fileId != null -> set(state.copy(fileId = null, saveNote = null, handOutNote = null))
@@ -2252,7 +2577,7 @@ class AppModel(
     private fun takeIncoming() {
         val read = incoming ?: return
         // One question at a time: a share waits for the answer to the last one.
-        if (state.screen != Screen.Main || state.duplicates != null) return
+        if (state.screen != Screen.Main || state.duplicates != null || state.removing) return
         incoming = null
         addFiles(read)
         if (!state.readOnly) select(Tab.Uploads)
@@ -2273,8 +2598,8 @@ class AppModel(
             if (folder != null && state.entries.none { it.id == folder }) return@launch
             resumePaused()
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
-            val there = state.entries.filter { it.parent == folder && !it.isFolder }.map { it.name.lowercase() }.toSet()
-            val clashes = files.map { it.name }.filter { it.lowercase() in there }
+            val there = state.entries.filter { it.parent == folder && !it.isFolder }.map { nameKey(it.name) }.toSet()
+            val clashes = files.map { it.name }.filter { nameKey(it) in there }
             if (clashes.isEmpty()) return@launch sendPicked(files, folder, mine, Duplicate.KeepBoth)
             answer = { choice ->
                 // Signed out or on another drive while the question was open.
@@ -2294,14 +2619,30 @@ class AppModel(
         set(state.copy(duplicates = null))
     }
 
-    private fun sendPicked(files: List<PickedFile>, folder: Int?, mine: Any, choice: Duplicate) {
+    /** Files from the phone still being copied onto the drive: it does not leave meanwhile. */
+    private var writing = 0
+
+    private fun writes(work: suspend () -> Unit) {
+        // The drive is leaving: what is written now would go with it.
+        if (state.removing) return setCatalogError(true)
+        writing++
         scope.launch {
+            try {
+                work()
+            } finally {
+                writing--
+            }
+        }
+    }
+
+    private fun sendPicked(files: List<PickedFile>, folder: Int?, mine: Any, choice: Duplicate) {
+        writes send@{
             val back = takenBack()
-            if (session0 !== mine) return@launch
-            if (!back) return@launch setCatalogError(true)
+            if (session0 !== mine) return@send
+            if (!back) return@send setCatalogError(true)
             val inside = state.entries.filter { it.parent == folder }
-            val taken = inside.map { it.name.lowercase() }.toMutableSet()
-            val old = inside.filterNot { it.isFolder }.associateBy { it.name.lowercase() }.toMutableMap()
+            val taken = inside.map { nameKey(it.name) }.toMutableSet()
+            val old = inside.filterNot { it.isFolder }.associateBy { nameKey(it.name) }.toMutableMap()
             val copied = attempt {
                 // Asked once: the whole batch goes where it was picked for.
                 val into = repository.destination()
@@ -2313,12 +2654,12 @@ class AppModel(
                     try {
                         val content = file.content ?: continue
                         // Removed once: a second file of that name in the batch is numbered.
-                        val replaced = old.remove(file.name.lowercase())
+                        val replaced = old.remove(nameKey(file.name))
                         if (replaced != null && choice == Duplicate.Skip) continue
                         val replacing = replaced?.id?.takeIf { choice == Duplicate.Replace }
                         // The old file stays until the new one is whole on the drive, so the new one is numbered.
                         val name = freeName(file.name, taken)
-                        taken += name.lowercase()
+                        taken += nameKey(name)
                         // Copied whole while that leaves as much room again, so the original can go at once.
                         val descriptor = file.descriptor
                         if (descriptor != null && drive != null && file.size > room() / 2) {
@@ -2328,7 +2669,7 @@ class AppModel(
                             content().use { into.add(folder, name, it) }
                             if (replacing != null) {
                                 swap(held, replacing, folder, name)
-                                taken -= name.lowercase()
+                                taken -= nameKey(name)
                             }
                         }
                     } catch (cancelled: CancellationException) {
@@ -2339,7 +2680,7 @@ class AppModel(
                 }
                 broken?.let { throw it }
             }
-            if (session0 !== mine) return@launch
+            if (session0 !== mine) return@send
             // One that did not copy, as when the phone is full, is said by the list's own error.
             change { copied.getOrThrow() }
             queue()
@@ -2365,12 +2706,12 @@ class AppModel(
     ) {
         // Only the open drive's files are known here.
         val shown = if (onOpenDrive(drive)) state.entries.filter { it.parent == folder } else emptyList()
-        val taken = shown.map { it.name.lowercase() }.toMutableSet()
+        val taken = shown.map { nameKey(it.name) }.toMutableSet()
         fake.uploads().filter { folderOf(it.id.toInt()) == folder && driveOf(it.id.toInt()) == drive }
-            .forEach { taken += it.name.lowercase() }
+            .forEach { taken += nameKey(it.name) }
         for ((wanted, size) in files) {
             val name = freeName(wanted, taken)
-            taken += name.lowercase()
+            taken += nameKey(name)
             fake.add(name, size, drive, folder)
         }
         queue({ true }) { onUploadAction(true) }
@@ -2587,6 +2928,7 @@ class AppModel(
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
         if (state.resendWait > 0) set(state.copy(resendWait = state.resendWait - 1))
+        state.playback?.queue?.expire(uptime())?.let { spent -> playback { it.copy(queue = spent, playing = false) } }
         if (state.screen != Screen.Main) return
         refresh()
         // shortcut: the rules are watched while the app's screens exist; a watcher of its own

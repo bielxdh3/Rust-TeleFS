@@ -20,6 +20,7 @@ import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
 import uniffi.telefs_android_bridge.DriveKeyStore
+import uniffi.telefs_android_bridge.DriveLeftovers
 import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.FoundDrive
@@ -221,6 +222,30 @@ internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     }
 
     override fun discover(cancel: Cancellation) = emptyList<FoundDrive>()
+
+    /** The code the next removal or deletion is refused with. */
+    var refusal: String? = null
+    val takenOff = mutableListOf<String>()
+
+    override fun shared(id: String, cancel: Cancellation) = false
+
+    override fun removeFromPhone(id: String, leftovers: DriveLeftovers, cancel: Cancellation) =
+        takeOff("remove", id, leftovers)
+
+    override fun deleteEverywhere(id: String, leftovers: DriveLeftovers, cancel: Cancellation) =
+        takeOff("delete", id, leftovers)
+
+    /** Removals the app died in, which the registry still has to finish. */
+    var unfinished = listOf<String>()
+
+    override fun finishRemovals(leftovers: DriveLeftovers) = unfinished.forEach { takeOff("finish", it, leftovers) }
+
+    private fun takeOff(how: String, id: String, leftovers: DriveLeftovers) {
+        refusal?.let { throw BridgeException.Failed(it, null) }
+        leftovers.remove(id)
+        records.removeAll { it.id == id }
+        takenOff += "$how $id"
+    }
 
     var synced = SyncState.UP_TO_DATE
     var syncs = 0
@@ -485,6 +510,22 @@ class RealAccountTest {
         model.answerDuplicates(Duplicate.Replace)
         assertEquals(setOf("a.mp4", "a (2).mp4"), names().toSet())
         assertEquals(false, first in drive.nodes)
+    }
+
+    @Test
+    fun aNameTheDriveTakesForOneInTheFolderAsksToo() {
+        onTheDrive()
+        fun send(name: String) = model.addFiles {
+            listOf(PickedFile(name, 1).also { it.content = { ByteArrayInputStream(ByteArray(1)) } })
+        }
+        // One name to the drive, two to lowercase(): Greek final sigma and sigma.
+        send("\u03c2")
+
+        send("\u03c3")
+
+        assertEquals(listOf("\u03c3"), state.duplicates)
+        model.answerDuplicates(Duplicate.Replace)
+        assertEquals(listOf("\u03c2"), names())
     }
 
     @Test
@@ -988,6 +1029,50 @@ class RealAccountTest {
 
         model.open(first)
         model.deleteFolder()
+    }
+
+    private fun nodeNamed(name: String) = drive.nodes.values.single { it.name == name }
+
+    @Test
+    fun archivingOnARealDriveMovesTheFolderAndHidesIt() {
+        drive.mkdir(1uL, "A")
+        onTheDrive()
+
+        model.archive(setOf(state.entries.single { it.name == "A" }.id))
+
+        assertEquals(emptyList<String>(), names())
+        assertEquals(nodeNamed(".Archive").id, nodeNamed("A").parent)
+    }
+
+    @Test
+    fun aDriveThatOnlyReadsHereArchivesNothing() {
+        drive.mkdir(1uL, "A")
+        registry.synced = SyncState.READ_ONLY
+        onTheDrive()
+
+        model.archive(setOf(state.entries.single { it.name == "A" }.id))
+
+        assertEquals(listOf("A"), drive.nodes.values.map { it.name })
+    }
+
+    @Test
+    fun aFolderAFileIsStillBeingSentIntoSurvivesTheMergeIntoTheArchive() {
+        val archive = drive.mkdir(1uL, ".Archive").id
+        drive.mkdir(archive, ".telefs-archive")
+        val there = drive.mkdir(archive, "A").id
+        val folder = drive.mkdir(1uL, "A").id
+        val inner = drive.mkdir(folder, "inner").id
+        val sends = FakeSends()
+        sends.kept = listOf(SavedSend("new", folder.toInt(), "big.mp4", 1, "src", stopped = true))
+        val sending = AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, sends = sends)
+        login.stored = LoginState.LoggedIn
+        sending.start()
+        sending.createDrive()
+
+        sending.archive(setOf(folder.toInt()))
+
+        assertEquals(there, drive.nodes.getValue(inner).parent)
+        assertEquals(1uL, drive.nodes.getValue(folder).parent)
     }
 
     @Test

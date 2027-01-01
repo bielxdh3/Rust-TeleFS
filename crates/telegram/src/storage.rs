@@ -8,6 +8,7 @@
 //! `StorageError` for the core's own retry policy.
 
 use crate::error::{Action, TgError, classify};
+use crate::limiter::RateLimiter;
 use crate::ranges::{self, BIG_FILE, PART_SIZE, plan_fetches};
 use crate::transport::{ChannelRef, ChannelRoute, DocRef, DocumentUpload, Message, Transport};
 use futures_util::StreamExt;
@@ -95,6 +96,8 @@ pub struct StorageConfig {
     pub upload_parallelism: usize,
     /// Shared agent RAM budget charged for the two live payload copies per chunk request.
     pub upload_ram_budget: Option<Arc<telefs_core::cache::RamBudget>>,
+    /// The app's speed limits, the same value for every drive. Only file contents wait on them.
+    pub speed_limits: Option<Arc<crate::limiter::SpeedLimits>>,
     pub download_parallelism: usize,
     /// Retries for connection errors before the error is handed to the core as transient.
     pub max_retries: u32,
@@ -131,6 +134,7 @@ impl Default for StorageConfig {
         Self {
             upload_parallelism: 8,
             upload_ram_budget: None,
+            speed_limits: None,
             download_parallelism: 4,
             max_retries: 5,
             backoff_base: Duration::from_millis(500),
@@ -318,6 +322,18 @@ impl<T: Transport> Inner<T> {
         } else {
             tokio::time::sleep(d).await;
             Ok(())
+        }
+    }
+
+    /// Wait for the person's speed limit, if there is one, until a cancel.
+    async fn wait_turn(&self, limit: Option<&RateLimiter>, bytes: u64) -> Result<(), StorageError> {
+        let Some(limit) = limit else {
+            return Ok(());
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(transient("cancelled")),
+            () = limit.take(bytes) => Ok(()),
         }
     }
 
@@ -673,6 +689,7 @@ async fn fetch_cell_into<T: Transport>(
     id: i32,
     fetch: ranges::Fetch,
     output: &mut [u8],
+    limited: bool,
 ) -> Result<(), StorageError> {
     if output.len() != fetch.take {
         return Err(permanent("download output slice has the wrong length"));
@@ -682,6 +699,10 @@ async fn fetch_cell_into<T: Transport>(
     let (mut st, mut refreshed, mut migrations, mut reauths) = (Retry::default(), false, 0, 0);
     let mut doc = inner.doc_from(source, id).await?;
     let mut dc = None;
+    let limit = inner.cfg.speed_limits.as_deref().filter(|_| limited);
+    inner
+        .wait_turn(limit.map(|l| &l.download), fetch.limit)
+        .await?;
     // a getFile the server never answers is cut at this time and sent again, like the metadata calls
     let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, fetch.limit as usize);
     loop {
@@ -747,9 +768,10 @@ fn spawn_fetch<'a, T: Transport>(
     message: i32,
     fetch: ranges::Fetch,
     output: &'a mut [u8],
+    limited: bool,
 ) {
     tasks.push(Box::pin(fetch_cell_into(
-        inner, source, message, fetch, output,
+        inner, source, message, fetch, output, limited,
     )));
 }
 
@@ -1102,10 +1124,20 @@ impl<T: Transport> TelegramStorage<T> {
         let upload_slots = inner.t.upload_slots();
         let adaptive_window = inner.t.adaptive_upload_window();
         let mut tasks = JoinSet::new();
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = Box::<blake3::Hasher>::default();
         let mut failure = None;
+        // Only file contents are limited: snapshots and sync records are small requests.
+        let limit = inner
+            .cfg
+            .speed_limits
+            .as_deref()
+            .filter(|_| kind == "part")
+            .map(|l| &l.upload);
         for idx in 0..total {
             let size = PART_SIZE.min(len - u64::from(idx) * PART_SIZE) as usize;
+            // Waited here, holding no slot, permit or RAM, so nothing else is held back and no
+            // timeout or lane measurement sees it.
+            inner.wait_turn(limit, size as u64).await?;
             // wait for a free slot *before* reading: memory stays bounded by the parallelism
             let permit_started = std::time::Instant::now();
             let permit = slots
@@ -1243,16 +1275,19 @@ impl<T: Transport> TelegramStorage<T> {
             message,
             offset,
             len,
+            false,
         )
         .await
     }
 
+    /// `limited` for file contents, which wait on the download limit.
     async fn read_range_from(
         &self,
         source: MessageSource,
         message: i32,
         offset: u64,
         len: u64,
+        limited: bool,
     ) -> Result<Vec<u8>, StorageError> {
         let inner = &self.inner;
         let doc = inner.doc_from(source, message).await?;
@@ -1280,12 +1315,28 @@ impl<T: Transport> TelegramStorage<T> {
             let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) else {
                 break;
             };
-            spawn_fetch(&mut tasks, inner.clone(), source, message, fetch, slice);
+            spawn_fetch(
+                &mut tasks,
+                inner.clone(),
+                source,
+                message,
+                fetch,
+                slice,
+                limited,
+            );
         }
         while let Some(done) = tasks.next().await {
             done?;
             if let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) {
-                spawn_fetch(&mut tasks, inner.clone(), source, message, fetch, slice);
+                spawn_fetch(
+                    &mut tasks,
+                    inner.clone(),
+                    source,
+                    message,
+                    fetch,
+                    slice,
+                    limited,
+                );
             }
         }
         drop(tasks);
@@ -1591,7 +1642,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
                 return Err(permanent("the reference points to an unconfigured channel"));
             }
             return self
-                .read_range_from(MessageSource::Channel(channel), message, offset, len)
+                .read_range_from(MessageSource::Channel(channel), message, offset, len, true)
                 .await;
         }
         if let Some((dialog, message)) = decode_dialog_ref(r) {
@@ -1599,7 +1650,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
                 return Err(permanent("the reference points to an unconfigured dialog"));
             }
             return self
-                .read_range_from(MessageSource::Dialog(dialog), message, offset, len)
+                .read_range_from(MessageSource::Dialog(dialog), message, offset, len, true)
                 .await;
         }
         Err(permanent("malformed remote reference"))
@@ -1682,5 +1733,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 }
 
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod tests;

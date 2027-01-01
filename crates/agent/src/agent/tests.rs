@@ -1817,3 +1817,71 @@ fn a_large_backlog_is_summed_and_the_screen_says_the_same() {
         }
     }
 }
+
+#[test]
+fn a_long_list_of_versions_is_sent_one_page_at_a_time() {
+    let count = 20_000_u64;
+    let entries: Vec<_> = (0..count)
+        .map(|id| telefs_core::volume::VersionEntry {
+            id,
+            name: format!("picture-{id:05}.jpg"),
+            path: format!("/Photos/2026/holiday/picture-{id:05}.jpg"),
+            size: 1,
+            saved_ms: 1,
+            change: None,
+        })
+        .collect();
+
+    let ResponseBody::Versions {
+        entries: first,
+        total,
+    } = super::versions::page(entries.clone(), count)
+    else {
+        panic!("not a version list");
+    };
+    assert_eq!((first.len(), total), (VERSIONS_PAGE, count));
+    assert_eq!(first[0].id, 0, "in the engine's order, newest first");
+    let sent = serde_json::to_vec(&ResponseBody::Versions {
+        entries: first,
+        total,
+    })
+    .unwrap();
+    assert!(sent.len() < telefs_ipc::frame::MAX_FRAME, "{}", sent.len());
+
+    let last = super::versions::page(entries[entries.len() - 1..].to_vec(), count);
+    assert!(matches!(last, ResponseBody::Versions { entries, .. } if entries.len() == 1));
+}
+
+#[test]
+fn a_page_of_versions_with_older_ones_never_reads_as_the_last() {
+    let shown = super::versions::shown_total;
+    assert_eq!(shown(300, 0, 100, true), 300);
+    // so many newer ones went since the first page that the count no longer reaches past this one
+    assert_eq!(shown(150, 100, 100, true), 201);
+    assert_eq!(shown(150, 100, 50, false), 150);
+}
+
+#[test]
+fn saving_from_the_window_keeps_a_rule_it_cannot_show() {
+    // set elsewhere: .tmp left out, .temp kept
+    let mut rules = telefs_core::volume::VersionRules {
+        ignored: ["log", "tmp", "iso"].map(String::from).into(),
+        ..Default::default()
+    };
+    let before = rules.ignored.clone();
+    // the window shows that as "temporary files not included" and the person changes only the days
+    let shown = VersionSettings {
+        days: 7,
+        ..VersionSettings::default()
+    };
+    super::versions::apply(&mut rules, shown);
+    assert_eq!((rules.days, &rules.ignored), (7, &before));
+
+    // a switch the person does move still takes both
+    let include = VersionSettings {
+        include_temp: true,
+        ..shown
+    };
+    super::versions::apply(&mut rules, include);
+    assert_eq!(rules.ignored, ["log", "iso"].map(String::from).into());
+}

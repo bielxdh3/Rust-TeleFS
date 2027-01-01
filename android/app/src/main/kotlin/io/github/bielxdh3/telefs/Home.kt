@@ -90,7 +90,11 @@ fun AppState.filesIn(folder: Int): List<Entry> {
     // Looked up once: a search of the list for every step of every file stalls a huge folder.
     val parents = entries.associate { it.id to it.parent }
     val above = { at: Int -> parents[at] }
-    return live().filter { !it.isFolder && generateSequence(it.parent, above).any { at -> at == folder } }
+    // Not live(): a kept folder that was archived keeps its files.
+    val gone = binned(entries)
+    return entries.filter {
+        !it.isFolder && it.id !in gone && generateSequence(it.parent, above).any { at -> at == folder }
+    }
 }
 
 /** In the order they were starred; what is gone from the drive is left out. */

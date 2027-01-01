@@ -9,18 +9,21 @@ use crate::error::{BridgeError, ErrorCode};
 use crate::facade::Drive;
 use crate::runtime::{Cancellation, wait};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, hint_is_safe,
     unlock_key,
 };
 use telefs_core::error::CoreError;
-use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, try_holds_a_catalog};
+use telefs_core::volume::{
+    DeviceResourceProfile, Volume, VolumeConfig, has_unconfirmed_local_data, try_holds_a_catalog,
+};
 use telefs_telegram::channel::{ChannelManager, DiscoveredVolume, VolumeMarker};
 use telefs_telegram::snapshot::{
     Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
@@ -32,7 +35,16 @@ use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
+mod recovery;
+
+pub use recovery::Recovery;
+
 const LIST_VERSION: u32 = 1;
+/// A file of this name and a drive's id stands beside the list while the drive leaves the phone.
+const LEAVING: &str = "leaving-";
+/// What it holds when the channel is gone too.
+const DELETED: &str = "delete";
+const REMOVED: &str = "remove";
 const DEFAULT_READ_CACHE: u64 = 2 << 30;
 
 /// What the app reads from the phone before opening drives.
@@ -81,6 +93,7 @@ pub fn storage_config(config: &VolumeConfig) -> StorageConfig {
     StorageConfig {
         upload_parallelism: UPLOAD_PARALLELISM,
         upload_ram_budget: config.ram_budget.clone(),
+        speed_limits: Some(crate::speed::limits()),
         ..StorageConfig::default()
     }
 }
@@ -92,6 +105,8 @@ struct Opened<T: Transport> {
     /// The password-wrapped key, published with every encrypted snapshot.
     envelope: Option<Vec<u8>>,
     read_only: bool,
+    /// Cancels what its storage is doing.
+    stop: CancellationToken,
 }
 
 impl<T: Transport> Opened<T> {
@@ -115,6 +130,9 @@ pub enum SyncState {
 
 /// The head message this phone last posted, so that it never replaces anyone else's.
 const PUBLISHED_FILE: &str = "published";
+/// The head being posted, by [`posting`]. With the answer lost, or the call cut short, the channel
+/// has it and [`PUBLISHED_FILE`] does not say so.
+const PUBLISHING_FILE: &str = "publishing";
 /// What that head's catalog held.
 const FINGERPRINT_FILE: &str = "fingerprint";
 /// The drive password's hint chosen here; empty once taken away.
@@ -124,11 +142,19 @@ const DEVICE_FILE: &str = "device";
 /// The catalog is an untouched copy of the PC's: it may be thrown away and restored anew.
 const MIRROR_FILE: &str = "mirror";
 
+/// What names a head before it has a message id: its catalog's time and the head it goes over.
+fn posting(taken_ms: i64, over: Option<i32>) -> String {
+    format!("{taken_ms} {}", over.unwrap_or_default())
+}
+
 fn head_is_ours(folder: &Path, latest: Option<&(i32, Head)>) -> bool {
-    let ours = std::fs::read_to_string(folder.join(PUBLISHED_FILE))
-        .ok()
-        .and_then(|id| id.parse::<i32>().ok());
-    latest.is_none_or(|(id, _)| Some(*id) == ours)
+    let Some((id, head)) = latest else {
+        return true;
+    };
+    let noted = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+    let over = head.prev.as_ref().map(|(id, _)| *id);
+    noted(PUBLISHED_FILE).and_then(|it| it.parse::<i32>().ok()) == Some(*id)
+        || noted(PUBLISHING_FILE) == Some(posting(head.snapshot.taken_ms, over))
 }
 
 /// The phone may change a drive whose head is its own, or one the PC keeps in sync.
@@ -151,6 +177,8 @@ pub struct Registry<T: Transport> {
     list: Mutex<()>,
     /// Only one password is derived at a time (Argon2id takes 64 MiB).
     deriving: Mutex<()>,
+    /// Drives whose recovery is being set up: until then only the set-up publishes their head.
+    setting_up: Mutex<HashSet<String>>,
     verify_uploads: AtomicBool,
     read_cache_limit: AtomicU64,
 }
@@ -174,6 +202,7 @@ impl<T: Transport> Registry<T> {
             opening: Mutex::default(),
             list: Mutex::default(),
             deriving: Mutex::default(),
+            setting_up: Mutex::default(),
             verify_uploads: AtomicBool::new(true),
             read_cache_limit: AtomicU64::new(DEFAULT_READ_CACHE),
         }
@@ -202,6 +231,8 @@ impl<T: Transport> Registry<T> {
         if drives.iter().any(|drive| drive.id == record.id) {
             return Err(ErrorCode::AlreadyExists.into());
         }
+        // Added again: a removal of it that failed is not to be finished later.
+        let _ = std::fs::remove_file(self.leaving_file(&record.id));
         drives.push(record);
         self.save(drives).map_err(|e| CoreError::Io(e).into())
     }
@@ -381,6 +412,158 @@ impl<T: Transport> Registry<T> {
         Ok(())
     }
 
+    /// Whether other devices have this drive too: somebody else posted its file list.
+    pub fn shared(&self, id: &str, cancel: &Cancellation) -> Result<bool> {
+        let record = self.record(id)?;
+        let folder = self.folder(id);
+        if folder.join(MIRROR_FILE).exists() {
+            return Ok(true);
+        }
+        let latest = self.head(channel_of(&record), &cancel.token())?;
+        Ok(!head_is_ours(&folder, latest.as_ref()))
+    }
+
+    /// Take a drive off this phone; Telegram keeps it. Refused while this phone has files or
+    /// changes that Telegram does not. `forget` drops what the app keeps of it elsewhere.
+    pub fn remove_from_phone(
+        &self,
+        id: &str,
+        forget: &dyn Fn() -> Result<()>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        self.record(id)?;
+        let root = self.folder(id).join("vol");
+        let holds = try_holds_a_catalog(&root).map_err(|e| BridgeError::from(CoreError::Io(e)))?;
+        if holds {
+            // An encrypted drive has to be open already, as the one on the screen is.
+            self.open(id, None, cancel)?;
+            if self.sync(id, cancel)? == SyncState::Waiting {
+                return Err(ErrorCode::Unsent.into());
+            }
+        }
+        let gate = self.gate(id);
+        let _turn = wait(cancellable(&cancel.token(), gate.lock()))?;
+        // A file may have been saved meanwhile, and a drive the phone only reads is not synced.
+        if holds && has_unconfirmed_local_data(&root)? {
+            return Err(ErrorCode::Unsent.into());
+        }
+        self.drop_local(id, REMOVED, forget)
+    }
+
+    /// Delete the drive's channel, then everything of it here. There is no undo. Telegram first:
+    /// if it refuses or cannot be reached, nothing here is touched. The record goes last, so that
+    /// trying again finishes a deletion the app died in.
+    pub fn delete_everywhere(
+        &self,
+        id: &str,
+        forget: &dyn Fn() -> Result<()>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        let record = self.record(id)?;
+        let token = cancel.token();
+        let gate = self.gate(id);
+        let _turn = wait(cancellable(&token, gate.lock()))?;
+        self.delete_channel(channel_of(&record), &token)?;
+        self.drop_local(id, DELETED, forget)
+    }
+
+    /// Finish the removals the app died in: part of such a drive may be gone, so that it can no
+    /// longer be opened to be removed from its settings. Call it before the drives are listed.
+    pub fn finish_removals(&self, forget: &dyn Fn(&str) -> Result<()>) {
+        let Ok(files) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            // A name with a dot is what `write_atomic` was cut off writing.
+            let Some(id) = (name.to_str())
+                .and_then(|name| name.strip_prefix(LEAVING))
+                .filter(|id| !id.contains('.'))
+            else {
+                continue;
+            };
+            let gate = self.gate(id);
+            // Held: that removal is still running.
+            let Ok(_turn) = gate.try_lock() else {
+                continue;
+            };
+            let Ok(how) = std::fs::read_to_string(file.path()) else {
+                continue;
+            };
+            let root = self.folder(id).join("vol");
+            // Removing only from the phone failed, and the drive was used since: it stays.
+            if how != DELETED && matches!(has_unconfirmed_local_data(&root), Ok(true)) {
+                let _ = std::fs::remove_file(file.path());
+                continue;
+            }
+            // What fails stays marked, for the next start.
+            let _ = self.drop_local(id, &how, &|| forget(id));
+        }
+    }
+
+    fn leaving_file(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{LEAVING}{id}"))
+    }
+
+    fn delete_channel(&self, channel: ChannelRef, token: &CancellationToken) -> Result<()> {
+        let deleting = self.transport.delete_channel(channel);
+        let Err(error) = wait(cancellable(token, deleting))? else {
+            return Ok(());
+        };
+        // A deleted channel answers as a private or an invalid one, and so can one that is still
+        // there: it is gone only if the account's own channels no longer have it.
+        if matches!(error.name(), Some("CHANNEL_INVALID" | "CHANNEL_PRIVATE")) {
+            let own = wait(cancellable(token, self.transport.owned_channels()))??;
+            if own.iter().all(|info| info.channel.id != channel.id) {
+                return Ok(());
+            }
+        }
+        Err(error.into())
+    }
+
+    /// Stop the drive's uploads, close it and delete what is here. The caller holds its gate.
+    fn drop_local(&self, id: &str, how: &str, forget: &dyn Fn() -> Result<()>) -> Result<()> {
+        write_atomic(&self.dir, &format!("{LEAVING}{id}"), how.as_bytes())
+            .map_err(CoreError::Io)?;
+        let closed = {
+            let mut open = lock(&self.open);
+            let closed = open.remove(id);
+            self.share_read_cache(&open)?;
+            closed
+        };
+        if let Some(opened) = closed {
+            // Also ends what a handle still held elsewhere is sending.
+            opened.stop.cancel();
+            wait(opened.volume.stop_part_uploads(Duration::ZERO));
+        }
+        forget()?;
+        match std::fs::remove_dir_all(self.folder(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(CoreError::Io(e).into());
+            }
+            _ => {}
+        }
+        let _turn = lock(&self.list);
+        let mut drives = self.drives()?;
+        drives.retain(|drive| drive.id != id);
+        self.save(drives).map_err(CoreError::Io)?;
+        // Left over, the next start only finds nothing more to do.
+        let _ = std::fs::remove_file(self.leaving_file(id));
+        Ok(())
+    }
+
+    fn folder(&self, id: &str) -> PathBuf {
+        self.dir.join("drives").join(id)
+    }
+
+    /// The lock a drive is opened, synced and deleted under.
+    fn gate(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.opening)
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
     fn record(&self, id: &str) -> Result<DriveRecord> {
         let drive = self.drives()?.into_iter().find(|drive| drive.id == id);
         Ok(drive.ok_or(ErrorCode::NotFound)?)
@@ -510,17 +693,23 @@ impl<T: Transport> Registry<T> {
         Ok(wait(cancellable(&cancel.token(), manager.discover()))??)
     }
 
-    fn storage(&self, channel: ChannelRef, config: &VolumeConfig) -> TelegramStorage<T> {
+    fn storage(
+        &self,
+        channel: ChannelRef,
+        config: &VolumeConfig,
+        stop: CancellationToken,
+    ) -> TelegramStorage<T> {
         TelegramStorage::new(
             self.transport.clone(),
             channel,
             storage_config(config),
-            CancellationToken::new(),
+            stop,
         )
     }
 
     fn head(&self, channel: ChannelRef, cancel: &CancellationToken) -> Result<Option<(i32, Head)>> {
-        let store = SnapshotStore::new(self.storage(channel, &self.volume_config()), None);
+        let storage = self.storage(channel, &self.volume_config(), CancellationToken::new());
+        let store = SnapshotStore::new(storage, None);
         let latest = wait(cancellable(cancel, store.latest()))?.map_err(restore_error)?;
         Ok(latest)
     }
@@ -618,13 +807,11 @@ impl<T: Transport> Registry<T> {
         if let Some(opened) = lock(&self.open).get(id) {
             return Ok(opened.drive());
         }
-        let gate = lock(&self.opening)
-            .entry(record.id.clone())
-            .or_default()
-            .clone();
+        let gate = self.gate(id);
         let token = cancel.token();
         let _turn = wait(cancellable(&token, gate.lock()))?;
-        // Whoever held the lock may have opened it.
+        // Whoever held the lock may have deleted the drive, or opened it.
+        self.record(id)?;
         if let Some(opened) = lock(&self.open).get(id) {
             return Ok(opened.drive());
         }
@@ -643,7 +830,8 @@ impl<T: Transport> Registry<T> {
             _ => None,
         };
         let config = self.drive_config();
-        let storage = self.storage(channel, &config);
+        let stop = CancellationToken::new();
+        let storage = self.storage(channel, &config, stop.clone());
         let folder = self.dir.join("drives").join(&record.id);
         let root = folder.join("vol");
         let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
@@ -700,6 +888,7 @@ impl<T: Transport> Registry<T> {
             key,
             envelope,
             read_only,
+            stop,
         };
         let drive = opened.drive();
         let mut open = lock(&self.open);
@@ -717,6 +906,17 @@ impl<T: Transport> Registry<T> {
     /// phone's also gets a new one, so that the files are found after a reinstall. A head
     /// somebody else posted is never replaced.
     pub fn sync(&self, id: &str, cancel: &Cancellation) -> Result<SyncState> {
+        self.sync_with(id, None, cancel)
+    }
+
+    /// [`Registry::sync`]; `replacement` is a recovery envelope to publish in place of the one
+    /// kept here (empty for none), whether or not anything else changed.
+    fn sync_with(
+        &self,
+        id: &str,
+        replacement: Option<&[u8]>,
+        cancel: &Cancellation,
+    ) -> Result<SyncState> {
         let (volume, storage, key, envelope, read_only) = {
             let open = lock(&self.open);
             let opened = open.get(id).ok_or(ErrorCode::NotFound)?;
@@ -732,14 +932,18 @@ impl<T: Transport> Registry<T> {
             return Ok(SyncState::ReadOnly);
         }
         let token = cancel.token();
-        let gate = lock(&self.opening)
-            .entry(id.to_owned())
-            .or_default()
-            .clone();
+        let gate = self.gate(id);
         let _turn = wait(cancellable(&token, gate.lock()))?;
-        let folder = self.dir.join("drives").join(id);
+        self.record(id)?;
+        // It would put back the envelope that the set-up is replacing.
+        if replacement.is_none() && lock(&self.setting_up).contains(id) {
+            return Ok(SyncState::Waiting);
+        }
+        let folder = self.folder(id);
         let store = SnapshotStore::new(storage.clone(), key.clone());
-        let latest = wait(cancellable(&token, store.latest()))?.map_err(restore_error)?;
+        let latest = wait(cancellable(&token, store.latest_with_recovery()))?;
+        let (latest, posted) = (latest.map_err(restore_error)?)
+            .map_or((None, None), |(head, envelope)| (Some(head), envelope));
         if !may_change(&folder, latest.as_ref()) {
             return Ok(SyncState::ReadOnly);
         }
@@ -788,7 +992,14 @@ impl<T: Transport> Registry<T> {
             .map(|b| format!("{b:02x}"))
             .collect();
         let last = std::fs::read_to_string(folder.join(FINGERPRINT_FILE)).ok();
-        if latest.is_some() && last.as_deref() == Some(&fingerprint) {
+        let wanted = match replacement {
+            Some(envelope) => Some(envelope.to_vec()),
+            None => recovery::kept(&folder)?,
+        };
+        // A release that does not know the field dropped it: put it back.
+        let dropped = (wanted.as_ref()).is_some_and(|wanted| *wanted != posted.unwrap_or_default());
+        let unchanged = latest.is_some() && last.as_deref() == Some(&fingerprint);
+        if unchanged && !dropped && replacement.is_none() {
             return Ok(SyncState::UpToDate);
         }
         let routing = RemoteRouting {
@@ -798,8 +1009,15 @@ impl<T: Transport> Registry<T> {
         let store = store
             .with_key_envelope(envelope)
             .with_password_hint(chosen)
+            .with_recovery(wanted)
             .with_sync_position(Some(position));
         let expected = latest.map(|(id, _)| id);
+        // The head there is this phone's: say so by its id before the note moves to the next.
+        if let Some(id) = expected {
+            write_atomic(&folder, PUBLISHED_FILE, id.to_string().as_bytes()).map_err(io)?;
+        }
+        let note = posting(taken_ms, expected);
+        write_atomic(&folder, PUBLISHING_FILE, note.as_bytes()).map_err(io)?;
         let publishing = store.publish_if_head(&bytes, taken_ms, routing, expected);
         let head = match wait(cancellable(&token, publishing))? {
             Ok(head) => head,
@@ -842,6 +1060,13 @@ fn device_name(folder: &Path) -> Result<String> {
     let name = format!("phone-{}", &random[..8]);
     write_atomic(folder, DEVICE_FILE, name.as_bytes()).map_err(CoreError::Io)?;
     Ok(name)
+}
+
+fn channel_of(record: &DriveRecord) -> ChannelRef {
+    ChannelRef {
+        id: record.channel_id,
+        access_hash: record.access_hash,
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

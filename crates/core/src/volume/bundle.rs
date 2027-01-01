@@ -1019,7 +1019,7 @@ impl<S: RemoteStorage> Volume<S> {
             tokio::select! {
                 biased;
                 () = token.cancelled() => None,
-                put = tokio::time::timeout(ATTEMPT_BUDGET, send) => Some(put.unwrap_or_else(|_| {
+                put = self.unless_stalled(send) => Some(put.unwrap_or_else(|| {
                     Err(StorageError::transient(
                         "bundle upload exceeded its time budget",
                     ))
@@ -1406,16 +1406,16 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(old) = self.mostly_dead_document()? else {
             return Ok(());
         };
-        match tokio::time::timeout(ATTEMPT_BUDGET, self.compact(&old)).await {
+        match self.unless_stalled(self.compact(&old)).await {
             // cut or unreachable: the next idle pass tries again
-            Err(_) => Ok(()),
-            Ok(Err(CoreError::Storage(e))) if e.transient => Ok(()),
-            Ok(Err(e @ CoreError::Integrity(_))) => {
+            None => Ok(()),
+            Some(Err(CoreError::Storage(e))) if e.transient => Ok(()),
+            Some(Err(e @ CoreError::Integrity(_))) => {
                 tracing::warn!("a shared document was not rewritten: {e}");
                 lock(&self.inner.damaged_documents).insert(old.0);
                 Ok(())
             }
-            Ok(other) => other,
+            Some(other) => other,
         }
     }
 
@@ -1505,6 +1505,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             moves.push((*from, data.len() as u64));
             data.extend_from_slice(&bytes);
+            self.on_wire().moved(bytes.len() as u64);
         }
         let namespace = match self.inner.catalog.get(node) {
             Ok(n) => upload_namespace(&self.inner.catalog, &n)?,

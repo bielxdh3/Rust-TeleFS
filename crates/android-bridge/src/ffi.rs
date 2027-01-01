@@ -5,9 +5,12 @@
 //! [`Cancellation::cancel`]. The calls that are not `suspend` touch the SQLite catalog, so the app
 //! makes them off the main thread.
 
+mod recovery;
 mod transfer;
+mod versions;
 
 pub use transfer::{LocalFile, TransferProgress};
+pub use versions::{VersionItem, VersionSettings};
 
 use crate::{drives, error, facade, login, runtime, uploads};
 use std::future::Future;
@@ -18,13 +21,14 @@ use telefs_core::crypto::KeyStore;
 use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_telegram::auth::AuthState;
+use telefs_telegram::secrets::{SecretError, SecretStore as TelegramSecretStore};
 use telefs_telegram::transport::Transport;
 use zeroize::Zeroizing;
 
 #[cfg(feature = "grammers")]
 use telefs_telegram::grammers_impl::{GrammersTransport, MemSession};
 #[cfg(feature = "grammers")]
-use telefs_telegram::secrets::{ApiCreds, SecretError, SecretStore as TelegramSecretStore};
+use telefs_telegram::secrets::ApiCreds;
 
 #[uniffi::export]
 pub fn bridge_version() -> String {
@@ -192,7 +196,7 @@ fn publication(id: &[u8]) -> [u8; 16] {
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-trait DriveOps: transfer::TransferOps {
+trait DriveOps: transfer::TransferOps + versions::VersionOps {
     fn stat(&self, id: u64) -> Result<Node>;
     fn uid(&self, id: u64) -> Result<String>;
     fn by_uid(&self, uid: &str) -> Result<Node>;
@@ -807,6 +811,24 @@ pub trait DriveKeyStore: Send + Sync {
     fn save(&self, drive_id: String, blob: Vec<u8>) -> std::result::Result<(), StoreError>;
 }
 
+/// What the app keeps of a drive outside the registry's folder: its key, password, offline copies
+/// and choices. Called once the drive is going away, before its record does.
+#[uniffi::export(with_foreign)]
+pub trait DriveLeftovers: Send + Sync {
+    fn remove(&self, drive_id: String) -> std::result::Result<(), StoreError>;
+}
+
+fn forgetting<'a>(
+    id: &'a str,
+    leftovers: &'a dyn DriveLeftovers,
+) -> impl Fn() -> std::result::Result<(), error::BridgeError> + 'a {
+    move || {
+        leftovers
+            .remove(id.to_owned())
+            .map_err(|_| error::ErrorCode::Io.into())
+    }
+}
+
 struct DriveKeyStoreAdapter {
     drive_id: String,
     store: Arc<dyn DriveKeyStore>,
@@ -826,7 +848,7 @@ impl KeyStore for DriveKeyStoreAdapter {
     }
 }
 
-trait DriveRegistryOps: Send + Sync {
+trait DriveRegistryOps: Send + Sync + recovery::RecoveryOps {
     fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
     fn add(&self, record: drives::DriveRecord) -> Result<()>;
     fn create(&self, name: &str, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
@@ -851,6 +873,20 @@ trait DriveRegistryOps: Send + Sync {
         cancel: &runtime::Cancellation,
     ) -> Result<()>;
     fn sync(&self, id: &str, cancel: &runtime::Cancellation) -> Result<drives::SyncState>;
+    fn shared(&self, id: &str, cancel: &runtime::Cancellation) -> Result<bool>;
+    fn remove_from_phone(
+        &self,
+        id: &str,
+        leftovers: &dyn DriveLeftovers,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()>;
+    fn delete_everywhere(
+        &self,
+        id: &str,
+        leftovers: &dyn DriveLeftovers,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()>;
+    fn finish_removals(&self, leftovers: &dyn DriveLeftovers);
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
     fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation)
     -> Result<drives::DriveRecord>;
@@ -948,6 +984,38 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
 
     fn sync(&self, id: &str, cancel: &runtime::Cancellation) -> Result<drives::SyncState> {
         Ok(drives::Registry::sync(self, id, cancel)?)
+    }
+
+    fn shared(&self, id: &str, cancel: &runtime::Cancellation) -> Result<bool> {
+        Ok(drives::Registry::shared(self, id, cancel)?)
+    }
+
+    fn remove_from_phone(
+        &self,
+        id: &str,
+        leftovers: &dyn DriveLeftovers,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()> {
+        let forget = forgetting(id, leftovers);
+        Ok(drives::Registry::remove_from_phone(
+            self, id, &forget, cancel,
+        )?)
+    }
+
+    fn delete_everywhere(
+        &self,
+        id: &str,
+        leftovers: &dyn DriveLeftovers,
+        cancel: &runtime::Cancellation,
+    ) -> Result<()> {
+        let forget = forgetting(id, leftovers);
+        Ok(drives::Registry::delete_everywhere(
+            self, id, &forget, cancel,
+        )?)
+    }
+
+    fn finish_removals(&self, leftovers: &dyn DriveLeftovers) {
+        drives::Registry::finish_removals(self, &|id| forgetting(id, leftovers)())
     }
 
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>> {
@@ -1086,6 +1154,36 @@ impl DriveRegistry {
         self.0.sync(&id, &cancel.0)
     }
 
+    /// See `Registry::shared`.
+    pub fn shared(&self, id: String, cancel: Arc<Cancellation>) -> Result<bool> {
+        self.0.shared(&id, &cancel.0)
+    }
+
+    /// See `Registry::remove_from_phone`.
+    pub fn remove_from_phone(
+        &self,
+        id: String,
+        leftovers: Arc<dyn DriveLeftovers>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        self.0.remove_from_phone(&id, leftovers.as_ref(), &cancel.0)
+    }
+
+    /// See `Registry::delete_everywhere`.
+    pub fn delete_everywhere(
+        &self,
+        id: String,
+        leftovers: Arc<dyn DriveLeftovers>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        self.0.delete_everywhere(&id, leftovers.as_ref(), &cancel.0)
+    }
+
+    /// See `Registry::finish_removals`.
+    pub fn finish_removals(&self, leftovers: Arc<dyn DriveLeftovers>) {
+        self.0.finish_removals(leftovers.as_ref())
+    }
+
     /// The drive channels of the signed-in account.
     pub fn discover(&self, cancel: Arc<Cancellation>) -> Result<Vec<drives::FoundDrive>> {
         self.0.discover(&cancel.0)
@@ -1118,10 +1216,8 @@ impl DriveRegistry {
     }
 }
 
-#[cfg(feature = "grammers")]
 struct SecretStoreAdapter(Arc<dyn AndroidSecretStore>);
 
-#[cfg(feature = "grammers")]
 impl TelegramSecretStore for SecretStoreAdapter {
     fn get(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, SecretError> {
         self.0
@@ -1148,6 +1244,8 @@ impl TelegramSecretStore for SecretStoreAdapter {
 pub struct AndroidBackend {
     login: Arc<Login>,
     drives: Arc<DriveRegistry>,
+    pub(crate) transport: Arc<GrammersTransport>,
+    pub(crate) secrets: Arc<dyn TelegramSecretStore>,
 }
 
 #[cfg(feature = "grammers")]
@@ -1185,11 +1283,17 @@ impl AndroidBackend {
         let login = Login::wrap(login::Login::new(
             transport.clone(),
             credentials,
-            secrets,
+            secrets.clone(),
             clock,
         ));
-        let drives = DriveRegistry::wrap(drives::Registry::new(data_dir, transport, device));
-        Ok(Arc::new(Self { login, drives }))
+        let drives =
+            DriveRegistry::wrap(drives::Registry::new(data_dir, transport.clone(), device));
+        Ok(Arc::new(Self {
+            login,
+            drives,
+            transport,
+            secrets,
+        }))
     }
 
     pub fn login(&self) -> Arc<Login> {

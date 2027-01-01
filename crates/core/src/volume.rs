@@ -287,17 +287,22 @@ impl<S: RemoteStorage> Drop for Claim<S> {
 
 mod bundle;
 mod dirty;
+#[cfg(test)]
+mod future_sizes;
 mod import;
 mod offline;
 mod preview;
 mod reuse;
 pub(crate) use preview::PREVIEW_DIR;
 mod spill;
+mod stall;
 mod sync;
 mod sync_gate;
 mod sync_merge;
 mod trash;
 mod upload_progress;
+mod versions;
+pub use crate::catalog::{VersionEntry, VersionRules};
 pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 
 use crate::stream::PartHashes;
@@ -540,6 +545,8 @@ struct Inner<S> {
     write_blocked: AtomicBool,
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
+    /// Bytes every upload moved to or from the remote, see [`stall`].
+    moved: AtomicU64,
     verify_uploads: AtomicBool,
     /// See [`Volume::set_upload_check_off_file`].
     check_off_file: OnceLock<std::path::PathBuf>,
@@ -603,14 +610,14 @@ impl<S> Drop for PartialWrite<S> {
 /// Hashes what is read through it.
 struct Hashed<R> {
     inner: R,
-    hash: blake3::Hasher,
+    hash: Box<blake3::Hasher>,
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> Hashed<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            hash: blake3::Hasher::new(),
+            hash: Box::default(),
         }
     }
 
@@ -820,19 +827,22 @@ fn ensure_running(stop: &CancellationToken) -> Result<()> {
 
 /// Run `operation`, which watches `stop`, and cancel `stop` once `token` is. The operation is not
 /// dropped: it unwinds by itself, so no claim or reservation is left behind.
-async fn stoppable<T>(
+fn stoppable<T>(
     token: &CancellationToken,
     stop: &CancellationToken,
     operation: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::pin!(operation);
-    tokio::select! {
-        biased;
-        () = token.cancelled() => {
-            stop.cancel();
-            operation.await
+) -> impl Future<Output = Result<T>> {
+    // boxed before the async block: an `async fn` would hold it twice, as argument and as local
+    let mut operation = Box::pin(operation);
+    async move {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                stop.cancel();
+                operation.await
+            }
+            result = &mut operation => result,
         }
-        result = &mut operation => result,
     }
 }
 
@@ -1011,6 +1021,7 @@ impl<S: RemoteStorage> Volume<S> {
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
+                moved: AtomicU64::new(0),
                 verify_uploads: AtomicBool::new(false),
                 check_off_file: OnceLock::new(),
                 trash_hidden_file: OnceLock::new(),
@@ -1087,7 +1098,8 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.write_blocked.store(blocked, Ordering::SeqCst);
     }
 
-    pub(crate) fn require_writable(&self) -> Result<()> {
+    /// `Err(ReadOnly)` while changes are refused ([`Volume::set_write_blocked`]).
+    pub fn require_writable(&self) -> Result<()> {
         if self.inner.write_blocked.load(Ordering::SeqCst) {
             return Err(CoreError::ReadOnly);
         }
@@ -1909,7 +1921,7 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|_| CoreError::Cancelled)?;
-                self.inner.storage.get_range(remote, start, want).await?
+                Box::pin(self.inner.storage.get_range(remote, start, want)).await?
             };
             if data.len() as u64 != want {
                 return Err(CoreError::Integrity(format!(
@@ -2357,10 +2369,14 @@ impl<S: RemoteStorage> Volume<S> {
                 .acquire()
                 .await
                 .map_err(|_| CoreError::Cancelled)?;
-            self.inner
-                .storage
-                .get_range(&p.remote, p.ref_offset + start, end - start)
-                .await?
+            // The backend's get and put futures are boxed: their size is the backend's own, and
+            // every layer above would otherwise carry it.
+            Box::pin(
+                self.inner
+                    .storage
+                    .get_range(&p.remote, p.ref_offset + start, end - start),
+            )
+            .await?
         };
         if data.len() as u64 != end - start {
             return Err(CoreError::Integrity(format!(
@@ -2568,14 +2584,24 @@ impl<S: RemoteStorage> Volume<S> {
         node: NodeId,
         token: &CancellationToken,
     ) -> Result<UploadReport> {
-        let result = match tokio::time::timeout(ATTEMPT_BUDGET, self.upload(node, token)).await {
-            Ok(result) => result,
+        let result = match self.unless_stalled(self.upload(node, token)).await {
+            Some(result) => result,
             // cut: the journal entry of the part in flight stays, and the job is rescheduled
-            Err(_) => Err(CoreError::Storage(StorageError::transient(
-                "upload attempt exceeded its time budget",
+            None => Err(CoreError::Storage(StorageError::transient(
+                "upload attempt exceeded its time budget without progress",
             ))),
         };
-        self.finish_attempt(node, result)
+        match result {
+            // A stopping drive cuts its own waits: that is not a failed try of the job.
+            Err(CoreError::Storage(e)) if e.transient && token.is_cancelled() => {
+                self.inner.queue.requeue(node)?;
+                Ok(UploadReport {
+                    node,
+                    outcome: UploadOutcome::Cancelled,
+                })
+            }
+            result => self.finish_attempt(node, result),
+        }
     }
 
     /// Record how the attempt of a claimed job ended.
@@ -2717,8 +2743,10 @@ impl<S: RemoteStorage> Volume<S> {
         reader: R,
         dispatched_before: bool,
     ) -> std::result::Result<RemoteRef, StorageError> {
+        // the lookup is on the wire as much as the send: hung, it is cut while others move
+        let _wire = self.on_wire();
         if dispatched_before {
-            match self.inner.storage.settle_part_upload(upload_id).await {
+            match Box::pin(self.inner.storage.settle_part_upload(upload_id)).await {
                 Ok(Some(remote)) => {
                     let mut sent = Hashed::new(reader);
                     sent.drain().await?;
@@ -2751,15 +2779,17 @@ impl<S: RemoteStorage> Volume<S> {
         reader: R,
     ) -> std::result::Result<RemoteRef, StorageError> {
         let storage = &self.inner.storage;
+        let wire = self.on_wire();
+        let reader = stall::Metered {
+            data: reader,
+            wire: &wire,
+        };
         if !self.verifying() {
-            return storage
-                .put_part_with_id_to(namespace, upload_id, len, reader)
-                .await;
+            return Box::pin(storage.put_part_with_id_to(namespace, upload_id, len, reader)).await;
         }
         let mut sent = Hashed::new(reader);
-        let remote = storage
-            .put_part_with_id_to(namespace, upload_id, len, &mut sent)
-            .await?;
+        let remote =
+            Box::pin(storage.put_part_with_id_to(namespace, upload_id, len, &mut sent)).await?;
         // a backend that already held the part may not have read it
         sent.drain().await?;
         let hash = sent.hash.finalize();
@@ -2777,7 +2807,7 @@ impl<S: RemoteStorage> Volume<S> {
         expected: &[u8],
     ) -> std::result::Result<(), StorageError> {
         const STEP: u64 = 4 << 20;
-        let mut hash = blake3::Hasher::new();
+        let mut hash = Box::<blake3::Hasher>::default();
         let mut at = 0;
         while at < len {
             let want = STEP.min(len - at);
@@ -2788,9 +2818,7 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|e| StorageError::transient(e.to_string()))?;
-                self.inner
-                    .storage
-                    .get_range(remote, offset + at, want)
+                Box::pin(self.inner.storage.get_range(remote, offset + at, want))
                     .await
                     // not knowing is no reason to give the file up: it is asked again
                     .map_err(|e| StorageError::transient(e.to_string()))?
@@ -2802,6 +2830,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             hash.update(&data);
             at += want;
+            self.on_wire().moved(want);
         }
         if hash.finalize().as_bytes() != expected {
             self.inner.storage.delete(remote).await?;
@@ -3374,10 +3403,13 @@ impl<S: RemoteStorage> Volume<S> {
             self.inner.db.tx(|c| {
                 // the original of a copied part may have gone since it was matched
                 stale = stale || (is_copy && !reuse::still_live(c, &remote)?);
-                c.execute(
+                let replaced = c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
                     (id as i64, target as i64, idx),
                 )?;
+                if !stale && replaced == 0 {
+                    Queue::progressed_tx(c, id)?;
+                }
                 let state = if stale { "obsolete" } else { "staged" };
                 let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
                 c.execute(
@@ -3688,6 +3720,7 @@ impl<S: RemoteStorage> Volume<S> {
             let mut st = c.prepare(
                 "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
                    AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)
+                   AND NOT EXISTS (SELECT 1 FROM parts s WHERE s.remote_ref = parts.remote_ref AND s.state = 'staged')
                  GROUP BY remote_ref ORDER BY MIN(id) LIMIT ?1",
             )?;
             let rows = st.query_map([limit as i64], |r| Ok(RemoteRef(r.get(0)?)))?;
@@ -3711,8 +3744,11 @@ impl<S: RemoteStorage> Volume<S> {
                         |r| r.get::<_, bool>(0),
                     )?;
                     if shared {
+                        // Only a published row takes their place. One that is still staged may
+                        // never be: their times are what keep the message for a retained backup.
                         c.execute(
-                            "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'",
+                            "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
+                               AND EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'live')",
                             [&remote.0],
                         )?;
                     }
@@ -3784,6 +3820,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn purge_tombstones(&self) -> Result<u64> {
         if self.require_writable().is_ok() {
             self.expire_trash(now_ms())?;
+            self.expire_versions(now_ms())?;
         }
         let cutoff = now_ms()
             - self
@@ -4120,6 +4157,7 @@ pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
 /// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
     let new = base + 1;
+    crate::catalog::keep_replaced(c, id, new)?;
     let obsolete_at = next_retention_timestamp_tx(c)?;
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
@@ -4181,3 +4219,5 @@ fn clean_blocks(c: &Connection, id: NodeId, version: u64, size: u64) -> Result<V
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod versions_tests;

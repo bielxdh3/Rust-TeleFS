@@ -31,6 +31,8 @@ struct State {
     auth: AuthInfo,
     require_2fa: bool,
     drives: Vec<DriveInfo>,
+    proxy: telefs_ipc::proxy::ProxyInfo,
+    speed: telefs_ipc::speed::SpeedSettings,
     available_chats: Vec<ChatInfo>,
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
@@ -38,8 +40,10 @@ struct State {
     compressed: std::collections::BTreeSet<DriveId>,
     watched: BTreeMap<DriveId, WatchFolder>,
     passwords: BTreeMap<DriveId, String>,
+    recovery: BTreeMap<DriveId, RecoveryInfo>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
+    versions: BTreeMap<DriveId, VersionSettings>,
     logs: Vec<String>,
     started: Instant,
     qr_serial: u32,
@@ -119,13 +123,17 @@ impl FakeAgent {
                 },
             ],
             imported_chats: BTreeMap::new(),
+            proxy: Default::default(),
+            speed: Default::default(),
             folder_channels: BTreeMap::new(),
             kept: Default::default(),
             compressed: Default::default(),
             watched: BTreeMap::new(),
             passwords: BTreeMap::new(),
+            recovery: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
+            versions: BTreeMap::new(),
             logs: vec!["agent started (fake)".into()],
             started: Instant::now(),
             qr_serial: 0,
@@ -308,6 +316,58 @@ impl FakeAgent {
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
             }
+            GetProxy => Ok(ResponseBody::Proxy {
+                proxy: s.proxy.clone(),
+            }),
+            SetProxy { proxy } => {
+                proxy
+                    .validate(proxy.enabled)
+                    .map_err(|why| err(ErrorCode::BadRequest, why))?;
+                s.proxy = telefs_ipc::proxy::ProxyInfo {
+                    enabled: proxy.enabled,
+                    host: proxy.host,
+                    port: proxy.port,
+                    user: proxy.user,
+                    has_password: proxy.password.is_some() || s.proxy.has_password,
+                };
+                Ok(ResponseBody::Ack)
+            }
+            TestProxy { .. } => Ok(ResponseBody::ProxyChecked {
+                result: telefs_ipc::proxy::ProxyCheck::Works,
+            }),
+            CheckTelegram => Ok(ResponseBody::TelegramReach { unreachable: false }),
+            GetSpeedLimits => Ok(ResponseBody::SpeedLimits { limits: s.speed }),
+            SetSpeedLimits { limits } => {
+                limits
+                    .validate()
+                    .map_err(|e| err(ErrorCode::BadRequest, &e))?;
+                s.speed = limits;
+                Ok(ResponseBody::Ack)
+            }
+            DeleteDriveInfo { drive } => {
+                let i = Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::DeleteDriveInfo {
+                    drive: s.drives[i].id.clone(),
+                    synced: false,
+                    unsent: false,
+                    linked_folders: Vec::new(),
+                })
+            }
+            DeleteDrive { drive, name } => {
+                let i = Self::find(&mut s, &drive)?;
+                if s.drives[i].state == DriveState::Mounted {
+                    return Err(err(ErrorCode::Conflict, "unmount the drive first"));
+                }
+                if s.drives[i].name.trim() != name.trim() {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "the typed name is not the drive's name",
+                    ));
+                }
+                s.drives.remove(i);
+                s.transfers.remove(&drive);
+                Ok(ResponseBody::Ack)
+            }
             RemoveDrive { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 if s.drives[i].state == DriveState::Mounted {
@@ -477,6 +537,18 @@ impl FakeAgent {
                 entries: Vec::new(),
             }),
             RestoreTrash { .. } | EmptyTrash { .. } => Ok(ResponseBody::Ack),
+            GetVersionSettings { drive } => Ok(ResponseBody::VersionSettings(
+                s.versions.get(&drive).copied().unwrap_or_default(),
+            )),
+            SetVersionSettings { drive, settings } => {
+                s.versions.insert(drive, settings);
+                Ok(ResponseBody::Ack)
+            }
+            ListVersions { .. } => Ok(ResponseBody::Versions {
+                entries: Vec::new(),
+                total: 0,
+            }),
+            RestoreVersion { .. } | DeleteVersion { .. } => Ok(ResponseBody::Ack),
             GetCacheOptions { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 let t = s.transfers.get(&drive).copied().unwrap_or_default();
@@ -623,6 +695,56 @@ impl FakeAgent {
                 if s.passwords.get(&drive).map(String::as_str) != Some(password.expose()) {
                     return Err(err(ErrorCode::Locked, "wrong password"));
                 }
+                if s.drives[i].state == DriveState::Locked {
+                    s.drives[i].state = DriveState::Stopped;
+                }
+                let d = s.drives[i].clone();
+                Ok(self.changed(&d))
+            }
+            ConfirmRecoveryKey { .. } => Ok(ResponseBody::Ack),
+            GetRecovery { drive } | RecoveryHeld { drive } => {
+                Self::find(&mut s, &drive)?;
+                let info = s.recovery.get(&drive).copied().unwrap_or_default();
+                Ok(ResponseBody::Recovery { info, key: None })
+            }
+            SetRecovery {
+                drive,
+                password,
+                change,
+            } => {
+                Self::find(&mut s, &drive)?;
+                if s.passwords.get(&drive).map(String::as_str) != Some(password.expose()) {
+                    return Err(err(ErrorCode::Locked, "wrong password"));
+                }
+                let info = s.recovery.entry(drive).or_default();
+                let mut made = false;
+                match change {
+                    RecoveryChange::NewKey => (info.key, made) = (true, true),
+                    RecoveryChange::RemoveKey => info.key = false,
+                    RecoveryChange::TrustThisPc(on) => info.this_pc = on,
+                    RecoveryChange::RequireBoth(on) => {
+                        (info.both, info.key, info.this_pc, made) = (on, true, true, true);
+                    }
+                }
+                let key = made.then(|| Secret::new(["0000"; 14].join("-")));
+                Ok(ResponseBody::Recovery { info: *info, key })
+            }
+            RecoverDrive { drive, key, new } => {
+                let i = Self::find(&mut s, &drive)?;
+                let info = s.recovery.get(&drive).copied().unwrap_or_default();
+                let opens = match key {
+                    Some(_) => info.key,
+                    None => info.this_pc && !info.both,
+                };
+                if !opens {
+                    return Err(err(
+                        ErrorCode::Locked,
+                        "that recovery key does not open this drive",
+                    ));
+                }
+                s.passwords.insert(drive, new.expose().into());
+                s.drives[i].encrypted = true;
+                s.drives[i].password_hint = None;
                 if s.drives[i].state == DriveState::Locked {
                     s.drives[i].state = DriveState::Stopped;
                 }

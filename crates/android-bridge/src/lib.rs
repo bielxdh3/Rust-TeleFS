@@ -9,10 +9,14 @@ pub mod error;
 pub mod facade;
 pub mod ffi;
 pub mod login;
+#[cfg(feature = "grammers")]
+pub mod proxy;
 pub mod runtime;
 #[cfg(feature = "smoke")]
 pub mod smoke;
+pub mod speed;
 pub mod transfer;
 pub mod uploads;
+mod versions;
 
 uniffi::setup_scaffolding!();

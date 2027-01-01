@@ -21,11 +21,14 @@ use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
     CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
-    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody,
-    ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState,
-    WriteMode,
+    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RecoveryChange,
+    RecoveryInfo, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo,
+    TrashItem, UploadFileState, VERSIONS_PAGE, VersionItem, VersionSettings, WriteMode,
 };
 use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
+
+mod versions;
+pub use versions::{VersionList, VersionsView};
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
 pub const WINFSP_URL: &str = "https://winfsp.dev/rel/";
@@ -38,11 +41,14 @@ pub const TOAST_ERROR: Duration = Duration::from_secs(7);
 pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// How often Telegram is checked for an answer while no proxy is on.
+pub const TELEGRAM_CHECK_EVERY: Duration = Duration::from_secs(60);
 const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// The open log asks again this often.
 const LOGS_EVERY: Duration = Duration::from_secs(2);
 /// The agent syncs mapped folders on its own and sends no event, so their page asks again.
 const FOLDER_ROUTES_EVERY: Duration = Duration::from_secs(5);
+const DELETE_UNLOCK_AFTER: Duration = Duration::from_secs(3);
 const COPY_CONFIRMATION_DURATION: Duration = Duration::from_secs(2);
 /// Delay preference writes until the interface-size slider has settled.
 const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -194,6 +200,9 @@ pub enum Busy {
     Restore(DriveId),
     Unverified(DriveId),
     Trash(DriveId),
+    /// The versions list: reading it, or changing one of them.
+    Versions(DriveId),
+    VersionSettings(DriveId),
     Logs,
     LogsPoll,
     WriteMode,
@@ -250,12 +259,30 @@ pub struct Environment {
     pub pc_memory_bytes: Option<u64>,
 }
 
+/// What the confirmation of a deletion says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteInfo {
+    pub synced: bool,
+    pub unsent: bool,
+    pub linked_folders: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     AddDrive(AddDriveForm),
     RemoveDrive {
         drive: DriveId,
         name: String,
+    },
+    DeleteDrive {
+        drive: DriveId,
+        name: String,
+        typed: String,
+        /// `None` until the agent has said what is at stake.
+        info: Option<DeleteInfo>,
+        /// When the confirm button unlocks.
+        ready_at: Option<Instant>,
+        error: Option<String>,
     },
     ClearCache {
         drive: DriveId,
@@ -279,6 +306,7 @@ pub enum Dialog {
         name: String,
         confirm_empty: bool,
     },
+    Versions(VersionsView),
     DriveSettings {
         drive: DriveId,
         name: String,
@@ -317,6 +345,31 @@ pub enum Dialog {
         new: SecretText,
         confirm: SecretText,
         hint: SecretText,
+        error: Option<String>,
+    },
+    /// How the drive's password can be recovered; `info` is `None` while the agent is asked.
+    Recovery {
+        drive: DriveId,
+        info: Option<RecoveryInfo>,
+        /// The current password, which every set-up needs.
+        password: SecretText,
+        /// The warning before requiring both is on screen.
+        ask_both: bool,
+        error: Option<String>,
+    },
+    /// A new recovery key, shown this once: it stays until it was written down.
+    RecoveryKey {
+        drive: DriveId,
+        key: Secret,
+        written: bool,
+    },
+    /// "Forgot the password?"
+    Recover {
+        drive: DriveId,
+        info: RecoveryInfo,
+        key: SecretText,
+        new: SecretText,
+        confirm: SecretText,
         error: Option<String>,
     },
     Restore {
@@ -444,6 +497,8 @@ pub enum Action {
     Unmount(DriveId),
     OpenDrive(DriveId),
     AskRemove(DriveId),
+    AskDelete(DriveId),
+    ConfirmDelete,
     ConfirmRemove,
     AskClearCache(DriveId),
     ConfirmClearCache,
@@ -453,6 +508,17 @@ pub enum Action {
         id: u64,
     },
     AskEmptyTrash,
+    OpenVersions(DriveId),
+    SaveVersionSettings,
+    AskVersion {
+        id: u64,
+        restore: bool,
+    },
+    CancelVersionAsk,
+    ConfirmVersion,
+    /// Show the page of versions starting here.
+    VersionsPage(u64),
+    SetShowVersionChange(bool),
     ShowKeepOffline(DriveId),
     ShowWatchFolder(DriveId),
     SubmitWatchFolder,
@@ -475,6 +541,12 @@ pub enum Action {
     ConfirmDisableEncryption,
     AskChangePassword(DriveId),
     SubmitChangePassword,
+    AskRecovery(DriveId),
+    /// Requiring both asks first: the same action again sends it.
+    SubmitRecovery(RecoveryChange),
+    CopyRecoveryKey,
+    AskRecover(DriveId),
+    SubmitRecover,
     CloseDialog,
     // transfers
     LoadUnverified(DriveId),
@@ -538,10 +610,18 @@ pub enum Action {
     /// First-run screen done: remember it, and start with Windows unless the person opted out.
     FinishSetup,
     SetWriteMode(WriteMode),
+    /// Keep this proxy and use it at once.
+    SetProxy(telefs_ipc::proxy::ProxyForm),
+    TestProxy(telefs_ipc::proxy::ProxyForm),
+    /// Show the proxy settings, wherever the person is.
+    OpenProxy,
+    CloseProxy,
+    SetSpeedLimits(telefs_ipc::speed::SpeedSettings),
     SetWriteBufferMb(u16),
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
     SetTrashFolder(bool),
+    SetVersionsFolder(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -575,6 +655,10 @@ pub enum Effect {
     OpenUrl(String),
     PickMountFolder,
     CopyText(String),
+    /// [`Effect::CopyText`] of something `Debug` must not show.
+    CopySecret(Secret),
+    /// Empty the clipboard if it still holds what [`Effect::CopySecret`] put there.
+    ClearSecretCopy,
     SetAutostart(bool),
     /// Remove every start-with-Windows mechanism, remember the opt-out and read the state again.
     DisableAutostart,
@@ -584,6 +668,7 @@ pub enum Effect {
     SaveGroupSmallFiles(bool),
     SaveVerifyUploads(bool),
     SaveTrashFolder(bool),
+    SaveVersionsFolder(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -598,7 +683,13 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Status,
+    SpeedLimits,
+    SetSpeedLimits,
     DismissLostFiles,
+    GetProxy,
+    SetProxy,
+    TestProxy,
+    CheckTelegram,
     ListDrives,
     Transfers,
     UploadProgress,
@@ -617,6 +708,8 @@ enum Pending {
     Unmount(DriveId),
     UnmountForRestore(DriveId),
     Remove(DriveId),
+    DeleteInfo(DriveId),
+    Delete(DriveId),
     ClearCache(DriveId),
     SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16),
@@ -626,9 +719,19 @@ enum Pending {
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
+    RecoveryStatus(DriveId),
+    SetRecovery(DriveId),
+    /// Nothing waits for it: an unconfirmed key keeps being said so.
+    KeyConfirmed,
+    Recover(DriveId),
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
     ListTrash(DriveId),
+    VersionSettings(DriveId),
+    SaveVersionSettings(DriveId, VersionSettings),
+    ListVersions(DriveId, u64),
+    /// True for a restore, false for a delete.
+    ChangeVersion(DriveId, bool),
     /// With the text of the path field when this request adds a mark.
     KeepOffline(DriveId, Option<String>),
     /// The position the compression switch was moved to.
@@ -667,6 +770,7 @@ impl Pending {
                 | Self::Unmount(_)
                 | Self::UnmountForRestore(_)
                 | Self::Remove(_)
+                | Self::Delete(_)
                 | Self::ClearCache(_)
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
@@ -676,6 +780,8 @@ impl Pending {
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
+                | Self::SetRecovery(_)
+                | Self::Recover(_)
                 | Self::Resolve(_, _, _)
                 | Self::Snapshot(_)
                 | Self::ImportChat(_)
@@ -801,12 +907,26 @@ fn date_start(text: &str, lang: Lang) -> Option<i64> {
 
 #[derive(Debug)]
 pub struct Model {
+    /// The agent's speed limits; `None` until it says, and with an agent that has none.
+    pub speed: Option<telefs_ipc::speed::SpeedSettings>,
+    speed_asked: bool,
     /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
+    /// The saved proxy; `None` until the agent says, and with an agent that has none.
+    pub proxy: Option<telefs_ipc::proxy::ProxyInfo>,
+    proxy_asked: bool,
+    pub proxy_test: Option<telefs_ipc::proxy::ProxyCheck>,
+    /// The proxy card is shown in place of a screen before sign-in.
+    pub proxy_panel: bool,
+    /// There is internet, Telegram does not answer and no proxy is on.
+    pub telegram_unreachable: bool,
+    telegram_checked: Option<Instant>,
     /// Read every upload back before reporting it done.
     pub verify_uploads: bool,
     /// The recycle bin is also a folder in the drive.
     pub trash_folder: bool,
+    /// The versions folder is also in the drive.
+    pub versions_folder: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -826,6 +946,8 @@ pub struct Model {
     back: Vec<Page>,
     forward: Vec<Page>,
     pub dialog: Option<Dialog>,
+    /// What the agent last said can recover the drive whose password is being asked for.
+    pub recovery_offer: Option<(DriveId, RecoveryInfo)>,
     pub toasts: Vec<Toast>,
     pub busy: BTreeSet<Busy>,
     /// Restores whose replies may have been lost with a connection; keep the outcome visible.
@@ -909,6 +1031,10 @@ pub(crate) fn localized_message(message: &str) -> String {
         "could not install the remote catalog: {}",
         "could not install the restored catalog (the current one is kept): {}",
         "could not delete the local files of the removed drive: {}",
+        "could not delete the local files of the drive: {}",
+        "another drive keeps folder files in this drive's channel; remove that drive from this PC first: {}",
+        "could not save the speed limits: {}",
+        "copy your files with the older TeleFS version, delete this folder, then delete the drive: {}",
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
         "Watched folder: {}",
@@ -1030,8 +1156,17 @@ impl Model {
             group_small_files: false,
             verify_uploads: true,
             trash_folder: true,
+            versions_folder: true,
+            proxy: None,
+            proxy_asked: false,
+            proxy_test: None,
+            proxy_panel: false,
+            telegram_unreachable: false,
+            telegram_checked: None,
             now,
             unix_now,
+            speed: None,
+            speed_asked: false,
             connection: Connection::Connecting,
             agent: None,
             auth: None,
@@ -1045,6 +1180,7 @@ impl Model {
             back: Vec::new(),
             forward: Vec::new(),
             dialog: None,
+            recovery_offer: None,
             toasts: Vec::new(),
             busy: BTreeSet::new(),
             restore_uncertain: BTreeSet::new(),
@@ -1135,6 +1271,31 @@ impl Model {
                     LoginMethod::Phone => Screen::Login(LoginStep::Phone),
                 },
             },
+        }
+    }
+
+    pub fn testing_proxy(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::TestProxy))
+    }
+
+    /// Ask now and then, while someone is looking and no proxy is on.
+    fn check_telegram(&mut self) {
+        let due = self
+            .telegram_checked
+            .is_none_or(|at| self.now.saturating_duration_since(at) >= TELEGRAM_CHECK_EVERY);
+        if due
+            && self.window_visible
+            && self.connection == Connection::Online
+            && self.proxy.as_ref().is_some_and(|proxy| !proxy.enabled)
+            && !self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::CheckTelegram))
+        {
+            self.telegram_checked = Some(self.now);
+            self.request(RequestBody::CheckTelegram, Pending::CheckTelegram);
         }
     }
 
@@ -1291,6 +1452,7 @@ impl Model {
         self.now = now;
         self.unix_now = unix_now;
         self.toasts.retain(|t| t.until > now);
+        self.check_telegram();
         if self.log_copy_until.is_some_and(|until| until <= now) {
             self.log_copy_until = None;
         }
@@ -1383,6 +1545,14 @@ impl Model {
                 self.busy.retain(Busy::keep_after_disconnect);
                 self.agent_start_tried = false;
                 self.login.qr_started = false;
+                // another agent may answer now, older or newer
+                self.proxy = None;
+                self.proxy_asked = false;
+                self.proxy_test = None;
+                self.telegram_unreachable = false;
+                self.telegram_checked = None;
+                self.set_speed(None);
+                self.speed_asked = false;
                 self.last_refresh = self.now;
                 self.request(RequestBody::Status, Pending::Status);
                 self.request(RequestBody::ListDrives, Pending::ListDrives);
@@ -1423,7 +1593,11 @@ impl Model {
                     &self.dialog,
                     Some(Dialog::Restore { drive, .. }) if self.restore_uncertain.contains(drive)
                 );
-                if !matches!(self.dialog, Some(Dialog::CloseHint)) && !restore_dialog_is_pending {
+                if !matches!(
+                    self.dialog,
+                    Some(Dialog::CloseHint | Dialog::RecoveryKey { .. })
+                ) && !restore_dialog_is_pending
+                {
                     self.dialog = None;
                 }
                 if !self.agent_start_tried && self.prefs.start_agent && self.env.can_start_agent {
@@ -1512,7 +1686,16 @@ impl Model {
     }
 
     pub fn act(&mut self, action: Action) {
+        // A recovery key is shown this once: nothing takes it away before it is written down.
+        let unwritten = matches!(
+            self.dialog,
+            Some(Dialog::RecoveryKey { written: false, .. })
+        );
         match action {
+            Action::CloseDialog | Action::CloseRequested if unwritten => {}
+            Action::Tray(TrayCommand::Unlock(_) | TrayCommand::Quit) if unwritten => {
+                self.act(Action::Tray(TrayCommand::Show));
+            }
             Action::Navigate(p) => {
                 self.visit(p);
                 self.show_page(p);
@@ -1912,6 +2095,14 @@ impl Model {
             },
             Action::AskRemove(id) => {
                 if let Some(name) = self.stopped_drive_name(&id, "removing it") {
+                    // Removing forgets this PC's half of a required pair: asked, to warn first.
+                    if self.drive(&id).is_some_and(|d| d.encrypted) {
+                        self.recovery_offer = None;
+                        self.request(
+                            RequestBody::RecoveryHeld { drive: id.clone() },
+                            Pending::RecoveryStatus(id.clone()),
+                        );
+                    }
                     self.dialog = Some(Dialog::RemoveDrive { drive: id, name });
                 }
             }
@@ -1922,6 +2113,41 @@ impl Model {
                         &id,
                         RequestBody::RemoveDrive { drive: id.clone() },
                         Pending::Remove(id.clone()),
+                    );
+                }
+            }
+            Action::AskDelete(id) => {
+                if let Some(name) = self.stopped_drive_name(&id, "deleting it") {
+                    self.dialog = Some(Dialog::DeleteDrive {
+                        drive: id.clone(),
+                        name,
+                        typed: String::new(),
+                        info: None,
+                        ready_at: None,
+                        error: None,
+                    });
+                    self.request(
+                        RequestBody::DeleteDriveInfo { drive: id.clone() },
+                        Pending::DeleteInfo(id),
+                    );
+                }
+            }
+            Action::ConfirmDelete => {
+                let unlocked = self.delete_wait() == Some(0);
+                if let Some(Dialog::DeleteDrive {
+                    drive, name, typed, ..
+                }) = &self.dialog
+                    && unlocked
+                    && typed.trim() == name.trim()
+                {
+                    let (id, name) = (drive.clone(), typed.clone());
+                    self.drive_request(
+                        &id,
+                        RequestBody::DeleteDrive {
+                            drive: id.clone(),
+                            name,
+                        },
+                        Pending::Delete(id.clone()),
                     );
                 }
             }
@@ -2087,10 +2313,108 @@ impl Model {
             Action::AskUnlock(id) => {
                 if self.drive(&id).is_some() {
                     self.dialog = Some(Dialog::Unlock {
-                        drive: id,
+                        drive: id.clone(),
                         password: SecretText::default(),
                         error: None,
                     });
+                    self.recovery_offer = None;
+                    self.ask_recovery(id);
+                }
+            }
+            Action::AskRecovery(id) => {
+                if self.drive(&id).is_some() {
+                    self.dialog = Some(Dialog::Recovery {
+                        drive: id.clone(),
+                        info: None,
+                        password: SecretText::default(),
+                        ask_both: false,
+                        error: None,
+                    });
+                    self.ask_recovery(id);
+                }
+            }
+            Action::SubmitRecovery(change) => {
+                if let Some(Dialog::Recovery {
+                    drive,
+                    password,
+                    ask_both,
+                    error,
+                    ..
+                }) = &mut self.dialog
+                {
+                    *error = None;
+                    if change == RecoveryChange::RequireBoth(true) && !*ask_both {
+                        *ask_both = true;
+                        return;
+                    }
+                    if password.is_empty() {
+                        *error = Some(tr("Enter the current password.").into_owned());
+                        return;
+                    }
+                    *ask_both = false;
+                    let (id, password) = (drive.clone(), password.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::SetRecovery {
+                            drive: id.clone(),
+                            password,
+                            change,
+                        },
+                        Pending::SetRecovery(id.clone()),
+                    );
+                }
+            }
+            Action::CopyRecoveryKey => {
+                if let Some(Dialog::RecoveryKey { key, .. }) = &self.dialog {
+                    self.effects.push(Effect::CopySecret(key.clone()));
+                }
+            }
+            Action::AskRecover(id) => {
+                if let Some(info) = self.offered_recovery(&id) {
+                    self.dialog = Some(Dialog::Recover {
+                        drive: id,
+                        info,
+                        key: SecretText::default(),
+                        new: SecretText::default(),
+                        confirm: SecretText::default(),
+                        error: None,
+                    });
+                }
+            }
+            Action::SubmitRecover => {
+                if let Some(Dialog::Recover {
+                    drive,
+                    info,
+                    key,
+                    new,
+                    confirm,
+                    error,
+                }) = &mut self.dialog
+                {
+                    // a trusted PC needs no key, unless both are required
+                    let typed = key.0.trim();
+                    if typed.is_empty() && info.key && (info.both || !info.this_pc) {
+                        *error = Some(tr("Enter the recovery key.").into_owned());
+                        return;
+                    }
+                    if let Err(e) = forms::check_new_password(&new.0, &confirm.0) {
+                        *error = Some(e);
+                        return;
+                    }
+                    *error = None;
+                    confirm.clear();
+                    // the typed key stays in its field: a refused one is corrected, not retyped
+                    let key = (!typed.is_empty()).then(|| Secret::new(typed));
+                    let (id, new) = (drive.clone(), new.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::RecoverDrive {
+                            drive: id.clone(),
+                            key,
+                            new,
+                        },
+                        Pending::Recover(id.clone()),
+                    );
                 }
             }
             Action::SubmitUnlock => {
@@ -2126,6 +2450,7 @@ impl Model {
                         understood: false,
                         error: None,
                     });
+                    self.recovery_offer = None;
                 }
             }
             Action::SubmitEnableEncryption => {
@@ -2254,6 +2579,15 @@ impl Model {
             Action::CloseDialog => {
                 // A dialog with a request in flight stays until the answer arrives.
                 if !self.dialog_busy() {
+                    // The key was written down: say so, and take a copy off the clipboard.
+                    if let Some(Dialog::RecoveryKey { drive, .. }) = &self.dialog {
+                        let drive = drive.clone();
+                        self.effects.push(Effect::ClearSecretCopy);
+                        self.request(
+                            RequestBody::ConfirmRecoveryKey { drive },
+                            Pending::KeyConfirmed,
+                        );
+                    }
                     self.dialog = None;
                 }
             }
@@ -2379,6 +2713,13 @@ impl Model {
                     );
                 }
             }
+            Action::OpenVersions(id) => self.open_versions(id),
+            Action::SaveVersionSettings => self.save_version_settings(),
+            Action::AskVersion { id, restore } => self.ask_version(Some((id, restore))),
+            Action::CancelVersionAsk => self.ask_version(None),
+            Action::ConfirmVersion => self.confirm_version(),
+            Action::VersionsPage(offset) => self.turn_versions_page(offset),
+            Action::SetShowVersionChange(on) => self.set_show_version_change(on),
             Action::AskEmptyTrash => {
                 if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
                     *confirm_empty = true;
@@ -2698,6 +3039,10 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
+            Action::SetVersionsFolder(b) => {
+                self.versions_folder = b;
+                self.effects.push(Effect::SaveVersionsFolder(b));
+            }
             Action::SetTrashFolder(b) => {
                 self.trash_folder = b;
                 self.effects.push(Effect::SaveTrashFolder(b));
@@ -2737,6 +3082,33 @@ impl Model {
                 if self.prefs.start_with_windows {
                     self.effects.push(Effect::EnableAutostartByDefault);
                 }
+            }
+            Action::SetProxy(proxy) => {
+                self.proxy_test = None;
+                self.request(RequestBody::SetProxy { proxy }, Pending::SetProxy);
+            }
+            Action::TestProxy(proxy) => {
+                if !self.testing_proxy() {
+                    self.proxy_test = None;
+                    self.request(RequestBody::TestProxy { proxy }, Pending::TestProxy);
+                }
+            }
+            Action::OpenProxy => {
+                if self.logged_in() {
+                    self.visit(Page::Settings);
+                    self.show_page(Page::Settings);
+                } else {
+                    self.proxy_panel = true;
+                }
+            }
+            Action::CloseProxy => self.proxy_panel = false,
+            Action::SetSpeedLimits(limits) => {
+                // shown at once, so that a second change starts from the first one
+                self.set_speed(Some(limits));
+                self.request(
+                    RequestBody::SetSpeedLimits { limits },
+                    Pending::SetSpeedLimits,
+                );
             }
             Action::SetWriteMode(mode) => {
                 self.set_write_settings(mode, self.prefs.write_buffer_mb);
@@ -2926,6 +3298,11 @@ impl Model {
 
     // --- internals ----------------------------------------------------------------------------
 
+    fn set_speed(&mut self, speed: Option<telefs_ipc::speed::SpeedSettings>) {
+        self.speed = speed;
+        self.uploads.upload_limit = speed.map_or(0, |limits| limits.upload.rate());
+    }
+
     fn request(&mut self, body: RequestBody, p: Pending) -> Tag {
         let tag = self.next_tag;
         self.next_tag += 1;
@@ -2993,6 +3370,12 @@ impl Model {
     fn close_unlisted_trash(&mut self) {
         if let Some(Dialog::Trash { drive, .. }) = &self.dialog
             && !self.trash.contains_key(drive)
+        {
+            self.dialog = None;
+        }
+        if let Some(Dialog::Versions(view)) = &self.dialog
+            && !view.unsupported
+            && (view.saved.is_none() || view.list.is_none())
         {
             self.dialog = None;
         }
@@ -3144,6 +3527,25 @@ impl Model {
             .map_or_else(|| id.to_owned(), |d| d.name.clone())
     }
 
+    fn forget_drive(&mut self, id: &str) {
+        self.drives.retain(|d| d.id != id);
+        self.transfers.remove(id);
+        self.unverified.remove(id);
+        self.trash.remove(id);
+    }
+
+    /// Seconds until the deletion's confirm button unlocks; 0 once it has.
+    pub fn delete_wait(&self) -> Option<u64> {
+        let Some(Dialog::DeleteDrive {
+            ready_at: Some(at), ..
+        }) = &self.dialog
+        else {
+            return None;
+        };
+        let left = at.saturating_duration_since(self.now);
+        Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+    }
+
     /// The drive's name if it is not mounted; otherwise explain why `what` has to wait.
     fn stopped_drive_name(&mut self, id: &str, what: &str) -> Option<String> {
         let d = self.drive(id)?;
@@ -3156,6 +3558,83 @@ impl Model {
     }
 
     /// One request per drive at a time; the card stays disabled until the answer.
+    fn ask_recovery(&mut self, id: DriveId) {
+        self.request(
+            RequestBody::GetRecovery { drive: id.clone() },
+            Pending::RecoveryStatus(id),
+        );
+    }
+
+    /// What "Forgot the password?" can use; `None` while nothing of the drive's is set up.
+    pub fn offered_recovery(&self, drive: &str) -> Option<RecoveryInfo> {
+        let (of, info) = self.recovery_offer.as_ref()?;
+        (of == drive && (info.key || info.this_pc)).then_some(*info)
+    }
+
+    fn on_recovery_status(&mut self, id: DriveId, r: Result<ResponseBody, ReplyError>) {
+        match r {
+            Ok(ResponseBody::Recovery { info, .. }) => match &mut self.dialog {
+                Some(Dialog::Recovery {
+                    drive, info: shown, ..
+                }) if *drive == id => *shown = Some(info),
+                Some(
+                    Dialog::Unlock { drive, .. }
+                    | Dialog::EnableEncryption { drive, .. }
+                    | Dialog::RemoveDrive { drive, .. },
+                ) if *drive == id => {
+                    self.recovery_offer = Some((id, info));
+                }
+                _ => {}
+            },
+            // Where a password is asked for, the link just stays away.
+            Err(e) => {
+                if let Some(Dialog::Recovery { drive, error, .. }) = &mut self.dialog
+                    && *drive == id
+                {
+                    *error = Some(e.message().to_owned());
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+
+    fn on_recovery_change(&mut self, id: DriveId, r: Result<ResponseBody, ReplyError>) {
+        self.busy.remove(&Busy::Drive(id.clone()));
+        match r {
+            // Shown whatever is on screen: this answer is the only time the agent has it.
+            Ok(ResponseBody::Recovery { key: Some(key), .. }) => {
+                self.dialog = Some(Dialog::RecoveryKey {
+                    drive: id,
+                    key,
+                    written: false,
+                });
+            }
+            Ok(ResponseBody::Recovery { info, key: None }) => {
+                if let Some(Dialog::Recovery {
+                    drive, info: shown, ..
+                }) = &mut self.dialog
+                    && *drive == id
+                {
+                    *shown = Some(info);
+                }
+                self.toast(ToastKind::Success, tr("Password recovery updated."));
+            }
+            Ok(_) => {}
+            Err(e) => match &mut self.dialog {
+                Some(Dialog::Recovery {
+                    drive,
+                    ask_both,
+                    error,
+                    ..
+                }) if *drive == id => {
+                    *ask_both = false;
+                    *error = Some(locked_or(&e, "The current password is not right."));
+                }
+                _ => self.fail(&id, &e),
+            },
+        }
+    }
+
     fn drive_request(&mut self, id: &str, body: RequestBody, p: Pending) {
         if !self.busy.insert(Busy::Drive(id.to_owned())) {
             return;
@@ -3169,14 +3648,21 @@ impl Model {
             Some(Dialog::AddDrive(_)) => self.is_busy(&Busy::AddDrive),
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::DeleteDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
                 | Dialog::DisableEncryption { drive }
-                | Dialog::ChangePassword { drive, .. },
+                | Dialog::ChangePassword { drive, .. }
+                | Dialog::Recovery { drive, .. }
+                | Dialog::Recover { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
             Some(Dialog::Trash { drive, .. }) => self.is_busy(&Busy::Trash(drive.clone())),
+            Some(Dialog::Versions(view)) => {
+                self.is_busy(&Busy::Versions(view.drive.clone()))
+                    || self.is_busy(&Busy::VersionSettings(view.drive.clone()))
+            }
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
             Some(Dialog::UnmountBeforeRestore { drive, .. }) => {
                 self.is_busy(&Busy::Drive(drive.clone()))
@@ -3201,7 +3687,8 @@ impl Model {
         }
     }
 
-    /// Only a mounted drive is synced; anything else must not keep its last answer.
+    /// Only a mounted drive is synced or has versions to show; anything else must not keep its
+    /// last answer.
     fn forget_stopped_sync(&mut self) {
         let drives = &self.drives;
         let mounted = |id: &DriveId| {
@@ -3211,6 +3698,11 @@ impl Model {
         };
         self.sync.retain(|id, _| mounted(id));
         self.sync_unchecked.retain(mounted);
+        if let Some(Dialog::Versions(view)) = &self.dialog
+            && !mounted(&view.drive)
+        {
+            self.dialog = None;
+        }
     }
 
     fn mark_first_drive_created_if_needed(&mut self) -> bool {
@@ -3232,6 +3724,8 @@ impl Model {
                     ..LoginForm::default()
                 };
                 self.busy.remove(&Busy::Login);
+                // a later sign-out starts at the sign-in screen
+                self.proxy_panel = false;
             }
             AuthInfo::LoggedOut => {
                 self.available_chats.clear();
@@ -3254,7 +3748,10 @@ impl Model {
                     self.page = Page::Drives;
                     self.back.clear();
                     self.forward.clear();
-                    self.dialog = None;
+                    // A recovery key is shown once: signing out does not take it away.
+                    if !matches!(self.dialog, Some(Dialog::RecoveryKey { .. })) {
+                        self.dialog = None;
+                    }
                 }
                 self.maybe_start_qr();
             }
@@ -3409,6 +3906,65 @@ impl Model {
             (Pending::Status, Ok(ResponseBody::Status(s))) => {
                 self.set_auth(s.auth.clone());
                 self.agent = Some(s);
+                if !self.proxy_asked {
+                    self.proxy_asked = true;
+                    self.request(RequestBody::GetProxy, Pending::GetProxy);
+                }
+                if !self.speed_asked {
+                    self.speed_asked = true;
+                    self.request(RequestBody::GetSpeedLimits, Pending::SpeedLimits);
+                }
+            }
+            // an older agent refuses the request, and then there is nothing to show
+            (Pending::GetProxy, r) => {
+                if let Ok(ResponseBody::Proxy { proxy }) = r {
+                    if proxy.enabled {
+                        self.telegram_unreachable = false;
+                    }
+                    self.proxy = Some(proxy);
+                    self.check_telegram();
+                }
+            }
+            (Pending::SetProxy, r) => {
+                match r {
+                    Ok(_) => {
+                        self.telegram_unreachable = false;
+                        // give the new connections a moment before asking again
+                        self.telegram_checked = Some(self.now);
+                        self.toast(ToastKind::Success, "Proxy settings saved.".to_owned());
+                        // a sign-in code asked for over the old connection is of no use
+                        if self.screen() == Screen::Login(LoginStep::Qr) {
+                            self.login.error = None;
+                            self.start_qr();
+                        }
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                }
+                self.request(RequestBody::GetProxy, Pending::GetProxy);
+            }
+            (Pending::TestProxy, r) => match r {
+                Ok(ResponseBody::ProxyChecked { result }) => self.proxy_test = Some(result),
+                Ok(_) => {}
+                Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+            },
+            (Pending::CheckTelegram, r) => {
+                // one asked before the proxy was switched on no longer counts
+                if let Ok(ResponseBody::TelegramReach { unreachable }) = r {
+                    self.telegram_unreachable =
+                        unreachable && self.proxy.as_ref().is_some_and(|proxy| !proxy.enabled);
+                }
+            }
+            // an older agent refuses the request, and then there is nothing to show
+            (Pending::SpeedLimits, r) => {
+                if let Ok(ResponseBody::SpeedLimits { limits }) = r {
+                    self.set_speed(Some(limits));
+                }
+            }
+            (Pending::SetSpeedLimits, r) => {
+                if let Err(e) = r {
+                    self.toast(ToastKind::Error, e.message().to_owned());
+                    self.request(RequestBody::GetSpeedLimits, Pending::SpeedLimits);
+                }
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
                 self.drives = drives.into_iter().map(as_shown).collect();
@@ -3556,13 +4112,57 @@ impl Model {
                 | Pending::Unmount(_)
                 | Pending::UnmountForRestore(_)
                 | Pending::Remove(_)
+                | Pending::Delete(_)
                 | Pending::ClearCache(_)
                 | Pending::SetStorage(..)
                 | Pending::Unlock(_)
                 | Pending::SetEncryption(..)
-                | Pending::ChangePassword(_)),
+                | Pending::ChangePassword(_)
+                | Pending::Recover(_)),
                 r,
             ) => self.on_drive_reply(p, r),
+            (Pending::RecoveryStatus(id), r) => self.on_recovery_status(id, r),
+            (Pending::SetRecovery(id), r) => self.on_recovery_change(id, r),
+            (Pending::KeyConfirmed, _) => {}
+            (Pending::DeleteInfo(id), r) => {
+                let unlock_at = self.now + DELETE_UNLOCK_AFTER;
+                if let Some(Dialog::DeleteDrive {
+                    drive,
+                    info,
+                    ready_at,
+                    error,
+                    ..
+                }) = &mut self.dialog
+                    && *drive == id
+                {
+                    match r {
+                        Ok(ResponseBody::DeleteDriveInfo {
+                            synced,
+                            unsent,
+                            linked_folders,
+                            ..
+                        }) => {
+                            *info = Some(DeleteInfo {
+                                synced,
+                                unsent,
+                                linked_folders,
+                            });
+                            // the 3 seconds start when the warnings are on the screen
+                            *ready_at = Some(unlock_at);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            // an older agent does not know the request
+                            *error = Some(match e {
+                                ReplyError::Server(e) if e.code == ErrorCode::BadRequest => {
+                                    "The running TeleFS is older than this window. Restart TeleFS and try again.".to_owned()
+                                }
+                                e => e.message().to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
             (Pending::DriveWriteBuffer(id, mb), r) => match r {
                 Ok(_) => {
                     if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
@@ -3703,6 +4303,12 @@ impl Model {
                     Err(e) => self.fail(&id, &e),
                 }
             }
+            (Pending::VersionSettings(id), r) => self.on_version_settings(id, r),
+            (Pending::SaveVersionSettings(id, settings), r) => {
+                self.on_version_settings_saved(id, settings, r);
+            }
+            (Pending::ListVersions(id, offset), r) => self.on_version_list(id, offset, r),
+            (Pending::ChangeVersion(id, restored), r) => self.on_version_changed(id, restored, r),
             (Pending::ListUnverified(id), r) => {
                 self.busy.remove(&Busy::Unverified(id.clone()));
                 match r {
@@ -4010,11 +4616,13 @@ impl Model {
             | Pending::Unmount(id)
             | Pending::UnmountForRestore(id)
             | Pending::Remove(id)
+            | Pending::Delete(id)
             | Pending::ClearCache(id)
             | Pending::SetStorage(id, ..)
             | Pending::Unlock(id)
             | Pending::SetEncryption(id, _)
-            | Pending::ChangePassword(id) => id.clone(),
+            | Pending::ChangePassword(id)
+            | Pending::Recover(id) => id.clone(),
             _ => return,
         };
         self.busy.remove(&Busy::Drive(id.clone()));
@@ -4051,11 +4659,12 @@ impl Model {
                     Pending::Unmount(_) => tf!("{} was unmounted.", name),
                     Pending::UnmountForRestore(_) => String::new(),
                     Pending::Remove(_) => {
-                        self.drives.retain(|d| d.id != id);
-                        self.transfers.remove(&id);
-                        self.unverified.remove(&id);
-                        self.trash.remove(&id);
+                        self.forget_drive(&id);
                         tf!("{} was removed from this PC.", name)
+                    }
+                    Pending::Delete(_) => {
+                        self.forget_drive(&id);
+                        tf!("{} was deleted.", name)
                     }
                     Pending::SetStorage(_, options) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
@@ -4080,6 +4689,10 @@ impl Model {
                         name
                     ),
                     Pending::ChangePassword(_) => tf!("The password of {} was changed.", name),
+                    Pending::Recover(_) => tf!(
+                        "{} has its new password. Telegram gets it with the drive's next backup.",
+                        name
+                    ),
                     _ => String::new(),
                 };
                 self.close_drive_dialog(&id);
@@ -4101,6 +4714,10 @@ impl Model {
         };
         // Errors of a dialog's request stay in the dialog; others go to the card and a toast.
         let in_dialog = match (&p, &mut self.dialog) {
+            (Pending::Delete(_), Some(Dialog::DeleteDrive { error, .. })) => {
+                *error = Some(err.message().to_owned());
+                true
+            }
             (Pending::Unlock(_), Some(Dialog::Unlock { error, .. })) => {
                 *error = Some(locked_or(&err, "Wrong password. Try again."));
                 true
@@ -4124,6 +4741,10 @@ impl Model {
                 *error = Some(locked_or(&err, "The current password is not right."));
                 true
             }
+            (Pending::Recover(_), Some(Dialog::Recover { error, .. })) => {
+                *error = Some(err.message().to_owned());
+                true
+            }
             (Pending::SetStorage(..), Some(Dialog::DriveSettings { error, .. })) => {
                 *error = Some(err.message().to_owned());
                 true
@@ -4137,6 +4758,13 @@ impl Model {
             }
             _ => false,
         };
+        // The password of a drive added from another device did not open it: it may be recovered.
+        if in_dialog
+            && matches!(p, Pending::SetEncryption(_, true))
+            && matches!(&err, ReplyError::Server(b) if b.code == ErrorCode::Locked)
+        {
+            self.ask_recovery(id.clone());
+        }
         if !in_dialog {
             self.close_drive_dialog(&id);
             self.fail(&id, &err);
@@ -4150,6 +4778,7 @@ impl Model {
         let matches = match &self.dialog {
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::DeleteDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
                 | Dialog::Trash { drive, .. }
                 | Dialog::KeepOffline { drive, .. }
@@ -4158,8 +4787,10 @@ impl Model {
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
                 | Dialog::DisableEncryption { drive }
-                | Dialog::ChangePassword { drive, .. },
+                | Dialog::ChangePassword { drive, .. }
+                | Dialog::Recover { drive, .. },
             ) => drive == id,
+            Some(Dialog::Versions(view)) => view.drive == id,
             _ => false,
         };
         if matches {

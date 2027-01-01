@@ -14,6 +14,7 @@ import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
 import uniffi.telefs_android_bridge.DriveKeyStore
+import uniffi.telefs_android_bridge.DriveLeftovers
 import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.Node
@@ -23,6 +24,9 @@ import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.StoreException
 import uniffi.telefs_android_bridge.SyncState
 import uniffi.telefs_android_bridge.TransferProgress
+import uniffi.telefs_android_bridge.VersionItem
+import uniffi.telefs_android_bridge.VersionSettings
+import uniffi.telefs_android_bridge.setSpeedLimits as limitSpeed
 
 /** The id of a drive's top folder. */
 private const val ROOT = 1uL
@@ -34,6 +38,9 @@ private const val CHUNK = 1 shl 20
 const val NEW_DRIVE_NAME = "TeleFS"
 
 private const val TRASH_FOLDER = ".Trash"
+
+/** The codes a set-up answers with before it publishes, or when the channel did not take it. */
+private val NOTHING_PUBLISHED = setOf("bad_password", "read_only", "key_unavailable", "wrong_state")
 
 /**
  * The drives of the signed-in account, over the bridge. Every call blocks, and most reach Telegram:
@@ -47,6 +54,10 @@ class BridgeRepository(
     private val showsTrashFolder: () -> Boolean = { true },
     private val kept: KeptStore? = null,
     private val halfCopies: HalfCopies = NoHalfCopies,
+    /** What a trusted phone keeps to set a new password; null offers no recovery. */
+    private val recoverySecrets: AndroidSecretStore? = null,
+    private val cancellations: () -> Cancellation = { Cancellation() },
+    override val proxies: ProxyAccess = NoProxy,
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
@@ -55,7 +66,10 @@ class BridgeRepository(
     /** Counts the opens asked for: a slow one that a newer one passed is dropped. */
     private val asked = AtomicInteger()
 
-    /** The list only grows, so a drive's place in it names it. */
+    /**
+     * A drive's place in the list names it. Removing one moves the later ones up, so whatever was
+     * read by place is read again.
+     */
     private fun listed(index: Int, record: DriveRecord) = Drive(index + 1, record.name, record.encrypted)
 
     override val drives: List<Drive> get() = registry.drives().mapIndexed(::listed)
@@ -63,6 +77,35 @@ class BridgeRepository(
     private fun added(record: DriveRecord) = drives[registry.drives().indexOfFirst { it.id == record.id }]
 
     override fun discover() = Cancellation().use { registry.discover(it) }
+
+    override fun driveShared(id: Int): Boolean =
+        Cancellation().use { registry.shared(registry.drives()[id - 1].id, it) }
+
+    override fun removeDrive(id: Int, forget: (String) -> Unit) = takeOff(id, forget, registry::removeFromPhone)
+
+    override fun deleteDrive(id: Int, forget: (String) -> Unit) = takeOff(id, forget, registry::deleteEverywhere)
+
+    private fun takeOff(id: Int, forget: (String) -> Unit, how: (String, DriveLeftovers, Cancellation) -> Unit) {
+        val record = registry.drives()[id - 1].id
+        Cancellation().use { how(record, leftovers(forget), it) }
+        // Other apps list the drives: once more, now that it is off the list.
+        onOpen(open)
+    }
+
+    override fun finishRemovals(forget: (String) -> Unit) = registry.finishRemovals(leftovers(forget))
+
+    private fun leftovers(forget: (String) -> Unit) = object : DriveLeftovers {
+        override fun remove(driveId: String) = try {
+            // Closed first, with any opening of it still on its way.
+            if (claim() == driveId) close()
+            passwords?.remove(driveId)
+            (keys as? DriveKeys)?.remove(driveId)
+            forget(driveId)
+        } catch (_: Exception) {
+            // The bridge takes only its own error from a callback.
+            throw StoreException.Failed()
+        }
+    }
 
     override fun adopt(channelId: Long): Drive = try {
         added(Cancellation().use { registry.adopt(channelId, it) })
@@ -150,7 +193,7 @@ class BridgeRepository(
 
     // Read together: an opening landing in between would leave one drive's volume under the other's name.
     override fun held(): Repository = synchronized(asked) {
-        BridgeRepository(registry, keys, passwords, showsTrashFolder, kept, halfCopies).also {
+        BridgeRepository(registry, keys, passwords, showsTrashFolder, kept, halfCopies, recoverySecrets).also {
             it.open = open
             it.openId = openId
         }
@@ -380,8 +423,119 @@ class BridgeRepository(
 
     override fun setReadCacheLimit(bytes: Long) = registry.setReadCacheLimit(bytes.toULong())
 
+    override fun setSpeedLimits(upload: Long, download: Long) = limitSpeed(upload.toULong(), download.toULong())
+
     override fun clearReadCache() {
         registry.clearReadCache()
+    }
+
+    override val keepsVersions get() = true
+
+    override fun versionRules() = drive().versionRules().let {
+        VersionRules(
+            it.on, it.perFile.toInt(), it.minutesApart.toInt(), it.days.toInt(), it.maxBytes?.toLong(),
+            it.folders.map(ULong::toInt), it.ignored.toSet(), it.countRenames,
+        )
+    }
+
+    override fun setVersionRules(rules: VersionRules) = drive().setVersionRules(
+        VersionSettings(
+            rules.on, rules.perFile.toUInt(), rules.minutesApart.toUInt(), rules.days.toUInt(),
+            rules.maxBytes?.toULong(), rules.folders.map { it.toULong() }, rules.ignored.toList(), rules.countRenames,
+        ),
+    )
+
+    private fun version(item: VersionItem) =
+        Version(item.id.toInt(), item.name, item.path, item.size.toLong(), item.savedMs, item.change)
+
+    override fun versions(file: Int) = drive().versions(file.toULong()).map(::version)
+
+    override fun allVersions() = drive().allVersions().map(::version)
+
+    override fun restoreVersion(version: Int) {
+        drive().restoreVersion(version.toULong())
+    }
+
+    override fun deleteVersion(version: Int) = drive().deleteVersion(version.toULong())
+
+    override val recoversPasswords get() = recoverySecrets != null
+
+    /** The recovery calls on their way, for [cancelRecovery]. */
+    private val recovering = mutableSetOf<Cancellation>()
+
+    private fun <T> recoveryCall(drive: Int, work: (String, AndroidSecretStore, Cancellation) -> T): T {
+        val secrets = recoverySecrets ?: throw UnsupportedOperationException()
+        val id = registry.drives()[drive - 1].id
+        return cancellations().use { cancel ->
+            synchronized(recovering) { recovering += cancel }
+            try {
+                work(id, secrets, cancel)
+            } finally {
+                synchronized(recovering) { recovering -= cancel }
+            }
+        }
+    }
+
+    override fun cancelRecovery() = synchronized(recovering) { recovering.forEach { it.cancel() } }
+
+    private fun mark(drive: String) = "unseen:$drive"
+
+    /**
+     * Around a call that may make a key. The engine publishes it before answering, so that it is
+     * marked as not seen first: the app may die before the person sees it.
+     */
+    private fun <T : String?> makingKey(secrets: AndroidSecretStore, drive: String, make: () -> T): T {
+        val before = secrets.get(mark(drive)) != null
+        secrets.put(mark(drive), byteArrayOf(1))
+        val key = try {
+            make()
+        } catch (failure: BridgeException.Failed) {
+            // These are said before anything is published; after another, the channel may have the key.
+            if (!before && failure.code in NOTHING_PUBLISHED) secrets.remove(mark(drive))
+            throw failure
+        }
+        if (key == null && !before) secrets.remove(mark(drive))
+        return key
+    }
+
+    override fun recovery(drive: Int): Recovery = recoveryCall(drive) { id, secrets, cancel ->
+        val now = registry.recovery(id, secrets, cancel)
+        // A mark that cannot be read counts: better a key made again than one trusted unseen.
+        val unseen = runCatching { secrets.get(mark(id)) != null }.getOrDefault(true)
+        Recovery(now.key, now.thisPhone, now.both, unseen)
+    }
+
+    override fun newRecoveryKey(drive: Int, password: String) = recoveryCall(drive) { id, secrets, cancel ->
+        makingKey(secrets, id) { registry.newRecoveryKey(id, password, keys, secrets, cancel) }
+    }
+
+    override fun confirmRecoveryKey(drive: Int) {
+        recoverySecrets?.remove(mark(registry.drives()[drive - 1].id))
+    }
+
+    override fun trustThisPhone(drive: Int, password: String, on: Boolean) = recoveryCall(drive) { id, secrets, cancel ->
+        registry.trustThisPhone(id, password, on, keys, secrets, cancel)
+    }
+
+    override fun requireBoth(drive: Int, password: String, on: Boolean) = recoveryCall(drive) { id, secrets, cancel ->
+        makingKey(secrets, id) { registry.requireBoth(id, password, on, keys, secrets, cancel) }
+    }
+
+    override fun removeRecoveryKey(drive: Int, password: String) = recoveryCall(drive) { id, secrets, cancel ->
+        registry.removeRecoveryKey(id, password, keys, cancel)
+        secrets.remove(mark(id))
+    }
+
+    /** Counts sign-outs: a password recovered before one is not remembered after it. */
+    private val forgotten = AtomicInteger()
+
+    override fun recover(drive: Int, key: String?, newPassword: String) = recoveryCall(drive) { id, secrets, cancel ->
+        val before = forgotten.get()
+        // Before the engine saves the new one: opening with the old one would take back the key a PC publishes.
+        passwords?.remove(id)
+        val posted = registry.recover(id, key, newPassword, keys, secrets, cancel)
+        synchronized(forgotten) { if (forgotten.get() == before) passwords?.put(id, newPassword) }
+        posted
     }
 
     override var asksDrivePassword: Boolean
@@ -404,7 +558,10 @@ class BridgeRepository(
     override suspend fun discard(parent: Int?, name: String) = drive().discardImport(node(parent), name)
 
     override fun forget() {
-        forgetPasswords()
+        synchronized(forgotten) {
+            forgotten.incrementAndGet()
+            forgetPasswords()
+        }
         registry.forget()
     }
 
@@ -458,6 +615,12 @@ class DriveKeys(private val dir: File) : DriveKeyStore {
             it.fd.sync()
         }
         if (!aside.renameTo(File(dir, driveId))) throw IOException("rename")
+    }
+
+    fun remove(driveId: String) {
+        for (file in listOf(File(dir, driveId), File(dir, "$driveId.new"))) {
+            if (!file.delete() && file.exists()) throw IOException("delete")
+        }
     }
 
     /** The bridge takes only its own error from a callback. */

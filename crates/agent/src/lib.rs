@@ -10,7 +10,9 @@ mod listing;
 mod localday;
 pub mod logging;
 pub mod mounter;
+pub mod proxy;
 pub mod schedule;
 pub mod snapshots;
+mod speed;
 
 pub use agent::{Agent, AgentDeps, Timings};

@@ -261,6 +261,7 @@ mod tests {
         let known: HashSet<&str> = pt_entries().map(|(en, _)| en).collect();
         let missing: Vec<String> = [
             include_str!("../../agent/src/agent.rs"),
+            include_str!("../../agent/src/agent/recovery.rs"),
             include_str!("../../agent/src/drive.rs"),
             include_str!("../../agent/src/mounter.rs"),
         ]
@@ -410,6 +411,9 @@ mod tests {
             ("startup.rs", include_str!("startup.rs")),
             ("worker.rs", include_str!("worker.rs")),
             ("uploads.rs", include_str!("uploads.rs")),
+            ("view/versions.rs", include_str!("view/versions.rs")),
+            ("model/versions.rs", include_str!("model/versions.rs")),
+            ("proxy.rs", include_str!("proxy.rs")),
         ];
         let mut missing = Vec::new();
         let mut visible = Vec::new();
@@ -456,6 +460,18 @@ mod tests {
             (
                 "agent.rs",
                 include_str!("../../agent/src/agent.rs"),
+                "err(",
+                true,
+            ),
+            (
+                "recovery.rs",
+                include_str!("../../agent/src/agent/recovery.rs"),
+                "err(",
+                true,
+            ),
+            (
+                "versions.rs",
+                include_str!("../../agent/src/agent/versions.rs"),
                 "err(",
                 true,
             ),

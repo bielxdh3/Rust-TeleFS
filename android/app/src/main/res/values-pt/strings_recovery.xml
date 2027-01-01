@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recovery_title">Recuperação de senha</string>
+    <string name="recovery_key">Chave de recuperação</string>
+    <string name="recovery_new_key">Nova chave de recuperação</string>
+    <string name="recovery_new_key_warning">A chave atual deixa de funcionar.</string>
+    <string name="recovery_remove_warning">A chave que você anotou deixa de funcionar.</string>
+    <string name="recovery_phone">Confiar neste celular</string>
+    <string name="recovery_both">Exigir os dois</string>
+    <string name="recovery_both_warning">Perder qualquer um dos dois, a chave ou este celular, perde tudo.</string>
+    <string name="recovery_confirm">Confirmar</string>
+    <string name="recovery_key_title">Sua chave de recuperação</string>
+    <string name="recovery_copy">Copiar</string>
+    <string name="recovery_written">Anotei a chave</string>
+    <string name="recovery_done">Concluir</string>
+    <string name="recovery_forgot">Esqueceu a senha?</string>
+    <string name="recovery_recover_title">Criar uma nova senha</string>
+    <string name="recovery_key_optional">Chave de recuperação (opcional neste celular)</string>
+    <string name="recovery_recover">Salvar nova senha</string>
+    <string name="recovery_missing">Digite a chave de recuperação.</string>
+    <string name="recovery_wrong">Chave de recuperação errada.</string>
+    <string name="recovery_failed">Não foi possível. Tente de novo.</string>
+    <string name="recovery_mistyped">Essa chave foi digitada errada.</string>
+    <string name="recovery_nothing_here">Este celular não tem o que é preciso para recuperar.</string>
+    <string name="recovery_not_set">Este drive não tem chave de recuperação.</string>
+    <string name="recovery_damaged">Os dados de recuperação estão danificados.</string>
+    <string name="recovery_other_device">Só o aparelho que publica este drive pode mudar isto.</string>
+    <string name="recovery_uploading">Espere os envios terminarem.</string>
+    <string name="recovery_unseen">A última chave de recuperação não foi confirmada. Crie uma nova.</string>
+    <string name="recovery_only_here">Por enquanto a nova senha só vale neste celular.</string>
+</resources>

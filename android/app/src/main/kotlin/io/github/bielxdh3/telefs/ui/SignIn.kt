@@ -416,10 +416,12 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
     hint?.let {
         Text(stringResource(R.string.password_hint, it), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+    ForgotPassword(model, state)
     AboveKeyboard { MainButton(stringResource(R.string.unlock), unlock) }
 }
 
 @Composable
 fun ConnectionError(model: AppModel) = Problem(Icons.close, stringResource(R.string.no_connection), logo = true) {
     MainButton(stringResource(R.string.retry), model::retryConnection)
+    ProxyAdvice(model)
 }

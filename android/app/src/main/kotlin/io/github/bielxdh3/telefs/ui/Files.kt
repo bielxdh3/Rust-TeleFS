@@ -84,6 +84,7 @@ import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.NEW_DRIVE_NAME
 import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.archive
 import io.github.bielxdh3.telefs.fileKind
 import io.github.bielxdh3.telefs.filesIn
 import io.github.bielxdh3.telefs.formatSize
@@ -230,7 +231,10 @@ private fun Found(model: AppModel, state: AppState) {
     }
     if (state.searchFailed) {
         Text(stringResource(R.string.drive_search_failed), said, color = MaterialTheme.colorScheme.error)
-        Column(Modifier.padding(horizontal = 16.dp)) { OutlineButton(stringResource(R.string.retry), model::discover) }
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            OutlineButton(stringResource(R.string.retry), model::discover)
+            ProxyAdvice(model)
+        }
     }
     if (state.found.isEmpty()) return
     Section(stringResource(R.string.drive_found))
@@ -358,6 +362,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             Title("${state.selected.size}", Modifier.weight(1f))
             if (!state.demo) ZipButton { zipping = true }
             IconButton({ movingChosen = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+            IconButton({ model.archive(state.selected) }) { Icon(Icons.archive, stringResource(R.string.archive)) }
             IconButton({ deletingChosen = true }) { Icon(Icons.trash, stringResource(R.string.delete_confirm)) }
         } else Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.folder != null) {
@@ -385,6 +390,9 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 if (!state.readOnly) {
                     IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
                     IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+                    IconButton({ model.archive(setOf(state.folder!!.id)) }) {
+                        Icon(Icons.archive, stringResource(R.string.archive))
+                    }
                     IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
                 }
             }
@@ -645,7 +653,7 @@ fun PhotoTile(
 fun RowIcon(icon: ImageVector) = Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
 
 @Composable
-private fun KeepFolder(model: AppModel, state: AppState, folder: Int) {
+internal fun KeepFolder(model: AppModel, state: AppState, folder: Int) {
     var warning by rememberSaveable { mutableStateOf(false) }
     if (warning) {
         ConfirmDialog(

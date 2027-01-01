@@ -34,6 +34,10 @@ impl Paths {
         self.root.join("ui-settings.json")
     }
 
+    pub fn speed_limits_file(&self) -> PathBuf {
+        self.root.join("speed-limits.json")
+    }
+
     pub fn imported_chats_file(&self) -> PathBuf {
         self.root.join("imported-chats.json")
     }

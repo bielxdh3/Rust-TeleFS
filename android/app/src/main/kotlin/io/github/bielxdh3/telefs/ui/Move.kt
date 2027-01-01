@@ -18,10 +18,12 @@ import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.archived
 
 /** Every folder [entry] can go to, each by its path; the top of the drive is null. */
 private fun targets(state: AppState, entry: Entry, top: String): List<Pair<Int?, String>> {
-    val folders = state.entries.filter { it.isFolder }
+    val away = archived(state.entries)
+    val folders = state.entries.filter { it.isFolder && it.id !in away }
     fun chain(folder: Entry) = generateSequence(folder) { at -> folders.find { it.id == at.parent } }.toList()
     val inside = folders.map(::chain).filterNot { path -> path.any { it.id == entry.id } }
         .map { path -> path.first().id to path.asReversed().joinToString(" / ") { it.name } }
@@ -32,7 +34,8 @@ private fun targets(state: AppState, entry: Entry, top: String): List<Pair<Int?,
 /** Where several chosen items can go: any folder that is none of them nor inside one. */
 @Composable
 fun MoveSelectedDialog(state: AppState, onMove: (Int?) -> Unit, onClose: () -> Unit) {
-    val folders = state.entries.filter { it.isFolder }
+    val away = archived(state.entries)
+    val folders = state.entries.filter { it.isFolder && it.id !in away }
     fun chain(folder: Entry) = generateSequence(folder) { at -> folders.find { it.id == at.parent } }.toList()
     val inside = folders.map(::chain).filterNot { path -> path.any { it.id in state.selected } }
         .map { path -> path.first().id to path.asReversed().joinToString(" / ") { it.name } }

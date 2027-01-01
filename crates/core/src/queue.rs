@@ -76,10 +76,8 @@ pub struct QueueStats {
     pub obsolete_parts: u64,
 }
 
-/// Longest time one upload attempt may hold its slot. A cut attempt is retried with backoff
-/// like any transient failure; the parts it already recorded stay recorded.
-/// shortcut: one fixed budget for every attempt, so a part slower than this never completes;
-/// budget per part once links that slow are in use.
+/// Longest time one upload attempt may go without moving anything. A cut attempt is retried with
+/// backoff like any transient failure; the parts it already recorded stay recorded.
 pub const ATTEMPT_BUDGET: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Copy)]
@@ -196,6 +194,16 @@ impl Queue {
                 "dirty cache entry has no upload job".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// A part reached the remote for the first time: the job is getting somewhere, so its
+    /// failures start over.
+    pub(crate) fn progressed_tx(c: &Connection, node: NodeId) -> Result<()> {
+        c.execute(
+            "UPDATE upload_jobs SET attempts = 0 WHERE node = ?1",
+            [node as i64],
+        )?;
         Ok(())
     }
 

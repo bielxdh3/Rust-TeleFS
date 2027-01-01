@@ -81,6 +81,8 @@ pub struct UiPrefs {
     pub logs_cleared: Vec<(String, String)>,
     /// Show a Windows notification when an upload fails.
     pub notify_upload_failures: bool,
+    /// Drives whose version list shows how many bytes each version gained or lost.
+    pub versions_show_change: std::collections::BTreeSet<String>,
 }
 
 impl Default for UiPrefs {
@@ -103,6 +105,7 @@ impl Default for UiPrefs {
             ),
             logs_cleared: Vec::new(),
             notify_upload_failures: true,
+            versions_show_change: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -215,6 +218,20 @@ impl PrefsFile {
     pub fn set_trash_folder(&self, on: bool) -> std::io::Result<()> {
         set_marker(
             &self.marker(telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE),
+            !on,
+        )
+    }
+
+    /// Whether the earlier versions are also a folder in the drive (on unless switched off).
+    pub fn versions_folder(&self) -> bool {
+        !self
+            .marker(telefs_ipc::data_dir::HIDE_VERSIONS_FOLDER_FILE)
+            .is_file()
+    }
+
+    pub fn set_versions_folder(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::HIDE_VERSIONS_FOLDER_FILE),
             !on,
         )
     }
@@ -384,6 +401,7 @@ mod tests {
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
             logs_cleared: Vec::new(),
             notify_upload_failures: false,
+            versions_show_change: ["d1".to_owned()].into(),
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
@@ -587,6 +605,19 @@ mod tests {
         assert!(file.path().with_file_name("skip-upload-check").is_file());
         file.set_verify_uploads(true).unwrap();
         assert!(file.verify_uploads());
+    }
+
+    #[test]
+    fn the_versions_folder_is_shown_until_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.versions_folder(), "shown by default");
+        file.set_versions_folder(false).unwrap();
+        assert!(!PrefsFile::new(file.path()).versions_folder());
+        assert!(file.path().with_file_name("hide-versions-folder").is_file());
+        assert!(file.trash_folder(), "the recycle bin keeps its own choice");
+        file.set_versions_folder(true).unwrap();
+        assert!(file.versions_folder());
     }
 
     #[test]

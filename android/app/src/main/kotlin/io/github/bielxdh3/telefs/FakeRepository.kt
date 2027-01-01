@@ -50,6 +50,21 @@ interface Repository {
 
     fun renameDrive(id: Int, name: String): Unit = throw UnsupportedOperationException()
 
+    /** Whether other devices have drive [id] too. Asks Telegram: not for the main thread. */
+    fun driveShared(id: Int): Boolean = false
+
+    /** Finishes the removals the app died in; [forget] is as in [removeDrive]. */
+    fun finishRemovals(forget: (String) -> Unit) = Unit
+
+    /**
+     * Takes drive [id] off this phone; Telegram keeps it. [forget] gets its key, once it is going,
+     * to drop what the app keeps of it. Asks Telegram: not for the main thread.
+     */
+    fun removeDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
+
+    /** The same, deleting it from Telegram first. There is no undo. */
+    fun deleteDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
+
     /** Whether the open drive's channel has everything changed here. */
     fun upToDate(): Boolean = false
 
@@ -113,6 +128,11 @@ interface Repository {
 
     fun clearReadCache() = Unit
 
+    /** Bytes per second each way for all drives together; 0 is no limit. */
+    fun setSpeedLimits(upload: Long, download: Long) = Unit
+
+    val proxies: ProxyAccess get() = NoProxy
+
     /** Whether an encrypted drive's password is asked again after the app restarts. */
     var asksDrivePassword: Boolean
         get() = true
@@ -138,6 +158,51 @@ interface Repository {
 
     /** Signing out: forget the open drive. */
     fun close() = Unit
+
+    /** False until the engine is connected: the screens then offer nothing about versions. */
+    val keepsVersions: Boolean get() = false
+
+    fun versionRules(): VersionRules = VersionRules()
+
+    fun setVersionRules(rules: VersionRules): Unit = throw UnsupportedOperationException()
+
+    /** Newest first. */
+    fun versions(file: Int): List<Version> = emptyList()
+
+    /** Shown beside the recycle bin. */
+    fun allVersions(): List<Version> = emptyList()
+
+    /** Today's content becomes a version. */
+    fun restoreVersion(version: Int): Unit = throw UnsupportedOperationException()
+
+    fun deleteVersion(version: Int): Unit = throw UnsupportedOperationException()
+
+    /** False until the engine is connected: the screens then offer nothing about recovery. */
+    val recoversPasswords: Boolean get() = false
+
+    fun recovery(drive: Int): Recovery = Recovery()
+
+    /** Turns the recovery key on and returns it, to be shown once. Replaces an earlier one. */
+    fun newRecoveryKey(drive: Int, password: String): String = throw UnsupportedOperationException()
+
+    fun trustThisPhone(drive: Int, password: String, on: Boolean): Unit = throw UnsupportedOperationException()
+
+    /** A new key when it had to change. */
+    fun requireBoth(drive: Int, password: String, on: Boolean): String? = throw UnsupportedOperationException()
+
+    fun removeRecoveryKey(drive: Int, password: String): Unit = throw UnsupportedOperationException()
+
+    /**
+     * Sets a new password without the old one. [key] is null when this phone alone is enough.
+     * False when the new password is only on this phone so far.
+     */
+    fun recover(drive: Int, key: String?, newPassword: String): Boolean = throw UnsupportedOperationException()
+
+    /** The person wrote down the key that was just made. */
+    fun confirmRecoveryKey(drive: Int) = Unit
+
+    /** Stops the recovery calls on their way. */
+    fun cancelRecovery() = Unit
 }
 
 /** Invented data held in memory, standing in for the Telegram bridge. */
@@ -152,8 +217,35 @@ class FakeRepository(
 
     override fun adopt(channelId: Long) = Drive(3, "TeleFS - Casa").also { listed += it }
     override val demo = true
+
+    override fun removeDrive(id: Int, forget: (String) -> Unit) {
+        listed.removeAll { it.id == id }
+    }
+
+    override fun deleteDrive(id: Int, forget: (String) -> Unit) = removeDrive(id, forget)
     override val account = Account("Marina Alves", "+55 11 9••••-4321")
     override val passwordHint = "nome do primeiro cachorro"
+
+    private val earlier = FakeVersions()
+    override val keepsVersions = true
+    override fun versionRules() = earlier.rules
+    override fun setVersionRules(rules: VersionRules) {
+        earlier.rules = rules
+    }
+    override fun versions(file: Int) = earlier.of(file)
+    override fun allVersions() = earlier.all()
+    override fun restoreVersion(version: Int) = earlier.restore(version) { file -> entries.first { it.id == file }.size }
+    override fun deleteVersion(version: Int) = earlier.delete(version)
+
+    private val recovering = FakeRecovery()
+    override val recoversPasswords = true
+    override fun recovery(drive: Int) = recovering.of(drive)
+    override fun newRecoveryKey(drive: Int, password: String) = recovering.newKey(drive, password)
+    override fun trustThisPhone(drive: Int, password: String, on: Boolean) = recovering.trust(drive, password, on)
+    override fun requireBoth(drive: Int, password: String, on: Boolean) = recovering.requireBoth(drive, password, on)
+    override fun removeRecoveryKey(drive: Int, password: String) = recovering.removeKey(drive, password)
+    override fun recover(drive: Int, key: String?, newPassword: String) = recovering.recover(drive, key, newPassword)
+    override fun confirmRecoveryKey(drive: Int) = recovering.confirm(drive)
 
     override val entries: List<Entry> = listOf(
         folder(1, "Fotos", null),

@@ -29,6 +29,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.res.pluralStringResource
+import android.os.Build
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -60,9 +65,15 @@ import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.FileNote
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.archive
+import io.github.bielxdh3.telefs.archiveRoot
+import io.github.bielxdh3.telefs.archived
+import io.github.bielxdh3.telefs.deleteArchived
+import io.github.bielxdh3.telefs.putBack
 import io.github.bielxdh3.telefs.extensionLabel
 import io.github.bielxdh3.telefs.fileKind
 import io.github.bielxdh3.telefs.formatSize
+import io.github.bielxdh3.telefs.isImage
 
 /** An invented, flat landscape standing in for a photo's own thumbnail. */
 @Composable
@@ -154,6 +165,9 @@ fun FileScreen(model: AppModel, state: AppState) {
     var warning by rememberSaveable { mutableStateOf(false) }
     var extracting by rememberSaveable { mutableStateOf(false) }
     if (extracting) ZipChooser(model, file) { extracting = false }
+    val held = file.id in archived(state.entries)
+    var details by rememberSaveable { mutableStateOf(false) }
+    if (details) DetailsDialog(state, file) { details = false }
     if (warning) {
         ConfirmDialog(
             stringResource(R.string.keep_offline),
@@ -181,7 +195,7 @@ fun FileScreen(model: AppModel, state: AppState) {
                     MainButton(stringResource(R.string.delete_file_keep), { deleting = false })
                     OutlineButton(
                         stringResource(R.string.delete_confirm),
-                        { model.deleteFile(file.id) },
+                        { if (held) model.deleteArchived(file.id) else model.deleteFile(file.id) },
                         MaterialTheme.colorScheme.error,
                     )
                 }
@@ -200,10 +214,24 @@ fun FileScreen(model: AppModel, state: AppState) {
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
-            StarButton(model, state, file.id)
+            if (!held) StarButton(model, state, file.id)
+            VersionsButton(model, state, file)
+            if (available && isImage(file.name)) {
+                IconButton(model::copyImage) { Icon(Icons.copy, stringResource(R.string.copy_image)) }
+            }
+            IconButton({ details = true }) { Icon(Icons.info, stringResource(R.string.file_details)) }
             if (!state.readOnly) {
-                IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
-                IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+                if (held) {
+                    IconButton({ model.putBack(file.id) }) {
+                        Icon(Icons.unarchive, stringResource(R.string.archive_put_back))
+                    }
+                } else {
+                    IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
+                    IconButton({ moving = true }) { Icon(Icons.move, stringResource(R.string.move)) }
+                    IconButton({ model.archive(setOf(file.id)) }) {
+                        Icon(Icons.archive, stringResource(R.string.archive))
+                    }
+                }
                 IconButton({ deleting = true }) { Icon(Icons.trash, stringResource(R.string.delete_file)) }
             }
         }
@@ -241,39 +269,11 @@ fun FileScreen(model: AppModel, state: AppState) {
             }
             // Both are samples: the app reads no picture or page from a real file yet.
             if (state.demo) Preview(file)
-            listOfNotNull(state.saveNote, state.handOutNote).forEach {
-                Text(
-                    stringResource(
-                        when (it) {
-                            FileNote.Downloaded -> R.string.note_downloaded
-                            FileNote.SaveFailed -> R.string.note_save_failed
-                            FileNote.SaveOccupied -> R.string.note_save_occupied
-                            FileNote.ShareFailed -> R.string.note_share_failed
-                            FileNote.OpenFailed -> R.string.note_open_failed
-                            FileNote.KeepFailed -> R.string.note_keep_failed
-                        },
-                    ),
-                    Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                    color = if (it == FileNote.Downloaded) muted else MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
+            listOfNotNull(state.saveNote, state.handOutNote).forEach { FileNoteText(it) }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                val parent = state.entries.find { it.id == file.parent }?.name
-                val drive = stringResource(R.string.my_drive)
-                Fact(R.string.fact_folder, if (parent == null) drive else "$drive / $parent")
-                val kind = fileKind(file.name)
-                Fact(
-                    R.string.fact_type,
-                    when (kind) {
-                        FileKind.Image -> stringResource(R.string.type_image, if (file.name.endsWith(".png", true)) "PNG" else "JPEG")
-                        FileKind.Pdf -> stringResource(R.string.type_pdf)
-                        FileKind.Sheet -> stringResource(R.string.type_sheet)
-                        FileKind.Video -> stringResource(R.string.type_video)
-                        FileKind.Other -> stringResource(R.string.type_other)
-                    },
-                )
-                if (state.demo && kind == FileKind.Image) Fact(R.string.fact_size_px, "4000 × 3000")
+                Fact(R.string.fact_folder, folderName(state, file))
+                Fact(R.string.fact_type, typeName(file.name))
+                if (state.demo && fileKind(file.name) == FileKind.Image) Fact(R.string.fact_size_px, "4000 × 3000")
                 Fact(
                     R.string.on_phone,
                     stringResource(
@@ -287,6 +287,85 @@ fun FileScreen(model: AppModel, state: AppState) {
             }
         }
     }
+}
+
+/** What became of the last save, share, open or copy. */
+@Composable
+internal fun FileNoteText(note: FileNote) {
+    // Android 13 and later shows its own notice of a copy.
+    if (note == FileNote.Copied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+    Text(
+        stringResource(
+            when (note) {
+                FileNote.Downloaded -> R.string.note_downloaded
+                FileNote.SaveFailed -> R.string.note_save_failed
+                FileNote.SaveOccupied -> R.string.note_save_occupied
+                FileNote.ShareFailed -> R.string.note_share_failed
+                FileNote.OpenFailed -> R.string.note_open_failed
+                FileNote.KeepFailed -> R.string.note_keep_failed
+                FileNote.Copied -> R.string.note_copied
+                FileNote.CopyFailed -> R.string.note_copy_failed
+            },
+        ),
+        Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        color = if (note == FileNote.Downloaded || note == FileNote.Copied) {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        } else {
+            MaterialTheme.colorScheme.error
+        },
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
+private fun folderName(state: AppState, file: Entry): String {
+    // The archive's own folder is not named: the screen's name stands for it.
+    val top = archiveRoot(state.entries)?.id
+    val parent = state.entries.find { it.id == file.parent && it.id != top }?.name
+    val drive = stringResource(if (file.id in archived(state.entries)) R.string.archive_title else R.string.my_drive)
+    return if (parent == null) drive else "$drive / $parent"
+}
+
+@Composable
+private fun typeName(name: String): String {
+    if (isImage(name)) {
+        val format = name.substringAfterLast('.').uppercase()
+        return stringResource(R.string.type_image, if (format == "JPG") "JPEG" else format)
+    }
+    return stringResource(
+        when (fileKind(name)) {
+            FileKind.Pdf -> R.string.type_pdf
+            FileKind.Sheet -> R.string.type_sheet
+            FileKind.Video -> R.string.type_video
+            FileKind.Image, FileKind.Other -> R.string.type_other
+        },
+    )
+}
+
+@Composable
+private fun DetailsDialog(state: AppState, file: Entry, onClose: () -> Unit) {
+    val locale = LocalConfiguration.current.locales[0]
+    AlertDialog(
+        onDismissRequest = onClose,
+        shape = RoundedCornerShape(16.dp),
+        title = { Text(stringResource(R.string.file_details)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                val bytes = pluralStringResource(
+                    R.plurals.size_in_bytes,
+                    file.size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                    formatSize(file.size, locale),
+                    String.format(locale, "%,d", file.size),
+                )
+                Fact(R.string.fact_size, bytes)
+                val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).withLocale(locale).format(file.modified)
+                Fact(R.string.fact_date, date)
+                Fact(R.string.fact_type, typeName(file.name))
+                Fact(R.string.fact_folder, folderName(state, file))
+            }
+        },
+        confirmButton = { TextButton(onClose) { Text(stringResource(R.string.close)) } },
+    )
 }
 
 @Composable

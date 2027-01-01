@@ -97,7 +97,7 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
         Screen::Welcome => render_welcome(ui, model, &mut actions),
         Screen::Connecting => render_connection(ui, model, &mut actions, false),
         Screen::Offline => render_connection(ui, model, &mut actions, true),
-        Screen::Loading => render_loading(ui),
+        Screen::Loading => render_loading(ui, model, &mut actions),
         Screen::Login(step) => render_login(ui, model, cache, step, &mut actions),
         Screen::Main => {
             // not behind a dialog: it belongs to the screen it was opened on
@@ -439,12 +439,22 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
     });
 }
 
-fn render_loading(ui: &mut egui::Ui) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.32).max(32.0));
-        ui.add(egui::Spinner::new());
-        ui.add_space(theme::space::M);
-        widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+fn render_loading(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    // a saved login waits here while Telegram cannot be reached: the proxy is set from here
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.32).max(32.0));
+            ui.add(egui::Spinner::new());
+            ui.add_space(theme::space::M);
+            widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+            ui.add_space(theme::space::L);
+            ui.scope(|ui| {
+                ui.set_max_width(640.0);
+                if !crate::proxy::panel(ui, model, actions) {
+                    crate::proxy::link(ui, model, actions);
+                }
+            });
+        });
     });
 }
 
@@ -455,8 +465,21 @@ fn render_login(
     step: LoginStep,
     actions: &mut Vec<Action>,
 ) {
+    // with the proxy recommendation, or its card, taller than the smallest window
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        login_page(ui, model, cache, step, actions);
+    });
+}
+
+fn login_page(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    cache: &ViewCache,
+    step: LoginStep,
+    actions: &mut Vec<Action>,
+) {
     ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.08).max(20.0));
+        ui.add_space((ui.ctx().content_rect().height() * 0.08).max(20.0));
         widgets::brand_mark(ui, 56.0);
         ui.add_space(theme::space::M);
         widgets::title(ui, "Connect your Telegram account", 26.0);
@@ -464,6 +487,11 @@ fn render_login(
 
         ui.scope(|ui| {
             ui.set_max_width(640.0);
+            if model.proxy_panel && model.proxy.is_some() {
+                crate::proxy::panel(ui, model, actions);
+                return;
+            }
+            crate::proxy::recommend(ui, model, actions);
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     let qr_selected = model.login.method == LoginMethod::Qr;
@@ -483,6 +511,8 @@ fn render_login(
                     LoginStep::Password { hint } => render_password_step(ui, model, hint, actions),
                 }
             });
+            ui.add_space(theme::space::M);
+            crate::proxy::link(ui, model, actions);
         });
     });
 }
@@ -825,6 +855,10 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                 restore_outcome_banner(ui);
             }
             lost_files_banners(ui, model, actions);
+            if model.telegram_unreachable && model.page != Page::Settings {
+                ui.add_space(theme::space::S);
+                crate::proxy::recommend(ui, model, actions);
+            }
             ui.add_space(theme::space::S);
             let content_height = ui.available_height();
             ui.horizontal(|ui| {
@@ -1239,6 +1273,8 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
+mod versions;
+
 /// Technical settings, closed until asked for.
 fn advanced(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     // a fixed id: a change of language must not close an open section
@@ -1261,6 +1297,10 @@ fn number_box(
     let draft = ui.data(|data| data.get_temp::<String>(id));
     let mut text = draft.unwrap_or_else(|| format::localized(&format!("{value:.decimals$}")));
     let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(56.0));
+    // a whole number takes digits only, so "1.000" is a thousand and not one
+    if decimals == 0 {
+        text.retain(|c| c.is_ascii_digit());
+    }
     let typed = text.trim().replace(',', ".").parse::<f64>().ok();
     let new = match typed {
         Some(typed) if response.lost_focus() => typed.clamp(*range.start(), *range.end()),
@@ -1538,6 +1578,19 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 {
                     actions.push(Action::AskChangePassword(id.clone()));
                 }
+                // set up on a mounted drive: this PC publishes it with the drive's file list
+                if drive.state == DriveState::Mounted
+                    && widgets::button(
+                        ui,
+                        widgets::Kind::Secondary,
+                        Some(widgets::icon::SHIELD),
+                        "Password recovery",
+                        !busy,
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::AskRecovery(id.clone()));
+                }
                 if widgets::button(
                     ui,
                     widgets::Kind::Ghost,
@@ -1572,6 +1625,18 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             {
                 actions.push(Action::OpenTrash(id.clone()));
             }
+            if drive.state == DriveState::Mounted
+                && widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::DOCUMENT),
+                    "Versions",
+                    !busy,
+                )
+                .clicked()
+            {
+                actions.push(Action::OpenVersions(id.clone()));
+            }
             if widgets::button(
                 ui,
                 widgets::Kind::Danger,
@@ -1582,6 +1647,17 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             .clicked()
             {
                 actions.push(Action::AskRemove(id.clone()));
+            }
+            if widgets::button(
+                ui,
+                widgets::Kind::Danger,
+                Some(widgets::icon::DELETE),
+                "Delete from Telegram",
+                !busy,
+            )
+            .clicked()
+            {
+                actions.push(Action::AskDelete(id.clone()));
             }
         });
         if drive.state != DriveState::Mounted && model.env.winfsp == WinFsp::Missing {
@@ -2443,6 +2519,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::XS);
     ui.add_space(theme::space::L);
 
+    if model.telegram_unreachable {
+        crate::proxy::recommend(ui, model, actions);
+        crate::proxy::card(ui, model, actions);
+    }
+
     if let Some(error) = &model.update_error {
         widgets::card(ui, |ui| error_message(ui, error));
         ui.add_space(theme::space::M);
@@ -2626,6 +2707,12 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     });
     ui.add_space(theme::space::M);
 
+    if !model.telegram_unreachable {
+        crate::proxy::card(ui, model, actions);
+    }
+
+    crate::speed::card(ui, model, actions);
+
     widgets::card(ui, |ui| {
         widgets::title(ui, "How file copies are saved", 18.0);
         ui.add_space(theme::space::M);
@@ -2665,6 +2752,12 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         let label = "Show the recycle bin folder in the drive";
         if widgets::toggle(ui, &mut folder, label, None).changed() {
             actions.push(Action::SetTrashFolder(folder));
+        }
+        ui.add_space(theme::space::M);
+        let mut folder = model.versions_folder;
+        let label = "Show the earlier versions folder in the drive";
+        if widgets::toggle(ui, &mut folder, label, None).changed() {
+            actions.push(Action::SetVersionsFolder(folder));
         }
     });
     ui.add_space(theme::space::M);
@@ -3014,9 +3107,28 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         _ => false,
     };
     let in_memory = model.total_transfers().ram_only_files;
+    let recoverable = match &model.dialog {
+        Some(Dialog::Unlock { drive, .. } | Dialog::EnableEncryption { drive, .. }) => {
+            model.offered_recovery(drive).is_some()
+        }
+        _ => false,
+    };
+    let show_change = matches!(
+        &model.dialog,
+        Some(Dialog::Versions(view)) if model.prefs.versions_show_change.contains(&view.drive)
+    );
+    // removing the drive forgets this PC's half of a required pair
+    let holds_half = match &model.dialog {
+        Some(Dialog::RemoveDrive { drive, .. }) => model
+            .offered_recovery(drive)
+            .is_some_and(|info| info.both && info.this_pc),
+        _ => false,
+    };
+    let delete_wait = model.delete_wait();
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
+    let unwritten = matches!(dialog, Dialog::RecoveryKey { written: false, .. });
     let busy = dialog_is_busy(dialog, &model.busy);
     let title = dialog_title(dialog);
     egui::Modal::new(Id::unique("telefs-dialog"))
@@ -3033,7 +3145,8 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
             ui.horizontal(|ui| {
                 widgets::title(ui, title, 20.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::icon_button(ui, widgets::icon::CLOSE, "Close dialog", !busy).clicked() {
+                    let closable = !busy && !unwritten;
+                    if widgets::icon_button(ui, widgets::icon::CLOSE, "Close dialog", closable).clicked() {
                         actions.push(Action::CloseDialog);
                     }
                 });
@@ -3056,7 +3169,27 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, tf!("Remove {} from this computer?", name));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.");
+                        if holds_half {
+                            ui.add_space(theme::space::S);
+                            widgets::banner(
+                                ui,
+                                widgets::Tone::Danger,
+                                widgets::icon::WARNING,
+                                "This PC holds half of the password recovery",
+                                "Removing the drive destroys it, and a forgotten password can no longer be recovered.",
+                                |_| {},
+                            );
+                        }
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
+                    }
+                    Dialog::DeleteDrive {
+                        name,
+                        typed,
+                        info,
+                        error,
+                        ..
+                    } => {
+                        delete_drive_dialog(ui, name, typed, info.as_ref(), error.as_deref(), delete_wait, busy, actions);
                     }
                     Dialog::ClearCache { name, .. } => {
                         widgets::muted(ui, tf!("Clear the cache of {}?", name));
@@ -3149,6 +3282,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 }
                             }
                         }
+                    }
+                    Dialog::Versions(view) => {
+                        versions::dialog(ui, view, busy, show_change, actions);
                     }
                     Dialog::DriveSettings {
                         drive,
@@ -3253,6 +3389,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::M);
                         saved_hint(ui, &model.drives, drive);
                         widgets::field(ui, "Drive password", &mut password.0, "Password", true, 256);
+                        forgot_password(ui, recoverable, drive, actions);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitUnlock, "Unlock drive", busy, false);
                     }
@@ -3261,6 +3398,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "New encryption password", &mut password.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm password", &mut confirm.0, "Enter it again", true, 256);
+                        forgot_password(ui, recoverable, drive, actions);
                         saved_hint(ui, &model.drives, drive);
                         hint_field(ui, &mut hint.0);
                         ui.checkbox(understood, tr("I understand that losing this password can make encrypted files unreadable."));
@@ -3286,6 +3424,57 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         hint_field(ui, &mut hint.0);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
+                    }
+                    Dialog::Recovery { info, password, ask_both, error, .. } => {
+                        match info {
+                            Some(info) => recovery_settings(ui, *info, &mut password.0, *ask_both, busy, actions),
+                            None => { widgets::muted(ui, "Loading…"); }
+                        }
+                        if let Some(error) = error { error_message(ui, error); }
+                        ui.add_space(theme::space::L);
+                        if widgets::button(ui, widgets::Kind::Ghost, None, "Close", !busy).clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                    }
+                    Dialog::RecoveryKey { key, written, .. } => {
+                        widgets::banner(ui, widgets::Tone::Warning, widgets::icon::WARNING, "Write it down now", "It is shown only this once.", |_| {});
+                        ui.add_space(theme::space::M);
+                        // group by group, so a narrow window never splits one
+                        ui.horizontal_wrapped(|ui| {
+                            for group in key.expose().split('-') {
+                                ui.label(egui::RichText::new(group).monospace().size(18.0));
+                                ui.add_space(theme::space::S);
+                            }
+                        });
+                        ui.add_space(theme::space::S);
+                        if widgets::button(ui, widgets::Kind::Secondary, None, "Copy", true).clicked() {
+                            actions.push(Action::CopyRecoveryKey);
+                        }
+                        ui.add_space(theme::space::M);
+                        ui.checkbox(written, tr("I wrote it down"));
+                        ui.add_space(theme::space::L);
+                        if widgets::button(ui, widgets::Kind::Primary, None, "Done", *written).clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                    }
+                    Dialog::Recover { info, key, new, confirm, error, .. } => {
+                        if info.both && !info.this_pc {
+                            error_message(ui, tr("This drive also needs the PC that was set up for it.").as_ref());
+                        }
+                        if info.key {
+                            let hint = if info.this_pc && !info.both {
+                                "Leave empty to use this PC"
+                            } else {
+                                "14 groups of 4 characters"
+                            };
+                            widgets::field(ui, "Recovery key", &mut key.0, hint, false, 256);
+                        } else {
+                            widgets::muted(ui, "This PC sets the new password.");
+                        }
+                        widgets::field(ui, "New password", &mut new.0, &forms::password_hint(), true, 256);
+                        widgets::field(ui, "Confirm new password", &mut confirm.0, "Enter it again", true, 256);
+                        if let Some(error) = error { error_message(ui, error); }
+                        dialog_buttons(ui, actions, Action::SubmitRecover, "Set a new password", busy, false);
                     }
                     Dialog::Restore { drive, name } => {
                         widgets::muted(ui, tf!("Restore the latest backup of {}?", name));
@@ -3426,6 +3615,103 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                 }
             });
         });
+}
+
+/// Where a drive's password is asked for, and only when something is set up to recover it.
+fn forgot_password(ui: &mut egui::Ui, offered: bool, drive: &str, actions: &mut Vec<Action>) {
+    if offered && widgets::link(ui, "Forgot the password?").clicked() {
+        actions.push(Action::AskRecover(drive.into()));
+    }
+}
+
+/// The ways to set a new password without the old one, each behind the current password.
+fn recovery_settings(
+    ui: &mut egui::Ui,
+    info: telefs_ipc::protocol::RecoveryInfo,
+    password: &mut String,
+    ask_both: bool,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    use telefs_ipc::protocol::RecoveryChange;
+    let mut change = |change| actions.push(Action::SubmitRecovery(change));
+    widgets::field(
+        ui,
+        "Current password",
+        password,
+        "Current password",
+        true,
+        256,
+    );
+    ui.add_space(theme::space::S);
+    widgets::muted(
+        ui,
+        if info.key {
+            "A recovery key is set up."
+        } else {
+            "No recovery key."
+        },
+    );
+    if info.unconfirmed {
+        widgets::banner(
+            ui,
+            widgets::Tone::Warning,
+            widgets::icon::WARNING,
+            "The recovery key was never confirmed as written down",
+            "If you do not have it, replace it.",
+            |_| {},
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        let label = if info.key {
+            "Replace recovery key"
+        } else {
+            "Create recovery key"
+        };
+        let key = Some(widgets::icon::KEY);
+        if widgets::button(ui, widgets::Kind::Secondary, key, label, !busy).clicked() {
+            change(RecoveryChange::NewKey);
+        }
+        let remove = "Remove recovery key";
+        if info.key
+            && !info.both
+            && widgets::button(ui, widgets::Kind::Ghost, None, remove, !busy).clicked()
+        {
+            change(RecoveryChange::RemoveKey);
+        }
+    });
+    ui.add_space(theme::space::M);
+    let mut this_pc = info.this_pc;
+    ui.add_enabled_ui(!busy && !info.both, |ui| {
+        let label = "This PC can set a new password";
+        if widgets::toggle(ui, &mut this_pc, label, None).changed() {
+            change(RecoveryChange::TrustThisPc(this_pc));
+        }
+    });
+    ui.add_space(theme::space::S);
+    let mut both = info.both;
+    ui.add_enabled_ui(!busy, |ui| {
+        let label = "Require the key and this PC together";
+        if widgets::toggle(ui, &mut both, label, None).changed() {
+            change(RecoveryChange::RequireBoth(both));
+        }
+    });
+    if ask_both {
+        ui.add_space(theme::space::S);
+        widgets::banner(
+            ui,
+            widgets::Tone::Danger,
+            widgets::icon::WARNING,
+            "Recovery can be lost",
+            "If this PC or the written key is lost, a forgotten password cannot be recovered.",
+            |ui| {
+                let confirm = "Require both";
+                if widgets::button(ui, widgets::Kind::Danger, None, confirm, !busy).clicked() {
+                    change(RecoveryChange::RequireBoth(true));
+                }
+            },
+        );
+    }
 }
 
 /// The size Windows shows for a drive: a typed number and its unit.
@@ -3591,12 +3877,78 @@ fn form_letter(target: &forms::MountTarget) -> Option<char> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn delete_drive_dialog(
+    ui: &mut egui::Ui,
+    name: &str,
+    typed: &mut String,
+    info: Option<&crate::model::DeleteInfo>,
+    error: Option<&str>,
+    wait: Option<u64>,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    widgets::muted(ui, tf!("Delete {}? There is no undo.", name));
+    ui.add_space(theme::space::S);
+    if let Some(info) = info {
+        widgets::small_muted(
+            ui,
+            if info.synced {
+                "This erases the drive on Telegram and for every device it is synced with."
+            } else {
+                "This erases the drive and all its files, on Telegram and on this computer."
+            },
+        );
+        if info.unsent {
+            widgets::small_muted(ui, "Files not sent yet are lost too.");
+        }
+        if !info.linked_folders.is_empty() {
+            widgets::small_muted(
+                ui,
+                tf!(
+                    "The channels linked to these folders stay on Telegram: {}",
+                    info.linked_folders.join(", ")
+                ),
+            );
+        }
+        ui.add_space(theme::space::M);
+        widgets::field(ui, "Type the drive's name", typed, name, false, 128);
+    } else if error.is_none() {
+        widgets::small_muted(ui, "Checking the drive…");
+    }
+    if let Some(error) = error {
+        error_message(ui, error);
+    }
+    // the countdown has to move without the mouse doing so
+    if wait.is_some_and(|secs| secs > 0) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    let label = match wait {
+        Some(secs) if secs > 0 => tf!("Delete drive ({})", secs),
+        _ => tr("Delete drive").into_owned(),
+    };
+    let ready = wait == Some(0) && typed.trim() == name.trim() && !busy;
+    ui.add_space(theme::space::L);
+    ui.horizontal(|ui| {
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy).clicked() {
+            actions.push(Action::CloseDialog);
+        }
+        let label = if busy { "Working…" } else { &label };
+        if widgets::button(ui, widgets::Kind::Danger, None, label, ready).clicked() {
+            actions.push(Action::ConfirmDelete);
+        }
+    });
+}
+
 fn dialog_title(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::AddDrive(_) => "Add a drive",
         Dialog::RemoveDrive { .. } => "Remove drive",
+        Dialog::DeleteDrive { .. } => "Delete drive",
         Dialog::ClearCache { .. } => "Clear cache",
         Dialog::Trash { .. } => "Recycle bin",
+        Dialog::Versions(_) => "Earlier versions",
         Dialog::KeepOffline { .. } => "Keep offline",
         Dialog::WatchFolder { .. } => "Watched folder",
         Dialog::DriveSettings { .. } => "Drive settings",
@@ -3604,6 +3956,9 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::EnableEncryption { .. } => "Enable encryption",
         Dialog::DisableEncryption { .. } => "Turn encryption off?",
         Dialog::ChangePassword { .. } => "Change encryption password",
+        Dialog::Recovery { .. } => "Password recovery",
+        Dialog::RecoveryKey { .. } => "Your recovery key",
+        Dialog::Recover { .. } => "Set a new password",
         Dialog::Restore { .. } => "Restore from a backup?",
         Dialog::UnmountBeforeRestore { .. } => "Unmount before restore?",
         Dialog::FolderMapping { .. } => "Choose a channel for a folder",
@@ -3619,21 +3974,31 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
     let key = match dialog {
         Dialog::AddDrive(_) => Busy::AddDrive,
         Dialog::RemoveDrive { drive, .. }
+        | Dialog::DeleteDrive { drive, .. }
         | Dialog::ClearCache { drive, .. }
         | Dialog::DriveSettings { drive, .. }
         | Dialog::Unlock { drive, .. }
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. }
+        | Dialog::Recovery { drive, .. }
+        | Dialog::Recover { drive, .. }
         | Dialog::KeepOffline { drive, .. }
         | Dialog::WatchFolder { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Trash { drive, .. } => Busy::Trash(drive.clone()),
+        Dialog::Versions(view) => {
+            return busy.contains(&Busy::Versions(view.drive.clone()))
+                || busy.contains(&Busy::VersionSettings(view.drive.clone()));
+        }
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
         Dialog::StopAgent { .. } => Busy::Shutdown,
-        Dialog::CancelAll { .. } | Dialog::CancelUpload { .. } | Dialog::CloseHint => {
+        Dialog::CancelAll { .. }
+        | Dialog::CancelUpload { .. }
+        | Dialog::CloseHint
+        | Dialog::RecoveryKey { .. } => {
             return false;
         }
     };
@@ -3743,6 +4108,37 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
+    // Unlike `ui`, eframe also runs this while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = std::time::Instant::now();
+        let unix_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
+        self.controller.model.tick(now, unix_now);
+        self.controller.pump();
+
+        if self.platform.show_requested() {
+            self.controller
+                .act(Action::Tray(crate::model::TrayCommand::Show));
+            // `ui` carries that out, and is not run until the window is no longer minimized.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        let reason = self.controller.model.shutdown_block_reason();
+        if self.shutdown_reason != reason {
+            if let Err(error) = self.platform.sync_shutdown_block(reason.as_deref()) {
+                self.controller
+                    .model
+                    .effect_failed("ask Windows to wait", &error);
+            }
+            self.shutdown_reason = reason;
+        }
+
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // First, so that a show this pass asks for (a tray Show) is queued after the hide.
         self.first_frame.apply(ui.ctx());
@@ -3755,13 +4151,6 @@ impl eframe::App for DesktopApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.controller.act(Action::CloseRequested);
         }
-
-        let now = std::time::Instant::now();
-        let unix_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs() as i64);
-        self.controller.model.tick(now, unix_now);
-        self.controller.pump();
 
         for command in self.platform.tray_commands() {
             self.controller.act(Action::Tray(command));
@@ -3786,16 +4175,6 @@ impl eframe::App for DesktopApp {
                     .effect_failed("update the notification-area menu", &error);
             }
             self.tray_entries = entries;
-        }
-
-        let reason = self.controller.model.shutdown_block_reason();
-        if self.shutdown_reason != reason {
-            if let Err(error) = self.platform.sync_shutdown_block(reason.as_deref()) {
-                self.controller
-                    .model
-                    .effect_failed("ask Windows to wait", &error);
-            }
-            self.shutdown_reason = reason;
         }
 
         let effects = self.controller.model.take_effects();
@@ -3841,8 +4220,6 @@ impl eframe::App for DesktopApp {
                 }
             }
         }
-
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 }
 
@@ -3852,6 +4229,8 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::OpenUrl(_) => "open the link",
         crate::model::Effect::PickMountFolder => "choose the mount folder",
         crate::model::Effect::CopyText(_) => "copy the diagnostics",
+        crate::model::Effect::CopySecret(_) => "copy the recovery key",
+        crate::model::Effect::ClearSecretCopy => "clear the clipboard",
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
         crate::model::Effect::DisableAutostart => "turn off starting with Windows",
         crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",
@@ -3859,6 +4238,7 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         | crate::model::Effect::SaveGroupSmallFiles(_)
         | crate::model::Effect::SaveVerifyUploads(_)
         | crate::model::Effect::SaveTrashFolder(_)
+        | crate::model::Effect::SaveVersionsFolder(_)
         | crate::model::Effect::NotifyUploadFailed(_) => "save window settings",
         crate::model::Effect::StartAgent => "start the background agent",
         crate::model::Effect::Reconnect => "reconnect to the agent",
@@ -4616,6 +4996,127 @@ mod tests {
             harness.run();
             harness.get_by_role_and_label(role, name);
         }
+    }
+
+    #[test]
+    fn recovery_warns_before_a_half_is_destroyed_and_about_an_unconfirmed_key() {
+        use telefs_ipc::protocol::RecoveryInfo;
+        let info = RecoveryInfo {
+            key: true,
+            this_pc: true,
+            both: true,
+            unconfirmed: true,
+        };
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::RemoveDrive {
+            drive: "drive-1".into(),
+            name: "TeleFS".into(),
+        });
+        state.model.recovery_offer = Some(("drive-1".into(), info));
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    for action in render(ui, &mut state.model, &mut state.cache) {
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        // a banner's heading is also its visible text: ask for the announced one
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Status,
+            "This PC holds half of the password recovery",
+        );
+
+        harness.state_mut().model.dialog = Some(Dialog::Recovery {
+            drive: "drive-1".into(),
+            info: Some(info),
+            password: Default::default(),
+            ask_both: false,
+            error: None,
+        });
+        harness.run();
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Status,
+            "The recovery key was never confirmed as written down",
+        );
+    }
+
+    #[test]
+    fn password_recovery_dialogs_name_their_controls_and_warn_at_the_choice() {
+        use egui::accesskit::Role;
+        let info = telefs_ipc::protocol::RecoveryInfo {
+            key: true,
+            this_pc: true,
+            both: false,
+            unconfirmed: false,
+        };
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::Recovery {
+            drive: "drive-1".into(),
+            info: Some(info),
+            password: Default::default(),
+            ask_both: true,
+            error: None,
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        harness.get_by_role_and_label(Role::PasswordInput, "Current password");
+        harness.get_by_role_and_label(Role::Button, "Replace recovery key");
+        harness.get_by_role_and_label(Role::Button, "Remove recovery key");
+        harness.get_by_role_and_label(Role::Switch, "This PC can set a new password");
+        harness.get_by_role_and_label(Role::Switch, "Require the key and this PC together");
+        harness.get_by_role_and_label(Role::Button, "Require both");
+
+        harness.state_mut().model.dialog = Some(Dialog::RecoveryKey {
+            drive: "drive-1".into(),
+            key: telefs_ipc::protocol::Secret::new("AAAA-BBBB"),
+            written: false,
+        });
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Copy");
+        harness.get_by_role_and_label(Role::CheckBox, "I wrote it down");
+
+        harness.state_mut().model.dialog = Some(Dialog::Unlock {
+            drive: "drive-1".into(),
+            password: Default::default(),
+            error: None,
+        });
+        harness.state_mut().model.recovery_offer = Some(("drive-1".into(), info));
+        harness.run();
+        harness.get_by_role_and_label(Role::Link, "Forgot the password?");
+
+        harness.state_mut().model.dialog = Some(Dialog::Recover {
+            drive: "drive-1".into(),
+            info,
+            key: Default::default(),
+            new: Default::default(),
+            confirm: Default::default(),
+            error: None,
+        });
+        harness.run();
+        harness.get_by_role_and_label(Role::TextInput, "Recovery key");
+        harness.get_by_role_and_label(Role::PasswordInput, "New password");
+        harness.get_by_role_and_label(Role::Button, "Set a new password");
     }
 
     #[test]
@@ -6817,6 +7318,173 @@ mod tests {
         }
     }
 
+    fn versions_state(on: bool, show_change: bool) -> TestUi {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        if show_change {
+            state.model.prefs.versions_show_change.insert("a".into());
+        }
+        let settings = telefs_ipc::protocol::VersionSettings {
+            on,
+            ..Default::default()
+        };
+        let item = |id: u64, change: Option<i64>| telefs_ipc::protocol::VersionItem {
+            id,
+            path: format!("/{id}.txt"),
+            size: 2048,
+            saved_ms: 1_800_000_000_000,
+            change,
+        };
+        state.model.dialog = Some(Dialog::Versions(crate::model::VersionsView {
+            drive: "a".into(),
+            name: "Drive a".into(),
+            saved: Some(settings),
+            draft: settings,
+            list: Some(crate::model::VersionList {
+                offset: 0,
+                total: 2,
+                entries: vec![item(1, Some(1024)), item(2, Some(-512))],
+            }),
+            ..Default::default()
+        }));
+        state
+    }
+
+    #[test]
+    fn turning_versions_on_warns_before_it_is_saved() {
+        const WARNING: &str = "The recycle bin can fill up fast with earlier versions.";
+        let mut harness = harness_for(versions_state(false, false), vec2(1_080.0, 1_100.0));
+        assert_eq!(harness.query_all_by_label(WARNING).count(), 0);
+        assert_eq!(harness.query_all_by_label("Save").count(), 0);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, "Keep earlier versions")
+            .click();
+        harness.run_steps(4);
+        assert!(harness.query_all_by_label(WARNING).count() > 0);
+        harness.get_by_label("Save");
+        // the unit stays beside each typed number
+        harness.get_by_label("minutes");
+        harness.get_by_label("days");
+    }
+
+    #[test]
+    fn each_version_shows_its_date_and_can_be_restored_or_deleted() {
+        let harness = harness_for(versions_state(false, false), vec2(1_080.0, 1_100.0));
+        let date = crate::format::date_time(1_800_000_000_000);
+        harness.get_by_label(&format!("Restore /1.txt from {date}"));
+        harness.get_by_label(&format!("Delete /1.txt from {date}"));
+        assert!(harness.query_all_by_label_contains(&date).count() >= 2);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("than the version before")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_size_difference_has_a_sign_as_well_as_a_colour() {
+        let harness = harness_for(versions_state(true, true), vec2(1_080.0, 1_100.0));
+        let (more, less) = (crate::format::bytes(1024), crate::format::bytes(512));
+        harness.get_by_label(&format!("{more} more than the version before"));
+        harness.get_by_label(&format!("{less} less than the version before"));
+        assert_eq!(crate::format::size_change(1024), format!("+{more}"));
+        assert_eq!(crate::format::size_change(-512), format!("-{less}"));
+        assert_eq!(crate::format::size_change(0), crate::format::bytes(0));
+    }
+
+    fn versions_draft(harness: &Harness<'_, TestUi>) -> telefs_ipc::protocol::VersionSettings {
+        match &harness.state().model.dialog {
+            Some(Dialog::Versions(view)) => view.draft,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_version_number_field_takes_digits_only() {
+        for (typed, held) in [("1.000", 1_000), ("1,000", 1_000), ("nan", 20)] {
+            let mut harness = harness_for(versions_state(true, false), vec2(1_080.0, 1_100.0));
+            let field = "Versions per file";
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+                .click();
+            harness.run_steps(2);
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            // one character at a time, as a person types
+            for c in typed.chars() {
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+                    .type_text(&c.to_string());
+                harness.run_steps(1);
+            }
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(2);
+            assert_eq!(versions_draft(&harness).per_file, held, "{typed}");
+        }
+    }
+
+    #[test]
+    fn asking_about_a_version_keeps_the_keyboard_on_its_row() {
+        let mut harness = harness_for(versions_state(false, false), vec2(1_080.0, 1_100.0));
+        let date = crate::format::date_time(1_800_000_000_000);
+        for verb in ["Restore", "Delete"] {
+            let button = format!("{verb} /2.txt from {date}");
+            harness.get_by_label(&button).focus();
+            harness.run_steps(2);
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(3);
+            // the safe answer is the one under the keyboard
+            assert!(harness.get_by_label("Cancel").is_focused(), "{verb}");
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(3);
+            assert!(harness.get_by_label(&button).is_focused(), "{verb} back");
+        }
+    }
+
+    #[test]
+    fn another_page_of_versions_starts_at_its_top() {
+        let mut harness = harness_for(versions_state(false, false), vec2(1_080.0, 700.0));
+        let page = telefs_ipc::protocol::VERSIONS_PAGE as u64;
+        let list = |offset: u64| crate::model::VersionList {
+            offset,
+            total: page * 2,
+            entries: (offset..offset + page)
+                .map(|id| telefs_ipc::protocol::VersionItem {
+                    id,
+                    path: format!("/{id}.txt"),
+                    size: 1,
+                    saved_ms: 1_800_000_000_000,
+                    change: None,
+                })
+                .collect(),
+        };
+        let show = |harness: &mut Harness<'_, TestUi>, offset| {
+            match &mut harness.state_mut().model.dialog {
+                Some(Dialog::Versions(view)) => view.list = Some(list(offset)),
+                other => panic!("{other:?}"),
+            }
+            harness.run_steps(6);
+        };
+        show(&mut harness, 0);
+        // the "Older" button is at the end of the list
+        harness.hover_at(egui::pos2(540.0, 350.0));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -100_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(30);
+        show(&mut harness, page);
+        harness.run_steps(30);
+        let date = crate::format::date_time(1_800_000_000_000);
+        let first = harness
+            .get_by_label(&format!("Restore /{page}.txt from {date}"))
+            .rect();
+        assert!(first.min.y > 0.0 && first.max.y < 700.0, "{first:?}");
+    }
+
     /// Opens the collapsed Advanced section of the screen or dialog on top.
     fn open_advanced(harness: &mut Harness<'_, TestUi>) {
         open_advanced_titled(harness, "Advanced");
@@ -7359,6 +8027,61 @@ mod tests {
         );
     }
 
+    fn delete_dialog(synced: bool, unsent: bool, linked: &[&str], wait: u64) -> TestUi {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::DeleteDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+            typed: "Archive".into(),
+            info: Some(crate::model::DeleteInfo {
+                synced,
+                unsent,
+                linked_folders: linked.iter().map(|f| (*f).to_owned()).collect(),
+            }),
+            ready_at: Some(state.model.now + std::time::Duration::from_secs(wait)),
+            error: None,
+        });
+        state
+    }
+
+    #[test]
+    fn the_delete_confirmation_says_what_is_lost() {
+        let state = delete_dialog(true, true, &["/Photos", "/Docs"], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("for every device it is synced with");
+        harness.get_by_label_contains("Files not sent yet are lost too.");
+        harness.get_by_label_contains("stay on Telegram: /Photos, /Docs");
+
+        let state = delete_dialog(false, false, &[], 0);
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("There is no undo.");
+        for absent in ["every device", "Files not sent yet", "stay on Telegram:"] {
+            assert_eq!(
+                harness.query_all_by_label_contains(absent).count(),
+                0,
+                "{absent}"
+            );
+        }
+
+        let state = pt(delete_dialog(true, true, &[], 0));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("em todos os aparelhos com que ele é sincronizado");
+        harness.get_by_label_contains("Os arquivos que ainda não foram enviados também se perdem.");
+    }
+
+    #[test]
+    fn the_delete_button_shows_its_countdown_and_unlocks() {
+        let locked = harness_for(delete_dialog(false, false, &[], 3), vec2(1_080.0, 1_100.0));
+        let button =
+            locked.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive (3)");
+        assert!(button.accesskit_node().is_disabled());
+
+        let open = harness_for(delete_dialog(false, false, &[], 0), vec2(1_080.0, 1_100.0));
+        let button = open.get_by_role_and_label(egui::accesskit::Role::Button, "Delete drive");
+        assert!(!button.accesskit_node().is_disabled());
+    }
+
     fn min_window_pt(page: Page, drives: Vec<DriveInfo>) -> Harness<'static, TestUi> {
         let mut state = pt(logged_in_ui());
         state.model.page = page;
@@ -7646,5 +8369,139 @@ mod tests {
         state.model.prefs.lang = Some(Lang::EnUs);
         let harness = harness_for(state, vec2(1_080.0, 1_600.0));
         harness.get_by_label("No log lines loaded.");
+    }
+
+    /// With the recommendation on top, the sign-in screen is taller than the smallest window.
+    #[test]
+    fn the_sign_in_screen_scrolls_to_its_end_in_the_smallest_window() {
+        for lang in [Lang::EnUs, Lang::PtBr] {
+            let mut state = logged_in_ui();
+            state.model.prefs.lang = Some(lang);
+            state.model.auth = Some(AuthInfo::LoggedOut);
+            state.model.telegram_unreachable = true;
+            state.model.proxy = Some(Default::default());
+            let link = match lang {
+                Lang::PtBr => "Configurações de proxy",
+                _ => "Proxy settings",
+            };
+            let mut harness = harness_for(state, vec2(860.0, 620.0));
+            harness.hover_at(egui::pos2(430.0, 500.0));
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -2_000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(20);
+            let bottom = harness.get_by_label(link).rect().bottom();
+            assert!(bottom <= 620.0, "{lang:?}: the link ends at {bottom}");
+        }
+    }
+
+    fn speed_settings(
+        lang: Lang,
+        speed: Option<telefs_ipc::speed::SpeedSettings>,
+    ) -> Harness<'static, TestUi> {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(lang);
+        state.model.page = Page::Settings;
+        state.model.speed = speed;
+        harness_for(state, vec2(1_080.0, 2_000.0))
+    }
+
+    fn upload_on() -> telefs_ipc::speed::SpeedSettings {
+        let mut speed = telefs_ipc::speed::SpeedSettings::default();
+        speed.upload.on = true;
+        speed
+    }
+
+    fn type_upload_limit(harness: &mut Harness<'static, TestUi>, text: &str) {
+        let role = egui::accesskit::Role::TextInput;
+        harness.get_by_role_and_label(role, "Upload limit").click();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness
+            .get_by_role_and_label(role, "Upload limit")
+            .type_text(text);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(4);
+    }
+
+    fn limits_asked(harness: &Harness<'static, TestUi>) -> Vec<telefs_ipc::speed::SpeedSettings> {
+        harness
+            .state()
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetSpeedLimits(speed) => Some(*speed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_speed_limit_is_a_switch_and_a_typed_number_with_its_unit() {
+        for (lang, title, switch, field) in [
+            (
+                Lang::EnUs,
+                "Speed limit",
+                "Limit upload speed",
+                "Upload limit",
+            ),
+            (
+                Lang::PtBr,
+                "Limite de velocidade",
+                "Limitar a velocidade de envio",
+                "Limite de envio",
+            ),
+        ] {
+            let harness = speed_settings(lang, Some(upload_on()));
+            harness.get_by_label(title);
+            harness.get_by_role_and_label(egui::accesskit::Role::Switch, switch);
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, field);
+            assert_eq!(harness.query_all_by_label("MB/s").count(), 2, "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_speed_limit_is_sent_in_bytes() {
+        let mut harness = speed_settings(Lang::EnUs, Some(upload_on()));
+        type_upload_limit(&mut harness, "2,5");
+        let mut wanted = upload_on();
+        wanted.upload.bytes_per_sec = 2_500_000;
+        assert_eq!(limits_asked(&harness), vec![wanted]);
+    }
+
+    #[test]
+    fn an_unusable_speed_limit_says_why_and_changes_nothing() {
+        for (typed, why) in [
+            ("0", "The lowest limit is 0.1 MB/s."),
+            ("-1", "The lowest limit is 0.1 MB/s."),
+            ("999999", "The highest limit is 10000 MB/s."),
+            ("fast", "Type a number of MB/s."),
+        ] {
+            let mut harness = speed_settings(Lang::EnUs, Some(upload_on()));
+            type_upload_limit(&mut harness, typed);
+            harness.get_by_label(why);
+            assert_eq!(limits_asked(&harness), vec![], "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_switch_turns_a_speed_limit_on() {
+        let mut harness = speed_settings(Lang::EnUs, Some(Default::default()));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, "Limit upload speed")
+            .click();
+        harness.run_steps(4);
+        assert_eq!(limits_asked(&harness), vec![upload_on()]);
+    }
+
+    #[test]
+    fn an_agent_without_speed_limits_shows_none() {
+        let harness = speed_settings(Lang::EnUs, None);
+        assert!(harness.query_by_label("Speed limit").is_none());
     }
 }

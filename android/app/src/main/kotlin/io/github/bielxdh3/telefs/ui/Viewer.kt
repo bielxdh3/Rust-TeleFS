@@ -21,35 +21,26 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.viewinterop.AndroidView
-import android.widget.VideoView
-import kotlinx.coroutines.delay
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.FileArchive
+import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.FileNote
+import io.github.bielxdh3.telefs.isImage
 import io.github.bielxdh3.telefs.PLAYABLE
 import io.github.bielxdh3.telefs.TEXT
 import io.github.bielxdh3.telefs.R
@@ -65,13 +56,20 @@ private const val MAX_SIDE = 2048
 private const val MAX_TEXT = 256L * 1024
 
 @Composable
-fun ViewerScreen(model: AppModel, copy: File) {
+fun ViewerScreen(model: AppModel, copy: File, state: AppState = model.state, note: FileNote? = state.handOutNote) {
+    // While the player's next file is on its way, the copy here is still the last one's.
+    val pending = state.playback?.pending == true
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
-            Text(copy.name, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-            IconButton({ model.onShareReady(copy) }) { Icon(Icons.share, stringResource(R.string.open_elsewhere)) }
+            Text(if (pending) state.file?.name.orEmpty() else copy.name, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            if (!pending && isImage(copy.name)) {
+                IconButton({ model.putOnClipboard(copy) }) { Icon(Icons.copy, stringResource(R.string.copy_image)) }
+            }
+            if (!pending) IconButton({ model.openElsewhere(copy) }) { Icon(Icons.share, stringResource(R.string.open_elsewhere)) }
         }
+        // The player says itself what it could not open.
+        note?.takeIf { state.playback == null }?.let { FileNoteText(it) }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (copy.extension.lowercase()) {
                 "pdf" -> Pdf(copy)
@@ -83,7 +81,7 @@ fun ViewerScreen(model: AppModel, copy: File) {
                 "pptx" -> Presentation(copy)
                 "xls", "ppt" -> Unreadable()
                 in TEXT -> Plain(copy)
-                in PLAYABLE -> Player(copy)
+                in PLAYABLE -> Player(model, copy, state)
                 else -> Photo(copy)
             }
         }
@@ -143,78 +141,6 @@ private fun Plain(file: File) {
         },
         { Unreadable() },
     )
-}
-
-/** The platform's player, for video and audio alike: a song just has nothing to show. */
-@Composable
-private fun Player(file: File) {
-    var view by remember { mutableStateOf<VideoView?>(null) }
-    var playing by remember(file) { mutableStateOf(false) }
-    var failed by remember(file) { mutableStateOf(false) }
-    // Saved: turning the phone recreates the screen.
-    var position by rememberSaveable(file.path) { mutableStateOf(0) }
-    var length by remember(file) { mutableStateOf(0) }
-    LaunchedEffect(playing) {
-        while (playing) {
-            position = view?.currentPosition ?: 0
-            delay(500)
-        }
-    }
-    // leaving the app releases the video surface; the file reopens stopped, at the start
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, file) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                // a player still preparing has no duration and no place worth keeping
-                view?.takeIf { it.duration > 0 }?.let { position = it.currentPosition }
-                view?.pause()
-                playing = false
-            }
-        }
-        lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
-    }
-    if (failed) return Unreadable()
-    Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black), contentAlignment = Alignment.Center) {
-            AndroidView({ context ->
-                VideoView(context).apply {
-                    setOnPreparedListener {
-                        length = it.duration.coerceAtLeast(0)
-                        if (position > 0) seekTo(position)
-                    }
-                    setOnCompletionListener { playing = false }
-                    setOnErrorListener { _, _, _ ->
-                        failed = true
-                        true
-                    }
-                    setVideoPath(file.path)
-                    view = this
-                }
-            }, onRelease = { it.stopPlayback() })
-        }
-        Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton({
-                playing = !playing
-                if (playing) view?.start() else view?.pause()
-            }) {
-                Icon(
-                    if (playing) Icons.pause else Icons.play,
-                    stringResource(if (playing) R.string.pause_media else R.string.play_media),
-                )
-            }
-            val seek = stringResource(R.string.seek_media)
-            Slider(
-                position.toFloat(),
-                {
-                    position = it.toInt()
-                    view?.seekTo(position)
-                },
-                Modifier.weight(1f).padding(end = 12.dp).semantics { contentDescription = seek },
-                valueRange = 0f..length.coerceAtLeast(1).toFloat(),
-            )
-        }
-    }
 }
 
 /** The renderer allows one open page at a time, and none after it is closed. */

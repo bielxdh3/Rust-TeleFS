@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PROTOCOL_VERSION: u16 = 2;
 /// How long the agent may spend asking for the latest release; a client waits a little longer.
@@ -85,7 +86,8 @@ pub enum WriteMode {
     SaveSsd,
 }
 
-/// A value that must never be printed: `Debug` hides it. It serialises as a plain string.
+/// A value that must never be printed: `Debug` hides it, and it is wiped when dropped. It
+/// serialises as a plain string.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(transparent)]
 pub struct Secret(String);
@@ -104,6 +106,47 @@ impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
+}
+
+impl Zeroize for Secret {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Secret {}
+
+/// What of a drive can set a new password without the old one, as its channel and this PC have
+/// it now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryInfo {
+    /// A recovery key does.
+    pub key: bool,
+    /// This PC does, or takes part.
+    pub this_pc: bool,
+    /// Only the two together do.
+    pub both: bool,
+    /// The key in use was never confirmed as written down: its answer may have been lost.
+    #[serde(default)]
+    pub unconfirmed: bool,
+}
+
+/// A change to how a drive's password can be recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryChange {
+    /// Make a recovery key, in place of any before.
+    NewKey,
+    RemoveKey,
+    TrustThisPc(bool),
+    /// Require the recovery key and this PC together, or either alone.
+    RequireBoth(bool),
 }
 
 /// Opaque drive identifier chosen by the agent: 1..=64 of `[a-z0-9-]`.
@@ -386,6 +429,16 @@ pub enum RequestBody {
     RemoveDrive {
         drive: DriveId,
     },
+    /// What the confirmation of [`RequestBody::DeleteDrive`] has to say.
+    DeleteDriveInfo {
+        drive: DriveId,
+    },
+    /// Delete the drive's own channel on Telegram, then this PC's copy. There is no undo.
+    DeleteDrive {
+        drive: DriveId,
+        /// The drive's name as the person typed it; the agent checks it again.
+        name: String,
+    },
     /// Give a drive another name: in the app, as its Explorer label and on its Telegram channel.
     RenameDrive {
         drive: DriveId,
@@ -496,6 +549,29 @@ pub enum RequestBody {
     EmptyTrash {
         drive: DriveId,
     },
+    /// What a mounted drive keeps when a file's content changes.
+    GetVersionSettings {
+        drive: DriveId,
+    },
+    SetVersionSettings {
+        drive: DriveId,
+        settings: VersionSettings,
+    },
+    /// Earlier versions on a mounted drive, newest first, [`VERSIONS_PAGE`] from `offset` on.
+    ListVersions {
+        drive: DriveId,
+        offset: u64,
+    },
+    /// Give a file the content of a version again; what it holds now becomes a version.
+    RestoreVersion {
+        drive: DriveId,
+        id: u64,
+    },
+    /// Delete one version for good.
+    DeleteVersion {
+        drive: DriveId,
+        id: u64,
+    },
     GetCacheOptions {
         drive: DriveId,
     },
@@ -550,6 +626,24 @@ pub enum RequestBody {
         drive: DriveId,
         write_buffer_mb: Option<u16>,
     },
+    /// The saved proxy, without its password.
+    GetProxy,
+    /// Keep a proxy and put every connection behind it at once.
+    SetProxy {
+        proxy: crate::proxy::ProxyForm,
+    },
+    /// Whether Telegram answers through this proxy, which is not saved.
+    TestProxy {
+        proxy: crate::proxy::ProxyForm,
+    },
+    /// Whether there is internet while Telegram does not answer, without a proxy.
+    CheckTelegram,
+    /// The speed limits for all drives together.
+    GetSpeedLimits,
+    /// Keep new speed limits; they also hold transfers already going on.
+    SetSpeedLimits {
+        limits: crate::speed::SpeedSettings,
+    },
     SetRememberPassword {
         drive: DriveId,
         remember: bool,
@@ -586,6 +680,32 @@ pub enum RequestBody {
     UnlockDrive {
         drive: DriveId,
         password: Secret,
+    },
+    /// What of the drive can set a new password without the old one.
+    GetRecovery {
+        drive: DriveId,
+    },
+    /// Every set-up needs the current password.
+    SetRecovery {
+        drive: DriveId,
+        password: Secret,
+        change: RecoveryChange,
+    },
+    /// The person wrote down the key a change made.
+    ConfirmRecoveryKey {
+        drive: DriveId,
+    },
+    /// Whether this PC holds half of a required pair, as it knows without the channel: asked
+    /// before the drive is removed.
+    RecoveryHeld {
+        drive: DriveId,
+    },
+    /// Set a new password without the old one and unlock the drive: with the recovery key, with
+    /// this PC (`key` is `None`), or both.
+    RecoverDrive {
+        drive: DriveId,
+        key: Option<Secret>,
+        new: Secret,
     },
     /// Publish a catalog snapshot to the remote now.
     SnapshotNow {
@@ -715,6 +835,7 @@ impl RequestBody {
                 Ok(())
             }
             RemoveDrive { drive }
+            | DeleteDriveInfo { drive }
             | SetRememberPassword { drive, .. }
             | Mount { drive }
             | Unmount { drive }
@@ -722,6 +843,11 @@ impl RequestBody {
             | ListTrash { drive }
             | RestoreTrash { drive, .. }
             | EmptyTrash { drive }
+            | GetVersionSettings { drive }
+            | SetVersionSettings { drive, .. }
+            | ListVersions { drive, .. }
+            | RestoreVersion { drive, .. }
+            | DeleteVersion { drive, .. }
             | GetCacheOptions { drive }
             | ClearCache { drive }
             | ListKeepOffline { drive }
@@ -750,6 +876,10 @@ impl RequestBody {
                 Ok(())
             }
             SetDriveSync { drive, .. } => d(drive),
+            DeleteDrive { drive, name } => {
+                d(drive)?;
+                s("name", name, 128)
+            }
             ForgetSyncDevice { drive, device } => {
                 d(drive)?;
                 s("device", device, 128)
@@ -849,6 +979,9 @@ impl RequestBody {
                 }
                 Ok(())
             }
+            SetProxy { proxy } => proxy.validate(proxy.enabled).map_err(Into::into),
+            TestProxy { proxy } => proxy.validate(true).map_err(Into::into),
+            SetSpeedLimits { limits } => limits.validate(),
             SetWriteMode {
                 buffer_limit_mb, ..
             } => {
@@ -952,7 +1085,21 @@ impl RequestBody {
                 d(drive)?;
                 s("password", password.expose(), MAX_SECRET)
             }
-            RemoveEncryptedFiles { drive } => d(drive),
+            RemoveEncryptedFiles { drive }
+            | GetRecovery { drive }
+            | ConfirmRecoveryKey { drive }
+            | RecoveryHeld { drive } => d(drive),
+            SetRecovery {
+                drive, password, ..
+            } => {
+                d(drive)?;
+                s("password", password.expose(), MAX_SECRET)
+            }
+            RecoverDrive { drive, key, new } => {
+                d(drive)?;
+                s("key", key.as_ref().map_or("", |k| k.expose()), MAX_SECRET)?;
+                s("new", new.expose(), MAX_SECRET)
+            }
             ChangePassword {
                 drive,
                 old,
@@ -998,6 +1145,9 @@ impl RequestBody {
                 }
             }
             Status
+            | GetProxy
+            | CheckTelegram
+            | GetSpeedLimits
             | CheckForUpdates
             | ListDrives
             | AuthStatus
@@ -1451,15 +1601,91 @@ pub struct TrashItem {
     pub deleted_ms: i64,
 }
 
+/// How the reply to a request an agent cannot read begins: an older one, to a newer window.
+pub const UNREADABLE_REQUEST: &str = "bad request:";
+
+/// Most versions one [`ResponseBody::Versions`] holds.
+pub const VERSIONS_PAGE: usize = 100;
+
+/// A drive's choices about earlier versions of files. What else the engine keeps with them (the
+/// folders, the size limit, renames) has no control here and is left as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionSettings {
+    pub on: bool,
+    /// Versions kept for one file (0: no limit).
+    pub per_file: u32,
+    /// A change this soon after the last version makes none.
+    pub minutes_apart: u32,
+    /// How long a version is kept (0: no limit).
+    pub days: u32,
+    /// Keep versions of `.log` files too.
+    pub include_log: bool,
+    /// Keep versions of `.tmp` and `.temp` files too.
+    pub include_temp: bool,
+}
+
+impl Default for VersionSettings {
+    fn default() -> Self {
+        Self {
+            on: false,
+            per_file: 20,
+            minutes_apart: 5,
+            days: 30,
+            include_log: false,
+            include_temp: false,
+        }
+    }
+}
+
+/// One earlier content of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionItem {
+    pub id: u64,
+    /// The file's path on the drive when it had this content.
+    pub path: String,
+    pub size: u64,
+    /// When it was kept, in milliseconds since the Unix epoch.
+    pub saved_ms: i64,
+    /// Bytes more or fewer than the version before it; none for the first.
+    pub change: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
     Ack,
+    DeleteDriveInfo {
+        drive: DriveId,
+        /// Sync is on: the other devices lose the drive too.
+        synced: bool,
+        /// Some files are only on this PC.
+        unsent: bool,
+        /// Folders linked to channels of their own, which are not deleted.
+        linked_folders: Vec<String>,
+    },
     Status(StatusInfo),
+    Proxy {
+        proxy: crate::proxy::ProxyInfo,
+    },
+    ProxyChecked {
+        result: crate::proxy::ProxyCheck,
+    },
+    TelegramReach {
+        unreachable: bool,
+    },
+    SpeedLimits {
+        limits: crate::speed::SpeedSettings,
+    },
     Drives {
         drives: Vec<DriveInfo>,
     },
     Drive(DriveInfo),
+    /// A drive's recovery, and the recovery key a change has just made, to be shown once.
+    Recovery {
+        info: RecoveryInfo,
+        key: Option<Secret>,
+    },
     Auth(AuthInfo),
     CodeDelivery {
         delivery: Option<CodeDelivery>,
@@ -1486,6 +1712,12 @@ pub enum ResponseBody {
     },
     Trash {
         entries: Vec<TrashItem>,
+    },
+    VersionSettings(VersionSettings),
+    Versions {
+        entries: Vec<VersionItem>,
+        /// Versions on the drive, all pages.
+        total: u64,
     },
     Cache(CacheInfo),
     CacheCleared {
@@ -1584,6 +1816,55 @@ pub enum ServerFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_messages_cross_the_wire_and_keep_their_secrets() {
+        let set = RequestBody::SetRecovery {
+            drive: "d1".into(),
+            password: Secret::new("pw-secret"),
+            change: RecoveryChange::RequireBoth(true),
+        };
+        let recover = RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: Some(Secret::new("KEY-SECRET")),
+            new: Secret::new("new-secret"),
+        };
+        for body in [
+            RequestBody::GetRecovery { drive: "d1".into() },
+            set,
+            recover,
+        ] {
+            let wire = serde_json::to_string(&body).unwrap();
+            assert_eq!(serde_json::from_str::<RequestBody>(&wire).unwrap(), body);
+            assert!(body.validate().is_ok(), "{body:?}");
+            let shown = format!("{body:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("SECRET"),
+                "{shown}"
+            );
+        }
+        let long = Secret::new("x".repeat(MAX_SECRET + 1));
+        let refused = RequestBody::RecoverDrive {
+            drive: "d1".into(),
+            key: Some(long.clone()),
+            new: Secret::new("new-password"),
+        };
+        assert!(refused.validate().is_err());
+        let reply = ResponseBody::Recovery {
+            info: RecoveryInfo::default(),
+            key: Some(Secret::new("KEY-SECRET")),
+        };
+        assert!(!format!("{reply:?}").contains("KEY-SECRET"));
+    }
+
+    #[test]
+    fn a_secret_is_wiped_when_it_goes() {
+        fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wipes_on_drop::<Secret>();
+        let mut secret = Secret::new("pw-secret");
+        zeroize::Zeroize::zeroize(&mut secret);
+        assert_eq!(secret.expose(), "");
+    }
 
     #[test]
     fn debug_never_shows_secrets() {
@@ -2377,5 +2658,54 @@ mod upload_protocol_tests {
         let old: ImportedChatInfo =
             serde_json::from_str(r#"{"id":-7,"title":"Archive","kind":"group"}"#).unwrap();
         assert_eq!(old.options, ChatImportOptions::default());
+    }
+}
+
+#[cfg(test)]
+mod version_wire_tests {
+    use super::*;
+
+    #[test]
+    fn version_requests_cross_the_wire_with_the_owners_defaults() {
+        let settings = VersionSettings::default();
+        assert_eq!(
+            settings,
+            VersionSettings {
+                on: false,
+                per_file: 20,
+                minutes_apart: 5,
+                days: 30,
+                include_log: false,
+                include_temp: false,
+            }
+        );
+        let drive = || "d1".to_owned();
+        for body in [
+            RequestBody::GetVersionSettings { drive: drive() },
+            RequestBody::SetVersionSettings {
+                drive: drive(),
+                settings,
+            },
+            RequestBody::ListVersions {
+                drive: drive(),
+                offset: 100,
+            },
+            RequestBody::RestoreVersion {
+                drive: drive(),
+                id: 7,
+            },
+            RequestBody::DeleteVersion {
+                drive: drive(),
+                id: 7,
+            },
+        ] {
+            body.validate_for_wire().unwrap();
+            let sent = serde_json::to_string(&body).unwrap();
+            assert_eq!(serde_json::from_str::<RequestBody>(&sent).unwrap(), body);
+        }
+        let bad = RequestBody::GetVersionSettings {
+            drive: "../d1".into(),
+        };
+        assert!(bad.validate().is_err());
     }
 }
