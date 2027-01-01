@@ -16,5 +16,6 @@
     <string name="proxy_no_answer">O Telegram não responde por este proxy.</string>
     <string name="proxy_no_loopback">Este telefone não consegue usar proxy.</string>
     <string name="proxy_link">Links de proxy do Telegram não são aceitos. Só proxies SOCKS5 funcionam.</string>
+    <string name="proxy_unsaved">Não foi possível salvar a alteração do proxy. Ela será desfeita quando o app reiniciar.</string>
     <string name="proxy_hint">O Telegram não está respondendo. Um proxy pode ajudar.</string>
 </resources>

@@ -786,11 +786,17 @@ impl<S: RemoteStorage> Volume<S> {
                             let (volume, node, node_cancel) =
                                 (self.clone(), plan.node.clone(), node_cancel.clone());
                             let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+                            let attempt = stall::attempt();
                             set.spawn(async move {
-                                let r = volume
-                                    .spill_part(id, node, idx, epoch, publication_id, node_cancel)
-                                    .await;
-                                (idx, r)
+                                let part = volume.spill_part(
+                                    id,
+                                    node,
+                                    idx,
+                                    epoch,
+                                    publication_id,
+                                    node_cancel,
+                                );
+                                (idx, stall::within(attempt, part).await)
                             });
                         }
                     }
@@ -1040,11 +1046,14 @@ impl<S: RemoteStorage> Volume<S> {
         let blocks: Vec<u64> = (offset / r..=(end - 1) / r).collect();
         self.inner.db.tx_durable(|c| {
             stale = stale || (is_copy && !super::reuse::still_live(c, &remote)?);
-            c.execute(
+            let replaced = c.execute(
                 "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
                  WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
                 (id as i64, target as i64, idx, next_retention_timestamp_tx(c)?),
             )?;
+            if !stale && replaced == 0 {
+                crate::queue::Queue::progressed_tx(c, id)?;
+            }
             let state = if stale { "obsolete" } else { "staged" };
             let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
             c.execute(

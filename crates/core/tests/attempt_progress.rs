@@ -7,11 +7,11 @@ mod common;
 use common::*;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use telefs_core::error::StorageError;
 use telefs_core::queue::ATTEMPT_BUDGET;
-use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage};
+use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::Instant;
@@ -29,6 +29,10 @@ struct SlowLine {
     send_secs: AtomicU64,
     /// Seconds each read takes.
     read_secs: AtomicU64,
+    /// The next part sent is refused.
+    refuses: AtomicBool,
+    /// Lookups of a part sent earlier are never answered.
+    deaf: AtomicBool,
 }
 
 impl SlowLine {
@@ -50,6 +54,9 @@ impl RemoteStorage for SlowLine {
         len: u64,
         mut data: R,
     ) -> Result<RemoteRef, StorageError> {
+        if self.refuses.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::transient("refused"));
+        }
         let mut sent = Vec::new();
         let mut chunk = [0; 100];
         loop {
@@ -67,6 +74,13 @@ impl RemoteStorage for SlowLine {
             sent.extend_from_slice(&chunk[..n]);
         }
         self.inner.put_part(len, sent.as_slice()).await
+    }
+
+    async fn resolve_part_upload(&self, _id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        if self.deaf.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(None)
     }
 
     async fn get_range(
@@ -157,6 +171,30 @@ async fn a_stuck_upload_is_cut_while_another_one_moves() {
     assert!(stuck.1 < ATTEMPT_BUDGET * 2, "cut only after {:?}", stuck.1);
     assert_eq!(moving.0.outcome, UploadOutcome::Confirmed);
     assert!(stuck.1 < moving.1, "the moving upload was still going");
+}
+
+/// A job asking the remote about its earlier send is not waiting for a turn.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_never_answers_is_cut_while_another_upload_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vol, storage) = open(dir.path(), 400, config(10_000, MIB));
+    storage.refuses.store(true, Ordering::SeqCst);
+    put_file(&vol, "/asked.bin", &[9; 1000]).await;
+    let first = vol.process_next().await.unwrap().unwrap();
+    assert_eq!(first.outcome, UploadOutcome::Retry);
+    storage.deaf.store(true, Ordering::SeqCst);
+    // the larger file is claimed first
+    put_file(&vol, "/moving.bin", &[7; 3000]).await;
+
+    let start = Instant::now();
+    let (moving, asked) = tokio::join!(vol.process_next(), async {
+        let report = vol.process_next().await.unwrap().unwrap();
+        (report, start.elapsed())
+    });
+
+    assert_eq!(asked.0.outcome, UploadOutcome::Retry);
+    assert!(asked.1 < ATTEMPT_BUDGET * 2, "cut only after {:?}", asked.1);
+    assert_eq!(moving.unwrap().unwrap().outcome, UploadOutcome::Confirmed);
 }
 
 /// Nine failures, more than the four attempts allowed, but a part is confirmed between them.

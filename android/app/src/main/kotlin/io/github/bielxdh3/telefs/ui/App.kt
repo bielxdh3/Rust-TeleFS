@@ -124,6 +124,7 @@ fun App(
                     if (state.connectionFailed) ConnectionError(model) else SignInScreen(model, state)
                 }
             } }
+            if (state.proxyUnsaved && !lock.locked) ProxyUnsaved(model::proxyUnsavedRead)
             }
             }
         }

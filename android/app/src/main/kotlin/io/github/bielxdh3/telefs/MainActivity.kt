@@ -71,6 +71,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         scope = viewModelScope,
         io = UploadHost.io.limitedParallelism(1),
         copies = UploadHost.io,
+        proxyIo = UploadHost.io.limitedParallelism(1),
         room = Backend.room,
         sends = Backend.sends,
         backups = Backend.backups,
