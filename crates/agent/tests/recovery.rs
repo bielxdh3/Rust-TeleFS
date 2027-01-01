@@ -751,6 +751,25 @@ async fn changing_the_password_keeps_recovery_and_giving_the_drive_up_forgets_it
     pc.agent.shutdown().await;
 }
 
+/// "Delete from Telegram" gives the drive up as "Remove drive" does: its secret goes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_drive_forgets_this_pcs_recovery_secret() {
+    let pc = pc(&telegram()).await;
+    let id = pc.encrypted_drive().await;
+    let trusted = pc.change(&id, OLD, RecoveryChange::TrustThisPc(true)).await;
+    trusted.unwrap();
+    let secret = format!("recovery-{id}");
+    assert!(pc.secrets.get(&secret).unwrap().is_some());
+    pc.ok(RequestBody::Unmount { drive: id.clone() }).await;
+    pc.ok(RequestBody::DeleteDrive {
+        drive: id.clone(),
+        name: "secret".into(),
+    })
+    .await;
+    assert_eq!(pc.secrets.get(&secret).unwrap(), None);
+    pc.agent.shutdown().await;
+}
+
 /// The phone turns the requirement off and on again: the half this PC holds opens nothing now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_half_another_device_replaced_is_not_shown_as_this_pcs() {

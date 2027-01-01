@@ -1504,6 +1504,12 @@ class AppModel(
         return withContext(io) { runCatching { repository.driveShared(id) }.getOrDefault(true) }
     }
 
+    /** Whether removing the open drive destroys half of its password recovery; unread, it may. */
+    suspend fun holdsRecoveryHalf(): Boolean {
+        val id = state.drive?.id ?: return false
+        return withContext(io) { runCatching { repository.holdsRecoveryHalf(id) }.getOrDefault(true) }
+    }
+
     /** Takes the open drive off this phone; Telegram keeps it. */
     fun removeDrive() = takeDown(everywhere = false)
 
@@ -1515,7 +1521,8 @@ class AppModel(
         if (state.screen != Screen.Main || state.removing) return
         fun say(note: RemoveNote) = set(state.copy(removing = false, removeNote = note))
         // A copy still being written would land after the drive's data was dropped.
-        if (asking || backingUp || writing > 0 || state.keeping != null) return say(RemoveNote.Busy)
+        // A recovery set-up still running would keep a secret for a drive already gone.
+        if (asking || backingUp || writing > 0 || state.keeping != null || recovery.busy) return say(RemoveNote.Busy)
         val key = repository.driveKey(drive)
         if (!everywhere && key != null && sends.load().any { it.drive == key }) return say(RemoveNote.Unsent)
         asking = true
@@ -1582,6 +1589,8 @@ class AppModel(
         place = null
         preparing = null
         opening = null
+        // Read by the drive's number, which is the next one's now.
+        recovery.clear()
         set(
             state.copy(
                 screen = Screen.Drives, drives = repository.drives, drive = null, switchingFrom = null,
@@ -2113,7 +2122,7 @@ class AppModel(
     private fun playbackOf(file: Entry, extension: String): Playback? = when {
         extension !in PLAYABLE -> null
         else -> state.playback?.copy(loaded = file.id)
-            ?: Playback(PlayQueue(state.queueFor(file), file.id), file.id)
+            ?: Playback(PlayQueue(state.queueFor(file), file.id), file.id, archive = file.id in archived(state.entries))
     }
 
     private fun playback(change: (Playback) -> Playback) {
@@ -2134,14 +2143,14 @@ class AppModel(
     fun playPrevious() = skip { it.previous() }
 
     private fun skip(move: (PlayQueue) -> PlayQueue?) {
-        val queue = state.playback?.queue?.keep(state.live().mapTo(HashSet()) { it.id }) ?: return
-        turnTo(move(queue) ?: return)
+        val playback = state.playback ?: return
+        turnTo(move(playback.queue.keep(state.playable(playback.archive))) ?: return)
     }
 
     /** The file being played came to its end. True when it is to start over. */
     fun playbackEnded(): Boolean {
         val playback = state.playback ?: return false
-        val (queue, plays) = playback.queue.keep(state.live().mapTo(HashSet()) { it.id }).ended(random)
+        val (queue, plays) = playback.queue.keep(state.playable(playback.archive)).ended(random)
         if (plays && queue.current != playback.loaded) {
             turnTo(queue)
             return false

@@ -42,7 +42,7 @@ private class Disk : Repository {
         .map { path(it) + if (it.isFolder) "/" else "" }.sorted()
 
     private fun free(parent: Int?, name: String, but: Int? = null) {
-        if (all.any { it.parent == parent && it.id != but && it.name.equals(name, true) }) throw IOException("taken")
+        if (all.any { it.parent == parent && it.id != but && nameKey(it.name) == nameKey(name) }) throw IOException("taken")
     }
 
     override fun createFolder(parent: Int?, name: String) {
@@ -98,6 +98,19 @@ class ArchiveTest {
         assertEquals(
             listOf(".Archive/Docs/a (2).pdf", ".Archive/Docs/a.pdf", ".Archive/Docs/old/x.txt", ".Archive/Docs/old/y.txt"),
             disk.tree(),
+        )
+    }
+
+    /** To the drive the Turkish dotted capital and "i" are two names, so two folders. */
+    @Test
+    fun foldersTheDriveKeepsApartAreNotMergedInTheArchive() {
+        val drive = Disk()
+        drive.put("images/a.jpg")
+        drive.put("\u0130mages/b.jpg")
+        drive.archive(setOf(drive.id("images/a.jpg"), drive.id("\u0130mages/b.jpg")))
+        assertEquals(
+            listOf(".Archive/images/a.jpg", ".Archive/\u0130mages/b.jpg", "images/", "\u0130mages/"),
+            drive.tree(),
         )
     }
 

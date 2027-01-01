@@ -6,7 +6,7 @@ use super::{
 };
 use crate::error::ErrorCode;
 use crate::runtime::{Cancellation, wait};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use telefs_core::crypto::recovery::{
     PhoneHalf, PhoneSecret, RecoveryKey, needs_phone, open as open_envelope, seal, set_password,
 };
@@ -97,6 +97,16 @@ impl<T: Transport> Registry<T> {
             this_phone,
             both,
         })
+    }
+
+    /// Whether this phone holds half of a required pair, from what it has here alone: asked
+    /// before the drive is removed, which destroys it, with or without the channel.
+    pub fn holds_half(&self, id: &str, secrets: &dyn SecretStore) -> Result<bool> {
+        if !matches!(phone_secret(secrets, id)?, Some(PhoneSecret::Half(_))) {
+            return Ok(false);
+        }
+        // Without a copy there is nothing to tell a half that was given up by.
+        Ok(kept(&self.folder(id))?.is_none_or(|envelope| is_both(&envelope)))
     }
 
     /// Make a recovery key, in place of any before, and return it to be shown once. While both
@@ -274,10 +284,6 @@ impl<T: Transport> Registry<T> {
         Ok(head.is_some_and(|(_, head)| head.key_envelope == envelope))
     }
 
-    fn folder(&self, id: &str) -> PathBuf {
-        self.dir.join("drives").join(id)
-    }
-
     fn encrypted(&self, id: &str) -> Result<DriveRecord> {
         let record = self.record(id)?;
         if !record.encrypted {
@@ -312,7 +318,11 @@ impl<T: Transport> Registry<T> {
         record: &DriveRecord,
         cancel: &CancellationToken,
     ) -> Result<(Vec<u8>, bool)> {
-        let storage = self.storage(channel_of(record), &self.volume_config());
+        let storage = self.storage(
+            channel_of(record),
+            &self.volume_config(),
+            CancellationToken::new(),
+        );
         let store = SnapshotStore::new(storage, None);
         let latest = wait(cancellable(cancel, store.latest_with_recovery()))?;
         let latest = latest.map_err(restore_error)?;

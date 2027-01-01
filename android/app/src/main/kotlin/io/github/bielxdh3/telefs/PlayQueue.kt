@@ -69,8 +69,11 @@ data class PlayQueue(
     }
 }
 
-/** The player on screen: its queue, the file whose copy is shown, and whether it is to be playing. */
-data class Playback(val queue: PlayQueue, val loaded: Int, val playing: Boolean = false) {
+/**
+ * The player on screen: its queue, the file whose copy is shown, whether it is to be playing, and
+ * whether it was started on an archived file.
+ */
+data class Playback(val queue: PlayQueue, val loaded: Int, val playing: Boolean = false, val archive: Boolean = false) {
     /** The queue is on a file that is still being fetched, or could not be. */
     val pending get() = queue.current != loaded
 }
@@ -84,12 +87,22 @@ private fun audio(name: String): Boolean? {
     return if (extension in AUDIO) true else if (extension in VIDEO) false else null
 }
 
+/** What the player may go through: the archive's files when it plays there, else what the lists show. */
+fun AppState.playable(archive: Boolean): Set<Int> =
+    if (archive) archived(entries) else live().mapTo(HashSet()) { it.id }
+
 /** The files of [file]'s kind in its folder, in the order the screen shows them. */
 fun AppState.queueFor(file: Entry): List<Int> {
     val kind = audio(file.name) ?: return listOf(file.id)
-    val shown = if (photoGrid) photoMonths().flatMap { it.second } else visible()
-    val live = live().mapTo(HashSet()) { it.id }
-    val ids = shown.filter { !it.isFolder && it.parent == file.parent && it.id in live && audio(it.name) == kind }.map { it.id }
+    val archive = file.id in archived(entries)
+    val shown = when {
+        // As "Archived" lists a folder.
+        archive -> entries.filter { it.parent == file.parent }.sortedBy { folded(it.name) }
+        photoGrid -> photoMonths().flatMap { it.second }
+        else -> visible()
+    }
+    val playable = playable(archive)
+    val ids = shown.filter { !it.isFolder && it.parent == file.parent && it.id in playable && audio(it.name) == kind }.map { it.id }
     // A search typed since then may not show the file itself.
     return if (file.id in ids) ids else listOf(file.id)
 }

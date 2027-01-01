@@ -5887,6 +5887,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Err(error) = self.forget_password(id) {
             tracing::warn!("drive {id} deleted, its saved password was not: {error:?}");
         }
+        if let Err(error) = self.forget_recovery(id, false) {
+            tracing::warn!("drive {id} deleted, its recovery secret was not: {error:?}");
+        }
         self.resize_buffers().await;
         if already_gone {
             // it may be in another account: do not let this pass for a deletion there

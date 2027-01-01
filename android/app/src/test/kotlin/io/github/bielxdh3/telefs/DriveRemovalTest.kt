@@ -2,6 +2,8 @@ package io.github.bielxdh3.telefs
 
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -75,6 +77,7 @@ class DriveRemovalTest {
 
     private val registry = FakeRegistry(FakeDrive())
     private val secrets = RemovalSecrets()
+    private val recovery = RemovalSecrets()
     private val copies = RemovalCopies()
     private val marks = MemoryMarks()
     private val sends = RemovalSends(emptyList())
@@ -95,7 +98,7 @@ class DriveRemovalTest {
         marks.folders = listOf("a/3", "b/3")
         val passwords = RememberedPasswords(secrets, { false }, {})
         val model = AppModel(
-            repository = BridgeRepository(registry, keys, passwords),
+            repository = BridgeRepository(registry, keys, passwords, recoverySecrets = recovery),
             executor = OpenDriveExecutor(),
             login = RemovalLogin(),
             sends = sends,
@@ -127,6 +130,61 @@ class DriveRemovalTest {
         assertEquals(listOf("b/3"), marks.folders)
         assertEquals(listOf("b"), backups.folders.map { it.drive })
         assertEquals(listOf("a"), copies.cleared)
+    }
+
+    /** The trusted phone's secret and the mark of a key nobody saw, as each drive has them. */
+    @Test
+    fun aDriveThatGoesTakesItsRecoverySecretsWithIt() {
+        for (id in listOf("a", "b")) {
+            recovery.put("recovery:$id", byteArrayOf(1))
+            recovery.put("unseen:$id", byteArrayOf(1))
+        }
+        val model = real()
+        model.removeDrive()
+        assertEquals(setOf("recovery:b", "unseen:b"), recovery.entries.keys)
+
+        model.openDrive(1)
+        model.deleteDrive()
+        assertEquals(emptySet<String>(), recovery.entries.keys)
+    }
+
+    @Test
+    fun aDriveIsNotTakenOffWhileItsRecoveryIsBeingSetUp() {
+        lateinit var model: AppModel
+        val notes = mutableListOf<RemoveNote?>()
+        model = AppModel(object : Repository by FakeRepository() {
+            override val demo = true
+
+            override fun newRecoveryKey(drive: Int, password: String): String {
+                model.removeDrive()
+                notes += model.state.removeNote
+                model.deleteDrive()
+                notes += model.state.removeNote
+                return "KEY"
+            }
+        })
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        val before = model.state.drives
+        model.recovery.newKey(model.state.drive!!.id, FakeRepository.DRIVE_PASSWORD)
+
+        assertEquals(listOf(RemoveNote.Busy, RemoveNote.Busy), notes)
+        assertEquals(before, model.state.drives)
+        assertEquals("KEY", model.recovery.key)
+    }
+
+    /** A drive is known by its place in the list, which the next one takes over. */
+    @Test
+    fun whatWasReadOfARemovedDrivesRecoveryIsForgotten() {
+        val model = AppModel()
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        val drive = model.state.drive!!.id
+        model.recovery.read(drive)
+        assertNotNull(model.recovery.of(drive))
+
+        model.removeDrive()
+        assertNull(model.recovery.of(drive))
     }
 
     @Test

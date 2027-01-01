@@ -121,6 +121,24 @@ class DeleteDriveTest {
     }
 
     @Test
+    fun removingAPhoneThatHoldsHalfOfTheRecoverySaysItIsDestroyed() {
+        show(object : Repository by FakeRepository() {
+            override val demo = true
+
+            override fun holdsRecoveryHalf(drive: Int) = true
+        })
+        row("Remove from this phone").performClick()
+        rule.onNodeWithText("half of the password recovery", substring = true).assertExists()
+    }
+
+    @Test
+    fun removingAPhoneWithoutAHalfSaysNothingOfRecovery() {
+        show()
+        row("Remove from this phone").performClick()
+        rule.onNodeWithText("half of the password recovery", substring = true).assertDoesNotExist()
+    }
+
+    @Test
     fun removingFromThePhoneAsksFirst() {
         val model = show()
         row("Remove from this phone").performClick()
