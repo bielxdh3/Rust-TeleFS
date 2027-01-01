@@ -28,7 +28,7 @@
 
 It is an independent rewrite, written entirely in Rust, including the native interface.
 
-## Planned features
+## Features
 
 | Feature | What the app does |
 |---|---|

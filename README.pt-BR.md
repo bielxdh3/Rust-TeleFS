@@ -28,7 +28,7 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 
 É uma reconstrução independente, escrita inteiramente em Rust, inclusive a interface nativa.
 
-## Recursos previstos
+## Recursos
 
 | Recurso | O que o aplicativo faz |
 |---|---|
