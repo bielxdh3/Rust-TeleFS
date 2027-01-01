@@ -118,7 +118,7 @@ fn load(c: &Connection) -> Result<Option<(VersionRules, Vec<String>)>> {
     let [on, per_file, minutes_apart, days, max_bytes, count_renames] = fields[..] else {
         return Err(CoreError::Integrity("invalid version settings".into()));
     };
-    let lines = |key| -> Result<Vec<String>> {
+    let lines = |key: &str| -> Result<Vec<String>> {
         Ok(text(c, key)?
             .unwrap_or_default()
             .lines()
