@@ -4038,3 +4038,100 @@ fn an_older_agent_is_explained_in_the_delete_dialog() {
     assert!(error.as_deref().unwrap().contains("older"), "{error:?}");
     assert_eq!(r.m().delete_wait(), None);
 }
+
+// --- speed limits -------------------------------------------------------------------------------
+
+fn limits(upload_on: bool, upload: u64) -> telefs_ipc::speed::SpeedSettings {
+    let mut limits = telefs_ipc::speed::SpeedSettings::default();
+    limits.upload = telefs_ipc::speed::SpeedLimit {
+        on: upload_on,
+        bytes_per_sec: upload,
+    };
+    limits
+}
+
+/// Connected, with the agent's answer about its limits still to come.
+fn asking_for_limits() -> Rig {
+    let mut r = Rig::new();
+    r.incoming(Incoming::Connected);
+    r.reply(
+        |b| *b == RequestBody::Status,
+        Ok(ResponseBody::Status(status(AuthInfo::LoggedIn))),
+    );
+    assert!(r.sent().contains(&RequestBody::GetSpeedLimits));
+    r
+}
+
+#[test]
+fn the_speed_limits_come_from_the_agent() {
+    let mut r = asking_for_limits();
+    assert_eq!(r.m().speed, None, "nothing is shown before the agent says");
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits {
+            limits: limits(true, 2_000_000),
+        }),
+    );
+    assert_eq!(r.m().speed, Some(limits(true, 2_000_000)));
+    assert_eq!(r.m().uploads.upload_limit, 2_000_000);
+}
+
+#[test]
+fn an_older_agent_has_no_speed_limits_and_nothing_is_said() {
+    let mut r = asking_for_limits();
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `get_speed_limits`",
+        ),
+    );
+    assert_eq!(r.m().speed, None);
+    assert!(r.toast_texts().is_empty(), "{:?}", r.toast_texts());
+}
+
+#[test]
+fn a_new_limit_shows_at_once_and_a_refused_one_is_asked_again() {
+    let mut r = asking_for_limits();
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits {
+            limits: limits(false, 1_000_000),
+        }),
+    );
+    r.mark();
+    let chosen = limits(true, 500_000);
+    r.act(Action::SetSpeedLimits(chosen));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::SetSpeedLimits { limits: chosen }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetSpeedLimits { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().speed, Some(chosen));
+    assert_eq!(r.m().uploads.upload_limit, 500_000);
+
+    r.act(Action::SetSpeedLimits(limits(false, 500_000)));
+    r.reply(
+        |b| matches!(b, RequestBody::SetSpeedLimits { limits } if !limits.upload.on),
+        server(ErrorCode::Internal, "disk full"),
+    );
+    r.reply(
+        |b| *b == RequestBody::GetSpeedLimits,
+        Ok(ResponseBody::SpeedLimits { limits: chosen }),
+    );
+    assert_eq!(
+        r.m().speed,
+        Some(chosen),
+        "what the agent holds stays shown"
+    );
+    assert!(
+        r.toast_texts()
+            .iter()
+            .any(|(kind, text)| *kind == ToastKind::Error && text.contains("disk full")),
+        "{:?}",
+        r.toast_texts()
+    );
+}

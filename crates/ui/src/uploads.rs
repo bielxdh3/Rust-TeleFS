@@ -186,6 +186,8 @@ pub struct UploadsState {
     pub speed_by_drive: BTreeMap<DriveId, u64>,
     /// Longest wait Telegram asked any drive for, in the last reply.
     pub telegram_wait_secs: u64,
+    /// The chosen limit on sending, in bytes per second; 0 is none.
+    pub upload_limit: u64,
     pub confirmed_today: u64,
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
     /// Totals of the rows each drive's last reply had no room for.
@@ -1021,8 +1023,21 @@ fn page(
         None => &state.history,
     };
     let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
+    let limit = state.upload_limit;
+    // our limit can only hold what is being sent, and not while Telegram asks to wait
+    let held = limit > 0
+        && state.telegram_wait_secs == 0
+        && visible_files.iter().any(|(_, file)| {
+            matches!(
+                effective_state(file),
+                UploadFileState::Sending | UploadFileState::Pausing
+            )
+        });
     let figure = if all_paused {
         tr("Paused").into_owned()
+    } else if held && speed == 0 {
+        // between two chunks of a slow limit: held back, not stopped
+        tr("Limited").into_owned()
     } else {
         speed_value(ring, speed)
     };
@@ -1068,7 +1083,7 @@ fn page(
                 &mut ring_text_measured,
             );
             ui.add_space(CARD_GAP);
-            measured[1] = speed_card(ui, &tones, history, &figure, now_ms, natural);
+            measured[1] = speed_card(ui, &tones, history, &figure, now_ms, limit, natural);
             ui.add_space(CARD_GAP);
             measured[2] = activity_card(ui, &tones, counts, natural);
         } else {
@@ -1085,8 +1100,15 @@ fn page(
                     ring_text_before,
                     &mut ring_text_measured,
                 );
-                measured[1] =
-                    speed_card(&mut columns[1], &tones, history, &figure, now_ms, height(1));
+                measured[1] = speed_card(
+                    &mut columns[1],
+                    &tones,
+                    history,
+                    &figure,
+                    now_ms,
+                    limit,
+                    height(1),
+                );
                 measured[2] = activity_card(&mut columns[2], &tones, counts, height(2));
             });
         }
@@ -1119,7 +1141,7 @@ fn page(
         key,
         canceling,
         pausing,
-        speed,
+        speed: (speed > 0 || limit == 0).then_some(speed),
         now_ms,
     };
     // One heading above both columns, so the file card and the details card start on one line.
@@ -1820,6 +1842,7 @@ fn speed_card(
     history: &SpeedHistory,
     figure: &str,
     now_ms: i64,
+    limit: u64,
     height: CardHeight,
 ) -> f32 {
     // `before` is the height at the least chart height, so the rest is what is not chart.
@@ -1841,6 +1864,10 @@ fn speed_card(
                 tones.muted,
             );
             caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
+            if limit > 0 {
+                let text = trf("Limit: {} MB/s", &[crate::speed::megabytes(limit)]);
+                caption(ui, &text, TEXT_CAPTION, tones.muted);
+            }
         });
     });
     content - chart_height + CHART_HEIGHT
@@ -2458,7 +2485,8 @@ struct Detail<'a> {
     key: Option<(DriveId, u64)>,
     canceling: bool,
     pausing: bool,
-    speed: u64,
+    /// `None` while the limit holds the transfer between chunks.
+    speed: Option<u64>,
     now_ms: i64,
 }
 
@@ -2741,7 +2769,7 @@ struct Step {
     state: StepState,
 }
 
-fn step_views(file: &UploadFileProgress, speed: u64, now_ms: i64) -> [Step; 4] {
+fn step_views(file: &UploadFileProgress, speed: Option<u64>, now_ms: i64) -> [Step; 4] {
     let states = step_states(file);
     let total = file.total_parts;
     let waiting = || tr("waiting").into_owned();
@@ -2772,7 +2800,7 @@ fn step_views(file: &UploadFileProgress, speed: u64, now_ms: i64) -> [Step; 4] {
                 StepState::Current => parts_count(
                     file.confirmed_parts.min(total),
                     total,
-                    Some(format_speed(speed)),
+                    speed.map(format_speed),
                 ),
                 StepState::Waiting => waiting(),
             },

@@ -1883,6 +1883,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     paths: Paths,
     timings: Timings,
     write_settings: Mutex<WriteSettings>,
+    speed: crate::speed::Speed,
     /// Where the passwords of drives that remember theirs are kept.
     secrets: Arc<dyn SecretStore>,
     proxy: crate::proxy::Proxy,
@@ -2566,7 +2567,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .parent()
                 .unwrap_or(Path::new(".")),
         ));
+        let speed = crate::speed::Speed::load(paths.speed_limits_file());
         let agent = Arc::new(Self {
+            speed,
             transport,
             auth,
             mounter: Arc::new(mounter),
@@ -4163,6 +4166,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             StorageConfig {
                 upload_parallelism: UPLOAD_PARALLELISM,
                 upload_ram_budget: Some(Arc::clone(&d.ram_budget)),
+                speed_limits: Some(self.speed.limits()),
                 ..StorageConfig::default()
             },
             storage_cancel.clone(),
@@ -7306,6 +7310,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             CheckTelegram => Ok(ResponseBody::TelegramReach {
                 unreachable: self.proxy.telegram_unreachable().await,
             }),
+            GetSpeedLimits => Ok(ResponseBody::SpeedLimits {
+                limits: self.speed.get(),
+            }),
+            SetSpeedLimits { limits } => {
+                limits
+                    .validate()
+                    .map_err(|e| err(ErrorCode::BadRequest, e))?;
+                self.speed.set(limits).map_err(|e| {
+                    err(
+                        ErrorCode::Internal,
+                        format!("could not save the speed limits: {e}"),
+                    )
+                })?;
+                Ok(ResponseBody::Ack)
+            }
             SetWriteMode {
                 mode,
                 buffer_limit_mb,

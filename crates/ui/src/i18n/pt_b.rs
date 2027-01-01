@@ -1553,4 +1553,20 @@ pub static PT_B: &[(&str, &str)] = &[
         "This PC could not start the proxy test.",
         "Este PC não conseguiu iniciar o teste do proxy.",
     ),
+    ("Speed limit", "Limite de velocidade"),
+    ("Limit upload speed", "Limitar a velocidade de envio"),
+    ("Limit download speed", "Limitar a velocidade de download"),
+    ("Upload limit", "Limite de envio"),
+    ("Download limit", "Limite de download"),
+    ("Type a number of MB/s.", "Digite um número em MB/s."),
+    (
+        "The lowest limit is 0.1 MB/s.",
+        "O menor limite é 0,1 MB/s.",
+    ),
+    (
+        "The highest limit is 10000 MB/s.",
+        "O maior limite é 10000 MB/s.",
+    ),
+    ("Limited", "Limitado"),
+    ("Limit: {} MB/s", "Limite: {} MB/s"),
 ];

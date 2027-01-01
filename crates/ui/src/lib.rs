@@ -27,6 +27,7 @@ pub mod phone;
 pub mod platform;
 pub mod proxy;
 pub mod settings;
+pub mod speed;
 pub mod start_error;
 pub mod startup;
 pub mod theme;

@@ -32,6 +32,7 @@ struct State {
     require_2fa: bool,
     drives: Vec<DriveInfo>,
     proxy: telefs_ipc::proxy::ProxyInfo,
+    speed: telefs_ipc::speed::SpeedSettings,
     available_chats: Vec<ChatInfo>,
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
@@ -121,6 +122,7 @@ impl FakeAgent {
             ],
             imported_chats: BTreeMap::new(),
             proxy: Default::default(),
+            speed: Default::default(),
             folder_channels: BTreeMap::new(),
             kept: Default::default(),
             compressed: Default::default(),
@@ -330,6 +332,14 @@ impl FakeAgent {
                 result: telefs_ipc::proxy::ProxyCheck::Works,
             }),
             CheckTelegram => Ok(ResponseBody::TelegramReach { unreachable: false }),
+            GetSpeedLimits => Ok(ResponseBody::SpeedLimits { limits: s.speed }),
+            SetSpeedLimits { limits } => {
+                limits
+                    .validate()
+                    .map_err(|e| err(ErrorCode::BadRequest, &e))?;
+                s.speed = limits;
+                Ok(ResponseBody::Ack)
+            }
             DeleteDriveInfo { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::DeleteDriveInfo {

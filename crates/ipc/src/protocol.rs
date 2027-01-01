@@ -572,6 +572,12 @@ pub enum RequestBody {
     },
     /// Whether there is internet while Telegram does not answer, without a proxy.
     CheckTelegram,
+    /// The speed limits for all drives together.
+    GetSpeedLimits,
+    /// Keep new speed limits; they also hold transfers already going on.
+    SetSpeedLimits {
+        limits: crate::speed::SpeedSettings,
+    },
     SetRememberPassword {
         drive: DriveId,
         remember: bool,
@@ -878,6 +884,7 @@ impl RequestBody {
             }
             SetProxy { proxy } => proxy.validate(proxy.enabled).map_err(Into::into),
             TestProxy { proxy } => proxy.validate(true).map_err(Into::into),
+            SetSpeedLimits { limits } => limits.validate(),
             SetWriteMode {
                 buffer_limit_mb, ..
             } => {
@@ -1027,6 +1034,7 @@ impl RequestBody {
                 }
             }
             Status
+            | GetSpeedLimits
             | CheckForUpdates
             | ListDrives
             | AuthStatus
@@ -1502,6 +1510,9 @@ pub enum ResponseBody {
     },
     TelegramReach {
         unreachable: bool,
+    },
+    SpeedLimits {
+        limits: crate::speed::SpeedSettings,
     },
     Drives {
         drives: Vec<DriveInfo>,
