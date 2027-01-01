@@ -51,10 +51,10 @@ class PlayerQueueTest {
     val rule = createAndroidComposeRule<ComponentActivity>()
 
     private val repository = object : Repository by FakeRepository() {
-        // Newest first on screen: a, b, c. The video, the document and the file in a folder are not theirs.
+        // Newest first on screen: m, b, z; by name: b, m, z. The video, the document and the file in a folder are not theirs.
         override val entries = listOf(
-            file(1, "c.ogg", 3),
-            file(2, "a.mp3", 1),
+            file(1, "z.ogg", 3),
+            file(2, "m.mp3", 1),
             file(3, "v.mp4", 1),
             file(4, "doc.pdf", 1),
             file(5, "b.mp3", 2),
@@ -76,7 +76,7 @@ class PlayerQueueTest {
 
     private var restore: StateRestorationTester? = null
 
-    private fun open(name: String = "a.mp3") {
+    private fun open(name: String = "m.mp3", byName: Boolean = false) {
         model.onShare = { entry ->
             fetched += entry.name
             val wait = held
@@ -96,6 +96,7 @@ class PlayerQueueTest {
         rule.mainClock.autoAdvance = false
         rule.runOnUiThread {
             model.select(Tab.Files)
+            if (byName) model.toggleSort()
             model.openFile(model.state.entries.first { it.name == name }.id)
             model.openWith()
         }
@@ -137,7 +138,7 @@ class PlayerQueueTest {
     @Test
     fun atTheEndOfAFileTheNextOfItsKindInTheFolderIsFetchedAndPlays() {
         open()
-        assertEquals(listOf("a.mp3"), fetched)
+        assertEquals(listOf("m.mp3"), fetched)
         tap("Play")
 
         finish()
@@ -145,25 +146,22 @@ class PlayerQueueTest {
         playing()
 
         finish()
-        shows("c.ogg")
+        shows("z.ogg")
 
         finish()
-        shows("c.ogg")
+        shows("z.ogg")
         paused()
-        assertEquals(listOf("a.mp3", "b.mp3", "c.ogg"), fetched)
+        assertEquals(listOf("m.mp3", "b.mp3", "z.ogg"), fetched)
         rule.onNodeWithContentDescription("Next").assertIsNotEnabled()
     }
 
     @Test
     fun theOrderIsTheOneOnScreen() {
-        model.toggleSort()
-        model.toggleSort()
-        model.toggleSort()
-        open("c.ogg")
+        open("z.ogg", byName = true)
 
         tap("Previous")
 
-        shows("b.mp3")
+        shows("m.mp3")
     }
 
     @Test
@@ -205,7 +203,7 @@ class PlayerQueueTest {
 
     @Test
     fun aFileThatCannotBeOpenedIsSaidAndNotPassedByItself() {
-        broken += listOf("b.mp3", "c.ogg")
+        broken += listOf("b.mp3", "z.ogg")
         open()
         tap("Play")
 
@@ -213,11 +211,11 @@ class PlayerQueueTest {
 
         shows("Could not open b.mp3")
         repeat(5) { settle() }
-        assertEquals(listOf("a.mp3", "b.mp3"), fetched)
+        assertEquals(listOf("m.mp3", "b.mp3"), fetched)
 
         tap("Next")
-        shows("Could not open c.ogg")
-        assertEquals(listOf("a.mp3", "b.mp3", "c.ogg"), fetched)
+        shows("Could not open z.ogg")
+        assertEquals(listOf("m.mp3", "b.mp3", "z.ogg"), fetched)
     }
 
     @Test
@@ -260,7 +258,7 @@ class PlayerQueueTest {
         finish()
 
         playing()
-        assertEquals(listOf("a.mp3"), fetched)
+        assertEquals(listOf("m.mp3"), fetched)
     }
 
     @Test
@@ -287,7 +285,7 @@ class PlayerQueueTest {
         finish()
 
         paused()
-        assertEquals(listOf("a.mp3"), fetched)
+        assertEquals(listOf("m.mp3"), fetched)
     }
 
     @Test
@@ -306,7 +304,7 @@ class PlayerQueueTest {
         rule.onNodeWithContentDescription("Repeat: all").assertExists()
         rule.onNodeWithContentDescription("Sleep timer: 30 minutes").assertExists()
         rule.onNodeWithContentDescription("Shuffle").assertExists()
-        assertEquals(listOf("a.mp3", "b.mp3"), fetched)
+        assertEquals(listOf("m.mp3", "b.mp3"), fetched)
     }
 
     @Test
