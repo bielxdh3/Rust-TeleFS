@@ -524,7 +524,7 @@ fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Opti
     }
 }
 
-/// Set when the TeleFS window should come up: a refused shutdown, or the block window opened.
+/// Set when the TeleFS window should come up: a refused shutdown, or a close sent to the guard.
 #[cfg(windows)]
 static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -538,10 +538,10 @@ unsafe extern "system" fn refuse_shutdown(
     refuse: usize,
 ) -> isize {
     use windows_sys::Win32::UI::Shell::DefSubclassProc;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_QUERYENDSESSION, WM_QUERYOPEN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_QUERYENDSESSION};
 
-    // The window stays minimized and alive; restoring or closing it shows TeleFS instead.
-    if refuse != 0 && matches!(message, WM_QUERYENDSESSION | WM_QUERYOPEN | WM_CLOSE) {
+    // The window stays alive; a close sent to it (`taskkill`, say) shows TeleFS instead.
+    if refuse != 0 && matches!(message, WM_QUERYENDSESSION | WM_CLOSE) {
         SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
         return 0;
     }
@@ -550,7 +550,10 @@ unsafe extern "system" fn refuse_shutdown(
 }
 
 /// Windows ignores a refusal from an app with no visible window, so while there is a reason to
-/// wait TeleFS keeps a minimized one, titled with the reason; `window` is null without one.
+/// wait TeleFS keeps one titled with it; `window` is null without one. It is visible to Windows
+/// only: a tool window (no taskbar button or Alt+Tab entry) that never takes the focus, off every
+/// screen. Never minimize it: a minimized tool window is drawn on the desktop. Its title must not
+/// be `TeleFS`, which [`reveal_existing_desktop_window`] looks for.
 #[cfg(windows)]
 fn sync_block_window(
     window: &mut windows_sys::Win32::Foundation::HWND,
@@ -559,8 +562,8 @@ fn sync_block_window(
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::UI::Shell::RemoveWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CW_USEDEFAULT, CreateWindowExW, DestroyWindow, SW_SHOWMINNOACTIVE, SetWindowTextW,
-        ShowWindow, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, SW_SHOWNA, SetWindowTextW, ShowWindow, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     let Some(reason) = reason else {
@@ -586,14 +589,14 @@ fn sync_block_window(
     // SAFETY: a predefined class and NUL-terminated strings; no parent, so it is top-level.
     *window = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -607,7 +610,7 @@ fn sync_block_window(
     }
     set_shutdown_block(*window, Some(reason));
     // SAFETY: the window just made.
-    unsafe { ShowWindow(*window, SW_SHOWMINNOACTIVE) };
+    unsafe { ShowWindow(*window, SW_SHOWNA) };
     Ok(())
 }
 
