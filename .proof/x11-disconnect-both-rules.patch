@@ -1,0 +1,22 @@
+diff --git a/crates/ui/src/model.rs b/crates/ui/src/model.rs
+index 0cfa1853..d96e8bef 100644
+--- a/crates/ui/src/model.rs
++++ b/crates/ui/src/model.rs
+@@ -1498,7 +1498,7 @@ impl Model {
+                 );
+                 if !matches!(
+                     self.dialog,
+-                    Some(Dialog::CloseHint | Dialog::RecoveryKey { .. })
++                    Some(Dialog::CloseHint | Dialog::RecoveryKey { .. } | Dialog::Versions(_))
+                 ) && !restore_dialog_is_pending
+                 {
+                     self.dialog = None;
+@@ -3211,7 +3211,7 @@ impl Model {
+         }
+         if let Some(Dialog::Versions(view)) = &self.dialog
+             && !view.unsupported
+-            && (view.saved.is_none() || view.list.is_none())
++            && view.unsupported
+         {
+             self.dialog = None;
+         }

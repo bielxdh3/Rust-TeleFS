@@ -1,0 +1,16 @@
+diff --git a/crates/ui/src/model.rs b/crates/ui/src/model.rs
+index 0cfa1853..d632014d 100644
+--- a/crates/ui/src/model.rs
++++ b/crates/ui/src/model.rs
+@@ -3562,10 +3562,7 @@ impl Model {
+                     self.page = Page::Drives;
+                     self.back.clear();
+                     self.forward.clear();
+-                    // A recovery key is shown once: signing out does not take it away.
+-                    if !matches!(self.dialog, Some(Dialog::RecoveryKey { .. })) {
+-                        self.dialog = None;
+-                    }
++                    self.dialog = None;
+                 }
+                 self.maybe_start_qr();
+             }

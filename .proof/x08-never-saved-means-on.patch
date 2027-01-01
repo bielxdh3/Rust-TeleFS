@@ -1,0 +1,20 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..e9818a78 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -233,7 +233,14 @@ fn load(c: &Connection) -> Result<Option<(VersionRules, Vec<String>)>> {
+ }
+ 
+ fn enabled(c: &Connection) -> Result<Option<(VersionRules, Vec<String>)>> {
+-    Ok(load(c)?.filter(|(rules, _)| rules.on))
++    let unset = VersionRules {
++        on: true,
++        minutes_apart: 0,
++        ..VersionRules::default()
++    };
++    Ok(load(c)?
++        .or(Some((unset, Vec::new())))
++        .filter(|(rules, _)| rules.on))
+ }
+ 
+ fn save(c: &Connection, rules: &VersionRules) -> Result<()> {

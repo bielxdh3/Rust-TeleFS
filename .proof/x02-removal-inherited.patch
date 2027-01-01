@@ -1,0 +1,12 @@
+diff --git a/crates/telegram/src/snapshot.rs b/crates/telegram/src/snapshot.rs
+index 505d8602..706bc412 100644
+--- a/crates/telegram/src/snapshot.rs
++++ b/crates/telegram/src/snapshot.rs
+@@ -446,6 +446,7 @@ impl<T: Transport> SnapshotStore<T> {
+             return Err(SnapshotError::HeadChanged);
+         }
+         let recovery = (self.recovery.clone())
++            .filter(|envelope| !envelope.is_empty())
+             .or_else(|| current.as_ref()?.1.recovery.clone())
+             .filter(|envelope| self.key.is_some() && !envelope.is_empty());
+         let head = Head {

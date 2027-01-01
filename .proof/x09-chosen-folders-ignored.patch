@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..284403b2 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -602,7 +602,7 @@ fn allowed(c: &Connection, rules: &VersionRules, folders: &[String], path: &str)
+     }
+     // none chosen, or none of them left: the whole drive, as the settings then show
+     let mut any = false;
+-    for folder in folders {
++    for folder in folders.iter().filter(|_| false) {
+         if let Some(folder) = live_by_uid(c, folder)? {
+             any = true;
+             let inside = name_key(path_of(c, folder)?.trim_end_matches('/')) + "/";

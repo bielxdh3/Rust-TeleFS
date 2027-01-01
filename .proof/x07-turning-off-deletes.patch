@@ -1,0 +1,18 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..b32c275e 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -260,6 +260,13 @@ fn save(c: &Connection, rules: &VersionRules) -> Result<()> {
+         .filter(|e| !e.is_empty() && !e.contains('\n'))
+         .collect();
+     set_text(c, "versions", &line)?;
++    if !rules.on {
++        c.execute(
++            "UPDATE nodes SET deleted = 1, deleted_at = 0
++             WHERE deleted = 0 AND uid >= 'version:' AND uid < 'version;'",
++            [],
++        )?;
++    }
+     set_text(c, "versions_folders", &folders.join("\n"))?;
+     set_text(
+         c,

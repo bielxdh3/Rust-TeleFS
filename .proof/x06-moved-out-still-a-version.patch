@@ -1,0 +1,13 @@
+diff --git a/crates/core/src/catalog/versions.rs b/crates/core/src/catalog/versions.rs
+index 5134cd6e..1d84566a 100644
+--- a/crates/core/src/catalog/versions.rs
++++ b/crates/core/src/catalog/versions.rs
+@@ -352,7 +352,7 @@ fn read_row(r: &rusqlite::Row, roots: &[NodeId]) -> rusqlite::Result<Option<Foun
+     tests::READ.set(tests::READ.get() + 1);
+     let mut fields = uid.splitn(5, ':').skip(3);
+     Ok(match (fields.next(), fields.next()) {
+-        (Some(path), Some(owner)) if roots.contains(&parent) => Some(Found {
++        (Some(path), Some(owner)) if !roots.is_empty() || roots.contains(&parent) => Some(Found {
+             id,
+             path: path.to_owned(),
+             owner: owner.to_owned(),
