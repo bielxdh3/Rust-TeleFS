@@ -2,4 +2,5 @@
 <resources>
     <string name="drive_delete_in_use">Outro drive deste aparelho guarda arquivos de pastas aqui. Remova-o do aparelho primeiro. Nada foi apagado.</string>
     <string name="drive_delete_telegram_wait">O Telegram está limitando os pedidos agora. Nada foi apagado; tente de novo em alguns minutos.</string>
+    <string name="drive_delete_newer">Outro drive deste aparelho foi salvo por uma versão mais nova do TeleFS e não pode ser verificado. Nada foi apagado; atualize o TeleFS aqui e tente de novo.</string>
 </resources>

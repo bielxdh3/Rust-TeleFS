@@ -1241,6 +1241,7 @@ class AppModel(
                             "unsent" -> RemoveNote.Unsent
                             "in_use" -> RemoveNote.InUse
                             "flood_wait" -> RemoveNote.Wait
+                            "unsupported_schema" -> RemoveNote.Newer
                             "network_timeout", "network_transient" -> RemoveNote.Unreachable
                             else -> RemoveNote.Failed
                         },

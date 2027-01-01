@@ -5782,7 +5782,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Err(SnapshotError::UnsupportedVersion(_)) => {
                     return Err(err(
                         ErrorCode::Unsupported,
-                        "that volume was written by a newer version",
+                        format!(
+                            "Another drive on this PC, {}, was saved by a newer version of \
+                             TeleFS, so it cannot be checked. Nothing was deleted; update TeleFS \
+                             on this PC and try again.",
+                            other.name
+                        ),
                     ));
                 }
                 Err(error) => {
