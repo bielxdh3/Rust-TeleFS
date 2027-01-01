@@ -26,9 +26,17 @@ anything else makes it an ordinary folder.
 On the PC a switch keeps that folder out of the mounted drive, as the recycle bin's does (shown unless
 switched off). The versions window still lists everything, and a folder the person made stays.
 
-There is no second table and no new column; three indexes on the uid answer each lookup. This is what keeps the content safe: every place that
-asks "is this message still used?" already counts the rows of files, and so does every older
-release, sync, the catalog backup and the rewriting of bundles.
+There is no new column and no second table of content; indexes answer each lookup. This is what keeps
+the content safe: every place that asks "is this message still used?" already counts the rows of
+files, and so does every older release, sync, the catalog backup and the rewriting of bundles.
+
+The one added table, `versions_due`, is what the periodic pass has left to look at: the ids of nodes
+written since the last one, 0 standing for "anything may have been". It refers to no content.
+Triggers in the catalog fill it once the settings were saved: a new node; a move, rename, delete or
+new uid; a new size of a version; and saving the settings (0). A folder moved, renamed or deleted
+puts 0 too, and so does creating the triggers, for what was there before. The pass empties it. An
+older release never reads it, but the triggers go with the catalog, so its writes are noted too and
+the next pass of a newer one takes them up.
 
 **Which file it belongs to:** the one with its uid, while that is a file outside the recycle bin.
 Otherwise the file that now has its path. So history follows a rename, and it stays with the name
@@ -62,8 +70,8 @@ no limit. The size limit counts the length of each version, even when two share 
 larger than the whole limit is not kept, and removes no other.
 
 Limits apply when a version is made (the limit per file to that file only) and on the periodic pass
-(to every file), and only on a PC where the settings
-were saved at least once. A PC that never set them removes nothing. The settings travel with the
+(age to every version, the others after what `versions_due` names), and only on a PC where the
+settings were saved at least once. A PC that never set them removes nothing. The settings travel with the
 catalog backup, as the recycle bin's days do.
 
 ## Restore, delete, turning off

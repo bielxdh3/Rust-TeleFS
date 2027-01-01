@@ -1835,7 +1835,7 @@ fn a_long_list_of_versions_is_sent_one_page_at_a_time() {
     let ResponseBody::Versions {
         entries: first,
         total,
-    } = super::versions::page(entries.clone(), 0)
+    } = super::versions::page(entries.clone(), count)
     else {
         panic!("not a version list");
     };
@@ -1848,8 +1848,17 @@ fn a_long_list_of_versions_is_sent_one_page_at_a_time() {
     .unwrap();
     assert!(sent.len() < telefs_ipc::frame::MAX_FRAME, "{}", sent.len());
 
-    let last = super::versions::page(entries, count - 1);
+    let last = super::versions::page(entries[entries.len() - 1..].to_vec(), count);
     assert!(matches!(last, ResponseBody::Versions { entries, .. } if entries.len() == 1));
+}
+
+#[test]
+fn a_page_of_versions_with_older_ones_never_reads_as_the_last() {
+    let shown = super::versions::shown_total;
+    assert_eq!(shown(300, 0, 100, true), 300);
+    // so many newer ones went since the first page that the count no longer reaches past this one
+    assert_eq!(shown(150, 100, 100, true), 201);
+    assert_eq!(shown(150, 100, 50, false), 150);
 }
 
 #[test]
