@@ -40,9 +40,14 @@ fun zipPath(path: String): List<String>? {
 private fun allowed(name: String): Boolean {
     if (name.length > 255 || name.any { it < ' ' || it in "<>:\"/\\|?*" }) return false
     if (name.endsWith('.') || name.endsWith(' ')) return false
+    return !reserved(name)
+}
+
+/** A name Windows keeps for a device, with any extension. */
+internal fun reserved(name: String): Boolean {
     val stem = name.substringBefore('.').trimEnd(' ').uppercase()
-    if (stem in setOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$")) return false
-    return !(stem.length == 4 && (stem.startsWith("COM") || stem.startsWith("LPT")) && stem[3] in "123456789¹²³")
+    if (stem in setOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$")) return true
+    return (stem.length == 4 && (stem.startsWith("COM") || stem.startsWith("LPT")) && stem[3] in "123456789¹²³")
 }
 
 private fun folderName(archive: String) =
@@ -93,7 +98,16 @@ class Unzipper {
         /** The folders made in this one, by the name the archive gave, in the drive's case rules. */
         val inside = mutableMapOf<String, Folder>()
 
-        fun free(name: String) = freeName(name, taken).also { taken += it.lowercase() }
+        /** Where each name's numbering got to: an archive may give thousands of entries the same one. */
+        private val reached = mutableMapOf<String, Int>()
+
+        fun free(name: String): String {
+            val key = nameKey(name)
+            var n = reached[key] ?: 1
+            while (nameKey(numbered(name, n)) in taken) n++
+            reached[key] = n + 1
+            return numbered(name, n).also { taken += nameKey(it) }
+        }
     }
 
     /**
@@ -125,7 +139,9 @@ class Unzipper {
             open().use { source ->
                 extraction.archive = source
                 val listing = listZip(source)
-                if (listing.more && chosen == null) throw ZipRefused(Refusal.TooMany)
+                // A folder of a list that stops part way may go on past it: it cannot come out whole.
+                val cutShort = listing.more && chosen?.none { listing.items.getOrNull(it)?.directory == true } != true
+                if (cutShort) throw ZipRefused(Refusal.TooMany)
                 wanted = picked(listing.items, chosen)
                 if (wanted.any { it.encrypted }) throw ZipRefused(Refusal.Password)
                 var total = 0L
@@ -133,13 +149,24 @@ class Unzipper {
                     if (item.size > MAX_TOTAL - total) throw ZipRefused(Refusal.TooBig)
                     total += item.size
                 }
+                // A few entries can ask for folders without end, and each one stays on the drive.
+                val asked = mutableSetOf<String>()
+                for (item in wanted) {
+                    val path = zipPath(item.name) ?: continue
+                    var at = ""
+                    for (name in if (item.directory) path else path.dropLast(1)) {
+                        at += "/" + nameKey(name)
+                        asked += at
+                    }
+                    if (asked.size > MAX_ZIP_ENTRIES) throw ZipRefused(Refusal.TooMany)
+                }
                 // As for a file picked to send: what is copied leaves as much room again.
                 if (total > room() / 2) throw ZipRefused(Refusal.NoSpace)
                 show(now.copy(total = total))
                 val into = drive.destination()
                 var made: Folder? = null
                 fun top(): Folder = made ?: run {
-                    val taken = drive.entries.filter { it.parent == parent }.map { it.name.lowercase() }.toSet()
+                    val taken = drive.entries.filter { it.parent == parent }.map { nameKey(it.name) }.toSet()
                     val name = freeName(folderName(now.name), taken)
                     Folder(drive.newFolder(parent, name), mutableSetOf()).also {
                         made = it
@@ -154,7 +181,7 @@ class Unzipper {
                         var at = top()
                         for (part in if (item.directory) path else path.dropLast(1)) {
                             val held = at
-                            at = held.inside.getOrPut(part.lowercase()) {
+                            at = held.inside.getOrPut(nameKey(part)) {
                                 Folder(drive.newFolder(held.id, held.free(part)), mutableSetOf())
                             }
                         }

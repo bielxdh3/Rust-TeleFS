@@ -15,4 +15,5 @@
     <string name="zip_no_space">Not enough free space on this phone.</string>
     <string name="zip_names">This ZIP has names that cannot be read.</string>
     <string name="unzip_failed">The extraction failed.</string>
+    <string name="unzip_partial">Only the first %1$d items are listed.</string>
 </resources>

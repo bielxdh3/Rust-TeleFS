@@ -39,6 +39,7 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.Archive
 import io.github.bielxdh3.telefs.Entry
+import io.github.bielxdh3.telefs.MAX_ZIP_ENTRIES
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.Refusal
 import io.github.bielxdh3.telefs.Unzipper
@@ -86,6 +87,9 @@ fun ZipList(model: AppModel, file: Entry?, open: () -> Archive, onExtract: () ->
                             },
                         )
                     }
+                }
+                if (zip.more) {
+                    Text(stringResource(R.string.unzip_partial, MAX_ZIP_ENTRIES), Modifier.padding(16.dp, 8.dp))
                 }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     itemsIndexed(zip.items) { index, item ->

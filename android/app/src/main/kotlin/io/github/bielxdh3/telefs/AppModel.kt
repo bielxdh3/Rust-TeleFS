@@ -811,7 +811,7 @@ class AppModel(
                 fun why(failure: Throwable) = ZipNote((failure as? ZipFailed)?.path.orEmpty())
                 val (planned, name) = attempt {
                     val planned = plan(held, cancel)
-                    val taken = held.entries.filter { it.parent == into }.map { it.name.lowercase() }.toSet()
+                    val taken = held.entries.filter { it.parent == into }.map { nameKey(it.name) }.toSet()
                     planned to freeName(driveName(planned.name), taken)
                 }.getOrElse {
                     note = why(it)

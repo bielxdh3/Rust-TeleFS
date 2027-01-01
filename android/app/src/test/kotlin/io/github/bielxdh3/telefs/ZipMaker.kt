@@ -17,6 +17,8 @@ class Raw(
     val flags: Int = 0,
     val size: Long? = null,
     val crc: Long? = null,
+    /** More of the index's extra field. */
+    val extra: ByteArray = ByteArray(0),
 ) {
     constructor(name: String, text: String = name, deflate: Boolean = false, flags: Int = 0) :
         this(name.toByteArray(), text.toByteArray(), deflate, flags)
@@ -57,12 +59,13 @@ fun rawZip(entries: List<Raw>, wide: Boolean = false): ByteArray {
                 putInt(0x02014b50).putShort(45).putShort(45).putShort(entry.flags.toShort()).putShort(method.toShort())
                 putInt(0).putInt(crc.toInt())
                 putInt(if (wide) -1 else packed.size).putInt(if (wide) -1 else size.toInt())
-                putShort(entry.name.size.toShort()).putShort(if (wide) 28 else 0).putShort(0)
+                putShort(entry.name.size.toShort()).putShort(((if (wide) 28 else 0) + entry.extra.size).toShort()).putShort(0)
                 putShort(0).putShort(0).putInt(0).putInt(if (wide) -1 else offset.toInt())
             },
         )
         index.write(entry.name)
         if (wide) index.write(le(28) { putShort(1).putShort(24).putLong(size).putLong(packed.size.toLong()).putLong(offset) })
+        index.write(entry.extra)
     }
     val start = out.size().toLong()
     out.write(index.toByteArray())

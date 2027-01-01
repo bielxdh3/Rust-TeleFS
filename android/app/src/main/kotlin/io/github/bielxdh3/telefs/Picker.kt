@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.IOException
 import java.io.InputStream
+import java.util.Locale
 
 /** A file chosen in the system picker. Only its name and size: the fake drive never reads it. */
 data class PickedFile(val name: String, val size: Long) {
@@ -47,11 +48,34 @@ fun pickedFiles(resolver: ContentResolver, uris: List<Uri>): List<PickedFile> = 
 }
 
 /** [name], or what the PC would call a second one: "name (2).ext". Names differing only in case clash. */
-fun freeName(name: String, taken: Set<String>): String {
-    val dot = name.lastIndexOf('.')
-    val split = if (dot > 0 && dot < name.length - 1) dot else name.length
-    return generateSequence(2) { it + 1 }
-        .map { "${name.substring(0, split)} ($it)${name.substring(split)}" }
-        .let { sequenceOf(name) + it }
-        .first { it.lowercase() !in taken }
+fun freeName(name: String, taken: Set<String>): String = generateSequence(1) { it + 1 }
+    .map { numbered(name, it) }
+    .first { it.lowercase() !in taken && nameKey(it) !in taken }
+
+/** The most UTF-16 units a drive takes in one name. */
+private const val MAX_NAME = 255
+
+/** [name] as the [n]th of its kind, cut before its extension when the drive would find it too long. */
+internal fun numbered(name: String, n: Int): String {
+    val tail = if (n == 1) "" else " ($n)"
+    var dot = name.lastIndexOf('.')
+    // No extension, or one too long to keep.
+    if (dot <= 0 || dot == name.length - 1 || name.length - dot + tail.length >= MAX_NAME) dot = name.length
+    val end = name.substring(dot)
+    var cut = minOf(dot, MAX_NAME - tail.length - end.length)
+    if (cut == dot) return name.substring(0, dot) + tail + end
+    if (name[cut - 1].isHighSurrogate()) cut--
+    val stem = name.substring(0, cut)
+    return (if (tail.isEmpty() && end.isEmpty()) stem.trimEnd('.', ' ') else stem) + tail + end
+}
+
+/** What the drive compares names by, as crates/core/src/path.rs has it: each character's capital. */
+internal fun nameKey(name: String) = buildString {
+    var at = 0
+    while (at < name.length) {
+        val point = name.codePointAt(at)
+        val up = String(Character.toChars(point)).uppercase(Locale.ROOT)
+        if (up.codePointCount(0, up.length) == 1) append(up) else appendCodePoint(point)
+        at += Character.charCount(point)
+    }
 }

@@ -7,6 +7,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
+import java.util.Locale
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
@@ -80,6 +81,11 @@ private const val CP437 =
     "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀" +
         "αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0"
 
+/** The same for a Windows in Western Europe or Brazil, which has ã and õ where 437 has line drawing. */
+private const val CP850 =
+    "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐" +
+        "└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u00ad±‗¾¶§÷¸°¨·¹³²■\u00a0"
+
 private fun Archive.exactly(offset: Long, length: Int): ByteBuffer {
     if (offset < 0 || offset + length > size) throw ZipRefused(Refusal.Damaged)
     val out = ByteArray(length)
@@ -97,11 +103,23 @@ private fun ByteBuffer.u16(at: Int) = getShort(at).toInt() and 0xffff
 
 private fun ByteBuffer.u32(at: Int) = getInt(at).toLong() and NARROW
 
+/**
+ * The name in UTF-8 that Info-ZIP's extra field keeps beside [raw], if it was made for [raw]: a
+ * program that renames without knowing the field leaves the old one behind.
+ */
+private fun aside(index: ByteBuffer, at: Int, bytes: Int, raw: ByteArray): String? {
+    if (bytes < 5 || index.get(at).toInt() != 1 || index.u32(at + 1) != CRC32().apply { update(raw) }.value) return null
+    val text = ByteArray(bytes - 5).also { index.duplicate().apply { position(at + 5) }.get(it) }
+    return name(text, true)
+}
+
 private fun name(bytes: ByteArray, saysUtf8: Boolean): String = try {
     Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
 } catch (_: CharacterCodingException) {
     if (saysUtf8) throw ZipRefused(Refusal.Names)
-    String(CharArray(bytes.size) { bytes[it].toInt().and(0xff).let { b -> if (b < 128) b.toChar() else CP437[b - 128] } })
+    // Nothing says which code page: the phone's language is the best guess at the computer's.
+    val page = if (Locale.getDefault().language == "pt") CP850 else CP437
+    String(CharArray(bytes.size) { bytes[it].toInt().and(0xff).let { b -> if (b < 128) b.toChar() else page[b - 128] } })
 }
 
 /** The entries of [archive], from its index at the end. */
@@ -144,10 +162,15 @@ fun listZip(archive: Archive): ZipListing {
         var packed = index.u32(next + 20)
         var real = index.u32(next + 24)
         var offset = index.u32(next + 42)
+        val raw = ByteArray(named).also { index.duplicate().apply { position(next + 46) }.get(it) }
+        var unicode: String? = null
         // ZIP64: what does not fit in 32 bits is in an extra field, in this order.
         var field = next + 46 + named
         while (field + 4 <= next + 46 + named + extra) {
             val bytes = index.u16(field + 2)
+            if (index.u16(field) == 0x7075 && field + 4 + bytes <= next + 46 + named + extra) {
+                unicode = aside(index, field + 4, bytes, raw)
+            }
             if (index.u16(field) == 1) {
                 var value = field + 4
                 fun wide(): Long {
@@ -161,9 +184,8 @@ fun listZip(archive: Archive): ZipListing {
             field += 4 + bytes
         }
         if (real < 0 || packed < 0 || offset < 0) throw ZipRefused(Refusal.Damaged)
-        val raw = ByteArray(named).also { index.duplicate().apply { position(next + 46) }.get(it) }
         items += ZipItem(
-            name(raw, flags and 0x800 != 0), real, packed, offset + shift,
+            unicode ?: name(raw, flags and 0x800 != 0), real, packed, offset + shift,
             index.u16(next + 10), index.u32(next + 16), flags and 1 != 0,
         )
         next = past
