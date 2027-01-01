@@ -59,6 +59,9 @@ interface Repository {
      */
     fun removeDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
 
+    /** Whether this phone holds half of drive [drive]'s recovery, which removing it destroys. */
+    fun holdsRecoveryHalf(drive: Int): Boolean = false
+
     /** The same, deleting it from Telegram first. There is no undo. */
     fun deleteDrive(id: Int, forget: (String) -> Unit): Unit = throw UnsupportedOperationException()
 

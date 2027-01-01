@@ -99,6 +99,12 @@ impl<T: Transport> Registry<T> {
         })
     }
 
+    /// Whether this phone holds half of a required pair.
+    pub fn holds_half(&self, id: &str, secrets: &dyn SecretStore) -> Result<bool> {
+        let _ = (id, secrets);
+        Ok(false)
+    }
+
     /// Make a recovery key, in place of any before, and return it to be shown once. While both
     /// are required it still needs this phone.
     pub fn new_recovery_key(

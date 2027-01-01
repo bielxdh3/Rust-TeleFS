@@ -65,6 +65,11 @@ private class Registry : DriveRegistry(NoHandle) {
         return now
     }
 
+    override fun holdsHalf(id: String, secrets: AndroidSecretStore): Boolean {
+        call("half $id", secrets)
+        return true
+    }
+
     override fun newRecoveryKey(
         id: String,
         password: String,
@@ -131,6 +136,13 @@ class BridgeRecoveryTest {
     fun recoveryIsOfferedAndReadFromTheEngine() {
         assertTrue(repository.recoversPasswords)
         assertEquals(Recovery(key = true, thisPhone = true), repository.recovery(1))
+        assertEquals(setOf<AndroidSecretStore>(secrets), registry.stores)
+    }
+
+    @Test
+    fun whetherThePhoneHoldsHalfIsAskedOfTheEngine() {
+        assertTrue(repository.holdsRecoveryHalf(1))
+        assertEquals(listOf("half one"), registry.calls)
         assertEquals(setOf<AndroidSecretStore>(secrets), registry.stores)
     }
 

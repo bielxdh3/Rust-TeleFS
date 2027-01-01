@@ -659,3 +659,22 @@ async fn the_phone_keeps_its_half_while_the_envelope_kept_here_needs_it() {
     assert_eq!(phone.status(), on(true, true, true));
     assert!(phone.recover(Some(&key), SECOND).unwrap());
 }
+
+#[test]
+fn the_phone_knows_it_holds_half_with_the_channel_out_of_reach() {
+    let phone = Phone::new();
+    let holds = || {
+        phone
+            .drives
+            .holds_half(&phone.record.id, &phone.secrets)
+            .unwrap()
+    };
+    assert!(!holds());
+    phone.trust(FIRST, true).unwrap();
+    assert!(!holds(), "the master key alone is not a half");
+    phone.require_both(FIRST, true).unwrap();
+    phone
+        .fake
+        .fail_next("pinned_messages", 1000, TgError::Io("offline".into()));
+    assert!(holds());
+}
