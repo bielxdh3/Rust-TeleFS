@@ -8685,6 +8685,65 @@ async fn the_saved_setting_groups_small_files_from_the_next_mount() {
     fx.agent.shutdown().await;
 }
 
+/// Regression: the setting was read only at a mount. Turned on or off, it reaches a mounted drive
+/// and the files already waiting.
+#[tokio::test]
+async fn turning_grouping_on_or_off_reaches_a_mounted_drive_at_once() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "small files", "X:").await;
+    let setting = fx.paths.root().join("group-small-files");
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    for i in 0..40 {
+        write_file(
+            &volume,
+            &format!("/waiting-{i}.txt"),
+            format!("waiting {i}").as_bytes(),
+        )
+        .await;
+    }
+    eventually("a file to reach Telegram", || async {
+        fx.transport.in_flight("send_document") >= 1
+    })
+    .await;
+    let packages = || async {
+        let request = RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        };
+        match ok(&fx.agent, request).await {
+            ResponseBody::UploadProgress { mut drives } => drives.remove(0).packs,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(packages().await.is_empty(), "grouping is off by default");
+
+    std::fs::write(&setting, []).unwrap();
+    eventually("the upload list to show packages", || async {
+        !packages().await.is_empty()
+    })
+    .await;
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+    let sends = fx.transport.calls("send_document");
+    assert!(sends < 20, "{sends} documents were sent for 40 small files");
+
+    std::fs::remove_file(&setting).unwrap();
+    eventually("grouping to stop", || async { volume.bundle_limit() == 0 }).await;
+    assert!(packages().await.is_empty());
+    for i in 0..10 {
+        write_file(
+            &volume,
+            &format!("/alone-{i}.txt"),
+            format!("alone {i}").as_bytes(),
+        )
+        .await;
+    }
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(fx.transport.calls("send_document") - sends, 10);
+    fx.agent.shutdown().await;
+}
+
 /// A group still waiting for more files does not keep an unmount waiting with it.
 #[tokio::test]
 async fn an_unmount_does_not_wait_for_a_group_to_fill() {
