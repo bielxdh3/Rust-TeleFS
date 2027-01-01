@@ -21,6 +21,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import uniffi.telefs_android_bridge.Cancellation
+import uniffi.telefs_android_bridge.NoHandle
+
+private class QuietCancellation : Cancellation(NoHandle) {
+    override fun cancel() = Unit
+
+    override fun close() = Unit
+}
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "en-rUS-w360dp-h640dp")
@@ -33,7 +41,8 @@ class ZipScreenTest {
         add(1, "Trip", folder = true)
         add(3, "b.txt")
     }
-    private val model = AppModel(repository = drive)
+    // A real one needs the bridge's cleaner, which Robolectric does not give.
+    private val model = AppModel(repository = drive, newCancellation = { QuietCancellation() })
 
     private fun show(content: @Composable (AppState) -> Unit) {
         model.qrScanned()

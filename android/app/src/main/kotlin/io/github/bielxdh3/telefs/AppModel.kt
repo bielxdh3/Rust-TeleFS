@@ -772,29 +772,37 @@ class AppModel(
                 // Held: another drive opened meanwhile gets nothing of this one, and gives nothing.
                 val held = repository.held()
                 val into = parent()
-                val failed = attempt<ZipNote?> {
-                    val job = currentCoroutineContext().job
+                fun why(failure: Throwable) = ZipNote((failure as? ZipFailed)?.path.orEmpty())
+                val (planned, name) = attempt {
                     val planned = plan(held, cancel)
                     val taken = held.entries.filter { it.parent == into }.map { it.name.lowercase() }.toSet()
-                    val name = freeName(driveName(planned.name), taken)
-                    val total = planned.items.sumOf { it.size }
-                    val missing = zipEstimate(planned.items) - room()
-                    if (missing > 0) return@attempt ZipNote(missing = missing)
-                    var percent = -1L
-                    fun report(done: Long) {
-                        val now = if (total == 0L) 100 else done * 100 / total
-                        if (now == percent) return
-                        percent = now
-                        scope.launch { if (here() && state.zip != null) set(state.copy(zip = ZipWork(name, done, total))) }
-                    }
-                    report(0)
+                    planned to freeName(driveName(planned.name), taken)
+                }.getOrElse {
+                    note = why(it)
+                    return@launch
+                }
+                val missing = zipEstimate(planned.items) - room()
+                if (missing > 0) {
+                    note = ZipNote(missing = missing)
+                    return@launch
+                }
+                val total = planned.items.sumOf { it.size }
+                if (here()) set(state.copy(zip = ZipWork(name, 0, total)))
+                var percent = 0L
+                fun report(done: Long) {
+                    val now = if (total == 0L) 100 else done * 100 / total
+                    if (now == percent) return
+                    percent = now
+                    scope.launch { if (here() && state.zip != null) set(state.copy(zip = ZipWork(name, done, total))) }
+                }
+                val sent = attempt {
+                    val job = currentCoroutineContext().job
                     ZipStream(planned.items, { job.isActive }, ::report, planned.verify).use {
                         held.destination().add(into, name, it)
                     }
                     made = true
-                    null
                 }
-                note = failed.fold({ it }, { ZipNote((it as? ZipFailed)?.path.orEmpty()) })
+                note = sent.exceptionOrNull()?.let(::why)
             } finally {
                 zipping = null
                 cancel.close()
