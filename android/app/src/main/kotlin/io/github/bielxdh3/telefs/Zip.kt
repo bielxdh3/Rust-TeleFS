@@ -140,14 +140,10 @@ class ZipStream(
 
 /** [name] without what a drive, and so a computer, does not take in a file's name. */
 fun driveName(name: String) = name.map { if (it < ' ' || it in "<>:\"/\\|?*") '_' else it }.joinToString("")
-    .trimEnd('.', ' ').ifEmpty { "_" }
-
-/** [name] as one part of a path in a ZIP: it must not make folders or climb out of one. */
-private fun part(name: String) = name.replace('/', '_').replace('\\', '_')
-    .let { if (it.isEmpty() || it == "." || it == "..") "_" else it }
+    .trimEnd('.', ' ').ifEmpty { "_" }.let { if (reserved(it)) "_$it" else it }
 
 /** A name for [wanted] that no other in this folder of the ZIP has, whatever the case. */
-private fun MutableSet<String>.claim(wanted: String) = freeName(part(wanted), this).also { add(it.lowercase()) }
+private fun MutableSet<String>.claim(wanted: String) = freeName(driveName(wanted), this).also { add(nameKey(it)) }
 
 /**
  * The [picked] files and folders of a drive, each folder with all that is in it, never what is in
@@ -180,7 +176,7 @@ fun driveZip(entries: List<Entry>, picked: Set<Int>, contents: (Entry) -> InputS
 
 /** The phone's folder [name] with all its [files] and [folders], empty ones included. */
 fun phoneZip(name: String, files: List<PhoneFile>, folders: List<String>, open: (String) -> InputStream): List<ZipItem> {
-    val top = part(name)
+    val top = driveName(name)
     val items = mutableListOf(ZipItem("$top/", 0, 0, null))
     // The phone's own names are apart already, except for case, which only a computer minds.
     val named = mutableMapOf("" to "$top/")
