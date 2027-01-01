@@ -761,6 +761,8 @@ async fn deleting_the_drive_forgets_this_pcs_recovery_secret() {
     let secret = format!("recovery-{id}");
     assert!(pc.secrets.get(&secret).unwrap().is_some());
     pc.ok(RequestBody::Unmount { drive: id.clone() }).await;
+    // this mounter keeps the volume, and its files could not be deleted while it is open
+    pc.mounter.mounted.lock().unwrap().clear();
     pc.ok(RequestBody::DeleteDrive {
         drive: id.clone(),
         name: "secret".into(),
