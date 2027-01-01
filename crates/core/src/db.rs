@@ -572,6 +572,7 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS bundle_members_node ON bundle_members(node);
          CREATE INDEX IF NOT EXISTS parts_staged ON parts(len) WHERE state = 'staged';",
     )?;
+    tx.execute_batch(crate::catalog::VERSION_INDEXES)?;
     tx.commit()?;
     Ok(())
 }

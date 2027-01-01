@@ -3690,6 +3690,7 @@ impl<S: RemoteStorage> Volume<S> {
             let mut st = c.prepare(
                 "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
                    AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)
+                   AND NOT EXISTS (SELECT 1 FROM parts s WHERE s.remote_ref = parts.remote_ref AND s.state = 'staged')
                  GROUP BY remote_ref ORDER BY MIN(id) LIMIT ?1",
             )?;
             let rows = st.query_map([limit as i64], |r| Ok(RemoteRef(r.get(0)?)))?;
@@ -3713,8 +3714,11 @@ impl<S: RemoteStorage> Volume<S> {
                         |r| r.get::<_, bool>(0),
                     )?;
                     if shared {
+                        // Only a published row takes their place. One that is still staged may
+                        // never be: their times are what keep the message for a retained backup.
                         c.execute(
-                            "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'",
+                            "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
+                               AND EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'live')",
                             [&remote.0],
                         )?;
                     }

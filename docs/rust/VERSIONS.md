@@ -12,14 +12,18 @@ An ordinary file in the folder `/.Versions`, the way a deleted file is an ordina
 |---|---|
 | parts | copies of the replaced part rows: same remote message, offset and seal, state `live` |
 | name | the file's name with a random tag, so two PCs never collide |
-| uid | `version:<tag>:<path it had>:<uid of the file>` |
+| uid | `version:<tag>:<path it had, upper case>:<path it had>:<uid of the file>` |
 | mtime | when its content was last replaced (sync carries it) |
 | read-only | set |
 
 A node is a version only while it sits in `/.Versions` under such a uid. One the person moves out
 is an ordinary file again and no limit touches it.
 
-There is no second table and no new column. This is what keeps the content safe: every place that
+The folder itself is told by its uid (`versions:...`) and its name: `.Versions`, or that followed by
+` (...)` when the name was taken. A folder the person made never counts, and renaming ours to
+anything else makes it an ordinary folder.
+
+There is no second table and no new column; three indexes on the uid answer each lookup. This is what keeps the content safe: every place that
 asks "is this message still used?" already counts the rows of files, and so does every older
 release, sync, the catalog backup and the rewriting of bundles.
 
@@ -38,8 +42,8 @@ when a program saves by replacing the file.
 
 No version is made for content Telegram never confirmed (versions are copies of published parts
 only), for identical content, for an ignored type (`log`, `tmp`, `temp`), outside the chosen
-folders, for an empty file, for files in `/.Versions`, or within the minimum time since the last
-one. That last rule keeps the older content and skips those in between. An upload that finishes
+folders (the whole drive once none of them exists), for an empty file, for files anywhere inside
+`/.Versions`, or within the minimum time since the last one. That last rule keeps the older content and skips those in between. An upload that finishes
 after its file went to the recycle bin still keeps what it replaced, under the path the file had.
 
 When the newest version already holds the replaced content, no second one is made: that version
@@ -51,9 +55,11 @@ part size counts as different.
 ## Limits
 
 Days kept, versions per file and total size; the oldest go first. Zero days or zero per file means
-no limit. The size limit counts the length of each version, even when two share a message.
+no limit. The size limit counts the length of each version, even when two share a message. A version
+larger than the whole limit is not kept, and removes no other.
 
-Limits apply when a version is made and on the periodic pass, and only on a PC where the settings
+Limits apply when a version is made (the limit per file to that file only) and on the periodic pass
+(to every file), and only on a PC where the settings
 were saved at least once. A PC that never set them removes nothing. The settings travel with the
 catalog backup, as the recycle bin's days do.
 

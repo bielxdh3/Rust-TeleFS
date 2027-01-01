@@ -202,6 +202,12 @@ async fn publishing_with_50_000_versions_does_not_read_them_all() {
 
     println!("publication with 50,000 versions: {took:?}");
     assert!(took < Duration::from_secs(5), "{took:?}");
+    let started = Instant::now();
+    v.expire_versions(now_ms()).unwrap();
+    println!(
+        "periodic pass over 50,000 versions: {:?}",
+        started.elapsed()
+    );
     let file = v.stat("/f/file0.txt").unwrap().id;
     assert_eq!(v.versions(file).unwrap().len(), 2);
 }
