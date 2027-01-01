@@ -84,7 +84,7 @@ Telegram (canal privado)
 | Item | Detalhe |
 |---|---|
 | Sistema | Windows 10 ou 11, 64 bits |
-| Driver | [WinFsp](https://winfsp.dev/); o instalador já instala, o ZIP portátil precisa dele instalado |
+| Driver | [WinFsp](https://winfsp.dev/); instale antes do TeleFS (o instalador da 1.0.1 pode travar sem ele) |
 | Conta | Uma conta do Telegram |
 | Chave da API | Já vem no instalador oficial. Quem compila o código usa a própria, de [my.telegram.org](https://my.telegram.org) |
 
