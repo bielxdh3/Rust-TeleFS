@@ -103,7 +103,7 @@ class ZipReviewTest {
 
     @Test
     fun aShortenedNameIsNeverCutInsideACharacter() {
-        val name = freeName("a" + "😀".repeat(127), setOf("a" + "😀".repeat(127)))
+        val name = freeName("a" + "😀".repeat(127), setOf(nameKey("a" + "😀".repeat(127))))
 
         assertEquals("a" + "😀".repeat(125) + " (2)", name)
     }

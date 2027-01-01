@@ -47,10 +47,10 @@ fun pickedFiles(resolver: ContentResolver, uris: List<Uri>): List<PickedFile> = 
     }
 }
 
-/** [name], or what the PC would call a second one: "name (2).ext". Names differing only in case clash. */
+/** [name], or what the PC would call a second one: "name (2).ext". [taken] holds the [nameKey] of each. */
 fun freeName(name: String, taken: Set<String>): String = generateSequence(1) { it + 1 }
     .map { numbered(name, it) }
-    .first { it.lowercase() !in taken && nameKey(it) !in taken }
+    .first { nameKey(it) !in taken }
 
 /** The most UTF-16 units a drive takes in one name. */
 private const val MAX_NAME = 255

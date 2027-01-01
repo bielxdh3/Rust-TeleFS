@@ -59,6 +59,21 @@ class UnzipModelTest {
     }
 
     @Test
+    fun aDriveIsNotTakenOffWhileAZipIsExtractedIntoIt() {
+        open("a", "b")
+        val notes = mutableListOf<RemoveNote?>()
+        drive.adding = {
+            if (it == "a") {
+                model.removeDrive()
+                notes += model.state.removeNote
+            }
+        }
+        model.extract(file)
+
+        assertEquals(listOf(RemoveNote.Busy), notes)
+    }
+
+    @Test
     fun signingOutInTheMiddleStopsIt() {
         open("a", "b", "c")
         drive.adding = { if (it == "b") model.signOut() }
