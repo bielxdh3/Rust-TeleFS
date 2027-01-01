@@ -291,6 +291,7 @@ mod dirty;
 mod future_sizes;
 mod import;
 mod offline;
+mod open_key;
 mod preview;
 mod reuse;
 pub(crate) use preview::PREVIEW_DIR;
@@ -308,6 +309,7 @@ pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
 pub use import::{ImportOptions, ImportReport};
+pub use open_key::sealed_part_opens;
 pub use trash::TrashEntry;
 pub use upload_progress::{
     SentPack, UnlistedFiles, UploadFileProgress, UploadFileState, UploadWindow,

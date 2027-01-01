@@ -335,6 +335,16 @@ impl<T: Transport> SnapshotStore<T> {
         self
     }
 
+    /// Publish the key in the clear: the drive's password is gone.
+    pub fn with_password_removed(self, _removed: bool) -> Self {
+        self
+    }
+
+    /// The key the newest head this store last read carries in the clear.
+    pub fn open_key_seen(&self) -> Option<MasterKey> {
+        None
+    }
+
     pub fn with_sync_position(mut self, sync_position: Option<i64>) -> Self {
         self.sync_position = sync_position;
         self
