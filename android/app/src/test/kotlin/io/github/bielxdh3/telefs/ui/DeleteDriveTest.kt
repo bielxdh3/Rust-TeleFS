@@ -66,7 +66,9 @@ class DeleteDriveTest {
         val row = row("Delete from Telegram")
         rule.mainClock.autoAdvance = false
         row.performClick()
+        // A dialog is a window of its own: one advance makes it, the next composes what is in it.
         pass(500)
+        pass(100)
     }
 
     @Test
