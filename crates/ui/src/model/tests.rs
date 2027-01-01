@@ -3301,20 +3301,17 @@ fn versions_are_read_a_page_at_a_time() {
 fn an_older_agent_is_told_apart_from_a_failure() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
     r.act(Action::OpenVersions("d1".into()));
-    for _ in 0..2 {
-        r.reply(
-            |b| {
-                matches!(
-                    b,
-                    RequestBody::GetVersionSettings { .. } | RequestBody::ListVersions { .. }
-                )
-            },
-            server(
-                ErrorCode::BadRequest,
-                "bad request: unknown variant `list_versions`",
-            ),
-        );
-    }
+    let old = || {
+        server(
+            ErrorCode::BadRequest,
+            "bad request: unknown variant `list_versions`",
+        )
+    };
+    r.reply(
+        |b| matches!(b, RequestBody::GetVersionSettings { .. }),
+        old(),
+    );
+    r.reply(|b| matches!(b, RequestBody::ListVersions { .. }), old());
     assert!(versions_view(&r).unsupported);
     assert!(r.toast_texts().is_empty());
     r.act(Action::CloseDialog);
