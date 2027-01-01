@@ -77,21 +77,24 @@ class BridgeRepository(
 
     private fun takeOff(id: Int, forget: (String) -> Unit, how: (String, DriveLeftovers, Cancellation) -> Unit) {
         val record = registry.drives()[id - 1].id
-        val leftovers = object : DriveLeftovers {
-            override fun remove(driveId: String) = try {
-                // Closed first, with any opening of it still on its way.
-                if (claim() == driveId) close()
-                passwords?.remove(driveId)
-                (keys as? DriveKeys)?.remove(driveId)
-                forget(driveId)
-            } catch (_: Exception) {
-                // The bridge takes only its own error from a callback.
-                throw StoreException.Failed()
-            }
-        }
-        Cancellation().use { how(record, leftovers, it) }
+        Cancellation().use { how(record, leftovers(forget), it) }
         // Other apps list the drives: once more, now that it is off the list.
         onOpen(open)
+    }
+
+    override fun finishRemovals(forget: (String) -> Unit) = registry.finishRemovals(leftovers(forget))
+
+    private fun leftovers(forget: (String) -> Unit) = object : DriveLeftovers {
+        override fun remove(driveId: String) = try {
+            // Closed first, with any opening of it still on its way.
+            if (claim() == driveId) close()
+            passwords?.remove(driveId)
+            (keys as? DriveKeys)?.remove(driveId)
+            forget(driveId)
+        } catch (_: Exception) {
+            // The bridge takes only its own error from a callback.
+            throw StoreException.Failed()
+        }
     }
 
     override fun adopt(channelId: Long): Drive = try {

@@ -72,7 +72,7 @@ fun ViewerScreen(model: AppModel, copy: File, state: AppState = model.state, not
             if (!pending && isImage(copy.name)) {
                 IconButton({ model.putOnClipboard(copy) }) { Icon(Icons.copy, stringResource(R.string.copy_image)) }
             }
-            if (!pending) IconButton({ model.onShareReady(copy) }) { Icon(Icons.share, stringResource(R.string.open_elsewhere)) }
+            if (!pending) IconButton({ model.openElsewhere(copy) }) { Icon(Icons.share, stringResource(R.string.open_elsewhere)) }
         }
         // The player says itself what it could not open.
         note?.takeIf { state.playback == null }?.let { FileNoteText(it) }

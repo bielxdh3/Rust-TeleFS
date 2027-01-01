@@ -573,7 +573,7 @@ class AppModel(
     }
 
     fun backUp() {
-        if (state.screen != Screen.Main || state.readOnly || login == null || backingUp || !onScreen()) return
+        if (state.screen != Screen.Main || state.readOnly || state.removing || login == null || backingUp || !onScreen()) return
         val drive = repository.openDrive ?: return
         if (backups.folders.none { it.drive == drive }) return
         backingUp = true
@@ -712,11 +712,11 @@ class AppModel(
         val into = state.folderId
         val mine = session0
         select(Tab.Uploads)
-        scope.launch {
+        writes send@{
             // The system's picker answers before the app is shown again.
             val back = takenBack()
-            if (session0 !== mine) return@launch
-            if (!back) return@launch setCatalogError(true)
+            if (session0 !== mine) return@send
+            if (!back) return@send setCatalogError(true)
             val target = backupDrive(drive)
             val sent = attempt {
                 // No record kept: what the drive already has, by name and size, is not sent again.
@@ -726,7 +726,7 @@ class AppModel(
                 })
                 if (walk.failed > 0) throw java.io.IOException("Some files did not go")
             }
-            if (session0 !== mine) return@launch
+            if (session0 !== mine) return@send
             change { sent.getOrThrow() }
             queue()
             onUploadAction(true)
@@ -832,6 +832,12 @@ class AppModel(
         }
         // The spinner is the open file's own: another file's copy does not show on it.
         val new = next.copy(opening = preparing?.let { it.view && it.file == next.fileId } == true)
+        // A copy only the player read goes once the player is past it, or a long queue fills the phone.
+        val played = state.viewer?.takeIf { state.playback != null && it != next.viewer && it != lent }
+        if (played != null) {
+            played.delete()
+            played.parentFile?.delete()
+        }
         // Progress is not written, so this changes only when the list or a status does.
         // shortcut: the last 50; Android caps the lasting permissions an app holds.
         val listedDownloads = new.downloads.takeLast(50).map(::savedLine)
@@ -1194,7 +1200,7 @@ class AppModel(
         if (state.screen != Screen.Main || state.removing) return
         fun say(note: RemoveNote) = set(state.copy(removing = false, removeNote = note))
         // A copy still being written would land after the drive's data was dropped.
-        if (asking || backingUp || state.keeping != null) return say(RemoveNote.Busy)
+        if (asking || backingUp || writing > 0 || state.keeping != null) return say(RemoveNote.Busy)
         val key = repository.driveKey(drive)
         if (!everywhere && key != null && sends.load().any { it.drive == key }) return say(RemoveNote.Unsent)
         asking = true
@@ -1269,6 +1275,7 @@ class AppModel(
                 backupFolders = emptyList(), backupUnreadable = emptySet(), stars = emptyList(),
                 keptFolders = emptyList(), unkept = emptySet(), opened = emptyList(), tab = Tab.Home,
                 removing = false, removeNote = null, passwordNote = null, renameFailed = false, readOnly = false,
+                catalogError = false,
             ),
         )
         onUploadAction(false)
@@ -1568,11 +1575,20 @@ class AppModel(
     /** Puts a copy on the clipboard; throws when it cannot. */
     var onCopy: (File) -> Unit = {}
 
-    /** The share being prepared, null when there is none. Signing out forgets it. */
+    /** The copy being made, null when there is none. One no longer wanted stops being fetched. */
     private var preparing: Preparing? = null
+        set(value) {
+            if (field !== value) field?.job?.cancel()
+            field = value
+        }
+
+    /** The copy on screen that another app was given. */
+    private var lent: File? = null
 
     /** The copy being made: of which file, and whether to look at it here. */
-    private class Preparing(val file: Int, val view: Boolean)
+    private class Preparing(val file: Int, val view: Boolean) {
+        var job: Job? = null
+    }
 
     /** The drive [AppState.entries] belongs to, also while another one is being chosen. */
     private val listedDrive get() = (state.switchingFrom ?: state.drive)?.id
@@ -1625,6 +1641,13 @@ class AppModel(
     private var nextDownload = state.downloads.size + 1
 
     init {
+        // Before any list of drives is read: finishing a removal moves the later ones up.
+        runCatching {
+            repository.finishRemovals { key ->
+                dropDriveData(key)
+                sending.values.removeAll { it.saved.drive == key }
+            }
+        }
         val cutOff = state.downloads.filter { it.cutOff }
         if (cutOff.isNotEmpty()) {
             scope.launch {
@@ -1681,6 +1704,12 @@ class AppModel(
         set(state.copy(handOutNote = if (done) FileNote.Copied else FileNote.CopyFailed))
     }
 
+    /** Gives the copy on screen to another app: from then on it is that app's to read. */
+    fun openElsewhere(copy: File) {
+        lent = copy
+        onShareReady(copy)
+    }
+
     /** Opens the open file in the app the person uses for its kind. */
     fun openWith() = handOut(view = true)
 
@@ -1709,7 +1738,7 @@ class AppModel(
         val mine = Preparing(file.id, open)
         preparing = mine
         set(state)
-        scope.launch {
+        mine.job = scope.launch {
             var made: File? = null
             var handedOut = false
             try {
@@ -1946,6 +1975,8 @@ class AppModel(
     private val picked = mutableSetOf<String>()
 
     fun keepOffline(id: Int, keep: Boolean) {
+        // A copy finishing after the drive's were cleared would stay on the phone.
+        if (state.removing) return
         if (!onScreen()) return reclaim()
         val drive = repository.openDrive ?: return
         val file = state.entries.find { it.id == id && !it.isFolder } ?: return
@@ -2036,7 +2067,7 @@ class AppModel(
      */
     private fun keepMarked(failed: Set<Int> = emptySet()) {
         val drive = repository.openDrive ?: return
-        if (state.offline || state.keeping != null || !onScreen()) return
+        if (state.offline || state.removing || state.keeping != null || !onScreen()) return
         val prefix = markPrefix()
         val file = wanted().firstOrNull {
             !it.onPhone && it.id !in failed && (!metered() || "$prefix${it.id}" in picked)
@@ -2180,7 +2211,7 @@ class AppModel(
     private fun takeIncoming() {
         val read = incoming ?: return
         // One question at a time: a share waits for the answer to the last one.
-        if (state.screen != Screen.Main || state.duplicates != null) return
+        if (state.screen != Screen.Main || state.duplicates != null || state.removing) return
         incoming = null
         addFiles(read)
         if (!state.readOnly) select(Tab.Uploads)
@@ -2222,11 +2253,27 @@ class AppModel(
         set(state.copy(duplicates = null))
     }
 
-    private fun sendPicked(files: List<PickedFile>, folder: Int?, mine: Any, choice: Duplicate) {
+    /** Files from the phone still being copied onto the drive: it does not leave meanwhile. */
+    private var writing = 0
+
+    private fun writes(work: suspend () -> Unit) {
+        // The drive is leaving: what is written now would go with it.
+        if (state.removing) return setCatalogError(true)
+        writing++
         scope.launch {
+            try {
+                work()
+            } finally {
+                writing--
+            }
+        }
+    }
+
+    private fun sendPicked(files: List<PickedFile>, folder: Int?, mine: Any, choice: Duplicate) {
+        writes send@{
             val back = takenBack()
-            if (session0 !== mine) return@launch
-            if (!back) return@launch setCatalogError(true)
+            if (session0 !== mine) return@send
+            if (!back) return@send setCatalogError(true)
             val inside = state.entries.filter { it.parent == folder }
             val taken = inside.map { it.name.lowercase() }.toMutableSet()
             val old = inside.filterNot { it.isFolder }.associateBy { it.name.lowercase() }.toMutableMap()
@@ -2267,7 +2314,7 @@ class AppModel(
                 }
                 broken?.let { throw it }
             }
-            if (session0 !== mine) return@launch
+            if (session0 !== mine) return@send
             // One that did not copy, as when the phone is full, is said by the list's own error.
             change { copied.getOrThrow() }
             queue()
