@@ -94,7 +94,7 @@ private fun Form(
     val scope = rememberCoroutineScope()
 
     fun typed() = Proxy(on, host.trim(), port.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0, user, password)
-    fun usable(proxy: Proxy) = proxy.host.isNotEmpty() && proxy.port != 0 && !isTelegramProxyLink(proxy.host)
+    fun usable(proxy: Proxy) = proxy.host.isNotEmpty() && proxy.port != 0
     fun keep() {
         var now = typed()
         // Switching off counts whatever the fields hold.

@@ -32,18 +32,19 @@ data class PlayQueue(
         !shuffled -> copy(current = order.first())
         else -> {
             // A new round, which does not begin with the file just heard.
-            val round = files.shuffled(random)
+            val round = files.shuffled(random).let { if (it.size > 1 && it.first() == current) it.drop(1) + current else it }
             copy(order = round, current = round.first())
         }
     }
 
     fun previous(): PlayQueue? = when {
         at > 0 -> copy(current = order[at - 1])
-        else -> copy(current = order.last())
+        repeat == Repeat.All -> copy(current = order.last())
+        else -> null
     }
 
     fun shuffle(on: Boolean, random: Random) =
-        copy(shuffled = on, order = if (on) listOf(current) + (files - current).shuffled(random) else files.reversed())
+        copy(shuffled = on, order = if (on) listOf(current) + (files - current).shuffled(random) else files)
 
     fun cycleRepeat() = copy(repeat = Repeat.entries[(repeat.ordinal + 1) % Repeat.entries.size])
 
@@ -51,19 +52,19 @@ data class PlayQueue(
 
     /** The queue with its timer spent when it has run out; null when it has not. */
     fun expire(now: Long): PlayQueue? =
-        if (sleep.minutes > 0 && now >= sleepAt - 60_000L) copy(sleep = Sleep.Off) else null
+        if (sleep.minutes > 0 && now >= sleepAt) copy(sleep = Sleep.Off) else null
 
     /** At the end of a file: the queue from here, and whether its current file is to play. */
     fun ended(random: Random): Pair<PlayQueue, Boolean> {
-        if (repeat == Repeat.One) return this to true
         if (sleep == Sleep.FileEnd) return copy(sleep = Sleep.Off) to false
+        if (repeat == Repeat.One) return this to true
         val next = next(random) ?: return this to false
         return next to true
     }
 
     /** Without what is no longer among [live]; the current file keeps its place in the order. */
     fun keep(live: Set<Int>): PlayQueue {
-        fun stays(id: Int) = id == current || id in live || live.isNotEmpty()
+        fun stays(id: Int) = id == current || id in live
         return copy(files = files.filter(::stays), order = order.filter(::stays))
     }
 }
@@ -86,7 +87,7 @@ private fun audio(name: String): Boolean? {
 /** The files of [file]'s kind in its folder, in the order the screen shows them. */
 fun AppState.queueFor(file: Entry): List<Int> {
     val kind = audio(file.name) ?: return listOf(file.id)
-    val shown = if (photoGrid) photoMonths().flatMap { it.second } else visible()
+    val shown = entries
     val live = live().mapTo(HashSet()) { it.id }
     val ids = shown.filter { !it.isFolder && it.parent == file.parent && it.id in live && audio(it.name) == kind }.map { it.id }
     // A search typed since then may not show the file itself.

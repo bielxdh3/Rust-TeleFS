@@ -835,13 +835,12 @@ class AppModel(
         var next = wanted
         // Leaving the player ends its queue, and the file still being fetched for it is not shown.
         if (next.viewer == null && next.playback != null) {
-            preparing = null
             next = next.copy(playback = null)
         }
         // The spinner is the open file's own: another file's copy does not show on it.
         val new = next.copy(opening = preparing?.let { it.view && it.file == next.fileId } == true)
         // A copy only the player read goes once the player is past it, or a long queue fills the phone.
-        val played = state.viewer?.takeIf { state.playback != null && it != next.viewer }
+        val played = state.viewer?.takeIf { state.playback != null && it != next.viewer && it != lent }
         if (played != null) {
             played.delete()
             played.parentFile?.delete()
@@ -1239,6 +1238,7 @@ class AppModel(
                     say(
                         when ((failure as? BridgeException.Failed)?.code) {
                             "unsent" -> RemoveNote.Unsent
+                            "in_use" -> RemoveNote.InUse
                             "network_timeout", "network_transient" -> RemoveNote.Unreachable
                             else -> RemoveNote.Failed
                         },
@@ -1356,7 +1356,7 @@ class AppModel(
             val unsaved = withContext(proxyIo) {
                 val saving = runCatching { repository.proxies.save(proxy) }
                 // A proxy that was kept and cannot be used fails too: that one is not lost.
-                saving.isFailure
+                saving.isFailure && runCatching { repository.proxies.load() }.getOrNull() != proxy
             }
             set(state.copy(proxyUnsaved = unsaved))
         }
@@ -1751,7 +1751,6 @@ class AppModel(
         // The next file of the player's queue stays in the player.
         val queued = open && state.playback != null
         val failed = when {
-            copying -> FileNote.CopyFailed
             open -> FileNote.OpenFailed
             else -> FileNote.ShareFailed
         }
@@ -1775,7 +1774,7 @@ class AppModel(
                         // Kept until the next share, start or sign-out removes old copies.
                         // The person's own app wins; ours is for when there is none.
                         val extension = it.extension.lowercase()
-                        val ours = queued || viewing && extension in VIEWABLE && !hasDefaultApp(it.name)
+                        val ours = viewing && extension in VIEWABLE && !hasDefaultApp(it.name)
                         if (ours) set(state.copy(viewer = it, playback = playbackOf(file, extension)))
                         else onShareReady(it)
                     },
@@ -1795,7 +1794,7 @@ class AppModel(
     /** The queue behind the copy of [file] about to be shown; null when it is not one to play. */
     private fun playbackOf(file: Entry, extension: String): Playback? = when {
         extension !in PLAYABLE -> null
-        else -> state.playback?.copy(loaded = file.id)
+        else -> state.playback?.copy(loaded = file.id, playing = true)
             ?: Playback(PlayQueue(state.queueFor(file), file.id), file.id)
     }
 
@@ -1810,7 +1809,7 @@ class AppModel(
 
     fun cycleRepeat() = playback { it.copy(queue = it.queue.cycleRepeat()) }
 
-    fun setSleep(choice: Sleep) = playback { it.copy(queue = it.queue.sleep(choice, uptime())) }
+    fun setSleep(choice: Sleep) = playback { it.copy(queue = it.queue.sleep(if (choice == Sleep.FileEnd) Sleep.Off else choice, uptime())) }
 
     fun playNext() = skip { it.next(random) }
 
@@ -1825,7 +1824,7 @@ class AppModel(
     fun playbackEnded(): Boolean {
         val playback = state.playback ?: return false
         val (queue, plays) = playback.queue.keep(state.live().mapTo(HashSet()) { it.id }).ended(random)
-        if (plays && queue.current != playback.loaded) {
+        if (plays) {
             turnTo(queue)
             return false
         }
@@ -1844,7 +1843,6 @@ class AppModel(
             markOpened(file.id)
         }
         set(marked(state.copy(fileId = file.id, saveNote = null, handOutNote = null, playback = playback.copy(queue = queue, playing = true))))
-        if (file.id == playback.loaded) return
         openWith()
         // Nothing was asked for: there is nowhere to fetch it from now.
         if (preparing?.file != file.id && state.playback?.pending == true) set(state.copy(handOutNote = FileNote.OpenFailed))
@@ -2236,7 +2234,7 @@ class AppModel(
     private fun takeIncoming() {
         val read = incoming ?: return
         // One question at a time: a share waits for the answer to the last one.
-        if (state.screen != Screen.Main || state.duplicates != null) return
+        if (state.screen != Screen.Main || state.duplicates != null || state.removing) return
         incoming = null
         addFiles(read)
         if (!state.readOnly) select(Tab.Uploads)
@@ -2283,6 +2281,7 @@ class AppModel(
 
     private fun writes(work: suspend () -> Unit) {
         // The drive is leaving: what is written now would go with it.
+        if (state.removing) return setCatalogError(true)
         writing++
         scope.launch {
             try {
@@ -2586,7 +2585,7 @@ class AppModel(
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
         if (state.resendWait > 0) set(state.copy(resendWait = state.resendWait - 1))
-        state.playback?.queue?.expire(uptime())?.let { spent -> playback { it.copy(queue = spent, playing = false) } }
+        state.playback?.queue?.expire(uptime())?.let { spent -> playback { it.copy(queue = spent) } }
         if (state.screen != Screen.Main) return
         refresh()
         // shortcut: the rules are watched while the app's screens exist; a watcher of its own

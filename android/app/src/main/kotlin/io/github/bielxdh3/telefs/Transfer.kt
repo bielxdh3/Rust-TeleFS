@@ -227,9 +227,7 @@ fun sendCopy(context: Context, copy: File) {
 fun copyImage(context: Context, copy: File) {
     if (!copy.isFile) throw FileNotFoundException("The copy is gone")
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.share", copy)
-    // The hour there is to paste it starts now.
-    copy.parentFile?.setLastModified(System.currentTimeMillis())
-    val clip = ClipData(copy.name, arrayOf(mimeType(copy.name)), ClipData.Item(uri))
+    val clip = ClipData(copy.name, arrayOf(if (android.os.Build.VERSION.SDK_INT >= 33) "*/*" else mimeType(copy.name)), ClipData.Item(uri))
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
 }
 
@@ -237,7 +235,7 @@ fun copyImage(context: Context, copy: File) {
 fun clearCopiedImage(context: Context) {
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val copied = clipboard.primaryClip?.getItemAt(0)?.uri
-    clipboard.clearPrimaryClip()
+    if (copied?.authority == "${context.packageName}.share") clipboard.clearPrimaryClip()
 }
 
 // shortcut: copies go on the next share or copy, app start or sign-out, not on a timer. A receiver

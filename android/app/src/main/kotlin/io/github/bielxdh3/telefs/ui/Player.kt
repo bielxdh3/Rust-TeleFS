@@ -57,6 +57,7 @@ import kotlinx.coroutines.delay
 @Composable
 fun Player(model: AppModel, file: File, state: AppState) {
     val playback = state.playback ?: return
+    LaunchedEffect(Unit) { model.setSleep(Sleep.Off) }
     var view by remember { mutableStateOf<VideoView?>(null) }
     var failed by remember(file) { mutableStateOf(false) }
     // Saved: turning the phone recreates the screen.
@@ -146,7 +147,7 @@ private fun Trouble(state: AppState, playback: Playback, failed: Boolean) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        if (playback.pending && state.opening) {
+        if (playback.pending && !state.opening) {
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
             Text(stringResource(R.string.loading_media, name))
         } else {

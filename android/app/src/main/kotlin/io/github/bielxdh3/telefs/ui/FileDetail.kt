@@ -248,7 +248,7 @@ fun FileScreen(model: AppModel, state: AppState) {
             }
             // Both are samples: the app reads no picture or page from a real file yet.
             if (state.demo) Preview(file)
-            listOfNotNull(state.saveNote, state.handOutNote).forEach { FileNoteText(it) }
+            listOfNotNull(state.saveNote, state.handOutNote?.takeIf { it != FileNote.Copied }).forEach { FileNoteText(it) }
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Fact(R.string.fact_folder, folderName(state, file))
                 Fact(R.string.fact_type, typeName(file.name))
@@ -335,10 +335,9 @@ private fun DetailsDialog(state: AppState, file: Entry, onClose: () -> Unit) {
                     String.format(locale, "%,d", file.size),
                 )
                 Fact(R.string.fact_size, bytes)
-                val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).withLocale(locale).format(file.modified)
+                val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).withLocale(java.util.Locale.US).format(file.modified)
                 Fact(R.string.fact_date, date)
                 Fact(R.string.fact_type, typeName(file.name))
-                Fact(R.string.fact_folder, folderName(state, file))
             }
         },
         confirmButton = { TextButton(onClose) { Text(stringResource(R.string.close)) } },

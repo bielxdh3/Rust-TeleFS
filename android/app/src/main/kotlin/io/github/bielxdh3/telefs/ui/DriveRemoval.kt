@@ -47,15 +47,12 @@ fun DriveRemoval(model: AppModel, state: AppState, drive: Drive) {
     var deleting by rememberSaveable { mutableStateOf(false) }
     if (removing) RemoveDialog(drive.name, model::removeDrive) { removing = false }
     if (deleting) DeleteDialog(model, drive.name) { deleting = false }
-    Action(R.string.drive_remove, !state.removing) {
-        removing = true
-        model.removeDrive()
-    }
+    Action(R.string.drive_remove, !state.removing) { removing = true }
     Action(R.string.drive_delete, !state.removing, error = true) { deleting = true }
     val note = when {
         state.removing -> R.string.drive_removing
         else -> when (state.removeNote) {
-            RemoveNote.Unsent -> R.string.drive_remove_failed
+            RemoveNote.Unsent -> R.string.drive_remove_unsent
             RemoveNote.Unreachable -> R.string.drive_remove_offline
             RemoveNote.Busy -> R.string.drive_remove_busy
             RemoveNote.InUse -> R.string.drive_delete_in_use
@@ -123,7 +120,7 @@ private fun DeleteDialog(model: AppModel, name: String, onClose: () -> Unit) {
         title = { Text(stringResource(R.string.drive_delete_title, name)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(if (shared) R.string.drive_delete_text else R.string.drive_delete_shared))
+                Text(stringResource(if (shared) R.string.drive_delete_shared else R.string.drive_delete_text))
                 TextField(
                     typed,
                     { typed = it },
@@ -146,7 +143,7 @@ private fun DeleteDialog(model: AppModel, name: String, onClose: () -> Unit) {
                         model.deleteDrive()
                         onClose()
                     },
-                    typed.equals(name, ignoreCase = true),
+                    left == 0 && typed == name,
                 )
                 OutlineButton(stringResource(R.string.cancel), onClose)
             }
