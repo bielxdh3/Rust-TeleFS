@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs
 
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -28,6 +30,32 @@ class UnzipModelTest {
         model.extract(file)
         assertEquals(mapOf("photos/a" to "a", "photos/b" to "b"), drive.files())
         assertEquals(drive.entries.map { it.name }, model.state.entries.map { it.name })
+    }
+
+    /** On the phone the copy begins on another thread, maybe after what was asked next. */
+    @Test
+    fun oneClosedBeforeItBeganDoesNotRunAsTheNext() {
+        var holding = false
+        val held = ArrayDeque<Runnable>()
+        val copies = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (holding) held.add(block) else block.run()
+            }
+        }
+        val late = AppModel(repository = drive, copies = copies)
+        drive.zip = zipFile(Raw("a"), Raw("b"))
+        file
+        late.qrScanned()
+        late.openDrive(1)
+        holding = true
+        late.extract(file)
+        late.unzip.close()
+        late.extract(file)
+        holding = false
+        while (held.isNotEmpty()) held.removeFirst().run()
+        assertEquals(listOf("photos"), drive.folders())
+        assertEquals(mapOf("photos/a" to "a", "photos/b" to "b"), drive.files())
+        assertEquals("photos", late.unzip.state!!.folder)
     }
 
     @Test

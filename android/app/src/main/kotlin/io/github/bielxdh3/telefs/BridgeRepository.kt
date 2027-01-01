@@ -188,6 +188,29 @@ class BridgeRepository(
 
     override fun newFolder(parent: Int?, name: String) = drive().mkdir(node(parent), name).id.toInt()
 
+    override fun archive(id: Int): Archive {
+        val file = drive().open(id.toULong())
+        val bytes = file.stat().size.toLong()
+        val cancel = Cancellation()
+        return object : Archive {
+            override val size = bytes
+
+            override fun read(offset: Long, length: Int) =
+                runBlocking { file.readAt(offset.toULong(), minOf(length, CHUNK).toUInt(), cancel) }
+
+            // It may be asked while the archive is being closed.
+            override fun cancel() {
+                runCatching { cancel.cancel() }
+            }
+
+            override fun close() {
+                cancel.close()
+                runCatching { file.closeFile() }
+                file.close()
+            }
+        }
+    }
+
     override fun rename(id: Int, name: String) {
         val node = drive().stat(id.toULong())
         drive().rename(node.id, node.parent ?: ROOT, name)

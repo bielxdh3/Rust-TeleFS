@@ -96,6 +96,82 @@ class Unzipper {
         chosen: Set<Int>?,
         room: () -> Long,
     ) {
+        var now = state ?: return
+        // Only while this is still the extraction on screen: one closed and another started keeps its own.
+        fun show(next: Unzipping) {
+            if (state === now) state = next
+            now = next
+        }
+        var wanted = emptyList<ZipItem>()
+        val extracted = mutableListOf<String>()
+        var folder: String? = null
+        var refusal: Refusal? = null
+        try {
+            open().use { source ->
+                archive = source
+                val listing = listZip(source)
+                if (listing.more && chosen == null) throw ZipRefused(Refusal.TooMany)
+                wanted = picked(listing.items, chosen)
+                if (wanted.any { it.encrypted }) throw ZipRefused(Refusal.Password)
+                var total = 0L
+                for (item in wanted) {
+                    if (item.size > MAX_TOTAL - total) throw ZipRefused(Refusal.TooBig)
+                    total += item.size
+                }
+                // As for a file picked to send: what is copied leaves as much room again.
+                if (total > room() / 2) throw ZipRefused(Refusal.NoSpace)
+                show(now.copy(total = total))
+                val into = drive.destination()
+                var made: Folder? = null
+                fun top(): Folder = made ?: run {
+                    val taken = drive.entries.filter { it.parent == parent }.map { it.name.lowercase() }.toSet()
+                    val name = freeName(folderName(now.name), taken)
+                    Folder(drive.newFolder(parent, name), mutableSetOf()).also {
+                        made = it
+                        folder = name
+                    }
+                }
+                var done = 0L
+                for (item in wanted) {
+                    if (stopped) break
+                    val path = zipPath(item.name) ?: continue
+                    try {
+                        var at = top()
+                        for (part in if (item.directory) path else path.dropLast(1)) {
+                            val held = at
+                            at = held.inside.getOrPut(part.lowercase()) {
+                                Folder(drive.newFolder(held.id, held.free(part)), mutableSetOf())
+                            }
+                        }
+                        if (item.directory) continue
+                        if (item.size > room() / 2) throw ZipRefused(Refusal.NoSpace)
+                        val name = at.free(path.last())
+                        entryStream(source, item).use { raw ->
+                            into.add(at.id, name, counted(raw) { read -> done += read; show(now.copy(done = done)) })
+                        }
+                        extracted += item.name
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (refused: ZipRefused) {
+                        // No room for this one is no room for the rest.
+                        if (refused.reason == Refusal.NoSpace) throw refused
+                    } catch (_: Exception) {
+                        // It is listed as not extracted.
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (refused: ZipRefused) {
+            refusal = refused.reason
+        } catch (_: Exception) {
+            if (!stopped) refusal = Refusal.Failed
+        } finally {
+            archive = null
+        }
+        val out = extracted.toHashSet()
+        val left = wanted.filter { !it.directory && it.name !in out }.map { it.name }
+        show(now.copy(ended = true, folder = folder, extracted = extracted, left = left, refusal = refusal))
     }
 
     /** A chosen folder brings what is in it. */

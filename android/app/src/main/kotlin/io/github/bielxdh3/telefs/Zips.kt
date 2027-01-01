@@ -105,7 +105,71 @@ private fun name(bytes: ByteArray, saysUtf8: Boolean): String = try {
 }
 
 /** The entries of [archive], from its index at the end. */
-fun listZip(archive: Archive): ZipListing = ZipListing(emptyList(), false)
+fun listZip(archive: Archive): ZipListing {
+    val size = archive.size
+    val tail = minOf(size, 22L + 0xffff).toInt()
+    if (tail < 22) throw ZipRefused(Refusal.Damaged)
+    val last = archive.exactly(size - tail, tail)
+    val at = (tail - 22 downTo 0).firstOrNull { last.getInt(it) == END && it + 22 + last.u16(it + 20) <= tail }
+        ?: throw ZipRefused(Refusal.Damaged)
+    var end = size - tail + at
+    var length = last.u32(at + 12)
+    var start = last.u32(at + 16)
+    if (last.u16(at + 10) == 0xffff || length == NARROW || start == NARROW) {
+        val locator = archive.exactly(end - 20, 20)
+        if (locator.getInt(0) != LOCATOR64) throw ZipRefused(Refusal.Damaged)
+        // Something put before the archive moves everything: the record is then just before the locator.
+        var record = locator.getLong(8)
+        if (record < 0 || record > end - 76 || archive.exactly(record, 4).getInt(0) != END64) record = end - 76
+        val wide = archive.exactly(record, 56)
+        if (wide.getInt(0) != END64) throw ZipRefused(Refusal.Damaged)
+        length = wide.getLong(40)
+        start = wide.getLong(48)
+        end = record
+    }
+    if (length > MAX_INDEX) throw ZipRefused(Refusal.TooMany)
+    val shift = end - length - start
+    if (length < 0 || start < 0 || shift < 0) throw ZipRefused(Refusal.Damaged)
+    val index = archive.exactly(end - length, length.toInt())
+    val items = mutableListOf<ZipItem>()
+    var next = 0
+    while (next < index.limit()) {
+        if (items.size == MAX_ZIP_ENTRIES) return ZipListing(items, true)
+        if (next + 46 > index.limit() || index.getInt(next) != ENTRY) throw ZipRefused(Refusal.Damaged)
+        val flags = index.u16(next + 8)
+        val named = index.u16(next + 28)
+        val extra = index.u16(next + 30)
+        val past = next + 46 + named + extra + index.u16(next + 32)
+        if (past > index.limit()) throw ZipRefused(Refusal.Damaged)
+        var packed = index.u32(next + 20)
+        var real = index.u32(next + 24)
+        var offset = index.u32(next + 42)
+        // ZIP64: what does not fit in 32 bits is in an extra field, in this order.
+        var field = next + 46 + named
+        while (field + 4 <= next + 46 + named + extra) {
+            val bytes = index.u16(field + 2)
+            if (index.u16(field) == 1) {
+                var value = field + 4
+                fun wide(): Long {
+                    if (value + 8 > field + 4 + bytes || value + 8 > past) throw ZipRefused(Refusal.Damaged)
+                    return index.getLong(value).also { value += 8 }
+                }
+                if (real == NARROW) real = wide()
+                if (packed == NARROW) packed = wide()
+                if (offset == NARROW) offset = wide()
+            }
+            field += 4 + bytes
+        }
+        if (real < 0 || packed < 0 || offset < 0) throw ZipRefused(Refusal.Damaged)
+        val raw = ByteArray(named).also { index.duplicate().apply { position(next + 46) }.get(it) }
+        items += ZipItem(
+            name(raw, flags and 0x800 != 0), real, packed, offset + shift,
+            index.u16(next + 10), index.u32(next + 16), flags and 1 != 0,
+        )
+        next = past
+    }
+    return ZipListing(items, false)
+}
 
 private const val STORED = 0
 private const val DEFLATED = 8
