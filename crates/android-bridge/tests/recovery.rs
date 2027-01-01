@@ -6,7 +6,7 @@ use telefs_android_bridge::drives::{Device, DriveRecord, Recovery, Registry, Syn
 use telefs_android_bridge::error::{BridgeError, ErrorCode};
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::ROOT_ID;
-use telefs_core::crypto::recovery::{PhoneSecret, RecoveryKey, needs_phone};
+use telefs_core::crypto::recovery::{PhoneSecret, RecoveryKey, needs_phone, seal};
 use telefs_core::crypto::{MemoryKeyStore, unlock_key};
 use telefs_telegram::error::TgError;
 use telefs_telegram::secrets::{MemorySecretStore, SecretError, SecretStore};
@@ -432,6 +432,42 @@ fn a_new_password_that_did_not_reach_the_channel_goes_with_the_next_sync() {
     assert_eq!(phone.opens_elsewhere(FIRST), Ok(()));
     phone.drives.sync(&phone.record.id, &phone.cancel).unwrap();
     assert_eq!(phone.opens_elsewhere(SECOND), Ok(()));
+}
+
+/// The paper of the replaced key may be the one that was lost: this phone's copy must not honour
+/// it.
+#[tokio::test]
+async fn a_key_replaced_on_another_device_no_longer_opens_here() {
+    let phone = Phone::new();
+    let first = phone.new_key(FIRST).unwrap();
+    let master = unlock_key(&phone.keys, FIRST).unwrap();
+    let second = RecoveryKey::new().unwrap();
+    let envelope = seal(&master, &second, None, phone.record.channel_id).unwrap();
+    // Another device publishes the drive now, with another key.
+    SnapshotStore::new(phone.storage(), Some(master))
+        .with_recovery(Some(envelope))
+        .publish(b"anything", 1)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        code(phone.recover(Some(&first), SECOND)),
+        ErrorCode::BadPassword
+    );
+    unlock_key(&phone.keys, FIRST).unwrap();
+    phone.recover(Some(&second.text()), SECOND).unwrap();
+    unlock_key(&phone.keys, SECOND).unwrap();
+}
+
+#[tokio::test]
+async fn a_key_removed_on_another_device_no_longer_opens_here() {
+    let phone = Phone::new();
+    let key = phone.new_key(FIRST).unwrap();
+    // A head of somebody else's without the field.
+    phone.publish_as_an_older_release().await;
+
+    assert_eq!(code(phone.recover(Some(&key), SECOND)), ErrorCode::NotFound);
+    unlock_key(&phone.keys, FIRST).unwrap();
 }
 
 #[tokio::test]

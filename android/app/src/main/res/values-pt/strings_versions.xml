@@ -9,6 +9,7 @@
     <string name="versions_max">Espaço máximo em MB (vazio: sem limite)</string>
     <string name="versions_folders">Pastas</string>
     <string name="versions_whole_drive">Drive inteiro</string>
+    <string name="versions_folder_binned">Pasta na lixeira</string>
     <string name="versions_renames">Contar renomeações</string>
     <string name="versions_include_log">Incluir arquivos .log</string>
     <string name="versions_include_tmp">Incluir arquivos .tmp e .temp</string>

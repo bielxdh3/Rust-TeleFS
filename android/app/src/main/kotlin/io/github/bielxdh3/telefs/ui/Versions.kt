@@ -213,9 +213,13 @@ private fun Folders(rules: VersionRules, state: AppState, save: (VersionRules) -
     val away = archived(state.entries)
     val archiveName = stringResource(R.string.archive_title)
     // The archive's folders are not offered, except one chosen before it was archived: to be let go.
-    val folders = state.entries.filter { it.isFolder && (it.id !in away || it.id in rules.folders) }
+    val listed = state.entries.filter { it.isFolder && (it.id !in away || it.id in rules.folders) }
         .map { it.id to path(it, state.entries, top, archiveName) }.sortedBy { it.second }
-    val chosen = folders.filter { it.first in rules.folders }.joinToString { it.second }
+    // The engine names only chosen folders that still exist: one not listed here is in the recycle
+    // bin, and still holds the versions to where it was.
+    val binned = stringResource(R.string.versions_folder_binned)
+    val folders = listed + (rules.folders - listed.map { it.first }.toSet()).map { it to binned }
+    val chosen = folders.filter { it.first in rules.folders }.map { it.second }.distinct().joinToString()
     Column(
         Modifier.fillMaxWidth().clickable(role = Role.Button) { choosing = true }
             .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
