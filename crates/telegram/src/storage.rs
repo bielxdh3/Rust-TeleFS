@@ -95,6 +95,8 @@ pub struct StorageConfig {
     pub upload_parallelism: usize,
     /// Shared agent RAM budget charged for the two live payload copies per chunk request.
     pub upload_ram_budget: Option<Arc<telefs_core::cache::RamBudget>>,
+    /// The app's speed limits, the same value for every drive. Only file contents wait on them.
+    pub speed_limits: Option<Arc<crate::limiter::SpeedLimits>>,
     pub download_parallelism: usize,
     /// Retries for connection errors before the error is handed to the core as transient.
     pub max_retries: u32,
@@ -131,6 +133,7 @@ impl Default for StorageConfig {
         Self {
             upload_parallelism: 8,
             upload_ram_budget: None,
+            speed_limits: None,
             download_parallelism: 4,
             max_retries: 5,
             backoff_base: Duration::from_millis(500),
@@ -1684,3 +1687,5 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod limit_tests;
