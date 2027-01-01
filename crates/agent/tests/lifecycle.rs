@@ -11770,6 +11770,14 @@ async fn deleting_one_of_several_drives_leaves_the_others_and_the_linked_channel
     let first = add(&fx.agent, "first", "X:").await;
     let doomed = add(&fx.agent, "doomed", "Y:").await;
     let last = add(&fx.agent, "last", "Z:").await;
+    // a drive has local data only once it was mounted: give the ones that stay some to keep
+    for kept in [&first, &last] {
+        mount(&fx.agent, &kept.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        volume.mkdir("/Kept").unwrap();
+        drop(volume);
+        unmount(&fx, &kept.id).await;
+    }
     mount(&fx.agent, &doomed.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     volume.mkdir("/Archive").unwrap();
@@ -11815,6 +11823,13 @@ async fn deleting_one_of_several_drives_leaves_the_others_and_the_linked_channel
     assert_kept(&fx, &first.id, kept_a).await;
     assert_kept(&fx, &last.id, kept_b).await;
     assert_eq!(load_drives(&fx.paths.drives_file()).unwrap().len(), 2);
+    for kept in [&first, &last] {
+        mount(&fx.agent, &kept.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        volume.stat("/Kept").unwrap();
+        drop(volume);
+        unmount(&fx, &kept.id).await;
+    }
 }
 
 #[tokio::test]
