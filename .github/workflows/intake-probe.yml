@@ -1,0 +1,37 @@
+name: intake-probe
+
+# Temporary: removed before the branch is done.
+on:
+  push:
+    branches: ["rust/12-sonnet-manysmall"]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Probe this tree
+        shell: bash
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --release -p telefs-core --test zz_intake_probe -- --nocapture
+      - name: Probe v1.0.1
+        if: always()
+        shell: bash
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          git worktree add ../v101 v1.0.1
+          grep -v '//NEW' crates/core/tests/zz_intake_probe.rs > ../v101/crates/core/tests/zz_intake_probe.rs
+          cd ../v101
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo test --release -p telefs-core --test zz_intake_probe -- --nocapture
