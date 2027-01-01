@@ -79,7 +79,8 @@ class ArchiveTest {
 
         disk.archive(setOf(file))
 
-        assertEquals(listOf(".Archive/Docs/2026/a.pdf", "Docs/b.pdf"), disk.tree())
+        // The person's own folder stays, even with nothing left in it.
+        assertEquals(listOf(".Archive/Docs/2026/a.pdf", "Docs/2026/", "Docs/b.pdf"), disk.tree())
         assertEquals(file, disk.id(".Archive/Docs/2026/a.pdf"))
         assertEquals(disk.id(".Archive"), archiveRoot(disk.entries)?.id)
     }
