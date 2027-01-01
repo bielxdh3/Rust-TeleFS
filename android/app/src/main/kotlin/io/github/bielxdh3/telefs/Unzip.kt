@@ -1,0 +1,114 @@
+package io.github.bielxdh3.telefs
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
+import kotlinx.coroutines.CancellationException
+
+/** The most folders inside folders an entry may ask for. */
+private const val MAX_DEPTH = 32
+
+/** The most an extraction writes, whatever the phone has room for. */
+private const val MAX_TOTAL = 16L shl 30
+
+/** How an extraction is going, or, once [ended], went. */
+data class Unzipping(
+    /** The archive's name. */
+    val name: String,
+    val done: Long = 0,
+    val total: Long = 0,
+    val ended: Boolean = false,
+    /** The folder made for it; null while nothing was. */
+    val folder: String? = null,
+    val extracted: List<String> = emptyList(),
+    /** What was asked for and did not come out, as the archive names it. */
+    val left: List<String> = emptyList(),
+    val refusal: Refusal? = null,
+)
+
+/** The names [path] asks for, or null when any of them is not one the drive may have. */
+fun zipPath(path: String): List<String>? {
+    if (path.startsWith('/') || path.startsWith('\\')) return null
+    val parts = path.split('/', '\\').filter { it.isNotEmpty() }
+    return parts.takeIf { it.isNotEmpty() && it.size <= MAX_DEPTH && it.all(::allowed) }
+}
+
+// The rules of crates/core/src/path.rs: "." and ".." fall to the trailing dot, drive letters to ':'.
+private fun allowed(name: String): Boolean {
+    if (name.length > 255 || name.any { it < ' ' || it in "<>:\"/\\|?*" }) return false
+    if (name.endsWith('.') || name.endsWith(' ')) return false
+    val stem = name.substringBefore('.').trimEnd(' ').uppercase()
+    if (stem in setOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$")) return false
+    return !(stem.length == 4 && (stem.startsWith("COM") || stem.startsWith("LPT")) && stem[3] in "123456789¹²³")
+}
+
+private fun folderName(archive: String) =
+    archive.substringBeforeLast('.').trimEnd('.', ' ').takeIf { it.isNotEmpty() && allowed(it) } ?: "ZIP"
+
+/** One extraction at a time, and what the screen shows of it. */
+class Unzipper {
+    var state by mutableStateOf<Unzipping?>(null)
+        private set
+
+    @Volatile
+    private var stopped = false
+
+    @Volatile
+    private var archive: Archive? = null
+
+    val running get() = state?.ended == false
+
+    fun start(name: String) {
+        stopped = false
+        state = Unzipping(name)
+    }
+
+    /** What was extracted stays; the entry being written is dropped. */
+    fun stop() {
+        stopped = true
+        archive?.cancel()
+    }
+
+    /** Takes the result off the screen. */
+    fun close() {
+        stop()
+        state = null
+    }
+
+    private class Folder(val id: Int, val taken: MutableSet<String>) {
+        /** The folders made in this one, by the name the archive gave, in the drive's case rules. */
+        val inside = mutableMapOf<String, Folder>()
+
+        fun free(name: String) = freeName(name, taken).also { taken += it.lowercase() }
+    }
+
+    /**
+     * Writes the entries of [open] into a new folder in [parent] of [drive]; [chosen] are places in the
+     * listing, null for all of it. [room] is the free bytes where the drive keeps what it is given.
+     */
+    suspend fun run(
+        open: () -> Archive,
+        drive: Repository,
+        parent: Int?,
+        chosen: Set<Int>?,
+        room: () -> Long,
+    ) {
+    }
+
+    /** A chosen folder brings what is in it. */
+    private fun picked(items: List<ZipItem>, chosen: Set<Int>?): List<ZipItem> {
+        if (chosen == null) return items
+        val folders = chosen.mapNotNull { items.getOrNull(it) }.filter { it.directory }.map { it.name }
+        return items.filterIndexed { i, item -> i in chosen || folders.any { item.name.startsWith(it) } }
+    }
+
+    private fun counted(from: InputStream, count: (Int) -> Unit) = object : FilterInputStream(from) {
+        override fun read(into: ByteArray, off: Int, len: Int): Int {
+            if (stopped) throw IOException("Stopped")
+            return super.read(into, off, len).also { if (it > 0) count(it) }
+        }
+    }
+}

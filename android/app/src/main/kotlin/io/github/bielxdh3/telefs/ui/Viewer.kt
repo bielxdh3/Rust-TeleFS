@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,7 +40,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -51,21 +49,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.FileArchive
 import io.github.bielxdh3.telefs.PLAYABLE
 import io.github.bielxdh3.telefs.TEXT
 import io.github.bielxdh3.telefs.R
-import io.github.bielxdh3.telefs.formatSize
 import io.github.bielxdh3.telefs.upright
 import java.io.File
-import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** The longest side a decoded picture or page may have: enough for a phone screen. */
 private const val MAX_SIDE = 2048
-
-/** The most ZIP entries listed: a hostile archive can name millions. */
-private const val MAX_ENTRIES = 1000
 
 /** The most of a text file that is shown. */
 private const val MAX_TEXT = 256L * 1024
@@ -81,7 +75,7 @@ fun ViewerScreen(model: AppModel, copy: File) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (copy.extension.lowercase()) {
                 "pdf" -> Pdf(copy)
-                "zip" -> Zip(copy)
+                "zip" -> ZipList(model, model.state.file, { FileArchive(copy) })
                 in TEXT -> Plain(copy)
                 in PLAYABLE -> Player(copy)
                 else -> Photo(copy)
@@ -112,28 +106,6 @@ private fun Photo(file: File) {
     val bitmap = read(file) { decodePhoto(file).asImageBitmap() } ?: return
     bitmap.fold(
         { Image(it, file.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) },
-        { Unreadable() },
-    )
-}
-
-@Composable
-private fun Zip(file: File) {
-    val entries = read(file) {
-        ZipFile(file).use { zip -> zip.entries().asSequence().take(MAX_ENTRIES).map { it.name to it.size }.toList() }
-    } ?: return
-    val locale = LocalConfiguration.current.locales[0]
-    entries.fold(
-        { list ->
-            LazyColumn(Modifier.fillMaxSize()) {
-                items(list) { (name, size) ->
-                    Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.padding(16.dp, 8.dp)) {
-                        Text(name)
-                        if (size >= 0) Text(formatSize(size, locale), style = MaterialTheme.typography.bodySmall)
-                    }
-                    HorizontalDivider()
-                }
-            }
-        },
         { Unreadable() },
     )
 }

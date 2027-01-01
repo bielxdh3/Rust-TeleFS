@@ -9,6 +9,7 @@ import java.io.InputStream
 import java.time.Instant
 import java.time.ZoneId
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.runBlocking
 import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
@@ -184,6 +185,8 @@ class BridgeRepository(
     override fun createFolder(parent: Int?, name: String) {
         drive().mkdir(node(parent), name)
     }
+
+    override fun newFolder(parent: Int?, name: String) = drive().mkdir(node(parent), name).id.toInt()
 
     override fun rename(id: Int, name: String) {
         val node = drive().stat(id.toULong())
