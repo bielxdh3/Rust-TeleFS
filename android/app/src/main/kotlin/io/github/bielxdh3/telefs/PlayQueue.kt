@@ -4,16 +4,91 @@ import kotlin.random.Random
 
 enum class Repeat { Off, All, One }
 
-enum class Sleep { Off, In15, In30, In45, In60, FileEnd }
+/** When the sleep timer pauses: never, after so many minutes, or at the end of the file. */
+enum class Sleep(val minutes: Int = 0) { Off, In15(15), In30(30), In45(45), In60(60), FileEnd }
 
-// Skeleton: no rule yet.
-data class PlayQueue(val files: List<Int>, val current: Int, val repeat: Repeat = Repeat.Off, val sleep: Sleep = Sleep.Off) {
-    fun next(random: Random): PlayQueue? = null
-    fun previous(): PlayQueue? = null
-    fun shuffle(on: Boolean, random: Random) = this
-    fun cycleRepeat() = this
-    fun sleep(choice: Sleep, now: Long) = this
-    fun expire(now: Long): PlayQueue? = null
-    fun ended(random: Random): Pair<PlayQueue, Boolean> = this to false
-    fun keep(live: Set<Int>) = this
+/** What the player goes through: the rules of the order, shuffle, repeat and the sleep timer. */
+data class PlayQueue(
+    /** In the order the screen shows. */
+    val files: List<Int>,
+    val current: Int,
+    /** The order played: [files], or a shuffle of them. */
+    val order: List<Int> = files,
+    val shuffled: Boolean = false,
+    val repeat: Repeat = Repeat.Off,
+    val sleep: Sleep = Sleep.Off,
+    /** When a timer of minutes runs out, in the milliseconds given to [sleep]. */
+    private val sleepAt: Long = 0,
+) {
+    private val at get() = order.indexOf(current)
+
+    val hasNext get() = at < order.lastIndex || repeat == Repeat.All
+
+    val hasPrevious get() = at > 0 || repeat == Repeat.All
+
+    fun next(random: Random): PlayQueue? = when {
+        at < order.lastIndex -> copy(current = order[at + 1])
+        repeat != Repeat.All -> null
+        !shuffled -> copy(current = order.first())
+        else -> {
+            // A new round, which does not begin with the file just heard.
+            val round = files.shuffled(random).let { if (it.size > 1 && it.first() == current) it.drop(1) + current else it }
+            copy(order = round, current = round.first())
+        }
+    }
+
+    fun previous(): PlayQueue? = when {
+        at > 0 -> copy(current = order[at - 1])
+        repeat == Repeat.All -> copy(current = order.last())
+        else -> null
+    }
+
+    fun shuffle(on: Boolean, random: Random) =
+        copy(shuffled = on, order = if (on) listOf(current) + (files - current).shuffled(random) else files)
+
+    fun cycleRepeat() = copy(repeat = Repeat.entries[(repeat.ordinal + 1) % Repeat.entries.size])
+
+    fun sleep(choice: Sleep, now: Long) = copy(sleep = choice, sleepAt = now + choice.minutes * 60_000L)
+
+    /** The queue with its timer spent when it has run out; null when it has not. */
+    fun expire(now: Long): PlayQueue? =
+        if (sleep.minutes > 0 && now >= sleepAt) copy(sleep = Sleep.Off) else null
+
+    /** At the end of a file: the queue from here, and whether its current file is to play. */
+    fun ended(random: Random): Pair<PlayQueue, Boolean> {
+        if (sleep == Sleep.FileEnd) return copy(sleep = Sleep.Off) to false
+        if (repeat == Repeat.One) return this to true
+        val next = next(random) ?: return this to false
+        return next to true
+    }
+
+    /** Without what is no longer among [live]; the current file keeps its place in the order. */
+    fun keep(live: Set<Int>): PlayQueue {
+        fun stays(id: Int) = id == current || id in live
+        return copy(files = files.filter(::stays), order = order.filter(::stays))
+    }
+}
+
+/** The player on screen: its queue, the file whose copy is shown, and whether it is to be playing. */
+data class Playback(val queue: PlayQueue, val loaded: Int, val playing: Boolean = false) {
+    /** The queue is on a file that is still being fetched, or could not be. */
+    val pending get() = queue.current != loaded
+}
+
+private val AUDIO = setOf("mp3", "m4a", "ogg", "wav", "flac")
+
+/** True for audio, false for video, null for what is not played here. */
+private fun audio(name: String): Boolean? {
+    val extension = name.substringAfterLast('.', "").lowercase()
+    return if (extension in PLAYABLE) extension in AUDIO else null
+}
+
+/** The files of [file]'s kind in its folder, in the order the screen shows them. */
+fun AppState.queueFor(file: Entry): List<Int> {
+    val kind = audio(file.name) ?: return listOf(file.id)
+    val shown = if (photoGrid) photoMonths().flatMap { it.second } else visible()
+    val live = live().mapTo(HashSet()) { it.id }
+    val ids = shown.filter { !it.isFolder && it.parent == file.parent && it.id in live && audio(it.name) == kind }.map { it.id }
+    // A search typed since then may not show the file itself.
+    return if (file.id in ids) ids else listOf(file.id)
 }

@@ -213,6 +213,8 @@ data class AppState(
     val unkept: Set<Int> = emptySet(),
     /** The open file was tapped in the gallery: back leads there. */
     val fromGallery: Boolean = false,
+    /** The player's queue, while a file plays in [viewer]. */
+    val playback: Playback? = null,
     val opened: List<Pair<Int, LocalDate>> = emptyList(),
 ) {
     val folder get() = entries.find { it.id == folderId }
@@ -797,7 +799,13 @@ class AppModel(
         openDrive(session[1].toInt())
     }
 
-    private fun set(next: AppState) {
+    private fun set(wanted: AppState) {
+        var next = wanted
+        // Leaving the player ends its queue, and the file still being fetched for it is not shown.
+        if (next.viewer == null && next.playback != null) {
+            preparing = null
+            next = next.copy(playback = null)
+        }
         // The spinner is the open file's own: another file's copy does not show on it.
         val new = next.copy(opening = preparing?.let { it.view && it.file == next.fileId } == true)
         // Progress is not written, so this changes only when the list or a status does.
@@ -1354,10 +1362,14 @@ class AppModel(
     private fun folderOf(upload: Int) = (executor as? FakeUploadExecutor)?.folderOf(upload)
 
     fun openFile(id: Int) {
+        markOpened(id)
+        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null, fromGallery = false)))
+    }
+
+    private fun markOpened(id: Int) {
         val prefix = markPrefix()
         val rest = marks.opened.filterNot { it.startsWith("$prefix$id/") }
         marks.opened = listOf("$prefix$id/${LocalDate.now().toEpochDay()}") + rest.take(MOST_OPENED)
-        set(marked(state.copy(fileId = id, saveNote = null, handOutNote = null, fromGallery = false)))
     }
 
     /** A file is shown in its folder, so that back leads there. */
@@ -1528,6 +1540,8 @@ class AppModel(
     /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
     fun sharing(file: Entry, copy: suspend () -> File) {
         val open = viewing
+        // The next file of the player's queue stays in the player.
+        val queued = open && state.playback != null
         val mine = Preparing(file.id, open)
         preparing = mine
         set(state)
@@ -1542,8 +1556,10 @@ class AppModel(
                         handedOut = true
                         // Kept until the next share, start or sign-out removes old copies.
                         // The person's own app wins; ours is for when there is none.
-                        val ours = viewing && it.extension.lowercase() in VIEWABLE && !hasDefaultApp(it.name)
-                        if (ours) set(state.copy(viewer = it)) else onShareReady(it)
+                        val extension = it.extension.lowercase()
+                        val ours = queued || viewing && extension in VIEWABLE && !hasDefaultApp(it.name)
+                        if (ours) set(state.copy(viewer = it, playback = playbackOf(file, extension)))
+                        else onShareReady(it)
                     },
                     { set(state.copy(handOutNote = if (open) FileNote.OpenFailed else FileNote.ShareFailed)) },
                 )
@@ -1556,6 +1572,64 @@ class AppModel(
                 }
             }
         }
+    }
+
+    /** The queue behind the copy of [file] about to be shown; null when it is not one to play. */
+    private fun playbackOf(file: Entry, extension: String): Playback? = when {
+        extension !in PLAYABLE -> null
+        else -> state.playback?.copy(loaded = file.id)
+            ?: Playback(PlayQueue(state.queueFor(file), file.id), file.id)
+    }
+
+    private fun playback(change: (Playback) -> Playback) {
+        val now = state.playback ?: return
+        set(state.copy(playback = change(now)))
+    }
+
+    fun setPlaying(playing: Boolean) = playback { it.copy(playing = playing) }
+
+    fun toggleShuffle() = playback { it.copy(queue = it.queue.shuffle(!it.queue.shuffled, random)) }
+
+    fun cycleRepeat() = playback { it.copy(queue = it.queue.cycleRepeat()) }
+
+    fun setSleep(choice: Sleep) = playback { it.copy(queue = it.queue.sleep(choice, uptime())) }
+
+    fun playNext() = skip { it.next(random) }
+
+    fun playPrevious() = skip { it.previous() }
+
+    private fun skip(move: (PlayQueue) -> PlayQueue?) {
+        val queue = state.playback?.queue?.keep(state.live().mapTo(HashSet()) { it.id }) ?: return
+        turnTo(move(queue) ?: return)
+    }
+
+    /** The file being played came to its end. True when it is to start over. */
+    fun playbackEnded(): Boolean {
+        val playback = state.playback ?: return false
+        val (queue, plays) = playback.queue.keep(state.live().mapTo(HashSet()) { it.id }).ended(random)
+        if (plays && queue.current != playback.loaded) {
+            turnTo(queue)
+            return false
+        }
+        set(state.copy(playback = playback.copy(queue = queue, playing = plays)))
+        return plays
+    }
+
+    /** Plays the file [queue] is on, fetching it as opening it would: only now that its turn came. */
+    private fun turnTo(queue: PlayQueue) {
+        val playback = state.playback ?: return
+        val file = state.entries.find { it.id == queue.current } ?: return
+        // The copy on screen, asked for again: nothing to fetch.
+        if (file.id == playback.loaded) {
+            preparing = null
+        } else {
+            markOpened(file.id)
+        }
+        set(marked(state.copy(fileId = file.id, saveNote = null, handOutNote = null, playback = playback.copy(queue = queue, playing = true))))
+        if (file.id == playback.loaded) return
+        openWith()
+        // Nothing was asked for: there is nowhere to fetch it from now.
+        if (preparing?.file != file.id && state.playback?.pending == true) set(state.copy(handOutNote = FileNote.OpenFailed))
     }
 
     private suspend fun <T> attempt(work: suspend () -> T): Result<T> = try {
@@ -2255,6 +2329,7 @@ class AppModel(
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
         if (state.resendWait > 0) set(state.copy(resendWait = state.resendWait - 1))
+        state.playback?.queue?.expire(uptime())?.let { spent -> playback { it.copy(queue = spent, playing = false) } }
         if (state.screen != Screen.Main) return
         refresh()
         // shortcut: the rules are watched while the app's screens exist; a watcher of its own

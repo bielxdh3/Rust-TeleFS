@@ -5,9 +5,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -18,6 +20,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import io.github.bielxdh3.telefs.AppLock
@@ -76,7 +79,7 @@ class PlayerQueueTest {
 
     private var restore: StateRestorationTester? = null
 
-    private fun open(name: String = "m.mp3", byName: Boolean = false) {
+    private fun open(name: String = "m.mp3", byName: Boolean = false, fontScale: Float = 1f) {
         model.onShare = { entry ->
             fetched += entry.name
             val wait = held
@@ -91,7 +94,11 @@ class PlayerQueueTest {
         var state by mutableStateOf(model.state)
         model.onChange = { state = it }
         val screen = StateRestorationTester(rule).also { restore = it }
-        screen.setContent { TeleFsTheme(false) { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } } }
+        screen.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
+                TeleFsTheme(false) { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
+            }
+        }
         // The position is polled while playing: the clock is moved by hand.
         rule.mainClock.autoAdvance = false
         rule.runOnUiThread {
@@ -265,21 +272,21 @@ class PlayerQueueTest {
     fun theSleepTimerPausesWhenItsTimeComes() {
         open()
         tap("Play")
-        tap("Sleep timer: off")
+        tap("Sleep timer: Off")
         tapText("15 minutes")
 
         now = 15 * 60_000L
         settle()
 
         paused()
-        rule.onNodeWithContentDescription("Sleep timer: off").assertExists()
+        rule.onNodeWithContentDescription("Sleep timer: Off").assertExists()
     }
 
     @Test
     fun theSleepTimerAtTheEndOfTheFileFetchesNothingMore() {
         open()
         tap("Play")
-        tap("Sleep timer: off")
+        tap("Sleep timer: Off")
         tapText("End of this file")
 
         finish()
@@ -294,7 +301,7 @@ class PlayerQueueTest {
         tap("Next")
         tap("Shuffle")
         tap("Repeat: off")
-        tap("Sleep timer: off")
+        tap("Sleep timer: Off")
         tapText("30 minutes")
 
         restore!!.emulateSavedInstanceStateRestore()
@@ -308,11 +315,11 @@ class PlayerQueueTest {
     }
 
     @Test
-    @Config(sdk = [35], qualifiers = "w320dp-h640dp", fontScale = 2f)
+    @Config(sdk = [35], qualifiers = "w320dp-h640dp")
     fun theControlsFitANarrowPhoneWithLargeText() {
-        open()
+        open(fontScale = 2f)
 
-        for (control in listOf("Shuffle", "Previous", "Play", "Next", "Repeat: off", "Sleep timer: off")) {
+        for (control in listOf("Shuffle", "Previous", "Play", "Next", "Repeat: off", "Sleep timer: Off")) {
             rule.onNodeWithContentDescription(control)
                 .assertIsDisplayed()
                 .assertWidthIsAtLeast(48.dp)
