@@ -14,17 +14,20 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
+import io.github.bielxdh3.telefs.upload.UploadHost
 import java.io.File
 import java.io.IOException
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -38,7 +41,19 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [35], qualifiers = "w360dp-h640dp")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ImageActionsTest {
-    @get:Rule
+    /** Copies are made on the main looper, so no real thread is left to race; set before the activity. */
+    @get:Rule(order = 0)
+    val copies = object : ExternalResource() {
+        override fun before() {
+            UploadHost.io = Dispatchers.Main
+        }
+
+        override fun after() {
+            UploadHost.io = Dispatchers.IO
+        }
+    }
+
+    @get:Rule(order = 1)
     val rule = createAndroidComposeRule<MainActivity>()
 
     private val app get() = RuntimeEnvironment.getApplication()
