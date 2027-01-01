@@ -137,10 +137,13 @@ const DEVICE_FILE: &str = "device";
 /// The catalog is an untouched copy of the PC's: it may be thrown away and restored anew.
 const MIRROR_FILE: &str = "mirror";
 
+fn posted_here(folder: &Path) -> Option<i32> {
+    let id = std::fs::read_to_string(folder.join(PUBLISHED_FILE)).ok()?;
+    id.parse().ok()
+}
+
 fn head_is_ours(folder: &Path, latest: Option<&(i32, Head)>) -> bool {
-    let ours = std::fs::read_to_string(folder.join(PUBLISHED_FILE))
-        .ok()
-        .and_then(|id| id.parse::<i32>().ok());
+    let ours = posted_here(folder);
     latest.is_none_or(|(id, _)| Some(*id) == ours)
 }
 
@@ -524,7 +527,11 @@ impl<T: Transport> Registry<T> {
     /// can set that up, and deleting the channel would take them. A drive's routes are here once it
     /// was opened; its latest file list has them too, unless it is encrypted. A drive whose own
     /// channel is gone has no list left to read; one that cannot be read refuses with why.
-    fn used_by_another(&self, record: &DriveRecord, token: &CancellationToken) -> Result<OtherUse> {
+    pub(crate) fn used_by_another(
+        &self,
+        record: &DriveRecord,
+        token: &CancellationToken,
+    ) -> Result<OtherUse> {
         let mut others = self.drives()?;
         others.retain(|other| other.id != record.id);
         for other in &others {
@@ -535,12 +542,16 @@ impl<T: Transport> Registry<T> {
         let mut answer = OtherUse::Unused;
         for other in &others {
             let channel = channel_of(other);
-            match self.latest(channel, token)? {
+            let store = self.lists(channel);
+            match wait(cancellable(token, store.latest_unless_newer()))? {
                 Ok(latest) => {
-                    let root = self.folder(&other.id).join("vol");
-                    let opened = try_holds_a_catalog(&root).map_err(CoreError::Io)?;
+                    let folder = self.folder(&other.id);
+                    let opened = try_holds_a_catalog(&folder.join("vol")).map_err(CoreError::Io)?;
+                    // A list posted after this phone's own may route where its record does not.
+                    let newer = (posted_here(&folder).zip(latest.as_ref()))
+                        .is_some_and(|(posted, (id, _))| *id > posted);
                     let head = latest.as_ref().map(|(_, head)| head);
-                    match published_use(head, opened, record.channel_id) {
+                    match published_use(head, opened && !newer, record.channel_id) {
                         OtherUse::Used => return Ok(OtherUse::Used),
                         OtherUse::Unknown => answer = OtherUse::Unknown,
                         OtherUse::Unused => {}
@@ -744,18 +755,14 @@ impl<T: Transport> Registry<T> {
     }
 
     fn head(&self, channel: ChannelRef, cancel: &CancellationToken) -> Result<Option<(i32, Head)>> {
-        self.latest(channel, cancel)?.map_err(restore_error)
+        let store = self.lists(channel);
+        wait(cancellable(cancel, store.latest()))?.map_err(restore_error)
     }
 
-    /// The channel's latest file list, with why it could not be read still told apart.
-    fn latest(
-        &self,
-        channel: ChannelRef,
-        cancel: &CancellationToken,
-    ) -> Result<std::result::Result<Option<(i32, Head)>, SnapshotError>> {
+    /// The channel's file lists, as far as they can be read without a key.
+    fn lists(&self, channel: ChannelRef) -> SnapshotStore<T> {
         let storage = self.storage(channel, &self.volume_config(), CancellationToken::new());
-        let store = SnapshotStore::new(storage, None);
-        wait(cancellable(cancel, store.latest()))
+        SnapshotStore::new(storage, None)
     }
 
     /// A new phone has no wrapped key yet: the PC publishes it with each encrypted snapshot.

@@ -12295,6 +12295,58 @@ async fn a_file_list_that_cannot_be_read_refuses_and_says_why() {
     assert_eq!(fx.transport.calls("delete_channel"), 0);
 }
 
+/// Post and pin `text` in `channel`, as another device does.
+async fn pin(fx: &Fx, channel: ChannelRef, text: &str) {
+    let sent = fx.transport.send_text(channel, text).await.unwrap();
+    fx.transport.pin_message(channel, sent.id).await.unwrap();
+}
+
+/// A list in a format this build cannot read may name the channel, whatever an older one says.
+#[tokio::test]
+async fn a_file_list_in_a_newer_format_refuses_the_deletion() {
+    for older_list in [true, false] {
+        let fx = fixture(fast(), true).await;
+        let target = add(&fx.agent, "target", "X:").await;
+        let other = add(&fx.agent, "borrower", "Y:").await;
+        let channel = channel_of(&fx, &target.id);
+        let theirs = channel_of(&fx, &other.id);
+        if older_list {
+            let storage = TelegramStorage::new(
+                fx.transport.clone(),
+                theirs,
+                StorageConfig::default(),
+                CancellationToken::new(),
+            );
+            let store = SnapshotStore::new(storage, None);
+            store.publish(b"catalog", 1).await.unwrap();
+        }
+        pin(&fx, theirs, r#"telefs:1 head {"v":3,"lists":{}}"#).await;
+
+        let answer = fx.agent.handle(delete(&target.id, "target")).await;
+
+        let message = answer.expect_err("a newer list was passed over").message;
+        assert!(message.contains("newer"), "{message}");
+        assert!(message.contains("borrower"), "{message}");
+        assert_eq!(fx.transport.calls("delete_channel"), 0);
+        assert!(on_telegram(&fx, channel).await);
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_message_that_is_not_a_file_list_holds_nothing_back() {
+    let fx = fixture(fast(), true).await;
+    let target = add(&fx.agent, "target", "X:").await;
+    let other = add(&fx.agent, "other", "Y:").await;
+    let channel = channel_of(&fx, &target.id);
+    for text in ["hello", "telefs:1 head nonsense", "telefs:1 head {}"] {
+        pin(&fx, channel_of(&fx, &other.id), text).await;
+    }
+
+    ok(&fx.agent, delete(&target.id, "target")).await;
+
+    assert!(!on_telegram(&fx, channel).await);
+}
+
 /// An encrypted list publishes no routes in clear, so a drive never opened here cannot be told
 /// apart from one that does not use the channel, and does not hold the deletion.
 #[tokio::test]

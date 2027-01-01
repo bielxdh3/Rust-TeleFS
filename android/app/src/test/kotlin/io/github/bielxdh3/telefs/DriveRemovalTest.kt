@@ -201,6 +201,16 @@ class DriveRemovalTest {
     }
 
     @Test
+    fun aDriveSavedByANewerTeleFsIsSaidAndNothingGoes() {
+        val model = real()
+        registry.refusal = "unsupported_schema"
+        model.deleteDrive()
+
+        assertBothKept()
+        assertEquals(RemoveNote.Newer, model.state.removeNote)
+    }
+
+    @Test
     fun deletingDropsItsUnfinishedSendsAndLeavesTheOtherDrive() {
         sends.all = listOf(
             SavedSend("a", null, "a.mp4", 1, "uri-a", paused = true),

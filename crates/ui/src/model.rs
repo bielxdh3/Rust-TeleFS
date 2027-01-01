@@ -979,6 +979,7 @@ pub(crate) fn localized_message(message: &str) -> String {
         "the mount point {} is a file, not a folder",
         "the mount point {} is a link to another place; choose an empty folder",
         "the mount folder {} is not empty; choose an empty folder",
+        "Another drive on this PC, {}, was saved by a newer version of TeleFS, so it cannot be checked. Nothing was deleted; update TeleFS on this PC and try again.",
         ENCRYPTED_FILES,
     ] {
         if let Some((before, after)) = template.split_once("{}")

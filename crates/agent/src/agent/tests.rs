@@ -1216,6 +1216,51 @@ fn an_empty_conflict_copy_is_written_again() {
     assert_eq!(std::fs::read(copy.join("catalog.db")).unwrap(), b"catalog");
 }
 
+/// This PC's record of the routes is older than an encrypted list published since.
+#[tokio::test]
+async fn an_encrypted_list_published_since_this_pc_last_had_it_is_not_known() {
+    use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
+
+    let fx = Routed::new().await;
+    let primary = lock(&fx.drive.rec).clone();
+    let storage = TelegramStorage::new(
+        fx.agent.transport.clone(),
+        ChannelRef {
+            id: primary.channel_id,
+            access_hash: primary.access_hash,
+        },
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    // this PC has had the drive open
+    Volume::open(
+        &fx.agent.paths.volume_dir("d1"),
+        Arc::new(storage.clone()),
+        telefs_core::volume::VolumeConfig::default(),
+    )
+    .map(drop)
+    .unwrap();
+    let kdf = KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let key = create_key(&MemoryKeyStore::new(), "password", kdf).unwrap();
+    let store = SnapshotStore::new(storage, Some(key));
+    store.publish(b"catalog", 0).await.unwrap();
+    let (restored, _) = store.latest().await.unwrap().unwrap();
+    let cursor = SnapshotCursor {
+        head_message_id: Some(restored),
+        ..SnapshotCursor::default()
+    };
+    let file = fx.agent.paths.drive_dir("d1").join(BACKUP_CURSOR);
+    save_snapshot_cursor(&file, &cursor).unwrap();
+    let answer = || fx.agent.used_by_another("target", fx.spare.id);
+    assert_eq!(answer().await.unwrap(), OtherUse::Unused);
+    store.publish(b"catalog", 0).await.unwrap();
+    assert_eq!(answer().await.unwrap(), OtherUse::Unknown);
+}
+
 /// A mounted drive with one backup made, and what its ledger holds after it.
 async fn backed_up() -> (Routed, Ledger) {
     let fx = Routed::new().await;
