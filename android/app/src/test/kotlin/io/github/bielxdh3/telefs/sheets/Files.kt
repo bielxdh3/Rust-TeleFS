@@ -52,3 +52,49 @@ fun xlsx(
     sheets.forEachIndexed { i, (_, xml) -> parts["xl/worksheets/sheet${i + 1}.xml"] = xml }
     return zipOf(file, parts)
 }
+
+private const val SLIDE_NS =
+    """xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="$R""""
+
+/** A shape holding these paragraphs; [placeholder] is what the layout calls it. */
+fun shape(paragraphs: String, placeholder: String? = null): String {
+    val ph = placeholder?.let { "<p:nvSpPr><p:nvPr><p:ph $it/></p:nvPr></p:nvSpPr>" }.orEmpty()
+    return "<p:sp>$ph<p:txBody>$paragraphs</p:txBody></p:sp>"
+}
+
+fun paragraph(text: String, properties: String = "") = "<a:p>$properties<a:r><a:t>$text</a:t></a:r></a:p>"
+
+private fun slideXml(root: String, tree: String) =
+    "<p:$root $SLIDE_NS><p:cSld><p:spTree>$tree</p:spTree></p:cSld></p:$root>"
+
+/**
+ * A presentation of these slides (each the content of its shape tree). [order] lists them by file
+ * number as the presentation shows them; [notes] and [pictures] go by file number and by name.
+ */
+fun pptx(
+    file: File,
+    slides: List<String>,
+    order: List<Int> = slides.indices.map { it + 1 },
+    notes: Map<Int, String> = emptyMap(),
+    pictures: Map<String, String> = emptyMap(),
+): File {
+    val ids = order.joinToString("") { """<p:sldId id="${255 + it}" r:id="rId$it"/>""" }
+    val parts = mutableMapOf(
+        "ppt/presentation.xml" to "<p:presentation $SLIDE_NS><p:sldIdLst>$ids</p:sldIdLst></p:presentation>",
+        "ppt/_rels/presentation.xml.rels" to
+            relationships(*slides.indices.map { "rId${it + 1}" to "slides/slide${it + 1}.xml" }.toTypedArray()),
+    )
+    slides.forEachIndexed { i, tree ->
+        val number = i + 1
+        parts["ppt/slides/slide$number.xml"] = slideXml("sld", tree)
+        val links = pictures.keys.map { it to "../media/$it" }.toMutableList()
+        notes[number]?.let {
+            parts["ppt/notesSlides/notesSlide$number.xml"] = slideXml("notes", it)
+            links += "rIdNotes" to "../notesSlides/notesSlide$number.xml"
+        }
+        parts["ppt/slides/_rels/slide$number.xml.rels"] = relationships(*links.toTypedArray())
+            .replace("""Id="rIdNotes"""", """Id="rIdNotes" Type="$R/notesSlide"""")
+    }
+    for ((name, bytes) in pictures) parts["ppt/media/$name"] = bytes
+    return zipOf(file, parts)
+}
