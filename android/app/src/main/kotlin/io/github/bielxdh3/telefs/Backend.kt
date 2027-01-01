@@ -8,6 +8,7 @@ import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
 import io.github.bielxdh3.telefs.upload.PhoneRules
 import io.github.bielxdh3.telefs.upload.UploadHost
+import io.github.bielxdh3.telefs.upload.UploadService
 import java.io.File
 import uniffi.telefs_android_bridge.AndroidBackend
 import uniffi.telefs_android_bridge.BridgeException
@@ -42,6 +43,7 @@ object Backend {
     var kept: KeptFiles = NoKeptFiles
         private set
     var dropPartial: (Download) -> Unit = {}
+    var jobs: JobWatch = NoJobWatch
         private set
     private var tried = false
 
@@ -61,6 +63,7 @@ object Backend {
         marks = PrefMarks(app)
         dropPartial = { dropPartialDocument(app, it.document, it.size) }
         phone = TreeFolders(app)
+        jobs = PhoneJobs(app) { UploadService.startJob(app) }
         val ui = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
         thumbnailMode = { ui.getString(MainActivity.THUMBNAILS, null) ?: Thumbnails.ON }
         metered = { app.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered }
@@ -97,7 +100,7 @@ object Backend {
         val compressCopies = { prefs.getBoolean(MainActivity.COMPRESS_OFFLINE, false) }
         val store = KeptStore(File(private, "offline"), compressCopies) { ExportHost.hold() }
         kept = store
-        drives = BridgeRepository(registry, keys, passwords, trashFolder, store) { drive ->
+        drives = BridgeRepository(registry, keys, passwords, trashFolder, store, PrefHalfCopies(app)) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
             TeleFsDocumentsProvider.changed(app)
         }

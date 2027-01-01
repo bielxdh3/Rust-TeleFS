@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="zipjob_channel">ZIP files</string>
+    <string name="zipjob_make">Making a ZIP</string>
+    <string name="zipjob_extract">Extracting a ZIP</string>
+    <string name="zipjob_download">Saving a ZIP</string>
+    <string name="zipjob_cancel">Cancel</string>
+    <string name="zipjob_percent">%1$d%%</string>
+    <string name="zipjob_stopped">ZIP not finished</string>
+    <string name="zipjob_stopped_text">Open TeleFS to see what happened</string>
+    <string name="zipjob_closed">%1$s was not finished: the app was closed.</string>
+    <string name="zipjob_time_up">%1$s was not finished: Android\'s daily time for background work ran out.</string>
+    <string name="zipjob_not_allowed">%1$s was not finished: Android did not let it run.</string>
+    <string name="zipjob_ok">OK</string>
+</resources>
