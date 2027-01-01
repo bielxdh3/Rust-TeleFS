@@ -1,7 +1,7 @@
 //! The drive's change log in its channel (docs/rust/SYNC.md). Each record is one document; its
 //! message id is the revision, the one order every PC agrees on.
 
-use crate::snapshot::{self, SnapshotError};
+use crate::snapshot::{self, SnapshotError, SnapshotStore};
 use crate::storage::{
     CAPTION_TAG, SnapshotReadError, SyncSendGate, TelegramStorage, decode_ref, upload_marker,
 };
@@ -120,8 +120,17 @@ impl<T: Transport> SyncLog<T> {
         let entries = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(None),
-            entries = self.read_after(volume.sync_position()?) => entries?,
+            entries = self.read_after(volume.sync_position()?) => entries,
         };
+        // Asked only when there is something to do. A record that cannot be read is most likely
+        // of the newer version too.
+        if !matches!(&entries, Ok(found) if found.is_empty())
+            || !volume.sync_pending()?.is_empty()
+            || volume.sync_ack(&device)?.is_some()
+        {
+            self.refuse_newer().await?;
+        }
+        let entries = entries?;
         if cancel.is_cancelled() || sync_device().as_deref() != Some(device.as_str()) {
             return Ok(None);
         }
@@ -196,6 +205,18 @@ impl<T: Transport> SyncLog<T> {
             moved += 1;
         }
         Ok(Some(moved))
+    }
+
+    /// Nothing is applied or posted beside a file list this build cannot read.
+    async fn refuse_newer(&self) -> Result<(), SnapshotError> {
+        match SnapshotStore::new(self.storage.clone(), None)
+            .latest()
+            .await
+        {
+            // two lists of this format: the publisher's business, not the log's
+            Err(SnapshotError::HeadChanged) => Ok(()),
+            other => other.map(drop),
+        }
     }
 
     /// The revision of an already posted upload `id`, if the channel shows it.

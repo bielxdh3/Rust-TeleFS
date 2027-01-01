@@ -817,6 +817,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Esse canal não é um volume TeleFS desta conta",
     ),
     (
+        "This drive was saved by a newer version of TeleFS. Update TeleFS on this device",
+        "Este drive foi salvo por uma versão mais nova do TeleFS. Atualize o TeleFS neste aparelho",
+    ),
+    (
         "that volume was written by a newer version",
         "Esse volume foi gravado por uma versão mais recente",
     ),

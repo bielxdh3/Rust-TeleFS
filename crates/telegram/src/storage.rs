@@ -16,7 +16,7 @@ use futures_util::stream::FuturesUnordered;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use telefs_core::error::StorageError;
@@ -152,6 +152,8 @@ struct Inner<T> {
     premium: AtomicBool,
     /// See [`TelegramStorage::set_held`].
     held: AtomicBool,
+    /// See [`TelegramStorage::newer_list`].
+    newer_list: AtomicU8,
     docs: Mutex<HashMap<(MessageSource, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
@@ -842,6 +844,7 @@ impl<T: Transport> TelegramStorage<T> {
                 cfg,
                 premium: AtomicBool::new(false),
                 held: AtomicBool::new(false),
+                newer_list: AtomicU8::default(),
                 docs: Mutex::default(),
                 routes: Mutex::new(Routing {
                     folders: HashMap::new(),
@@ -1503,6 +1506,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         data: R,
     ) -> Result<RemoteRef, StorageError> {
         self.check_held()?;
+        self.check_newer()?;
         let channel = self.route_for(namespace.as_deref());
         let (msg, _) = self
             .put_tagged_with_id(channel, "part", len, data, id)
@@ -1517,6 +1521,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         len: u64,
         id: UploadId,
     ) -> Result<Option<RemoteRef>, StorageError> {
+        self.check_newer()?;
         let Some((from, message)) = decode_ref(source) else {
             return Ok(None);
         };
@@ -1674,6 +1679,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
         self.check_held()?;
+        self.check_newer()?;
         let (channel, message) = self.own_message(r)?;
         if channel != self.inner.channel {
             return Ok(());
@@ -1681,6 +1687,8 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.delete_message_from(channel, message).await
     }
 }
+
+mod newer;
 
 #[cfg(test)]
 mod tests;

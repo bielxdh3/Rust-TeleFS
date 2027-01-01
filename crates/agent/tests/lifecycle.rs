@@ -11885,6 +11885,20 @@ fn newer_notices(events: &mut tokio::sync::broadcast::Receiver<Event>) -> usize 
     }
 }
 
+async fn told_to_update(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message == NEWER_DRIVE
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the window is told to update");
+}
+
 #[tokio::test]
 async fn a_pc_neither_publishes_over_nor_restores_past_a_newer_file_list() {
     for older in [false, true] {
@@ -11977,17 +11991,7 @@ async fn a_pc_keeps_unsent_files_under_a_newer_list_and_sends_them_once_it_can_b
         let channel = drive_channel(&fx.paths);
         let mut events = fx.agent.subscribe();
         let newer = pin_newer(&fx.transport, channel).await;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Ok(Event::Notice { message, .. }) = events.recv().await
-                    && message == NEWER_DRIVE
-                {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("the window is told to update");
+        told_to_update(&mut events).await;
         let messages = fx.transport.message_ids(channel.id);
 
         write_file(&volume, "/later.txt", b"made while held").await;
@@ -12068,5 +12072,46 @@ async fn a_pc_deletes_no_remote_part_while_the_list_is_newer() {
         !fx.transport.message_ids(channel.id).contains(&first[0])
     })
     .await;
+    fx.agent.shutdown().await;
+}
+
+/// With the RAM write buffer, what cannot be sent is kept on disk when the drive stops: the
+/// update that sends it closes TeleFS.
+#[tokio::test]
+async fn a_ram_buffer_drive_stops_under_a_newer_list_and_keeps_its_unsent_file() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let mode = RequestBody::SetWriteMode {
+        mode: WriteMode::SaveSsd,
+        buffer_limit_mb: 8,
+        upload_part_size_mb: None,
+    };
+    ok(&fx.agent, mode).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let channel = drive_channel(&fx.paths);
+    let mut events = fx.agent.subscribe();
+    let newer = pin_newer(&fx.transport, channel).await;
+    told_to_update(&mut events).await;
+    write_file(&volume, "/later.txt", b"made while held").await;
+    drop(volume);
+    let messages = fx.transport.message_ids(channel.id);
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(fx.transport.message_ids(channel.id), messages);
+
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.transport.unpin_for_test(channel.id, newer);
+    mount(&fx.agent, &drive.id).await;
+    settled(&fx.agent, &drive.id).await;
+    assert!(fx.transport.message_ids(channel.id).len() > messages.len());
     fx.agent.shutdown().await;
 }

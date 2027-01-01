@@ -47,7 +47,7 @@ data class Account(val name: String, val phone: String)
 enum class Duplicate { Replace, KeepBoth, Skip }
 
 /** How the last change of a drive's password ended. [OnPc]: the computer's drive, changed there. */
-enum class PasswordNote { Done, Wrong, OnPc, Failed }
+enum class PasswordNote { Done, Wrong, OnPc, Newer, Failed }
 
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
@@ -1040,7 +1040,11 @@ class AppModel(
                     if (state.screen == Screen.Drives && opening === wanted) openDrive(drive.id)
                 },
                 {
-                    val note = if (it is DriveNotReady) DriveNote.NotReady else DriveNote.AddFailed
+                    val note = when {
+                        it is DriveNotReady -> DriveNote.NotReady
+                        savedByNewer(it) -> DriveNote.Newer
+                        else -> DriveNote.AddFailed
+                    }
                     set(state.copy(adding = null, addNote = note))
                 },
             )
@@ -1124,6 +1128,7 @@ class AppModel(
                     val note = when ((it as? BridgeException.Failed)?.code) {
                         "bad_password" -> PasswordNote.Wrong
                         "read_only" -> PasswordNote.OnPc
+                        "unsupported_schema" -> PasswordNote.Newer
                         else -> PasswordNote.Failed
                     }
                     set(state.copy(passwordNote = note))
@@ -1256,7 +1261,8 @@ class AppModel(
                     if ((it as? BridgeException.Failed)?.code == "bad_password") {
                         set(state.copy(screen = Screen.DrivePassword, drive = drive, error = SignInError.DrivePasswordWrong))
                     } else {
-                        set(state.copy(screen = Screen.Drives, addNote = DriveNote.AddFailed))
+                        val note = if (savedByNewer(it)) DriveNote.Newer else DriveNote.AddFailed
+                        set(state.copy(screen = Screen.Drives, addNote = note))
                     }
                 },
             )
@@ -1289,7 +1295,8 @@ class AppModel(
                 // Another drive's list is not to be shown as this one's.
                 if (!onScreen()) return@launch if (done.isFailure) refuse() else reclaim()
                 // Out of reach, it is tried again after the next change.
-                val readOnly = attempt { repository.sync() }.getOrDefault(state.readOnly)
+                val synced = attempt { repository.sync() }
+                val readOnly = synced.getOrDefault(state.readOnly)
                 val read = attempt { repository.entries }
                 val bin = if (state.trash == null) null else attempt { repository.trash() }
                 if (session0 !== mine || state.drive != drive) return@launch
@@ -1301,7 +1308,9 @@ class AppModel(
                 val trashRead = state.trashRead || bin?.isSuccess == true
                 // The open folder may be gone: hidden by a setting, or removed on another device.
                 val folderId = state.folderId?.takeIf { id -> entries.any { it.id == id } }
-                set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, catalogError = failed, trash = trash, trashRead = trashRead))
+                // Out of reach says nothing new about the drive's file list.
+                val newerDrive = savedByNewer(synced.exceptionOrNull()) || synced.isFailure && state.newerDrive
+                set(state.copy(entries = entries, folderId = folderId, readOnly = readOnly, newerDrive = newerDrive, catalogError = failed, trash = trash, trashRead = trashRead))
                 dropMovedOut()
                 // On its own only off mobile data.
                 if (!metered()) keepMarked()
@@ -1328,6 +1337,7 @@ class AppModel(
                 cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
                 screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = entries,
                 readOnly = false,
+                newerDrive = false,
                 trash = null,
                 emptyingTrash = false,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Home,

@@ -96,7 +96,10 @@ struct Opened<T: Transport> {
 
 impl<T: Transport> Opened<T> {
     fn drive(&self) -> Drive<TelegramStorage<T>> {
-        Drive::new(self.volume.clone()).read_only(self.read_only)
+        let storage = self.storage.clone();
+        Drive::new(self.volume.clone())
+            .read_only(self.read_only)
+            .held_while(move || storage.newer_list() == Some(true))
     }
 }
 
@@ -520,9 +523,7 @@ impl<T: Transport> Registry<T> {
     }
 
     fn head(&self, channel: ChannelRef, cancel: &CancellationToken) -> Result<Option<(i32, Head)>> {
-        let store = SnapshotStore::new(self.storage(channel, &self.volume_config()), None);
-        let latest = wait(cancellable(cancel, store.latest()))?.map_err(restore_error)?;
-        Ok(latest)
+        head_through(self.storage(channel, &self.volume_config()), cancel)
     }
 
     /// A new phone has no wrapped key yet: the PC publishes it with each encrypted snapshot.
@@ -561,7 +562,12 @@ impl<T: Transport> Registry<T> {
             // Never from a head of this phone's, which may be older than the key kept here.
             Err(CoreError::BadPassword) if !is_new => {
                 let folder = self.dir.join("drives").join(id);
-                let newer = (self.head(channel, cancel).ok().flatten())
+                let head = match self.head(channel, cancel) {
+                    // A newer TeleFS may have changed the password: say that, not that it is wrong.
+                    Err(error) if error.code == ErrorCode::UnsupportedSchema => return Err(error),
+                    head => head.ok().flatten(),
+                };
+                let newer = head
                     .filter(|head| !head_is_ours(&folder, Some(head)))
                     .and_then(|(_, head)| head.key_envelope)
                     .filter(|newer| *newer != blob)
@@ -648,8 +654,9 @@ impl<T: Transport> Registry<T> {
         let root = folder.join("vol");
         let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
         let mirror = folder.join(MIRROR_FILE);
-        // Out of reach, the drive opens as it was left.
-        let latest = match self.head(channel, &token) {
+        // Out of reach, or saved by a newer TeleFS, the drive opens as it was left. Asked
+        // through the drive's own storage, which then knows whether it may send.
+        let latest = match head_through(storage.clone(), &token) {
             Ok(latest) => Some(latest),
             Err(_) if try_holds_a_catalog(&root).map_err(io)? => None,
             Err(error) => return Err(error),
@@ -728,17 +735,21 @@ impl<T: Transport> Registry<T> {
                 opened.read_only,
             )
         };
+        let token = cancel.token();
+        let store = SnapshotStore::new(storage.clone(), key.clone());
         if read_only {
+            // Found to be newer, the list is looked at again: to say so, or to let the drive go.
+            if storage.newer_list() == Some(true) {
+                wait(cancellable(&token, store.latest()))?.map_err(restore_error)?;
+            }
             return Ok(SyncState::ReadOnly);
         }
-        let token = cancel.token();
         let gate = lock(&self.opening)
             .entry(id.to_owned())
             .or_default()
             .clone();
         let _turn = wait(cancellable(&token, gate.lock()))?;
         let folder = self.dir.join("drives").join(id);
-        let store = SnapshotStore::new(storage.clone(), key.clone());
         let latest = wait(cancellable(&token, store.latest()))?.map_err(restore_error)?;
         if !may_change(&folder, latest.as_ref()) {
             return Ok(SyncState::ReadOnly);
@@ -828,6 +839,15 @@ impl<T: Transport> Registry<T> {
         };
         write_atomic(&self.dir, "drives.json", &serde_json::to_vec(&list)?)
     }
+}
+
+/// The channel's file list, as `storage` sees it.
+fn head_through<T: Transport>(
+    storage: TelegramStorage<T>,
+    cancel: &CancellationToken,
+) -> Result<Option<(i32, Head)>> {
+    let store = SnapshotStore::new(storage, None);
+    wait(cancellable(cancel, store.latest()))?.map_err(restore_error)
 }
 
 /// Made once per installation: a reinstalled phone reads its old records as another's.
