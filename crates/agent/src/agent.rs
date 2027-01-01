@@ -18,6 +18,7 @@ use crate::mounter::{MountHandle, Mounter};
 use crate::schedule::{Clock, latest_occurrence_day};
 use crate::snapshots::{self, Ledger};
 use serde::{Deserialize, Serialize};
+use shared_channel::{OtherUse, may_be_gone, published_use};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2166,6 +2167,25 @@ fn documents_error(e: TgError) -> ErrorBody {
             "Telegram did not list the files of this chat. Try again later.",
         ),
     }
+}
+
+/// Why a deletion stopped at another drive's file list; `error` is Telegram's, when it is one.
+fn list_unread(error: Option<&TgError>) -> ErrorBody {
+    if let Some(error) = error {
+        tracing::warn!("reading another drive's file list failed: {error}");
+    }
+    let message = match error {
+        Some(e) if matches!(classify(e), telefs_telegram::error::Action::Flood(_)) => {
+            "Telegram is limiting requests right now. Nothing was deleted; try again in a few minutes."
+        }
+        Some(TgError::Io(_)) => {
+            "Could not reach Telegram. Nothing on this PC was deleted; try again."
+        }
+        _ => {
+            "Could not check whether another drive keeps folder files in this drive's channel. Nothing was deleted."
+        }
+    };
+    err(ErrorCode::Internal, message)
 }
 
 fn core_err(e: CoreError) -> ErrorBody {
@@ -5707,21 +5727,76 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             })
     }
 
+    /// Whether another drive keeps folder files in `channel`: by the routes this PC has of it,
+    /// and by its latest file list, which is all there is of a drive never mounted here. A drive
+    /// whose own channel is gone has no list left to read; one that cannot be read refuses.
+    async fn used_by_another(&self, id: &str, channel: i64) -> Result<OtherUse, ErrorBody> {
+        if let Some(name) = self.other_drive_using(id, channel) {
+            return Ok(OtherUse::Used(name));
+        }
+        let others: Vec<DriveRecord> = lock(&self.drives)
+            .iter()
+            .filter(|(other, _)| other.as_str() != id)
+            .map(|(_, other)| lock(&other.rec).clone())
+            .collect();
+        let mut answer = OtherUse::Unused;
+        for other in others {
+            let theirs = Self::channel_of(&other);
+            let storage = TelegramStorage::new(
+                self.transport.clone(),
+                theirs,
+                StorageConfig::default(),
+                CancellationToken::new(),
+            );
+            let latest = SnapshotStore::new(storage, None).latest().await;
+            match latest {
+                Ok(latest) => {
+                    let opened = try_holds_a_catalog(&self.paths.volume_dir(&other.id))
+                        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                    let head = latest.as_ref().map(|(_, head)| head);
+                    match published_use(head, opened, channel, &other.name) {
+                        used @ OtherUse::Used(_) => return Ok(used),
+                        OtherUse::Unknown => answer = OtherUse::Unknown,
+                        OtherUse::Unused => {}
+                    }
+                }
+                Err(SnapshotError::Transport(error)) => {
+                    let gone = self
+                        .channel_gone(theirs, &error)
+                        .await
+                        .map_err(|e| list_unread(Some(&e)))?;
+                    if !gone {
+                        return Err(list_unread(Some(&error)));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "reading the file list of drive {} failed: {error}",
+                        other.id
+                    );
+                    return Err(list_unread(None));
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Whether `error` came from a channel that is gone: see [`may_be_gone`].
+    async fn channel_gone(&self, channel: ChannelRef, error: &TgError) -> Result<bool, TgError> {
+        if !may_be_gone(error) {
+            return Ok(false);
+        }
+        let own = self.transport.owned_channels().await?;
+        Ok(own.iter().all(|info| info.channel.id != channel.id))
+    }
+
     /// Delete the drive's own channel; `true` when it was already gone.
     async fn delete_own_channel(&self, channel: ChannelRef) -> Result<bool, TgError> {
         let Err(error) = self.transport.delete_channel(channel).await else {
             return Ok(false);
         };
-        // A deleted channel answers like one this account cannot reach: it is gone only if the
-        // account's own channels no longer have it.
-        if matches!(
-            error.name(),
-            Some("CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_FORBIDDEN")
-        ) {
-            let own = self.transport.owned_channels().await?;
-            if own.iter().all(|info| info.channel.id != channel.id) {
-                return Ok(true);
-            }
+        if self.channel_gone(channel, &error).await? {
+            return Ok(true);
         }
         Err(error)
     }
@@ -5767,14 +5842,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 ),
             ));
         }
-        if let Some(other) = self.other_drive_using(id, rec.channel_id) {
-            return Err(err(
-                ErrorCode::Conflict,
-                format!(
-                    "another drive keeps folder files in this drive's channel; remove that \
-                     drive from this PC first: {other}"
-                ),
-            ));
+        let (run, used) = self
+            .off_lock(&d, run, self.used_by_another(id, rec.channel_id))
+            .await?;
+        match used? {
+            OtherUse::Used(other) => {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    format!(
+                        "another drive keeps folder files in this drive's channel; remove that \
+                         drive from this PC first: {other}"
+                    ),
+                ));
+            }
+            // Not known is let through: a warning about it belongs here.
+            OtherUse::Unknown => {}
+            OtherUse::Unused => {}
         }
         let (mut run, deleted) = self
             .off_lock(&d, run, self.delete_own_channel(Self::channel_of(&rec)))
@@ -7619,5 +7702,6 @@ fn qr_failure_notice(e: &telefs_telegram::auth::AuthError) -> Option<String> {
     }
 }
 
+mod shared_channel;
 #[cfg(test)]
 mod tests;

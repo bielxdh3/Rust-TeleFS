@@ -191,6 +191,16 @@ class DriveRemovalTest {
     }
 
     @Test
+    fun aWaitAskedByTelegramIsSaidAndNothingGoes() {
+        val model = real()
+        registry.refusal = "flood_wait"
+        model.deleteDrive()
+
+        assertBothKept()
+        assertEquals(RemoveNote.Wait, model.state.removeNote)
+    }
+
+    @Test
     fun deletingDropsItsUnfinishedSendsAndLeavesTheOtherDrive() {
         sends.all = listOf(
             SavedSend("a", null, "a.mp4", 1, "uri-a", paused = true),
