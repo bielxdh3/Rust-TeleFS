@@ -1148,6 +1148,67 @@ async fn put(
         .unwrap();
 }
 
+/// Writes a file and leaves it queued.
+async fn queue(drive: &Drive<TelegramStorage<FakeTransport>>, name: &str) {
+    let file = drive.create_file(ROOT_ID, name).unwrap();
+    file.write_at(0, b"from the phone".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+}
+
+/// As the phone's upload loop does: passes until nothing is left or one is refused. Only then does
+/// a background backup go on to the next drive.
+async fn send_as_the_phone_does(drive: &Drive<TelegramStorage<FakeTransport>>) {
+    for _ in 0..3 {
+        let Some(due) = drive.next_upload_due().unwrap() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert!(due <= now, "the phone would sit waiting on this drive");
+        if !drive
+            .run_uploads(|| true, &Cancellation::new())
+            .await
+            .unwrap()
+        {
+            return;
+        }
+    }
+    panic!("the phone never leaves this drive");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_drive_does_not_keep_the_next_one_from_being_backed_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let (held, next) = (record(&fake, "aa", false), record(&fake, "bb", false));
+    let phone = registry(dir.path(), &fake);
+    phone.add(held.clone()).unwrap();
+    phone.add(next.clone()).unwrap();
+    let cancel = Cancellation::new();
+    let first = phone.open("aa", None, &cancel).unwrap();
+    queue(&first, "a.jpg").await;
+    pin_newer(&fake, &held).await;
+    assert_eq!(
+        code(phone.sync("aa", &cancel)),
+        ErrorCode::UnsupportedSchema
+    );
+    let before = fake.message_ids(held.channel_id);
+
+    send_as_the_phone_does(&first).await;
+    let second = phone.open("bb", None, &cancel).unwrap();
+    queue(&second, "b.jpg").await;
+    send_as_the_phone_does(&second).await;
+
+    assert_eq!(second.next_upload_due().unwrap(), None);
+    assert!(!fake.message_ids(next.channel_id).is_empty());
+    assert_eq!(fake.message_ids(held.channel_id), before);
+    assert!(first.next_upload_due().unwrap().is_some(), "still queued");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_phone_uploads_is_found_after_a_reinstall() {
     let fake = Arc::new(FakeTransport::new());
