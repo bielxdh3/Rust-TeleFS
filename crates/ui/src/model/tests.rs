@@ -645,6 +645,21 @@ fn drive_error_details_inside_toasts_follow_the_selected_language() {
 }
 
 #[test]
+fn a_drive_saved_by_a_newer_version_is_named_in_the_selected_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let said = super::localized_message(
+        "Another drive on this PC, Fotos, was saved by a newer version of TeleFS, so it cannot be \
+         checked. Nothing was deleted; update TeleFS on this PC and try again.",
+    );
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    assert_eq!(
+        said,
+        "Outro drive deste PC, Fotos, foi salvo por uma versão mais nova do TeleFS e não pode \
+         ser verificado. Nada foi apagado; atualize o TeleFS neste PC e tente de novo."
+    );
+}
+
+#[test]
 fn toasts_last_three_and_a_half_or_seven_seconds() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::Mount("d1".into()));

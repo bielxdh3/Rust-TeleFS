@@ -5782,13 +5782,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 StorageConfig::default(),
                 CancellationToken::new(),
             );
-            let latest = SnapshotStore::new(storage, None).latest().await;
+            let latest = SnapshotStore::new(storage, None)
+                .latest_unless_newer()
+                .await;
             match latest {
                 Ok(latest) => {
                     let opened = try_holds_a_catalog(&self.paths.volume_dir(&other.id))
                         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                    // A list posted after the last one this PC restored or published may route
+                    // where its record does not.
+                    let cursor = self.paths.drive_dir(&other.id).join(BACKUP_CURSOR);
+                    let seen = load_snapshot_cursor(&cursor)
+                        .ok()
+                        .and_then(|cursor| cursor.head_message_id);
+                    let newer =
+                        (seen.zip(latest.as_ref())).is_some_and(|(seen, (id, _))| *id > seen);
                     let head = latest.as_ref().map(|(_, head)| head);
-                    match published_use(head, opened, channel, &other.name) {
+                    match published_use(head, opened && !newer, channel, &other.name) {
                         used @ OtherUse::Used(_) => return Ok(used),
                         OtherUse::Unknown => answer = OtherUse::Unknown,
                         OtherUse::Unused => {}
@@ -5802,6 +5812,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     if !gone {
                         return Err(list_unread(Some(&error)));
                     }
+                }
+                Err(SnapshotError::UnsupportedVersion(_)) => {
+                    return Err(err(
+                        ErrorCode::Unsupported,
+                        format!(
+                            "Another drive on this PC, {}, was saved by a newer version of \
+                             TeleFS, so it cannot be checked. Nothing was deleted; update TeleFS \
+                             on this PC and try again.",
+                            other.name
+                        ),
+                    ));
                 }
                 Err(error) => {
                     tracing::warn!(

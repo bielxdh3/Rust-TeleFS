@@ -19,12 +19,13 @@ pub(crate) fn routed_into(routing: &RemoteRouting, channel: i64) -> bool {
         .any(|used| used.id == channel)
 }
 
-/// What the latest list of another drive says. `opened`: this device has had that drive open, so
-/// its own record of the routes counts too. An encrypted list publishes no routes in clear.
-pub(crate) fn published_use(head: Option<&Head>, opened: bool, channel: i64) -> OtherUse {
+/// What the latest list of another drive says. `known_here`: this device has had that drive open
+/// and the list is no newer than the one it last restored or published, so its own record of the
+/// routes counts too. An encrypted list publishes no routes in clear.
+pub(crate) fn published_use(head: Option<&Head>, known_here: bool, channel: i64) -> OtherUse {
     match head {
         Some(head) if routed_into(&head.routing, channel) => OtherUse::Used,
-        Some(head) if head.encrypted && !opened && head.routing == RemoteRouting::default() => {
+        Some(head) if head.encrypted && !known_here && head.routing == RemoteRouting::default() => {
             OtherUse::Unknown
         }
         _ => OtherUse::Unused,
@@ -43,8 +44,15 @@ pub(crate) fn may_be_gone(error: &TgError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use telefs_telegram::snapshot::SnapshotRef;
+    use crate::drives::{Device, Registry};
+    use crate::runtime::{Cancellation, wait};
+    use std::sync::Arc;
+    use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
+    use telefs_telegram::snapshot::{SnapshotRef, SnapshotStore};
+    use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+    use telefs_telegram::testing::FakeTransport;
     use telefs_telegram::transport::ChannelRef;
+    use tokio_util::sync::CancellationToken;
 
     const CHANNEL: i64 = 7;
 
@@ -74,6 +82,54 @@ mod tests {
             key_envelope: None,
             password_hint: None,
         }
+    }
+
+    /// This phone's record of the routes is older than an encrypted list published since.
+    #[test]
+    fn an_encrypted_list_published_since_this_phone_posted_one_is_not_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeTransport::new());
+        let device = Device {
+            total_memory_bytes: 2 << 30,
+            free_storage_bytes: 16 << 30,
+            boot_count: Some(1),
+        };
+        let phone = Registry::new(dir.path(), fake.clone(), device);
+        let cancel = Cancellation::new();
+        let target = phone.create("Target", &cancel).unwrap();
+        let other = phone.create("Other", &cancel).unwrap();
+        phone.open(&other.id, None, &cancel).map(drop).unwrap();
+        let channel = ChannelRef {
+            id: other.channel_id,
+            access_hash: other.access_hash,
+        };
+        let storage = TelegramStorage::new(
+            fake,
+            channel,
+            StorageConfig::default(),
+            CancellationToken::new(),
+        );
+        let kdf = KdfParams {
+            memory_kib: 8,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let key = create_key(&MemoryKeyStore::new(), "password", kdf).unwrap();
+        let store = SnapshotStore::new(storage, Some(key));
+        let publish = || {
+            wait(store.publish(b"catalog", 0)).unwrap();
+            wait(store.latest()).unwrap().unwrap().0
+        };
+        let posted = publish().to_string();
+        let record = dir.path().join("drives").join(&other.id).join("published");
+        std::fs::write(record, posted).unwrap();
+        let answer = || {
+            let token = CancellationToken::new();
+            phone.used_by_another(&target, &token).unwrap()
+        };
+        assert_eq!(answer(), OtherUse::Unused);
+        publish();
+        assert_eq!(answer(), OtherUse::Unknown);
     }
 
     #[test]
