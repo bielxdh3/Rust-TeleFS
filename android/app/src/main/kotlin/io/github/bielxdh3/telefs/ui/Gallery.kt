@@ -1,5 +1,10 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -51,6 +56,7 @@ private fun label(category: Category) = when (category) {
     Category.Other -> R.string.category_other
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GalleryScreen(model: AppModel, state: AppState) {
     val locale = LocalConfiguration.current.locales[0]
@@ -59,8 +65,14 @@ fun GalleryScreen(model: AppModel, state: AppState) {
     val grid = category == Category.All || category == Category.Photos || category == Category.Videos
     Column(Modifier.fillMaxSize()) {
         // As tall without the size button as with it.
-        Row(Modifier.heightIn(min = 64.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Title(stringResource(R.string.tab_gallery), Modifier.weight(1f))
+        // The button goes under the title when the two do not fit side by side.
+        FlowRow(
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 16.dp, end = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.Center,
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Title(stringResource(R.string.tab_gallery))
             if (grid) {
                 val names = listOf(R.string.size_small, R.string.size_medium, R.string.size_large)
                 TextButton({
@@ -74,7 +86,17 @@ fun GalleryScreen(model: AppModel, state: AppState) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             for (one in Category.entries) {
-                FilterChip(category == one, { category = one }, { Text(stringResource(label(one))) })
+                FilterChip(
+                    category == one,
+                    { category = one },
+                    { Text(stringResource(label(one))) },
+                    // The tint alone is too faint to say which is chosen.
+                    leadingIcon = if (category == one) {
+                        ({ Icon(Icons.check, null, Modifier.size(18.dp).testTag("chip chosen")) })
+                    } else {
+                        null
+                    },
+                )
             }
         }
         val files = if (category == Category.Albums) emptyList() else state.gallery(category)

@@ -207,7 +207,7 @@
     <string name="delay_5_minutes">5 minutes</string>
     <string name="delay_15_minutes">15 minutes</string>
     <string name="delay_30_minutes">30 minutes</string>
-    <string name="accent">Accent colour</string>
+    <string name="accent">Accent color</string>
     <string name="accent_blue">Blue</string>
     <string name="accent_green">Green</string>
     <string name="accent_purple">Purple</string>
@@ -320,7 +320,7 @@
     <string name="delete_chosen_folders">Includes everything inside the folders.</string>
     <string name="keep_offline">Keep offline</string>
     <string name="keep_offline_unencrypted">The copy on this phone is not protected by the drive password.</string>
-    <string name="note_keep_failed">Could not keep it on the phone.</string>
+    <string name="note_keep_failed">Couldn’t keep it on the phone.</string>
     <string name="keep_folder_failed">Some files could not be kept on the phone.</string>
     <string name="remove_download_named">Remove %1$s from the list</string>
     <string name="code_resent">Code sent again.</string>

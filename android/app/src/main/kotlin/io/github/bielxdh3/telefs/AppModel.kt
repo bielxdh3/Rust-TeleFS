@@ -164,6 +164,8 @@ data class AppState(
     /** False when the sign-in code went to an e-mail, or waits for one. */
     val codeDelivery: CodeDelivery = CodeDelivery.PHONE,
     val connectionFailed: Boolean = false,
+    /** A sign-in step, or the opening or creation of a drive, is on its way. */
+    val waiting: Boolean = false,
     val catalogError: Boolean = false,
     val fileId: Int? = null,
     // Saving and sharing run at once: each has its own note.
@@ -845,10 +847,12 @@ class AppModel(
         asking = true
         val mine = session0
         val from = state.screen
+        set(state.copy(waiting = true))
         scope.launch {
             val result = attempt { newCancellation().use { call(login, it) } }
             asking = false
             if (session0 !== mine) return@launch
+            set(state.copy(waiting = false))
             result.fold(then) { failure ->
                 // The person moved on: what was wrong there is not wrong here.
                 if (state.screen != from) return@fold
@@ -1040,7 +1044,7 @@ class AppModel(
         if (asking) return
         asking = true
         val mine = session0
-        set(state.copy(addNote = null))
+        set(state.copy(addNote = null, waiting = true))
         scope.launch {
             var made: Drive? = null
             val result = attempt {
@@ -1052,6 +1056,7 @@ class AppModel(
             }
             asking = false
             if (session0 !== mine) return@launch
+            set(state.copy(waiting = false))
             // Made but not locked: it stays listed, and the settings can still give it a password.
             if (result.isFailure) made?.let { set(state.copy(drives = state.drives + it)) }
             result.fold(
@@ -1085,7 +1090,9 @@ class AppModel(
 
     private fun secure(act: (Drive) -> Unit) {
         val drive = state.drive ?: return
-        if (login == null || state.readOnly || state.offline || asking) return
+        if (login == null || state.readOnly) return
+        // The dialog is gone already: silence would pass for saved.
+        if (state.offline || asking) return set(state.copy(passwordNote = PasswordNote.Failed))
         asking = true
         val mine = session0
         set(state.copy(passwordNote = null))
@@ -1219,6 +1226,7 @@ class AppModel(
         asking = true
         watched.clear()
         val mine = session0
+        set(state.copy(waiting = true))
         scope.launch {
             val result = attempt {
                 repository.open(drive, password)
@@ -1227,6 +1235,7 @@ class AppModel(
             // Read after the list is up: asking Telegram must not hold it back.
             asking = false
             if (session0 !== mine) return@launch
+            set(state.copy(waiting = false))
             result.fold(
                 {
                     show(drive, onPhone(it))
@@ -2263,9 +2272,14 @@ class AppModel(
 }
 
 /** "December", or "December 2026" when that is not this year. */
-fun monthLabel(month: YearMonth, locale: Locale, thisYear: Int): String =
-    DateTimeFormatter.ofPattern(if (month.year == thisYear) "LLLL" else "LLLL yyyy", locale).format(month)
-        .replaceFirstChar { it.titlecase(locale) }
+fun monthLabel(month: YearMonth, locale: Locale, thisYear: Int): String {
+    val pattern = when {
+        month.year == thisYear -> "LLLL"
+        locale.language == "pt" -> "LLLL 'de' yyyy"
+        else -> "LLLL yyyy"
+    }
+    return DateTimeFormatter.ofPattern(pattern, locale).format(month).replaceFirstChar { it.titlecase(locale) }
+}
 
 /** The plural quantity for a folder's item count: zero reads as many. */
 fun itemsQuantity(count: Int) = if (count == 0) 2 else count

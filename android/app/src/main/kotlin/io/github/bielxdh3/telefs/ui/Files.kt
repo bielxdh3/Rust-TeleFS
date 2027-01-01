@@ -143,7 +143,13 @@ fun ListRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { leading() }
+        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+            if (chosen == true) {
+                Icon(Icons.check, null, Modifier.testTag("chosen"), tint = MaterialTheme.colorScheme.primary)
+            } else {
+                leading()
+            }
+        }
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.titleMedium)
             Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
@@ -199,14 +205,17 @@ fun DrivesScreen(model: AppModel, state: AppState) {
             Title(stringResource(R.string.drives_title), Modifier.padding(horizontal = 12.dp, vertical = 16.dp))
         }
         OfflineBanner(state.offline)
+        if (state.waiting) Waiting()
         // "No drive" is said only once the account was looked through: creating one then is safe.
         val none = state.drives.isEmpty() && state.found.isEmpty() && !state.searching &&
             !state.searchFailed
         if (none) {
             Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
-                MainButton(stringResource(R.string.drive_create), { naming = true })
-                if (!state.demo) LinkButton(stringResource(R.string.drive_create_password), { locking = true })
+                MainButton(stringResource(R.string.drive_create), { naming = true }, enabled = !state.offline)
+                if (!state.demo) {
+                    LinkButton(stringResource(R.string.drive_create_password), { locking = true }, !state.offline)
+                }
             }
         }
         for (drive in state.drives) {
@@ -331,10 +340,19 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             { model.rename(folder.id, it) },
         ) { renaming = false }
     }
+    val narrow = narrowScreen(LocalConfiguration.current.screenWidthDp, LocalDensity.current.fontScale)
+    val name = state.folder?.name ?: stringResource(R.string.my_drive)
     val header: @Composable () -> Unit = {
         if (choosing) Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(model::clearSelection) { Icon(Icons.close, stringResource(R.string.cancel)) }
-            Title("${state.selected.size}", Modifier.weight(1f))
+            val count = pluralStringResource(R.plurals.selected_count, state.selected.size, state.selected.size)
+            Title(
+                "${state.selected.size}",
+                Modifier.weight(1f).semantics {
+                    contentDescription = count
+                    liveRegion = LiveRegionMode.Polite
+                },
+            )
             IconButton({ movingChosen = true }) { Icon(Icons.move, stringResource(R.string.move)) }
             IconButton({ deletingChosen = true }) { Icon(Icons.trash, stringResource(R.string.delete_confirm)) }
         } else Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -343,7 +361,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             } else {
                 Spacer(Modifier.width(12.dp))
             }
-            Title(state.folder?.name ?: stringResource(R.string.my_drive), Modifier.weight(1f))
+            if (narrow) Spacer(Modifier.weight(1f)) else Title(name, Modifier.weight(1f))
             if (!state.catalogError) {
                 if (!state.demo) {
                     IconButton(model::refreshDrive) { Icon(Icons.refresh, stringResource(R.string.refresh)) }
@@ -356,6 +374,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 }
             }
         }
+        if (!choosing && narrow) Title(name, Modifier.padding(horizontal = 16.dp))
         if (!choosing && state.folder != null && !state.catalogError) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
                 StarButton(model, state, state.folder!!.id)
@@ -405,7 +424,8 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 Text(
                     pluralStringResource(
                         R.plurals.used_files,
-                        files.size,
+                        // Zero reads as many, as for a folder's items.
+                        itemsQuantity(files.size),
                         formatSize(files.sumOf { it.size }, locale),
                         NumberFormat.getIntegerInstance(locale).format(files.size),
                     ),
@@ -649,7 +669,7 @@ private fun KeepFolder(model: AppModel, state: AppState, folder: Int) {
     if (on && state.filesIn(folder).any { it.id in state.unkept }) {
         Text(
             stringResource(R.string.keep_folder_failed),
-            Modifier.padding(horizontal = 16.dp),
+            Modifier.padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
             color = MaterialTheme.colorScheme.error,
         )
     }

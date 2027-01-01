@@ -1,5 +1,10 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +35,7 @@ import io.github.bielxdh3.telefs.Trashed
 import io.github.bielxdh3.telefs.formatSize
 
 /** The deleted files, each to be put back where it was, or all deleted for good. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TrashScreen(model: AppModel, state: AppState) {
     val files = state.trash.orEmpty()
@@ -49,9 +55,15 @@ fun TrashScreen(model: AppModel, state: AppState) {
         )
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
-            Title(stringResource(R.string.trash_title), Modifier.weight(1f))
+        FlowRow(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
+                Title(stringResource(R.string.trash_title))
+            }
             if (files.isNotEmpty()) {
                 TextButton(model::askEmptyTrash) { Text(stringResource(R.string.trash_empty)) }
             }
@@ -79,7 +91,10 @@ fun TrashScreen(model: AppModel, state: AppState) {
                     { RowIcon(Icons.trash) },
                     below = narrow,
                     trailing = {
-                        TextButton({ model.restoreTrashed(file.id) }) { Text(stringResource(R.string.trash_restore)) }
+                        val restore = stringResource(R.string.restore_named, file.path.substringAfterLast('/'))
+                        TextButton({ model.restoreTrashed(file.id) }, Modifier.semantics { contentDescription = restore }) {
+                            Text(stringResource(R.string.trash_restore))
+                        }
                     },
                 )
                 HorizontalDivider()

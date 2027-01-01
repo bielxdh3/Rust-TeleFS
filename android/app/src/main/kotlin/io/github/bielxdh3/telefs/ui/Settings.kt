@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.collapse
@@ -487,7 +488,10 @@ fun BackupSection(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                TextButton(onClick = { leaving = folder.tree }) { Text(stringResource(R.string.backup_remove)) }
+                val stop = stringResource(R.string.backup_stop_named, folder.name)
+                TextButton(onClick = { leaving = folder.tree }, Modifier.semantics { contentDescription = stop }) {
+                    Text(stringResource(R.string.backup_remove))
+                }
             }
             Row(
                 Modifier.fillMaxWidth()

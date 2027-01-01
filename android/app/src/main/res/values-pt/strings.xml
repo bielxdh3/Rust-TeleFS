@@ -131,7 +131,7 @@
         <item quantity="other">%1$d de %2$d partes</item>
     </plurals>
     <string name="security">Segurança</string>
-    <string name="app_lock">Travar o app</string>
+    <string name="app_lock">Bloquear o app</string>
     <string name="app_lock_needs_screen_lock">Defina um bloqueio de tela no celular para usar isto.</string>
     <string name="app_lock_screenshots">Com o bloqueio do app ligado, não dá para capturar a tela.</string>
     <string name="locked_title">TeleFS bloqueado</string>
@@ -186,7 +186,7 @@
     <string name="delete_file_title">Excluir o arquivo?</string>
     <string name="delete_file_text">“%1$s” será removido do drive.</string>
     <string name="delete_file_keep">Manter arquivo</string>
-    <string name="error_password_wrong">Senha incorreta. Tente de novo.</string>
+    <string name="error_password_wrong">Senha errada. Tente de novo.</string>
     <string name="error_code_expired">O código expirou. Peça um novo.</string>
     <string name="error_too_many">Muitas tentativas. Aguarde um pouco e tente de novo.</string>
     <string name="error_sign_in">O Telegram não aceitou. Tente de novo.</string>
@@ -226,7 +226,7 @@
     <string name="trash_restore">Restaurar</string>
     <string name="trash_empty">Esvaziar</string>
     <string name="trash_empty_title">Esvaziar a lixeira?</string>
-    <string name="trash_empty_text">Estes arquivos serão apagados de vez.</string>
+    <string name="trash_empty_text">Estes arquivos serão excluídos de vez.</string>
     <string name="trash_nothing">A lixeira está vazia.</string>
     <string name="trash_keep">Manter arquivos</string>
     <string name="downloads_title">Downloads</string>
@@ -307,8 +307,8 @@
     <string name="password_on_pc">Esta se troca no computador.</string>
     <string name="password_failed">Não salvou. Tente de novo.</string>
     <string name="send_folder">Enviar pasta</string>
-    <string name="backup_move">Apagar do telefone depois de enviar</string>
-    <string name="backup_move_warning">Os arquivos saem deste telefone quando já estiverem no drive.</string>
+    <string name="backup_move">Excluir do celular depois de enviar</string>
+    <string name="backup_move_warning">Os arquivos são excluídos deste celular quando já estiverem no drive.</string>
     <string name="background_backup">Backup em segundo plano</string>
     <string name="background_backup_warning">O backup também roda com o app fechado. Isso gasta bateria e, se dados móveis estiverem liberados, o seu plano de dados.</string>
     <string name="turn_on">Ligar</string>
@@ -320,9 +320,9 @@
     </plurals>
     <string name="delete_chosen_folders">Inclui tudo o que está dentro das pastas.</string>
     <string name="keep_offline">Manter offline</string>
-    <string name="keep_offline_unencrypted">A cópia neste telefone não fica protegida pela senha do drive.</string>
-    <string name="note_keep_failed">Não deu para manter no telefone.</string>
-    <string name="keep_folder_failed">Alguns arquivos não puderam ser mantidos no telefone.</string>
-    <string name="remove_download_named">Tirar %1$s da lista</string>
+    <string name="keep_offline_unencrypted">A cópia neste celular não fica protegida pela senha do drive.</string>
+    <string name="note_keep_failed">Não foi possível manter no celular.</string>
+    <string name="keep_folder_failed">Alguns arquivos não puderam ser mantidos no celular.</string>
+    <string name="remove_download_named">Remover %1$s da lista</string>
     <string name="code_resent">Código reenviado.</string>
 </resources>

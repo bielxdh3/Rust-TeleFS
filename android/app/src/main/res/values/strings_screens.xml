@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="please_wait">Please wait</string>
+    <string name="restore_named">Restore %1$s</string>
+    <string name="open_named">Open %1$s</string>
+    <string name="backup_stop_named">Stop backing up %1$s</string>
+    <plurals name="selected_count">
+        <item quantity="one">%1$d selected</item>
+        <item quantity="other">%1$d selected</item>
+    </plurals>
+</resources>

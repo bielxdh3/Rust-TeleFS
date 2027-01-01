@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.Density
 import io.github.bielxdh3.telefs.Duplicate
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -201,6 +203,10 @@ private fun Main(
                 unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             // With the keyboard open the space goes to what is being typed about.
+            val density = LocalDensity.current
+            // Five words share the width: past this, one of them would break in the middle.
+            val most = maxOf(1f, LocalConfiguration.current.screenWidthDp / 320f)
+            val labels = Density(density.density, minOf(density.fontScale, most))
             if (!keyboardOpen()) Column {
                 HorizontalDivider()
                 NavigationBar {
@@ -223,7 +229,9 @@ private fun Main(
                             // A heavier icon and bold text, so the selection does not rest on colour alone.
                             icon = { Icon(icon, null) },
                             label = {
-                                Text(stringResource(label), fontWeight = if (state.tab == tab) FontWeight.Bold else null)
+                                CompositionLocalProvider(LocalDensity provides labels) {
+                                    Text(stringResource(label), fontWeight = if (state.tab == tab) FontWeight.Bold else null)
+                                }
                             },
                             colors = colors,
                         )

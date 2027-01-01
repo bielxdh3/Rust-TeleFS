@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
@@ -96,7 +98,10 @@ private fun <T> read(key: Any, work: () -> T): Result<T>? =
     produceState<Result<T>?>(null, key) { value = withContext(Dispatchers.IO) { runCatching(work) } }.value
 
 @Composable
-private fun Unreadable() = Text(stringResource(R.string.cannot_show), Modifier.padding(16.dp))
+private fun Unreadable() = Text(
+    stringResource(R.string.cannot_show),
+    Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+)
 
 internal fun decodePhoto(file: File): Bitmap {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -119,12 +124,18 @@ private fun Photo(file: File) {
 @Composable
 private fun Zip(file: File) {
     val entries = read(file) {
-        ZipFile(file).use { zip -> zip.entries().asSequence().take(MAX_ENTRIES).map { it.name to it.size }.toList() }
+        ZipFile(file).use { zip ->
+            zip.entries().asSequence().take(MAX_ENTRIES).map { it.name to it.size }.toList() to (zip.size() > MAX_ENTRIES)
+        }
     } ?: return
     val locale = LocalConfiguration.current.locales[0]
     entries.fold(
-        { list ->
+        { (list, cut) ->
+            if (list.isEmpty()) Note(stringResource(R.string.gallery_empty), Icons.folder)
             LazyColumn(Modifier.fillMaxSize()) {
+                if (cut) {
+                    item { Text(stringResource(R.string.text_cut), Modifier.padding(16.dp, 8.dp), style = MaterialTheme.typography.labelLarge) }
+                }
                 items(list) { (name, size) ->
                     Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.padding(16.dp, 8.dp)) {
                         Text(name)
@@ -213,7 +224,8 @@ private fun Player(file: File) {
                     setVideoPath(file.path)
                     view = this
                 }
-            }, onRelease = { it.stopPlayback() })
+            // The screen timing out would stop what is playing.
+            }, update = { it.keepScreenOn = playing }, onRelease = { it.stopPlayback() })
         }
         Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({

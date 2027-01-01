@@ -1,5 +1,8 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.runtime.remember
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -238,7 +241,8 @@ fun PasswordDialog(
         shape = RoundedCornerShape(16.dp),
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Scrolls: in landscape or with large text the fields do not all fit.
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (askOld) SecretField(old, R.string.password_current) { old = it }
                 SecretField(new, R.string.password_new) { new = it }
                 SecretField(again, R.string.password_again) { again = it }
@@ -301,13 +305,25 @@ private fun SecretField(value: String, label: Int, onChange: (String) -> Unit) =
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
     )
 
+/** Shown while an answer is on its way, so that a tap is not taken for lost. */
+@Composable
+fun Waiting() {
+    val wait = stringResource(R.string.please_wait)
+    LinearProgressIndicator(
+        Modifier.fillMaxWidth().testTag("waiting").semantics {
+            contentDescription = wait
+            liveRegion = LiveRegionMode.Polite
+        },
+    )
+}
+
 /** Asked before a switch whose cost has to be said first. */
 @Composable
 fun ConfirmDialog(title: String, text: String, onClose: () -> Unit, onConfirm: () -> Unit) {
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(title) },
-        text = { Text(text) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(text) } },
         confirmButton = {
             TextButton(
                 onClick = {

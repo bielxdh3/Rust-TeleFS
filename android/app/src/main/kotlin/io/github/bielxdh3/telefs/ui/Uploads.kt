@@ -165,8 +165,11 @@ private fun DownloadRow(model: AppModel, download: Download, narrow: Boolean) {
                     Icon(Icons.close, stringResource(R.string.cancel_download_named, download.name))
                 }
             }
-            DownloadStatus.Done -> TextButton({ model.openDownload(download.key) }) {
-                Text(stringResource(R.string.download_open))
+            DownloadStatus.Done -> {
+                val open = stringResource(R.string.open_named, download.name)
+                TextButton({ model.openDownload(download.key) }, Modifier.semantics { contentDescription = open }) {
+                    Text(stringResource(R.string.download_open))
+                }
             }
             DownloadStatus.Failed -> IconButton({ model.cancelDownload(download.key) }) {
                 Icon(Icons.close, stringResource(R.string.remove_download_named, download.name))

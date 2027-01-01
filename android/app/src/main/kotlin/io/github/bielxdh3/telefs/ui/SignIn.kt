@@ -103,6 +103,7 @@ fun SignInScreen(model: AppModel, state: AppState) {
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (state.waiting) Waiting()
             when (state.screen) {
                 Screen.Qr -> {
                     Logo()
@@ -295,6 +296,16 @@ private fun CodeBoxes(value: String, onValue: (String) -> Unit, error: SignInErr
 }
 
 @Composable
+private fun OfflineSignIn(offline: Boolean) {
+    if (!offline) return
+    Text(
+        stringResource(R.string.offline_sign_in),
+        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
 private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     var number by rememberSaveable { mutableStateOf("") }
     var country by rememberSaveable { mutableStateOf(0) }
@@ -330,13 +341,7 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     // shortcut: QR sign-in draws no real code yet, so only the demonstration offers it.
     if (state.demo) LinkButton(stringResource(R.string.use_qr), model::useQr)
     Spacer(Modifier.weight(1f))
-    if (state.offline) {
-        Text(
-            stringResource(R.string.offline_sign_in),
-            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+    OfflineSignIn(state.offline)
     AboveKeyboard { MainButton(stringResource(R.string.send_code), send, enabled = !state.offline) }
 }
 
@@ -371,7 +376,8 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     }
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
-    AboveKeyboard { MainButton(stringResource(R.string.sign_in), send) }
+    OfflineSignIn(state.offline)
+    AboveKeyboard { MainButton(stringResource(R.string.sign_in), send, enabled = !state.offline) }
 }
 
 @Composable
@@ -393,7 +399,8 @@ private fun ColumnScope.Password(model: AppModel, state: AppState) {
         Text(stringResource(R.string.password_hint, it), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Spacer(Modifier.weight(1f))
-    AboveKeyboard { MainButton(stringResource(R.string.sign_in), send) }
+    OfflineSignIn(state.offline)
+    AboveKeyboard { MainButton(stringResource(R.string.sign_in), send, enabled = !state.offline) }
 }
 
 @Composable
