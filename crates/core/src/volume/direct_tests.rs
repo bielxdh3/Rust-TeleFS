@@ -418,6 +418,35 @@ async fn a_complete_copy_closed_without_finish_is_kept_and_sent() {
     assert_eq!(read_back(&v, "/a", LEN).await, data);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_file_only_sized_by_its_writer_is_kept_as_any_file() {
+    let fx = Fx::new(false);
+    let v = fx.open();
+    let h = begin(&v, "/a", LEN).await;
+    v.close(h).unwrap();
+    for report in v.run_uploads(1).await.unwrap() {
+        assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    }
+    assert_eq!(read_back(&v, "/a", LEN).await, vec![0; LEN]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_copy_needs_no_room_in_the_disk_queue() {
+    let mut fx = Fx::new(false);
+    fx.cfg.staging_limit = Some(4 * PART);
+    let v = fx.open();
+    v.set_direct_upload(false);
+    let waiting = v.create("/waiting").unwrap();
+    v.write(waiting, 0, &content(3 * PART as usize + CHUNK, 25))
+        .await
+        .unwrap();
+    v.close(waiting).unwrap();
+    v.set_direct_upload(true);
+    let data = content(LEN, 26);
+    copy(&v, "/a", &data).await.unwrap();
+    assert_eq!(read_back(&v, "/a", LEN).await, data);
+}
+
 // ---------- waits ----------
 
 #[tokio::test(start_paused = true)]
