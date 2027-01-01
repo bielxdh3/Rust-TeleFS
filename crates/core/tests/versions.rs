@@ -537,7 +537,7 @@ async fn encrypted_versions_are_readable_and_restorable() {
 
     collect(&fx.vol).await;
     fx.reopen_with_cold_cache();
-    assert_eq!(kept(&fx.vol, "/a.txt").await, [first.clone()]);
+    assert_eq!(kept(&fx.vol, "/a.txt").await, std::slice::from_ref(&first));
     fx.vol.restore_version(of(&fx.vol, "/a.txt")[0].id).unwrap();
     fx.upload_all().await;
     fx.reopen_with_cold_cache();
