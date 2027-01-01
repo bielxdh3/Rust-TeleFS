@@ -524,7 +524,11 @@ impl<T: Transport> Registry<T> {
     /// can set that up, and deleting the channel would take them. A drive's routes are here once it
     /// was opened; its latest file list has them too, unless it is encrypted. A drive whose own
     /// channel is gone has no list left to read; one that cannot be read refuses with why.
-    fn used_by_another(&self, record: &DriveRecord, token: &CancellationToken) -> Result<OtherUse> {
+    pub(crate) fn used_by_another(
+        &self,
+        record: &DriveRecord,
+        token: &CancellationToken,
+    ) -> Result<OtherUse> {
         let mut others = self.drives()?;
         others.retain(|other| other.id != record.id);
         for other in &others {
