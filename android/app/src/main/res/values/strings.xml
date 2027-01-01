@@ -341,4 +341,15 @@
     <string name="keep_folder_failed">Some files could not be kept on the phone.</string>
     <string name="remove_download_named">Remove %1$s from the list</string>
     <string name="code_resent">Code sent again.</string>
+    <string name="copy_image">Copy image</string>
+    <string name="note_copied">Image copied.</string>
+    <string name="note_copy_failed">Couldn’t copy the image. Try again.</string>
+    <string name="file_details">File details</string>
+    <string name="fact_size">Size</string>
+    <string name="fact_date">Date</string>
+    <string name="close">Close</string>
+    <plurals name="size_in_bytes">
+        <item quantity="one">%1$s (%2$s byte)</item>
+        <item quantity="other">%1$s (%2$s bytes)</item>
+    </plurals>
 </resources>

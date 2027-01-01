@@ -99,6 +99,8 @@ object Icons {
     val share = icon("M15 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M4 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M15 18.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M8.7 10.7l6.6-3.9M8.7 13.3l6.6 3.9")
     val newFolder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5")
     val edit = icon("M4.5 19.5l1-4L16 5l3 3L8.5 18.5zM14 7l3 3")
+    val copy = icon("M9 9h10v11H9zM5 15V4h10")
+    val info = icon("M4 12a8 8 0 1 0 16 0a8 8 0 1 0-16 0M12 11v5M12 8v.5")
     val trash = icon("M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13")
 }
 

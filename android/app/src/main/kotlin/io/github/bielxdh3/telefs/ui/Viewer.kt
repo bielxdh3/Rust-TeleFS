@@ -40,6 +40,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.FileNote
+import io.github.bielxdh3.telefs.isImage
 import io.github.bielxdh3.telefs.PLAYABLE
 import io.github.bielxdh3.telefs.TEXT
 import io.github.bielxdh3.telefs.R
@@ -60,15 +62,20 @@ private const val MAX_ENTRIES = 1000
 private const val MAX_TEXT = 256L * 1024
 
 @Composable
-fun ViewerScreen(model: AppModel, copy: File, state: AppState = model.state) {
+fun ViewerScreen(model: AppModel, copy: File, state: AppState = model.state, note: FileNote? = state.handOutNote) {
     // While the player's next file is on its way, the copy here is still the last one's.
     val pending = state.playback?.pending == true
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
             Text(if (pending) state.file?.name.orEmpty() else copy.name, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            if (!pending && isImage(copy.name)) {
+                IconButton({ model.putOnClipboard(copy) }) { Icon(Icons.copy, stringResource(R.string.copy_image)) }
+            }
             if (!pending) IconButton({ model.onShareReady(copy) }) { Icon(Icons.share, stringResource(R.string.open_elsewhere)) }
         }
+        // The player says itself what it could not open.
+        note?.takeIf { state.playback == null }?.let { FileNoteText(it) }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (copy.extension.lowercase()) {
                 "pdf" -> Pdf(copy)
