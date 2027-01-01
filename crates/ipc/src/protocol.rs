@@ -1019,6 +1019,8 @@ impl RequestBody {
                 }
             }
             Status
+            | GetSpeedLimits
+            | SetSpeedLimits { .. }
             | CheckForUpdates
             | ListDrives
             | AuthStatus
