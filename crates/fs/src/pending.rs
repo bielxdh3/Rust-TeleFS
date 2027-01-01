@@ -166,7 +166,6 @@ mod tests {
         gate.close();
         answered.send(w::STATUS_SUCCESS);
         drop(dropped);
-        assert_eq!(sent(4), []);
-        assert_eq!(sent(5), []);
+        assert!(sent(4).is_empty() && sent(5).is_empty());
     }
 }

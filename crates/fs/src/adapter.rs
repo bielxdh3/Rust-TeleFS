@@ -323,8 +323,8 @@ fn probed<S: RemoteStorage>(
 /// answered later. On success the answer carries
 /// `written` and the file as it then is.
 ///
-/// SAFETY: only inside the write callback for `fs`, which must return the status this returns.
-unsafe fn answer_later<S: RemoteStorage>(
+/// Only inside the write callback for `fs`, which must return the status this returns.
+fn answer_later<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     sh: &Shared<S>,
     handle: Handle,
@@ -337,10 +337,7 @@ unsafe fn answer_later<S: RemoteStorage>(
     let (vol, rt) = (sh.vol.clone(), sh.rt.clone());
     // one blocking-pool thread for each held call
     sh.rt.spawn_blocking(move || {
-        let done = rt.block_on(async {
-            work(&vol).await?;
-            vol.fstat(handle)
-        });
+        let done = rt.block_on(async { work(&vol).await.and_then(|()| vol.fstat(handle)) });
         match done {
             Ok(node) => {
                 pending.carry(written, info_of(&vol, &node));
@@ -717,11 +714,17 @@ unsafe extern "C" fn write<S: RemoteStorage>(
                 // WinFsp's buffer is only ours until the request is answered
                 let data = data[..n].to_vec();
                 let h = c.handle;
-                return answer_later(fs, sh, h, n as u32, async move |vol: &Volume<S>| {
-                    vol.write_cancellable(h, at, &data, &Default::default())
-                        .await?;
-                    finish_direct(vol, h).await
-                });
+                return answer_later(
+                    fs,
+                    sh,
+                    h,
+                    n as u32,
+                    async move |vol: &Volume<S>| -> Result<(), CoreError> {
+                        vol.write_cancellable(h, at, &data, &Default::default())
+                            .await?;
+                        finish_direct(vol, h).await
+                    },
+                );
             }
         }
         let req = append::WriteReq {
