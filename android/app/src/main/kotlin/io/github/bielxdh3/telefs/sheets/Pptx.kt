@@ -9,6 +9,7 @@ import io.github.bielxdh3.telefs.letters
 import io.github.bielxdh3.telefs.roman
 import java.io.File
 import java.io.IOException
+import kotlin.math.sign
 
 // What is read of a presentation; the rest is left out.
 private const val MAX_SLIDES = 500
@@ -95,8 +96,12 @@ private fun paragraph(xml: Elements, room: Room): Draft {
     var level = 0
     var bullet: Boolean? = null
     var number: AutoNumber? = null
+    var script = 0
     xml.inside {
         when (it) {
+            "r", "fld" -> script = 0
+            // Thousandths of a percent above the line, below it when negative; some write "30%".
+            "rPr" -> script = xml.attribute("baseline")?.removeSuffix("%")?.toDoubleOrNull()?.let { at -> sign(at).toInt() } ?: 0
             "pPr" -> level = xml.attribute("lvl")?.toIntOrNull()?.coerceIn(0, 8) ?: 0
             "buNone" -> bullet = false
             "buChar" -> bullet = true
@@ -105,7 +110,11 @@ private fun paragraph(xml: Elements, room: Room): Draft {
                 val start = xml.attribute("startAt")?.toIntOrNull()?.coerceIn(1, 32_767) ?: 1
                 number = AutoNumber(xml.attribute("type").orEmpty(), start)
             }
-            "t" -> text.append(xml.text().take(room.text - text.length))
+            "t" -> {
+                // Two characters are left for the marks, so that the room is never overrun.
+                val most = room.text - text.length - if (script == 0) 0 else 2
+                text.appendRun(unmarked(xml.text()).take(most.coerceAtLeast(0)), script)
+            }
             "br" -> if (text.length < room.text) text.append('\n')
             "oMath", "oMathPara" -> text.append((equation(term(xml, it)) ?: NO_EQUATION).take(room.text - text.length))
             // The equation again, as a picture or as bare text.

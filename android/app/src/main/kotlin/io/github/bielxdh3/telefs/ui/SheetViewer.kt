@@ -54,6 +54,7 @@ import io.github.bielxdh3.telefs.sheets.Words
 import io.github.bielxdh3.telefs.sheets.columnName
 import io.github.bielxdh3.telefs.sheets.openWorkbook
 import io.github.bielxdh3.telefs.sheets.readSheet
+import io.github.bielxdh3.telefs.sheets.written
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
@@ -192,7 +193,7 @@ private fun Grid(sheet: Sheet) {
                                             R.string.sheet_cell,
                                             row + 1,
                                             columnName(left),
-                                            text.ifEmpty { stringResource(R.string.sheet_empty) },
+                                            written(text).ifEmpty { stringResource(R.string.sheet_empty) },
                                         )
                                     }
                                     Cell(
@@ -244,7 +245,7 @@ private fun Cell(
         contentAlignment = Alignment.CenterStart,
     ) {
         Text(
-            text,
+            scripted(text),
             Modifier.padding(horizontal = 8.dp),
             style = MaterialTheme.typography.bodyMedium,
             maxLines = 1,

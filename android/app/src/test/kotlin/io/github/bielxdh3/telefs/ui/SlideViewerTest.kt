@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -85,5 +86,18 @@ class SlideViewerTest {
         open(pptx(temp("deck.pptx"), listOf(chart + shape(equation))))
         waitForText("[Chart not shown]")
         rule.onNodeWithText("[Equation not shown]").assertExists()
+    }
+
+    @Test
+    fun raisedAndLoweredTextIsReadApartFromTheRest() {
+        fun p(base: String, script: String, baseline: Int) =
+            """<a:p><a:r><a:t>$base</a:t></a:r><a:r><a:rPr baseline="$baseline"/><a:t>$script</a:t></a:r></a:p>"""
+        val table = "<p:graphicFrame><a:tbl><a:tr><a:tc><a:txBody>${p("m", "2", 30000)}</a:txBody></a:tc></a:tr></a:tbl></p:graphicFrame>"
+        val notes = shape(p("x", "n+1", 30000), """type="body"""")
+        open(pptx(temp("deck.pptx"), listOf(shape(p("H", "2", -25000)) + table), notes = mapOf(1 to notes)))
+        waitForText("Slide 1 of 1")
+        rule.waitUntil { rule.onAllNodesWithContentDescription("H_2").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithContentDescription("Row 1, column 1: m^2").assertExists()
+        rule.onNodeWithContentDescription("x^(n+1)").assertExists()
     }
 }

@@ -173,4 +173,20 @@ class PptxTest {
             slides().single().blocks,
         )
     }
+
+    @Test
+    fun raisedAndLoweredTextIsMarkedInShapesTablesAndNotes() {
+        fun run(text: String, baseline: String? = null) =
+            "<a:r>" + baseline?.let { """<a:rPr baseline="$it"/>""" }.orEmpty() + "<a:t>$text</a:t></a:r>"
+        val power = "<a:p>${run("10") + run("6", "30000")}</a:p>"
+        val several = "<a:p>${run("H") + run("2", "-25000") + run("O m") + run("2", "30%") + run(" z", "0") + run("!")}</a:p>"
+        val table = "<p:graphicFrame><a:tbl><a:tr><a:tc><a:txBody>$power</a:txBody></a:tc></a:tr></a:tbl></p:graphicFrame>"
+        val notes = shape(power, """type="body"""")
+        pptx(file, listOf(shape(power + several) + table), notes = mapOf(1 to notes))
+        val slide = slides().single()
+        val marked = "10\uFDD06\uFDD2"
+        assertEquals(listOf(marked, "H\uFDD12\uFDD2O m\uFDD02\uFDD2 z!"), texts(slide))
+        assertEquals(Table(listOf(listOf(marked))), slide.blocks.last())
+        assertEquals(listOf(marked), slide.notes)
+    }
 }

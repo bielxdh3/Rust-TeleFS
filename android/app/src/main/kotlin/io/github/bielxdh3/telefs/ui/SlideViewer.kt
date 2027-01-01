@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.LeftOut
 import io.github.bielxdh3.telefs.NO_EQUATION
@@ -40,6 +41,7 @@ import io.github.bielxdh3.telefs.sheets.TextBlock
 import io.github.bielxdh3.telefs.sheets.openPresentation
 import io.github.bielxdh3.telefs.sheets.readPicture
 import io.github.bielxdh3.telefs.sheets.readSlide
+import io.github.bielxdh3.telefs.sheets.written
 import java.io.File
 
 /** The longest side a picture of a slide is decoded to. */
@@ -80,10 +82,10 @@ private fun Content(file: File, slide: Slide) {
                 val style = if (block.title) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyLarge
                 for (paragraph in block.paragraphs) {
                     val text = marked(paragraph.text)
-                    Text(
+                    Line(
                         if (paragraph.marker.isEmpty()) text else "${paragraph.marker} $text",
                         Modifier.padding(start = (paragraph.level * 16).dp),
-                        style = style,
+                        style,
                     )
                 }
             }
@@ -95,8 +97,16 @@ private fun Content(file: File, slide: Slide) {
     if (slide.notes.isNotEmpty()) {
         HorizontalDivider()
         Text(stringResource(R.string.slide_notes), style = MaterialTheme.typography.labelLarge)
-        for (note in slide.notes) Text(marked(note), style = MaterialTheme.typography.bodyMedium)
+        for (note in slide.notes) Line(marked(note), Modifier, MaterialTheme.typography.bodyMedium)
     }
+}
+
+/** A screen reader gets raised text written out, not run into what is beside it. */
+@Composable
+private fun Line(text: String, modifier: Modifier, style: TextStyle) {
+    val spoken = written(text)
+    val read = if (spoken == text) modifier else modifier.clearAndSetSemantics { contentDescription = spoken }
+    Text(scripted(text), read, style = style)
 }
 
 @Composable
@@ -112,10 +122,10 @@ private fun Cells(table: Table) {
                         R.string.slide_cell,
                         row + 1,
                         column + 1,
-                        text.ifEmpty { stringResource(R.string.sheet_empty) },
+                        written(text).ifEmpty { stringResource(R.string.sheet_empty) },
                     )
                     Text(
-                        text,
+                        scripted(text),
                         Modifier.weight(1f)
                             .fillMaxHeight()
                             .border(1.dp, grid)
