@@ -1851,3 +1851,28 @@ fn a_long_list_of_versions_is_sent_one_page_at_a_time() {
     let last = super::versions::page(entries, count - 1);
     assert!(matches!(last, ResponseBody::Versions { entries, .. } if entries.len() == 1));
 }
+
+#[test]
+fn saving_from_the_window_keeps_a_rule_it_cannot_show() {
+    // set elsewhere: .tmp left out, .temp kept
+    let mut rules = telefs_core::volume::VersionRules {
+        ignored: ["log", "tmp", "iso"].map(String::from).into(),
+        ..Default::default()
+    };
+    let before = rules.ignored.clone();
+    // the window shows that as "temporary files not included" and the person changes only the days
+    let shown = VersionSettings {
+        days: 7,
+        ..VersionSettings::default()
+    };
+    super::versions::apply(&mut rules, shown);
+    assert_eq!((rules.days, &rules.ignored), (7, &before));
+
+    // a switch the person does move still takes both
+    let include = VersionSettings {
+        include_temp: true,
+        ..shown
+    };
+    super::versions::apply(&mut rules, include);
+    assert_eq!(rules.ignored, ["log", "iso"].map(String::from).into());
+}

@@ -180,6 +180,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
             model.group_small_files = platform.group_small_files();
             model.verify_uploads = platform.verify_uploads();
             model.trash_folder = platform.trash_folder();
+            model.versions_folder = platform.versions_folder();
             model.set_window_visible(!background);
             Ok(Box::new(DesktopApp::new(
                 model,

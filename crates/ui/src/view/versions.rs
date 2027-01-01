@@ -21,6 +21,12 @@ pub(super) fn dialog(
         );
         return;
     }
+    // the page shown last, and what was being asked: the scroll and the keyboard follow them
+    let paged = ui.id().with("versions-page");
+    let asking = ui.id().with("versions-asking");
+    if view.saved.is_none() || view.list.is_none() {
+        ui.data_mut(|data| data.remove_temp::<u64>(paged));
+    }
     let Some(saved) = view.saved else {
         widgets::muted(ui, "Loading…");
         return;
@@ -80,8 +86,19 @@ pub(super) fn dialog(
         widgets::muted(ui, "No earlier versions.");
         return;
     }
+    let before = ui.data(|data| data.get_temp::<u64>(paged));
+    if before.is_some_and(|offset| offset != list.offset) {
+        ui.scroll_to_cursor(Some(Align::TOP));
+    }
+    let asked = ui
+        .data(|data| data.get_temp::<Option<(u64, bool)>>(asking))
+        .flatten();
+    ui.data_mut(|data| {
+        data.insert_temp(paged, list.offset);
+        data.insert_temp(asking, view.ask);
+    });
     for entry in &list.entries {
-        row(ui, entry, view.ask, busy, show_change, actions);
+        row(ui, entry, (view.ask, asked), busy, show_change, actions);
         ui.add_space(theme::space::S);
     }
     let page = VERSIONS_PAGE as u64;
@@ -116,7 +133,7 @@ fn number_row(ui: &mut egui::Ui, label: &str, value: &mut u32, least: u32, unit:
 fn row(
     ui: &mut egui::Ui,
     entry: &VersionItem,
-    ask: Option<(u64, bool)>,
+    (ask, asked): (Option<(u64, bool)>, Option<(u64, bool)>),
     busy: bool,
     show_change: bool,
     actions: &mut Vec<Action>,
@@ -139,7 +156,12 @@ fn row(
                     "Delete this version for good?"
                 },
             );
-            if widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy).clicked() {
+            let cancel = widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy);
+            // the button pressed is gone: the keyboard goes to the answer that changes nothing
+            if asked != ask {
+                cancel.request_focus();
+            }
+            if cancel.clicked() {
                 actions.push(Action::CancelVersionAsk);
             }
             let (kind, glyph, label) = if restore {
@@ -176,6 +198,9 @@ fn row(
                 button.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::accesskit::Role::Button, !busy, &spoken)
                 });
+                if ask.is_none() && asked == Some((entry.id, restore)) {
+                    button.request_focus();
+                }
                 if button.clicked() {
                     actions.push(Action::AskVersion {
                         id: entry.id,

@@ -20,6 +20,8 @@ pub const GROUP_SMALL_FILES_FILE: &str = "group-small-files";
 
 /// Present when the person keeps the recycle bin only in the app, not as a folder in the drive.
 pub const HIDE_TRASH_FOLDER_FILE: &str = "hide-trash-folder";
+/// The same for the earlier versions folder. The engine finds it beside the one above.
+pub const HIDE_VERSIONS_FOLDER_FILE: &str = "hide-versions-folder";
 
 pub fn resolve_from(
     env_data_dir: Option<PathBuf>,

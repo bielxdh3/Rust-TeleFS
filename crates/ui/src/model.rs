@@ -591,6 +591,7 @@ pub enum Action {
     SetGroupSmallFiles(bool),
     SetVerifyUploads(bool),
     SetTrashFolder(bool),
+    SetVersionsFolder(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -637,6 +638,7 @@ pub enum Effect {
     SaveGroupSmallFiles(bool),
     SaveVerifyUploads(bool),
     SaveTrashFolder(bool),
+    SaveVersionsFolder(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -872,6 +874,8 @@ pub struct Model {
     pub verify_uploads: bool,
     /// The recycle bin is also a folder in the drive.
     pub trash_folder: bool,
+    /// The versions folder is also in the drive.
+    pub versions_folder: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -1097,6 +1101,7 @@ impl Model {
             group_small_files: false,
             verify_uploads: true,
             trash_folder: true,
+            versions_folder: true,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -2902,6 +2907,10 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
+            Action::SetVersionsFolder(b) => {
+                self.versions_folder = b;
+                self.effects.push(Effect::SaveVersionsFolder(b));
+            }
             Action::SetTrashFolder(b) => {
                 self.trash_folder = b;
                 self.effects.push(Effect::SaveTrashFolder(b));
@@ -3494,7 +3503,8 @@ impl Model {
         }
     }
 
-    /// Only a mounted drive is synced; anything else must not keep its last answer.
+    /// Only a mounted drive is synced or has versions to show; anything else must not keep its
+    /// last answer.
     fn forget_stopped_sync(&mut self) {
         let drives = &self.drives;
         let mounted = |id: &DriveId| {
@@ -3504,6 +3514,11 @@ impl Model {
         };
         self.sync.retain(|id, _| mounted(id));
         self.sync_unchecked.retain(mounted);
+        if let Some(Dialog::Versions(view)) = &self.dialog
+            && !mounted(&view.drive)
+        {
+            self.dialog = None;
+        }
     }
 
     fn mark_first_drive_created_if_needed(&mut self) -> bool {

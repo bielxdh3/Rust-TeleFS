@@ -1002,6 +1002,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Mostrar a pasta da lixeira no drive",
     ),
     (
+        "Show the earlier versions folder in the drive",
+        "Mostrar a pasta das versões anteriores no drive",
+    ),
+    (
         "That folder is on a hard disk (HD): opening files is slower.",
         "Essa pasta está em um HD: abrir arquivos fica mais lento.",
     ),

@@ -1263,6 +1263,10 @@ fn number_box(
     let draft = ui.data(|data| data.get_temp::<String>(id));
     let mut text = draft.unwrap_or_else(|| format::localized(&format!("{value:.decimals$}")));
     let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(56.0));
+    // a whole number takes digits only, so "1.000" is a thousand and not one
+    if decimals == 0 {
+        text.retain(|c| c.is_ascii_digit());
+    }
     let typed = text.trim().replace(',', ".").parse::<f64>().ok();
     let new = match typed {
         Some(typed) if response.lost_focus() => typed.clamp(*range.start(), *range.end()),
@@ -2693,6 +2697,12 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         if widgets::toggle(ui, &mut folder, label, None).changed() {
             actions.push(Action::SetTrashFolder(folder));
         }
+        ui.add_space(theme::space::M);
+        let mut folder = model.versions_folder;
+        let label = "Show the earlier versions folder in the drive";
+        if widgets::toggle(ui, &mut folder, label, None).changed() {
+            actions.push(Action::SetVersionsFolder(folder));
+        }
     });
     ui.add_space(theme::space::M);
 
@@ -4084,6 +4094,7 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         | crate::model::Effect::SaveGroupSmallFiles(_)
         | crate::model::Effect::SaveVerifyUploads(_)
         | crate::model::Effect::SaveTrashFolder(_)
+        | crate::model::Effect::SaveVersionsFolder(_)
         | crate::model::Effect::NotifyUploadFailed(_) => "save window settings",
         crate::model::Effect::StartAgent => "start the background agent",
         crate::model::Effect::Reconnect => "reconnect to the agent",
@@ -7229,6 +7240,98 @@ mod tests {
         assert_eq!(crate::format::size_change(1024), format!("+{more}"));
         assert_eq!(crate::format::size_change(-512), format!("-{less}"));
         assert_eq!(crate::format::size_change(0), crate::format::bytes(0));
+    }
+
+    fn versions_draft(harness: &Harness<'_, TestUi>) -> telefs_ipc::protocol::VersionSettings {
+        match &harness.state().model.dialog {
+            Some(Dialog::Versions(view)) => view.draft,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_version_number_field_takes_digits_only() {
+        for (typed, held) in [("1.000", 1_000), ("1,000", 1_000), ("nan", 20)] {
+            let mut harness = harness_for(versions_state(true, false), vec2(1_080.0, 1_100.0));
+            let field = "Versions per file";
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+                .click();
+            harness.run_steps(2);
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            // one character at a time, as a person types
+            for c in typed.chars() {
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+                    .type_text(&c.to_string());
+                harness.run_steps(1);
+            }
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(2);
+            assert_eq!(versions_draft(&harness).per_file, held, "{typed}");
+        }
+    }
+
+    #[test]
+    fn asking_about_a_version_keeps_the_keyboard_on_its_row() {
+        let mut harness = harness_for(versions_state(false, false), vec2(1_080.0, 1_100.0));
+        let date = crate::format::date_time(1_800_000_000_000);
+        for verb in ["Restore", "Delete"] {
+            let button = format!("{verb} /2.txt from {date}");
+            harness.get_by_label(&button).focus();
+            harness.run_steps(2);
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(3);
+            // the safe answer is the one under the keyboard
+            assert!(harness.get_by_label("Cancel").is_focused(), "{verb}");
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(3);
+            assert!(harness.get_by_label(&button).is_focused(), "{verb} back");
+        }
+    }
+
+    #[test]
+    fn another_page_of_versions_starts_at_its_top() {
+        let mut harness = harness_for(versions_state(false, false), vec2(1_080.0, 700.0));
+        let page = telefs_ipc::protocol::VERSIONS_PAGE as u64;
+        let list = |offset: u64| crate::model::VersionList {
+            offset,
+            total: page * 2,
+            entries: (offset..offset + page)
+                .map(|id| telefs_ipc::protocol::VersionItem {
+                    id,
+                    path: format!("/{id}.txt"),
+                    size: 1,
+                    saved_ms: 1_800_000_000_000,
+                    change: None,
+                })
+                .collect(),
+        };
+        let show = |harness: &mut Harness<'_, TestUi>, offset| {
+            match &mut harness.state_mut().model.dialog {
+                Some(Dialog::Versions(view)) => view.list = Some(list(offset)),
+                other => panic!("{other:?}"),
+            }
+            harness.run_steps(6);
+        };
+        show(&mut harness, 0);
+        // the "Older" button is at the end of the list
+        harness.hover_at(egui::pos2(540.0, 350.0));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -100_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(30);
+        show(&mut harness, page);
+        harness.run_steps(30);
+        let date = crate::format::date_time(1_800_000_000_000);
+        let first = harness
+            .get_by_label(&format!("Restore /{page}.txt from {date}"))
+            .rect();
+        assert!(first.min.y > 0.0 && first.max.y < 700.0, "{first:?}");
     }
 
     /// Opens the collapsed Advanced section of the screen or dialog on top.

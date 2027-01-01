@@ -221,6 +221,20 @@ impl PrefsFile {
         )
     }
 
+    /// Whether the earlier versions are also a folder in the drive (on unless switched off).
+    pub fn versions_folder(&self) -> bool {
+        !self
+            .marker(telefs_ipc::data_dir::HIDE_VERSIONS_FOLDER_FILE)
+            .is_file()
+    }
+
+    pub fn set_versions_folder(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::HIDE_VERSIONS_FOLDER_FILE),
+            !on,
+        )
+    }
+
     fn group_small_files_file(&self) -> PathBuf {
         self.marker(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
     }
@@ -590,6 +604,19 @@ mod tests {
         assert!(file.path().with_file_name("skip-upload-check").is_file());
         file.set_verify_uploads(true).unwrap();
         assert!(file.verify_uploads());
+    }
+
+    #[test]
+    fn the_versions_folder_is_shown_until_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.versions_folder(), "shown by default");
+        file.set_versions_folder(false).unwrap();
+        assert!(!PrefsFile::new(file.path()).versions_folder());
+        assert!(file.path().with_file_name("hide-versions-folder").is_file());
+        assert!(file.trash_folder(), "the recycle bin keeps its own choice");
+        file.set_versions_folder(true).unwrap();
+        assert!(file.versions_folder());
     }
 
     #[test]
