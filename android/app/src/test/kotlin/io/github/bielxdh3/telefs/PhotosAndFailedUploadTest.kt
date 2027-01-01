@@ -69,6 +69,7 @@ class PhotosAndFailedUploadTest {
         assertEquals("December", monthLabel(december, Locale.US, 2026))
         assertEquals("Dezembro", monthLabel(december, Locale.forLanguageTag("pt-BR"), 2026))
         assertEquals("December 2026", monthLabel(december, Locale.US, 2027))
+        assertEquals("Dezembro de 2026", monthLabel(december, Locale.forLanguageTag("pt-BR"), 2027))
     }
 
     private fun failOne(): Int {

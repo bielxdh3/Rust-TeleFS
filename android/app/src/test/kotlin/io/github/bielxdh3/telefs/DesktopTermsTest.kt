@@ -36,6 +36,36 @@ class DesktopTermsTest {
         ),
     )
 
+    // "Telefone" is the number one calls; the device is always "celular".
+    @Test
+    fun theDeviceHasOneName() {
+        val number = Regex("[Nn]úmero de telefone|o seu telefone")
+        val other = strings("values-pt").filterValues { "telefone" in it.replace(number, "") }
+        assertEquals(emptyMap<String, String>(), other)
+    }
+
+    @Test
+    fun lockingAndRemovingHaveOneWordEach() = check(
+        "values-pt",
+        mapOf(
+            "app_lock" to "Bloquear o app",
+            "remove_download_named" to "Remover %1\$s da lista",
+            "trash_empty_text" to "Estes arquivos serão excluídos de vez.",
+            "backup_move" to "Excluir do celular depois de enviar",
+            "error_password_wrong" to "Senha errada. Tente de novo.",
+            "note_keep_failed" to "Não foi possível manter no celular.",
+        ),
+    )
+
+    @Test
+    fun englishIsWrittenTheSameWayThroughout() = check(
+        "values",
+        mapOf(
+            "accent" to "Accent color",
+            "note_keep_failed" to "Couldn’t keep it on the phone.",
+        ),
+    )
+
     @Test
     fun englishMatchesTheDesktop() = check(
         "values",
