@@ -763,6 +763,10 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
         if node.readonly {
             return w::STATUS_ACCESS_DENIED;
         }
+        // `cleanup` cannot report a failure: a delete that would fail is refused here
+        if let Err(e) = sh.vol.require_writable() {
+            return st(&e);
+        }
         if node.kind == NodeKind::Dir {
             match sh.vol.list(&path) {
                 Ok(v) if !v.is_empty() => return w::STATUS_DIRECTORY_NOT_EMPTY,

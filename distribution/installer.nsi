@@ -664,10 +664,10 @@ Function InstallWinFspElevated
   System::Store S
   System::Call '*(&i${SHELLEXECUTEINFO_SIZE})p .r0'
   StrCmp $0 0 winfsp_elevated_done
-  System::Call '*$0(i ${SHELLEXECUTEINFO_SIZE}, i ${SEE_MASK_NOCLOSEPROCESS}, p $HWNDPARENT, t "runas", t "$SYSDIR\msiexec.exe", t $'/i "$PLUGINSDIR\winfsp.msi" /qn /norestart$', t "$PLUGINSDIR", i 0, p 0, p 0, p 0, p 0, i 0, p 0, p 0)'
+  System::Call '*$0(i ${SHELLEXECUTEINFO_SIZE}, i ${SEE_MASK_NOCLOSEPROCESS}, p $HWNDPARENT, t "runas", t "$SYSDIR\msiexec.exe", t $\'/i "$PLUGINSDIR\winfsp.msi" /qn /norestart$\', t "$PLUGINSDIR", i 0, p 0, p 0, p 0, p 0, i 0, p 0, p 0)'
   System::Call 'shell32::ShellExecuteEx(t)(p r0)i .r1 ?e'
+  Pop $2 ; ?e pushed GetLastError
   ${If} $1 == 0
-    System::Call 'kernel32::GetLastError() i .r2'
     StrCpy $WinFspExitCode $2
   ${Else}
     System::Call '*$0(i, i, p, p, p, p, p, i, p, p, p, p, i, p, p .r3)'

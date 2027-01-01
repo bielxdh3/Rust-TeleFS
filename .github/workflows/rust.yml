@@ -102,3 +102,45 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources
+
+  installer-build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: nsis-dev/setup-nsis@v1
+        with:
+          version: "3.13"
+      - run: cargo build --release --locked --workspace
+      - name: Package the installer
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq 'telefs-agent' }).version
+          .\distribution\package-release.ps1 -Version $version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer-under-test
+          path: ${{ runner.temp }}/telefs-package-${{ github.run_id }}-${{ github.run_attempt }}/artifacts/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  # The real installer on a machine without WinFsp, which the gates job installs and so cannot cover.
+  installer:
+    needs: installer-build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [silent, interactive]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer-under-test
+          path: installer
+      - shell: pwsh
+        run: .\scripts\installer-test.ps1 -Installer (Get-Item installer\*.exe).FullName -Mode ${{ matrix.mode }}
