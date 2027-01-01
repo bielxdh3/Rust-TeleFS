@@ -1,8 +1,8 @@
 //! Setting a new password without the old one: see docs/rust/RECOVERY.md.
 
 use super::{
-    DriveRecord, Registry, Result, SyncState, cancellable, head_is_ours, lock, restore_error,
-    write_atomic,
+    DriveRecord, Registry, Result, SyncState, cancellable, head_is_ours, lock, removal,
+    restore_error, write_atomic,
 };
 use crate::error::ErrorCode;
 use crate::runtime::{Cancellation, wait};
@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 /// The recovery envelope this phone publishes, empty for none: a copy of what the head holds,
 /// to put back if an older release drops it.
-const RECOVERY_FILE: &str = "recovery";
+pub(super) const RECOVERY_FILE: &str = "recovery";
 
 /// What of a drive can set a new password without the old one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
@@ -47,7 +47,7 @@ fn keep(folder: &Path, envelope: &[u8]) -> Result<()> {
 }
 
 /// The name of the drive's entry in the phone's secret store.
-fn entry(id: &str) -> String {
+pub(super) fn entry(id: &str) -> String {
     format!("recovery:{id}")
 }
 
@@ -79,7 +79,11 @@ impl<T: Transport> Registry<T> {
         cancel: &Cancellation,
     ) -> Result<Recovery> {
         let record = self.record(id)?;
-        if !record.encrypted {
+        if record.password_removed {
+            // One learned from another device still has this phone's secret.
+            self.forget_phone_secret(id, secrets)?;
+        }
+        if !record.encrypted || record.password_removed {
             return Ok(Recovery::default());
         }
         let posted = self.posted_recovery(&record, &cancel.token())?;
@@ -102,6 +106,10 @@ impl<T: Transport> Registry<T> {
     /// Whether this phone holds half of a required pair, from what it has here alone: asked
     /// before the drive is removed, which destroys it, with or without the channel.
     pub fn holds_half(&self, id: &str, secrets: &dyn SecretStore) -> Result<bool> {
+        // A drive without a password has nothing to recover, and no half to lose.
+        if removal::open_key(&self.folder(id))?.is_some() {
+            return Ok(false);
+        }
         if !matches!(phone_secret(secrets, id)?, Some(PhoneSecret::Half(_))) {
             return Ok(false);
         }
@@ -286,7 +294,7 @@ impl<T: Transport> Registry<T> {
 
     fn encrypted(&self, id: &str) -> Result<DriveRecord> {
         let record = self.record(id)?;
-        if !record.encrypted {
+        if !record.encrypted || record.password_removed {
             return Err(ErrorCode::WrongState.into());
         }
         Ok(record)
@@ -303,6 +311,8 @@ impl<T: Transport> Registry<T> {
         let record = self.encrypted(id)?;
         // Also fetches the wrapped key on a phone that has not opened the drive.
         self.open(id, Some((store, password)), cancel)?;
+        // The open may have found the password removed on another device.
+        self.encrypted(id)?;
         let _one = lock(&self.deriving);
         Ok((record, unlock_key(store, password)?))
     }
@@ -368,12 +378,12 @@ impl<T: Transport> Registry<T> {
         let folder = self.folder(&record.id);
         // Cut short before the end, the next sync puts this back.
         keep(&folder, previous)?;
-        self.sync_with(&record.id, Some(envelope), cancel)?;
+        self.sync_with(&record.id, Some(envelope), false, cancel)?;
         if self.posted_recovery(record, &cancel.token())? != envelope {
             return Err(ErrorCode::WrongState.into());
         }
         // Once more, so that the head with what was replaced is deleted.
-        let _ = self.sync_with(&record.id, Some(envelope), cancel);
+        let _ = self.sync_with(&record.id, Some(envelope), false, cancel);
         keep(&folder, envelope)
     }
 

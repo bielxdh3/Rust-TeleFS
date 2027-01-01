@@ -15,12 +15,14 @@ const RECOVERY_FILE: &str = "recovery";
 const HALF_FILE: &str = "recovery-half";
 /// The envelopes of keys made here that nobody has said they wrote down, a hash a line.
 const UNSEEN_FILE: &str = "recovery-unseen";
+/// What this PC keeps of a drive's recovery, all of which goes with the password.
+pub(super) const FILES: [&str; 3] = [RECOVERY_FILE, HALF_FILE, UNSEEN_FILE];
 const HALF_LOST: &str =
     "this PC no longer has its half of the recovery; turn the requirement off and on again";
 const BOTH_FIRST: &str = "turn off requiring both first";
 
 /// The name of a drive's entry in the secret store: the master key, or this PC's half.
-fn secret_key(drive: &str) -> String {
+pub(super) fn secret_key(drive: &str) -> String {
     format!("recovery-{drive}")
 }
 
@@ -152,7 +154,7 @@ fn refused(error: CoreError) -> ErrorBody {
 
 impl<T: Transport> SnapCtx<T> {
     /// Whether this PC may publish the drive's head. `lock` is held.
-    async fn ensure_publisher(&self) -> Result<(), ErrorBody> {
+    pub(super) async fn ensure_publisher(&self) -> Result<(), ErrorBody> {
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone());
         let latest = store.latest().await.map_err(internal)?;
         match self.preserve_if_stale(latest).await.map_err(internal)? {
@@ -162,7 +164,8 @@ impl<T: Transport> SnapCtx<T> {
     }
 
     async fn publish_envelope(&self, envelope: &[u8]) -> Result<(), ErrorBody> {
-        match self.publish_held(Some(envelope)).await.map_err(internal)? {
+        let published = self.publish_held(Some(envelope), false).await;
+        match published.map_err(internal)? {
             SnapshotPublish::Published(_) => Ok(()),
             SnapshotPublish::Conflict(conflict) => {
                 Err(err(ErrorCode::Conflict, conflict.message()))
@@ -264,7 +267,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let rec = lock(&d.rec).clone();
         let posted = self.posted_recovery(&rec).await?;
         // A drive added from another device is not marked encrypted here until it is unlocked.
-        let info = if rec.encrypted || posted.encrypted {
+        let removed = removal::removed(&self.paths.drive_dir(id));
+        let info = if !removed && (rec.encrypted || posted.encrypted) {
             self.recovery_now(id, &posted.envelope)?
         } else {
             RecoveryInfo::default()
@@ -317,6 +321,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let run = d.run.lock().await;
         self.ensure_available()?;
         let rec = lock(&d.rec).clone();
+        if removal::removed(&self.paths.drive_dir(id)) {
+            return Err(err(ErrorCode::Conflict, NO_PASSWORD));
+        }
         if !rec.encrypted {
             return Err(err(ErrorCode::Conflict, "the drive is not encrypted"));
         }
@@ -473,6 +480,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let _lifecycle = d.lifecycle.lock().await;
         let rec = lock(&d.rec).clone();
         let drive_dir = self.paths.drive_dir(id);
+        if removal::removed(&drive_dir) {
+            return Err(err(ErrorCode::Conflict, NO_PASSWORD));
+        }
         let posted = self.posted_recovery(&rec).await;
         if !rec.encrypted && !posted.clone()?.encrypted {
             return Err(err(ErrorCode::Conflict, "the drive is not encrypted"));

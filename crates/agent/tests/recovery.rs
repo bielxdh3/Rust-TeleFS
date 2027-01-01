@@ -22,6 +22,9 @@ use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio_util::sync::CancellationToken;
 
+#[path = "recovery/nopass.rs"]
+mod nopass;
+
 type Vol = Volume<TelegramStorage<FakeTransport>>;
 type Ag = Agent<FakeTransport, FakeMounter>;
 

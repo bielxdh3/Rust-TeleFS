@@ -388,7 +388,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             return Ok(report);
         }
-        let (overhead, bs, ps) = self.part_geometry();
+        let (overhead, bs, ps) = self.file_geometry(id);
         let nparts = size.div_ceil(ps);
         if nparts > u64::from(u32::MAX) {
             return Err(CoreError::TooLarge);
@@ -612,8 +612,8 @@ impl<S: RemoteStorage> Volume<S> {
         let mut upload_id = publication_id.for_part(idx, offset, len, block_size, overhead, target);
         let remote_len = len + len.div_ceil(block_size) * overhead;
         let crypt = |upload_id: UploadId| {
-            self.inner.cipher.as_ref().map(|cipher| CryptCtx {
-                cipher: cipher.clone(),
+            self.sealer(overhead).map(|cipher| CryptCtx {
+                cipher,
                 node: id,
                 version: target,
                 part: idx,
