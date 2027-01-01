@@ -96,21 +96,24 @@ internal fun Spreadsheet(file: File) {
 /** Only the rows and columns on screen are composed. */
 @Composable
 private fun Grid(sheet: Sheet) {
-    val lefts = remember(sheet) {
+    val density = LocalDensity.current
+    // Widths follow the text size, so that large text does not cut numbers short.
+    val scale = density.fontScale.coerceAtLeast(1f)
+    val lefts = remember(sheet, scale) {
         IntArray(sheet.columns + 1).also {
             for (column in 0 until sheet.columns) {
-                it[column + 1] = it[column] + (sheet.longest[column] * 8 + 16).coerceIn(64, 240)
+                it[column + 1] = it[column] + ((sheet.longest[column] * 8 + 16).coerceIn(64, 240) * scale).toInt()
             }
         }
     }
-    val density = LocalDensity.current
-    val height = (40 * density.fontScale.coerceAtLeast(1f)).dp
+    val height = (40 * scale).dp
+    val numbers = (NUMBERS * scale).toInt()
     Column(Modifier.fillMaxSize()) {
         if (sheet.cut) {
             Text(stringResource(R.string.sheet_cut), Modifier.padding(16.dp, 8.dp), style = MaterialTheme.typography.labelLarge)
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val shown = maxWidth.value - NUMBERS
+            val shown = maxWidth.value - numbers
             val most = with(density) { (lefts.last() - shown).coerceAtLeast(0f).dp.toPx() }
             var offset by rememberSaveable(sheet.rows, sheet.columns) { mutableStateOf(0f) }
             val scroll = rememberScrollableState { delta ->
@@ -136,7 +139,7 @@ private fun Grid(sheet: Sheet) {
                     },
             ) {
                 Row(Modifier.height(height)) {
-                    Box(Modifier.width(NUMBERS.dp))
+                    Box(Modifier.width(numbers.dp))
                     Box(Modifier.weight(1f).clipToBounds()) {
                         for (column in first until after) {
                             Cell(columnName(column), lefts[column], lefts[column + 1] - lefts[column], height, across, header = true)
@@ -146,7 +149,7 @@ private fun Grid(sheet: Sheet) {
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                     items(sheet.rows) { row ->
                         Row(Modifier.height(height)) {
-                            Cell("${row + 1}", 0, NUMBERS, height, Modifier, header = true)
+                            Cell("${row + 1}", 0, numbers, height, Modifier, header = true)
                             Box(Modifier.weight(1f).clipToBounds()) {
                                 val merged = sheet.merges.filter { row in it.top..it.bottom }
                                 var column = first

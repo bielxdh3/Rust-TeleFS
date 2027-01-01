@@ -1,15 +1,22 @@
 package io.github.bielxdh3.telefs.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.Tab
@@ -34,13 +41,13 @@ class SheetViewerTest {
     private val model = AppModel()
     private val handedOut = mutableListOf<File>()
 
-    private fun open(copy: File) {
+    private fun open(copy: File, show: (@Composable () -> Unit) -> Unit = { rule.setContent(it) }) {
         model.qrScanned()
         model.openDrive(model.state.drives.first().id)
         var state by mutableStateOf(model.state)
         model.onChange = { state = it }
         model.onShareReady = { handedOut += it }
-        rule.setContent { TeleFsTheme(false) { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } } }
+        show { TeleFsTheme(false) { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } } }
         rule.runOnUiThread {
             model.select(Tab.Files)
             val file = model.state.entries.first { !it.isFolder }
@@ -73,6 +80,34 @@ class SheetViewerTest {
         rule.onNodeWithText("Stock").performClick()
         waitForCell("Row 1, column A: 7")
         assertEquals(emptyList<File>(), handedOut)
+    }
+
+    @Test
+    fun theChosenSheetStaysAfterThePhoneIsTurned() {
+        val restoration = StateRestorationTester(rule)
+        val copy = xlsx(
+            temp("book.xlsx"),
+            listOf("Sales" to worksheet(""), "Stock" to worksheet("""<row r="1"><c r="A1"><v>7</v></c></row>""")),
+        )
+        open(copy, restoration::setContent)
+        waitForText("Stock")
+        rule.onNodeWithText("Stock").performClick()
+        waitForCell("Row 1, column A: 7")
+        restoration.emulateSavedInstanceStateRestore()
+        waitForCell("Row 1, column A: 7")
+    }
+
+    // Large text must not turn a number into a cut one.
+    @Test
+    fun columnsGrowWithTheTextSize() {
+        val copy = xlsx(temp("book.xlsx"), listOf("S" to worksheet("""<row r="1"><c r="A1"><v>12345678901</v></c></row>""")))
+        open(copy) { content ->
+            rule.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) { content() }
+            }
+        }
+        waitForCell("Row 1, column A: 12345678901")
+        rule.onNodeWithContentDescription("Row 1, column A: 12345678901").assertWidthIsAtLeast(180.dp)
     }
 
     @Test

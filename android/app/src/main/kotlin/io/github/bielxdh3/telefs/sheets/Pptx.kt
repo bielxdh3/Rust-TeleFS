@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.sheets
 
+import io.github.bielxdh3.telefs.letters
+import io.github.bielxdh3.telefs.roman
 import java.io.File
 import java.io.IOException
 
@@ -10,6 +12,8 @@ private const val MAX_PARAGRAPHS = 2_000
 private const val MAX_TEXT = 100_000
 private const val MAX_CELLS = 2_000
 private const val MAX_PICTURE = 20L * 1024 * 1024
+// A slide's pictures are decoded together.
+private const val MAX_PICTURES = 30
 
 private const val PRESENTATION = "ppt/presentation.xml"
 
@@ -42,7 +46,26 @@ fun openPresentation(file: File): List<String> = Parts(file).use { parts ->
 private class Shape(val type: String?, val placeholder: Boolean, val paragraphs: List<Draft>)
 
 /** A paragraph as the file has it; [bullet] is null when the layout decides. */
-private class Draft(val text: String, val level: Int, val bullet: Boolean?, val numbered: Boolean)
+private class Draft(val text: String, val level: Int, val bullet: Boolean?, val number: AutoNumber?)
+
+/** An automatic number: its [kind], such as "alphaLcParenR", and where it starts. */
+private class AutoNumber(val kind: String, val start: Int) {
+    fun marker(at: Int): String {
+        val digits = when {
+            kind.startsWith("alphaLc") -> letters(at)
+            kind.startsWith("alphaUc") -> letters(at).uppercase()
+            kind.startsWith("romanLc") -> roman(at)
+            kind.startsWith("romanUc") -> roman(at).uppercase()
+            else -> "$at"
+        }
+        return when {
+            kind.endsWith("ParenBoth") -> "($digits)"
+            kind.endsWith("ParenR") -> "$digits)"
+            kind.endsWith("Plain") -> digits
+            else -> "$digits."
+        }
+    }
+}
 
 /** What one part may still hold, so that a hostile slide cannot fill the memory. */
 private class Room {
@@ -55,7 +78,7 @@ private fun paragraph(xml: Elements, room: Room): Draft {
     val text = StringBuilder()
     var level = 0
     var bullet: Boolean? = null
-    var numbered = false
+    var number: AutoNumber? = null
     xml.inside {
         when (it) {
             "pPr" -> level = xml.attribute("lvl")?.toIntOrNull()?.coerceIn(0, 8) ?: 0
@@ -63,14 +86,15 @@ private fun paragraph(xml: Elements, room: Room): Draft {
             "buChar" -> bullet = true
             "buAutoNum" -> {
                 bullet = true
-                numbered = true
+                val start = xml.attribute("startAt")?.toIntOrNull()?.coerceIn(1, 32_767) ?: 1
+                number = AutoNumber(xml.attribute("type").orEmpty(), start)
             }
             "t" -> text.append(xml.text().take(room.text - text.length))
             "br" -> if (text.length < room.text) text.append('\n')
         }
     }
     room.text -= text.length
-    return Draft(text.toString(), level, bullet, numbered)
+    return Draft(text.toString(), level, bullet, number)
 }
 
 private fun shape(xml: Elements, room: Room): Shape {
@@ -100,9 +124,9 @@ private fun listed(shape: Shape): List<Paragraph> {
     val numbers = IntArray(9)
     return shape.paragraphs.map {
         // A number starts again after anything at its level or above that is not numbered.
-        for (deeper in it.level + (if (it.numbered) 1 else 0) until numbers.size) numbers[deeper] = 0
+        for (deeper in it.level + (if (it.number != null) 1 else 0) until numbers.size) numbers[deeper] = 0
         val marker = when {
-            it.numbered -> "${++numbers[it.level]}."
+            it.number != null -> it.number.marker(it.number.start + numbers[it.level]++)
             it.bullet ?: body -> "•"
             else -> ""
         }
@@ -114,7 +138,8 @@ private fun table(xml: Elements, room: Room): Table? {
     val rows = ArrayList<MutableList<String>>()
     xml.inside {
         when (it) {
-            "tr" -> if (room.cells > 0) rows += ArrayList<String>()
+            // A row that got no cell is reused, so that empty ones cannot pile up.
+            "tr" -> if (room.cells > 0 && rows.lastOrNull()?.isEmpty() != true) rows += ArrayList<String>()
             "tc" -> {
                 val lines = ArrayList<String>()
                 xml.inside { child -> if (child == "p") lines += paragraph(xml, room).text }
@@ -125,6 +150,7 @@ private fun table(xml: Elements, room: Room): Table? {
             }
         }
     }
+    rows.removeAll { it.isEmpty() }
     return if (rows.isEmpty()) null else Table(rows)
 }
 
@@ -170,7 +196,9 @@ fun readSlide(file: File, part: String): Slide = Parts(file).use { parts ->
     val links = parts.relationships(part)
     // By place: title, subtitle, then the rest in the file's order.
     val placed = ArrayList<Pair<Int, Block>>()
+    var pictures = 0
     fun place(rank: Int, block: Block) {
+        if (block is Picture && ++pictures > MAX_PICTURES) return
         if (placed.size < MAX_BLOCKS) placed += rank to block
     }
     shapes(parts, part, links, { shape ->

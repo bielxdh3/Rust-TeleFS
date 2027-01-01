@@ -71,4 +71,43 @@ class NumberFormatTest {
     fun aDateOutsideTheCalendarIsShownAsANumber() {
         assertEquals("-1", show(-1.0, "yyyy-mm-dd"))
     }
+
+    @Test
+    fun commasBeforeTheDecimalPointScaleTheNumber() {
+        assertEquals("12.5M", show(12_500_000.0, "0,,.0\"M\""))
+        assertEquals("1,234.6 k", show(1_234_567.0, "#,##0,.0 \"k\""))
+    }
+
+    @Test
+    fun aConditionPicksTheSection() {
+        val short = "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"K\";0"
+        assertEquals("500", show(500.0, short))
+        assertEquals("2.5K", show(2500.0, short))
+        assertEquals("3.0M", show(3_000_000.0, short))
+        val phone = "[<=9999999]###\\-####;\\(###\\)\\ ###\\-####"
+        assertEquals("555-1234", show(5551234.0, phone))
+        assertEquals("(115) 555-1234", show(1155551234.0, phone))
+        assertEquals("-5", show(-5.0, short))
+    }
+
+    @Test
+    fun anAccountingZeroIsADashAlone() {
+        val accounting = "_-\"R$\"\\ * #,##0.00_-;\\-\"R$\"\\ * #,##0.00_-;_-\"R$\"\\ * \"-\"??_-;_-@_-"
+        assertEquals("R$ -", show(0.0, accounting).trim())
+    }
+
+    @Test
+    fun digitsAreLaidBetweenTheMarksOfAFormat() {
+        assertEquals("012.345.678-90", show(1234567890.0, "000\\.000\\.000\\-00"))
+        assertEquals("123-45-6789", show(123456789.0, "000-00-0000"))
+        assertEquals("01310-100", show(1310100.0, "00000-000"))
+    }
+
+    @Test
+    fun generalKeepsTheWordsAroundIt() {
+        val weight = "General\" kg\";-General\" kg\""
+        assertEquals("5 kg", show(5.0, weight))
+        assertEquals("-5 kg", show(-5.0, weight))
+        assertEquals("(2.5)", show(-2.5, "General;(General)"))
+    }
 }
