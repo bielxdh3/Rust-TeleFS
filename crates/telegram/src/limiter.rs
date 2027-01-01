@@ -9,6 +9,9 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
+/// How late a timer may wake and still not slow the rate down: Windows ticks about every 15 ms.
+const TIMER_SLACK: Duration = Duration::from_millis(20);
+
 /// One direction's pace. A rate of 0 is no limit.
 #[derive(Debug)]
 pub struct RateLimiter {
@@ -48,7 +51,7 @@ impl RateLimiter {
         // never closed, so this is only ever a permit
         let _turn = self.turn.acquire().await;
         let mut rate = self.rate.subscribe();
-        loop {
+        let granted = loop {
             let limit = *rate.borrow_and_update();
             if limit == 0 {
                 return;
@@ -59,15 +62,16 @@ impl RateLimiter {
                 at + Duration::from_secs_f64(size as f64 / limit as f64)
             });
             if due <= now {
-                break;
+                // counted from when it was due; after an idle time from now, so no burst
+                break if now - due <= TIMER_SLACK { due } else { now };
             }
             tokio::select! {
                 () = tokio::time::sleep_until(due) => {}
                 // the sender lives in `self`, so this is always a new rate
                 _ = rate.changed() => {}
             }
-        }
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), bytes));
+        };
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((granted, bytes));
     }
 }
 
