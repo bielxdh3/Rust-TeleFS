@@ -82,6 +82,16 @@ async fn kept(vol: &Vol, path: &str) -> Vec<Vec<u8>> {
     out
 }
 
+/// Make every version `by` ms older.
+fn age(vol: &Vol, by: i64) {
+    for version in vol.all_versions().unwrap() {
+        let h = vol.open_id(version.id).unwrap();
+        let then = version.saved_ms - by;
+        vol.set_times(h, Some(then), Some(then), None).unwrap();
+        vol.close(h).unwrap();
+    }
+}
+
 /// Release what is due and delete it from the remote, as the agent does on its ticks.
 async fn collect(vol: &Vol) {
     vol.purge_tombstones().unwrap();
@@ -164,19 +174,53 @@ async fn the_minimum_time_keeps_the_older_content_and_skips_the_ones_between() {
     }
     assert_eq!(kept(&fx.vol, "/a.txt").await, [b"one".to_vec()]);
 
-    // six minutes later
-    let version = of(&fx.vol, "/a.txt")[0].clone();
-    let h = fx.vol.open_id(version.id).unwrap();
-    fx.vol
-        .set_times(h, Some(version.saved_ms - 6 * MINUTE_MS), None, None)
-        .unwrap();
-    fx.vol.close(h).unwrap();
+    age(&fx.vol, 6 * MINUTE_MS);
     save(&fx, "/a.txt", b"five").await;
 
     assert_eq!(
         kept(&fx.vol, "/a.txt").await,
         [b"four".to_vec(), b"one".to_vec()]
     );
+}
+
+/// The newest version already holds what is being replaced: it counts from now, or it would expire
+/// as if that content had left the file long ago.
+#[tokio::test]
+async fn content_the_newest_version_already_holds_counts_from_when_it_was_replaced() {
+    let fx = fx_with(VersionRules {
+        minutes_apart: 5,
+        ..rules()
+    });
+    // back to "one" too soon for a version: the file and the newest version are alike
+    for data in [&b"one"[..], b"two", b"one"] {
+        save(&fx, "/a.txt", data).await;
+    }
+    age(&fx.vol, 29 * DAY_MS);
+
+    save(&fx, "/a.txt", b"three").await;
+
+    assert_eq!(kept(&fx.vol, "/a.txt").await, [b"one".to_vec()]);
+    assert_eq!(fx.vol.expire_versions(now_ms() + 2 * DAY_MS).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn restoring_keeps_todays_content_when_an_old_version_already_holds_it() {
+    let fx = fx_with(VersionRules {
+        minutes_apart: 5,
+        ..rules()
+    });
+    save(&fx, "/a.txt", b"first").await;
+    save(&fx, "/a.txt", b"today").await;
+    age(&fx.vol, 6 * MINUTE_MS);
+    save(&fx, "/a.txt", b"other").await;
+    save(&fx, "/a.txt", b"today").await;
+    age(&fx.vol, 29 * DAY_MS);
+    let first = of(&fx.vol, "/a.txt")[1].id;
+
+    fx.vol.restore_version(first).unwrap();
+    assert_eq!(fx.vol.expire_versions(now_ms() + 2 * DAY_MS).unwrap(), 1);
+
+    assert_eq!(kept(&fx.vol, "/a.txt").await, [b"today".to_vec()]);
 }
 
 #[tokio::test]
