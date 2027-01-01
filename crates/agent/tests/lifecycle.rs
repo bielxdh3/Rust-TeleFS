@@ -347,6 +347,7 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
 async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
     const MIB: usize = 1 << 20;
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "RAM writes", "X:").await;
     ok(
         &fx.agent,
@@ -1123,6 +1124,7 @@ async fn a_sign_out_stops_the_drives_and_keeps_the_session_from_being_written_ba
 #[tokio::test]
 async fn upload_progress_reports_confirmed_and_total_parts_while_publication_is_pending() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "Progress", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -1219,6 +1221,7 @@ async fn cancel_upload_uses_the_volume_delete_path_for_a_sending_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "Pause", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -8412,16 +8415,22 @@ async fn next_sync(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_keep_uploading_after_a_refused_unmount() {
     // The drive's own uploader never wakes: the refusal comes from the stop's upload wait.
-    refused_unmount_then_uploads(Duration::from_secs(3600), "only in memory").await;
+    refused_unmount_then_uploads(Duration::from_secs(3600), "only in memory", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_keep_uploading_after_a_timed_out_unmount() {
     // The drive's own uploader is inside a held upload and cannot end within the budget.
-    refused_unmount_then_uploads(fast().tick, "in progress").await;
+    refused_unmount_then_uploads(fast().tick, "in progress", false).await;
 }
 
-async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouped_edits_keep_uploading_after_a_timed_out_unmount() {
+    // Which refusal comes depends on whether the group under way was cut within the budget.
+    refused_unmount_then_uploads(fast().tick, "", true).await;
+}
+
+async fn refused_unmount_then_uploads(tick: Duration, refusal: &str, grouping: bool) {
     let fx = fixture_with_write_settings(
         Timings {
             tick,
@@ -8430,6 +8439,9 @@ async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
         r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
     )
     .await;
+    if !grouping {
+        turn_grouping_off(&fx.paths);
+    }
     let drive = add(&fx.agent, "Refused unmount", "X:").await;
     mount(&fx.agent, &drive.id).await;
     hold_uploads(&fx.transport);
@@ -10728,6 +10740,7 @@ async fn a_full_ram_buffer_still_uploads_several_chunks_at_once() {
     let fx =
         fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
             .await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "chunks", "X:").await;
     fx.transport.close_gate("save_file_part");
     mount(&fx.agent, &drive.id).await;
@@ -10758,6 +10771,7 @@ async fn a_full_ram_buffer_still_uploads_several_chunks_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
     let fx = fixture(fast(), true).await;
+    turn_grouping_off(&fx.paths);
     let drive = add(&fx.agent, "Many", "X:").await;
     fx.transport.close_gate("save_file_part");
     fx.transport.close_gate("send_document");
