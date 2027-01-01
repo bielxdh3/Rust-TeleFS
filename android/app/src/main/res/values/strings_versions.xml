@@ -29,6 +29,7 @@
     <string name="versions_read_failed">Couldn’t read the versions.</string>
     <string name="versions_save_failed">Not saved. Try again.</string>
     <string name="versions_restore_failed">Not restored. Try again.</string>
+    <string name="versions_unconfirmed">This file has changes still to upload. Restore after they are sent.</string>
     <string name="versions_delete_failed">Not deleted. Try again.</string>
     <string name="versions_done">Done</string>
 </resources>

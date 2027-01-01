@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -55,6 +56,12 @@ private fun message(note: RecoveryNote) = when (note) {
     RecoveryNote.WrongPassword -> R.string.password_wrong
     RecoveryNote.MissingKey -> R.string.recovery_missing
     RecoveryNote.WrongKey -> R.string.recovery_wrong
+    RecoveryNote.MistypedKey -> R.string.recovery_mistyped
+    RecoveryNote.NothingHere -> R.string.recovery_nothing_here
+    RecoveryNote.NotSetUp -> R.string.recovery_not_set
+    RecoveryNote.Damaged -> R.string.recovery_damaged
+    RecoveryNote.OtherDevice -> R.string.recovery_other_device
+    RecoveryNote.Uploading -> R.string.recovery_uploading
     RecoveryNote.Failed -> R.string.recovery_failed
 }
 
@@ -74,7 +81,7 @@ private enum class Step(val title: Int, val warning: Int? = null, val severe: Bo
     PhoneOn(R.string.recovery_phone),
     PhoneOff(R.string.recovery_phone),
     BothOn(R.string.recovery_both, R.string.recovery_both_warning, severe = true),
-    BothOff(R.string.recovery_both),
+    BothOff(R.string.recovery_both, R.string.recovery_new_key_warning),
 }
 
 /** For an encrypted drive: what can set a new password without the old one. */
@@ -87,23 +94,56 @@ fun RecoverySettings(model: AppModel, state: AppState) {
         recovery.forgetNote()
         recovery.read(drive.id)
     }
-    val now = recovery.of(drive.id) ?: return
+    val now = recovery.of(drive.id)
+    val note = recovery.note(drive.id)
+    if (now == null && note == null) return
     var pending by rememberSaveable { mutableStateOf<Step?>(null) }
     Section(stringResource(R.string.recovery_title))
-    RecoverySwitch(R.string.recovery_key, now.key) { pending = if (it) Step.KeyOn else Step.KeyOff }
-    if (now.key) {
-        Text(
-            stringResource(R.string.recovery_new_key),
-            Modifier.fillMaxWidth().clickable(role = Role.Button) { pending = Step.NewKey }
-                .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
-        )
+    if (now != null) {
+        // A key nobody confirmed does not count, nor does requiring it.
+        val unseen = now.key && now.unseen
+        val keyOn = now.key && !unseen
+        val usable = !state.offline && !recovery.busy
+        if (unseen) {
+            Text(
+                stringResource(R.string.recovery_unseen),
+                Modifier.padding(horizontal = 16.dp),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        // While both are required neither is turned off by itself.
+        RecoverySwitch(R.string.recovery_key, keyOn, usable && !(keyOn && now.both)) {
+            pending = when {
+                !it -> Step.KeyOff
+                now.key -> Step.NewKey
+                else -> Step.KeyOn
+            }
+        }
+        // While both are required a new key needs this phone's part of them.
+        if (keyOn && (!now.both || now.thisPhone)) {
+            Text(
+                stringResource(R.string.recovery_new_key),
+                Modifier.fillMaxWidth().clickable(usable, role = Role.Button) { pending = Step.NewKey }
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
+        }
+        if (!(unseen && now.both)) {
+            RecoverySwitch(R.string.recovery_phone, now.thisPhone, usable && !now.both) {
+                pending = if (it) Step.PhoneOn else Step.PhoneOff
+            }
+        }
+        // There is nothing to require both of until both are on. Without this phone's part, turning
+        // the requirement off is the only way on.
+        if (if (now.both) !unseen || !now.thisPhone else keyOn && now.thisPhone) {
+            RecoverySwitch(R.string.recovery_both, now.both, usable) { pending = if (it) Step.BothOn else Step.BothOff }
+        }
+        if (recovery.busy) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+            TextButton(recovery::cancel, Modifier.padding(horizontal = 4.dp)) { Text(stringResource(R.string.cancel)) }
+        }
     }
-    RecoverySwitch(R.string.recovery_phone, now.thisPhone) { pending = if (it) Step.PhoneOn else Step.PhoneOff }
-    // There is nothing to require both of until both are on.
-    if (now.both || (now.key && now.thisPhone)) {
-        RecoverySwitch(R.string.recovery_both, now.both) { pending = if (it) Step.BothOn else Step.BothOff }
-    }
-    recovery.note?.let { NoteLine(it, Modifier.padding(horizontal = 16.dp)) }
+    note?.let { NoteLine(it, Modifier.padding(horizontal = 16.dp)) }
     HorizontalDivider()
     pending?.let { change ->
         AskPassword(change, { pending = null }) { password ->
@@ -120,16 +160,16 @@ fun RecoverySettings(model: AppModel, state: AppState) {
 }
 
 @Composable
-private fun RecoverySwitch(label: Int, on: Boolean, change: (Boolean) -> Unit) {
+private fun RecoverySwitch(label: Int, on: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth()
-            .toggleable(on, role = Role.Switch, onValueChange = change)
+            .toggleable(on, enabled = enabled, role = Role.Switch, onValueChange = change)
             .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(stringResource(label), Modifier.weight(1f))
-        Switch(on, null)
+        Switch(on, null, enabled = enabled)
     }
 }
 
@@ -171,6 +211,14 @@ private fun AskPassword(change: Step, close: () -> Unit, done: (String) -> Unit)
  */
 @Composable
 fun RecoveryKeyDialog(recovery: RecoveryModel) {
+    if (recovery.onlyHere) {
+        AlertDialog(
+            onDismissRequest = recovery::onlyHereSeen,
+            shape = RoundedCornerShape(16.dp),
+            text = { Text(stringResource(R.string.recovery_only_here)) },
+            confirmButton = { TextButton(recovery::onlyHereSeen) { Text(stringResource(R.string.recovery_done)) } },
+        )
+    }
     val key = recovery.key ?: return
     val context = LocalContext.current
     var written by remember(key) { mutableStateOf(false) }
@@ -256,18 +304,20 @@ fun ForgotPassword(model: AppModel, state: AppState) {
                 }
                 SecretField(new, R.string.password_new) { new = it }
                 SecretField(again, R.string.password_again) { again = it }
-                recovery.note?.let { NoteLine(it) }
+                recovery.note(drive.id)?.let { NoteLine(it) }
+                if (recovery.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 MainButton(
                     stringResource(R.string.recovery_recover),
                     {
                         recovery.recover(drive.id, key, new) {
                             open = false
-                            model.openRecovered(new)
+                            model.openRecovered(drive.id, new)
                         }
                     },
-                    new.length >= 6 && new == again && !recovery.busy && !state.offline,
+                    // Counted by character, as the engine does.
+                    new.codePointCount(0, new.length) >= 6 && new == again && !recovery.busy && !state.offline,
                 )
-                OutlineButton(stringResource(R.string.cancel), close)
+                OutlineButton(stringResource(R.string.cancel), { if (recovery.busy) recovery.cancel() else close() })
             }
         },
         confirmButton = {},

@@ -321,8 +321,9 @@ class AppModel(
     }
 
     /** The drive whose password was just recovered, opened with the new one. */
-    fun openRecovered(password: String) {
-        val drive = state.drive ?: return
+    fun openRecovered(id: Int, password: String) {
+        // Left meanwhile, it is not brought back.
+        val drive = state.drive?.takeIf { it.id == id && state.screen == Screen.DrivePassword } ?: return
         if (login != null) open(drive, password) else show(drive, catalogs[drive.id] ?: repository.entries)
     }
 

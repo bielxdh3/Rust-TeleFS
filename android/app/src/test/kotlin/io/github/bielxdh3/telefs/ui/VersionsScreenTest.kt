@@ -46,6 +46,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import uniffi.telefs_android_bridge.BridgeException
 
 /** The settings of earlier versions and the lists of them, over the in-memory repository. */
 @RunWith(RobolectricTestRunner::class)
@@ -74,6 +75,7 @@ class VersionsScreenTest {
         }
         override fun restoreVersion(version: Int) {
             check("restore")
+            if (broken == "unconfirmed") throw BridgeException.Failed("already_exists", null)
             fake.restoreVersion(version)
         }
         override fun deleteVersion(version: Int) {
@@ -294,6 +296,18 @@ class VersionsScreenTest {
         buttons("Delete").onFirst().performClick()
         rule.onNodeWithTag("confirm").performClick()
         rule.onNodeWithText("Not deleted. Try again.").assertExists()
+        assertEquals(3, fake.versions(7).size)
+    }
+
+    @Test
+    fun aRestoreOverChangesNotSentYetIsExplained() {
+        versionsOfTheSheet()
+        broken = "unconfirmed"
+
+        buttons("Restore").onFirst().performClick()
+        rule.onNodeWithTag("confirm").performClick()
+
+        rule.onNodeWithText("This file has changes still to upload. Restore after they are sent.").assertExists()
         assertEquals(3, fake.versions(7).size)
     }
 

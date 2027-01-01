@@ -50,9 +50,9 @@ class RecoveryScreenTest {
     private var broken = false
 
     private val repository: Repository = object : Repository by fake {
-        override fun recover(drive: Int, key: String?, newPassword: String) {
+        override fun recover(drive: Int, key: String?, newPassword: String): Boolean {
             if (broken) throw IllegalStateException("unreachable")
-            fake.recover(drive, key, newPassword)
+            return fake.recover(drive, key, newPassword)
         }
         override fun newRecoveryKey(drive: Int, password: String): String {
             if (broken) throw IllegalStateException("unreachable")

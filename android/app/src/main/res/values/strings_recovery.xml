@@ -20,4 +20,12 @@
     <string name="recovery_missing">Enter the recovery key.</string>
     <string name="recovery_wrong">Wrong recovery key.</string>
     <string name="recovery_failed">Not done. Try again.</string>
+    <string name="recovery_mistyped">That key was typed wrong.</string>
+    <string name="recovery_nothing_here">This phone has nothing to recover with.</string>
+    <string name="recovery_not_set">This drive has no recovery key.</string>
+    <string name="recovery_damaged">The recovery data is damaged.</string>
+    <string name="recovery_other_device">Only the device that publishes this drive can change this.</string>
+    <string name="recovery_uploading">Wait for the uploads to finish.</string>
+    <string name="recovery_unseen">The last recovery key was not confirmed. Create a new one.</string>
+    <string name="recovery_only_here">The new password works only on this phone for now.</string>
 </resources>

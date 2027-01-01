@@ -118,13 +118,14 @@ fun App(
                         prefs.edit().putString(MainActivity.THEME, it).apply()
                     }
                     state.duplicates?.let { DuplicateDialog(it, model::answerDuplicates) }
-                    RecoveryKeyDialog(model.recovery)
                 }
                 Screen.Drives -> Box(Modifier.safeDrawingPadding()) { DrivesScreen(model, state) }
                 else -> Box(Modifier.safeDrawingPadding()) {
                     if (state.connectionFailed) ConnectionError(model) else SignInScreen(model, state)
                 }
             } }
+            // Over whatever screen: a new key is not lost to leaving the drive while it was made.
+            if (!lock.locked) RecoveryKeyDialog(model.recovery)
             }
             }
         }

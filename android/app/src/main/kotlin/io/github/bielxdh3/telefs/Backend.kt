@@ -97,7 +97,9 @@ object Backend {
         val compressCopies = { prefs.getBoolean(MainActivity.COMPRESS_OFFLINE, false) }
         val store = KeptStore(File(private, "offline"), compressCopies) { ExportHost.hold() }
         kept = store
-        drives = BridgeRepository(registry, keys, passwords, trashFolder, store) { drive ->
+        // What a trusted phone needs to set a new password: apart from the session and the passwords.
+        val recovery = SessionStore(File(private, "recovery"))
+        drives = BridgeRepository(registry, keys, passwords, trashFolder, store, recovery) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
             TeleFsDocumentsProvider.changed(app)
         }

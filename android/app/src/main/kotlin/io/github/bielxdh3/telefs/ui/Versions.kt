@@ -87,6 +87,7 @@ private fun message(note: VersionsNote) = when (note) {
     VersionsNote.ReadFailed -> R.string.versions_read_failed
     VersionsNote.SaveFailed -> R.string.versions_save_failed
     VersionsNote.RestoreFailed -> R.string.versions_restore_failed
+    VersionsNote.Unconfirmed -> R.string.versions_unconfirmed
     VersionsNote.DeleteFailed -> R.string.versions_delete_failed
 }
 

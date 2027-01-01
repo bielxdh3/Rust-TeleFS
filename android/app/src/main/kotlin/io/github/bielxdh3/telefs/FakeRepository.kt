@@ -160,8 +160,17 @@ interface Repository {
 
     fun removeRecoveryKey(drive: Int, password: String): Unit = throw UnsupportedOperationException()
 
-    /** Sets a new password without the old one. [key] is null when this phone alone is enough. */
-    fun recover(drive: Int, key: String?, newPassword: String): Unit = throw UnsupportedOperationException()
+    /**
+     * Sets a new password without the old one. [key] is null when this phone alone is enough.
+     * False when the new password is only on this phone so far.
+     */
+    fun recover(drive: Int, key: String?, newPassword: String): Boolean = throw UnsupportedOperationException()
+
+    /** The person wrote down the key that was just made. */
+    fun confirmRecoveryKey(drive: Int) = Unit
+
+    /** Stops the recovery calls on their way. */
+    fun cancelRecovery() = Unit
 }
 
 /** Invented data held in memory, standing in for the Telegram bridge. */
@@ -198,6 +207,7 @@ class FakeRepository(
     override fun requireBoth(drive: Int, password: String, on: Boolean) = recovering.requireBoth(drive, password, on)
     override fun removeRecoveryKey(drive: Int, password: String) = recovering.removeKey(drive, password)
     override fun recover(drive: Int, key: String?, newPassword: String) = recovering.recover(drive, key, newPassword)
+    override fun confirmRecoveryKey(drive: Int) = recovering.confirm(drive)
 
     override val entries: List<Entry> = listOf(
         folder(1, "Fotos", null),
