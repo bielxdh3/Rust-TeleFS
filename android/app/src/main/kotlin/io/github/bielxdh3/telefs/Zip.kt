@@ -205,7 +205,7 @@ fun phoneZip(name: String, files: List<PhoneFile>, folders: List<String>, open: 
 
 /** No less than the ZIP of [items] takes: nothing is counted on compressing. */
 fun zipEstimate(items: List<ZipItem>): Long =
-    1024 + items.sumOf { it.size + it.size / 1000 + 256 + 2 * it.path.toByteArray().size }
+    items.sumOf { it.size }
 
 /** The ZIP being made in the drive. */
 data class ZipWork(val name: String, val done: Long, val total: Long)
