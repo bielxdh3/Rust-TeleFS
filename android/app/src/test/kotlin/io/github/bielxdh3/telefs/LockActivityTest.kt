@@ -33,6 +33,11 @@ import org.robolectric.shadows.ShadowToast
 
 private const val CONFIRM = "android.app.action.CONFIRM_DEVICE_CREDENTIAL"
 
+// For the Android 10 tests, whose activity builds the real engine: the extra package gives them a
+// class loader no other test uses. UniFFI's callback tables are one per process and answer the
+// loader that set them last, so the engine is only built in a loader that sets them then.
+private const val OWN_LOADER = "io.github.bielxdh3.telefs.ownloader"
+
 /** The app lock as the activity runs it. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w360dp-h640dp")
@@ -93,11 +98,8 @@ class LockActivityTest {
     }
 
     // Android 10's biometric prompt cannot be relied on for the screen lock without a biometric.
-    // The activity builds the real engine, so this needs a class loader of its own, which the extra
-    // package gives it: UniFFI's callback tables are one per process and answer the loader that set
-    // them last, and a loader another test had used is no longer that one.
     @Test
-    @Config(sdk = [29], instrumentedPackages = ["io.github.bielxdh3.telefs.ownloader"])
+    @Config(sdk = [29], instrumentedPackages = [OWN_LOADER])
     fun onAndroid10TheScreenLockIsAskedForOnTheSystemsOwnScreen() {
         turnTheLockOn()
         val activity = open().get()
@@ -120,7 +122,7 @@ class LockActivityTest {
 
     // The system may destroy the activity behind the screen lock: the answer must still open the app.
     @Test
-    @Config(sdk = [29])
+    @Config(sdk = [29], instrumentedPackages = [OWN_LOADER])
     fun onAndroid10AnAnswerToADestroyedActivityStillUnlocks() {
         turnTheLockOn()
         val first = open()
