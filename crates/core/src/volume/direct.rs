@@ -421,7 +421,14 @@ impl<S: RemoteStorage> Volume<S> {
                 .tx(|c| discard_tx(c, id, Failure::of(&e).keep_until()))?;
             return Err(e);
         }
-        let part = self.file_geometry(id).2;
+        let mut part = self.file_geometry(id).2;
+        if self.inner.cfg.memory_staging {
+            // all the part slots together fit the write buffer, or copies each holding a part
+            // half filled could leave none of them room to finish one
+            let block = self.inner.cfg.block_size.max(1);
+            let share = self.inner.staging_wanted.load(Ordering::Relaxed) / DIRECT_PARTS as u64;
+            part = part.min((share / block).max(1) * block);
+        }
         self.pin_part_size(id, part);
         self.hook("direct.begun");
         Ok(true)
