@@ -95,7 +95,7 @@ impl<T: Transport> SnapCtx<T> {
 
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// The key of a drive whose password was removed: what this PC keeps of it, else what the
-    /// channel says, once it may be believed. For a drive this PC has no key in memory for.
+    /// channel says, once it may be believed. Call with the drive's `run` released.
     pub(super) async fn clear_key(&self, d: &Drive<T>) -> Option<MasterKey> {
         let rec = lock(&d.rec).clone();
         let drive_dir = self.paths.drive_dir(&rec.id);
@@ -113,7 +113,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let (_, head) = store.latest().await.ok()??;
         let open = store.open_key_seen()?;
         let volume = self.paths.volume_dir(&rec.id);
-        let believed = believes(&storage, &head, &open, None, &volume).await;
+        let known = d.run.lock().await.key.clone();
+        let believed = believes(&storage, &head, &open, known.as_ref(), &volume).await;
         if !believed.unwrap_or(false) {
             return None;
         }
