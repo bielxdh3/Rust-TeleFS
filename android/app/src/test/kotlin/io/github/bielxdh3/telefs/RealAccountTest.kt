@@ -306,7 +306,8 @@ private class FakePhone : PhoneFolders {
     override fun files(tree: String): List<PhoneFile> {
         looked++
         if (gone) throw java.io.IOException("The card is out")
-        return names.map { PhoneFile(it, 1, modified, "$tree/$it") }
+        // As on a phone, a deleted file is not listed again.
+        return names.map { PhoneFile(it, 1, modified, "$tree/$it") }.filterNot { it.source in deleted }
     }
 
     override fun open(source: String): ByteArrayInputStream {
@@ -619,6 +620,37 @@ class RealAccountTest {
         model.backUp()
 
         assertEquals(emptyList<String>(), phone.deleted)
+    }
+
+    @Test
+    fun aLargeFileThatFinishesWhileAnotherDriveIsOpenIsStillDeletedByItsMoveFolder() {
+        val model = AppModel(
+            repository = repository,
+            executor = OpenDriveExecutor(),
+            login = login,
+            backups = backups,
+            phone = phone,
+            room = { 0 },
+            sends = sends,
+        )
+        registry.records += DriveRecord("b", "b", 1L, 2L, false)
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        drive.importedSize = 1uL
+        backups.folders = listOf(BackupFolder(repository.openDrive!!, "content://camera", "Camera", move = true))
+        val sent = CompletableDeferred<Unit>()
+        drive.importing = { sent.await() }
+        model.backUp()
+
+        registry.current = FakeDrive()
+        model.openDrive(1)
+        sent.complete(Unit)
+        registry.current = drive
+        model.openDrive(2)
+        model.backUp()
+
+        assertEquals(listOf("content://camera/a.jpg"), phone.deleted)
     }
 
     @Test

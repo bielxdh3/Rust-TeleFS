@@ -46,13 +46,17 @@ object BackgroundBackup {
     fun set(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean(MainActivity.BACKGROUND_BACKUP, on).apply()
         // Cancelling also stops a run that is under way.
-        if (on) schedule(context) else jobs(context).cancel(JOB)
+        if (!on) jobs(context).cancel(JOB)
+        ensure(context)
     }
 
     /** The system drops the job when the app is force-stopped: the next opening puts it back. */
     fun ensure(context: Context) {
-        if (isOn(context) && jobs(context).getPendingJob(JOB) == null) schedule(context)
+        if (wanted(context) && jobs(context).getPendingJob(JOB) == null) schedule(context)
     }
+
+    /** Folder backup is on, or a folder is kept offline and has to get what is new. */
+    private fun wanted(context: Context) = isOn(context) || PrefMarks(context).folders.isNotEmpty()
 
     private fun schedule(context: Context) {
         val job = JobInfo.Builder(JOB, ComponentName(context, BackupJob::class.java))
@@ -115,25 +119,28 @@ object BackgroundBackup {
     private suspend fun work(context: Context) {
         Backend.connect(context)
         val repository = Backend.repository ?: return
-        if (Backend.backups.folders.isEmpty()) return
+        val on = isOn(context)
+        if (Backend.backups.folders.isEmpty() && Backend.marks.folders.isEmpty()) return
+        // With folder backup off only the kept folders are fetched; a model at work is left to itself.
+        if (!on && (UploadService.running || screens?.busy == true)) return
         val rules = PhoneRules(context, UploadHost.policy)
         val send: suspend () -> Unit = {
             // A running service already sends this queue.
-            if (!UploadService.running) {
+            if (on && !UploadService.running) {
                 UploadLoop(UploadHost.executor, rules, System::currentTimeMillis, { delay(it) }, UploadHost.io).run()
             }
         }
         val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-        var own: AppModel? = null
+        var made: AppModel? = null
         // Paused before the scope goes, so what was sent is kept and nothing is written after.
         val stop = {
-            own?.halt()
+            made?.halt()
             scope.cancel()
         }
         release = stop
         try {
             run(rules::maySend, {
-                model({
+                val own = {
                     AppModel(
                         repository = repository,
                         login = Backend.login,
@@ -143,14 +150,15 @@ object BackgroundBackup {
                         copies = UploadHost.io,
                         room = Backend.room,
                         sends = Backend.sends,
-                        backups = Backend.backups,
+                        backups = if (on) Backend.backups else NoBackups,
                         phone = Backend.phone,
                         maySend = Backend.maySend,
                         marks = Backend.marks,
                         metered = Backend.metered,
                         kept = Backend.kept,
-                    ).also { own = it }
-                }, UploadService.running)
+                    ).also { made = it }
+                }
+                if (on) model(own, UploadService.running) else own()
             }, send)
         } finally {
             stop()
