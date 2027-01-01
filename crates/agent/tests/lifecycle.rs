@@ -671,6 +671,140 @@ async fn manual_unmount_keeps_queued_ram_writes_when_telegram_is_unavailable() {
     fx.agent.shutdown().await;
 }
 
+/// How many remote documents hold `needle`: more than one means it was sent again.
+fn documents_with(fx: &Fx, needle: &[u8]) -> usize {
+    let t = &fx.transport;
+    load_drives(&fx.paths.drives_file())
+        .unwrap()
+        .iter()
+        .flat_map(|r| {
+            t.message_ids(r.channel_id)
+                .into_iter()
+                .filter_map(|m| t.document_bytes(r.channel_id, m))
+        })
+        .filter(|d| d.windows(needle.len()).any(|w| w == needle))
+        .count()
+}
+
+/// The next publication is refused with a wait of `secs`, as Telegram refuses a busy account.
+fn flood_next_publication(transport: &FakeTransport, secs: u32) {
+    transport.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(secs)),
+    );
+}
+
+async fn published(transport: &FakeTransport, calls: u64) {
+    eventually("the publication to be refused", || async {
+        transport.calls("send_document") >= calls
+    })
+    .await;
+}
+
+fn stop_budget() -> Timings {
+    Timings {
+        shutdown_timeout: Duration::from_secs(2),
+        ..fast()
+    }
+}
+
+#[tokio::test]
+async fn shutdown_does_not_sit_out_a_publication_flood_wait() {
+    let fx =
+        fixture_with_write_settings(stop_budget(), r#"{"write_mode":"safer_power_loss"}"#).await;
+    let drive = add(&fx.agent, "Quit during a wait", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x71; 64 << 10];
+    flood_next_publication(&fx.transport, 1800);
+    write_file(&volume, "/waiting.bin", &data).await;
+    published(&fx.transport, 1).await;
+    drop(volume);
+
+    tokio::time::timeout(Duration::from_secs(30), fx.agent.shutdown())
+        .await
+        .expect("quitting must not wait for Telegram's flood wait to end");
+    assert_eq!(documents_with(&fx, &data), 0, "nothing was accepted yet");
+
+    let (restarted, mounter) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+    eventually("the file to be sent after the restart", || async {
+        documents_with(&fx, &data) > 0
+    })
+    .await;
+    settled(&restarted, &drive.id).await;
+    assert_eq!(documents_with(&fx, &data), 1, "sent exactly once");
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    let handle = volume.open_file("/waiting.bin").unwrap();
+    assert!(volume.read(handle, 0, data.len()).await.unwrap() == data);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn unmount_does_not_sit_out_the_flood_wait_of_a_catalog_backup_in_ram_mode() {
+    // No settings file: the default RAM mode applies.
+    let fx = fixture(stop_budget(), true).await;
+    let drive = add(&fx.agent, "Backup during a wait", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x72; 64 << 10];
+    write_file(&volume, "/sent.bin", &data).await;
+    settled(&fx.agent, &drive.id).await;
+    drop(volume);
+
+    let calls = fx.transport.calls("send_document");
+    flood_next_publication(&fx.transport, 1800);
+    let (agent, id) = (fx.agent.clone(), drive.id.clone());
+    let backup =
+        tokio::spawn(async move { agent.handle(RequestBody::SnapshotNow { drive: id }).await });
+    published(&fx.transport, calls + 1).await;
+
+    let unmounted = tokio::time::timeout(
+        Duration::from_secs(30),
+        fx.agent.handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        }),
+    )
+    .await
+    .expect("unmounting must not wait for Telegram's flood wait to end");
+    assert!(unmounted.is_ok(), "{unmounted:?}");
+    assert!(backup.await.unwrap().is_err(), "the backup did not happen");
+    assert_eq!(documents_with(&fx, &data), 1);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_ram_edit_behind_a_publication_flood_wait_is_still_sent_after_a_refused_unmount() {
+    let fx = fixture(stop_budget(), true).await;
+    let drive = add(&fx.agent, "RAM edit during a wait", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x73; 64 << 10];
+    // longer than the whole stop budget
+    flood_next_publication(&fx.transport, 8);
+    write_file(&volume, "/only-in-ram.bin", &data).await;
+    published(&fx.transport, 1).await;
+
+    let refused = fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        })
+        .await;
+    assert!(
+        refused.is_err(),
+        "the edit exists only in memory: {refused:?}"
+    );
+    assert!(volume.memory_staging_stats().0 > 0);
+
+    // the refusal left the drive able to send
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(documents_with(&fx, &data), 1);
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn graceful_shutdown_waits_for_pending_ram_writes_and_never_spills_them() {
     let fx = fixture_with_write_settings(
