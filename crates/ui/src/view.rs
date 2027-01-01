@@ -3425,6 +3425,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
+                    Dialog::RemovePassword { .. } => {}
                     Dialog::Recovery { info, password, ask_both, error, .. } => {
                         match info {
                             Some(info) => recovery_settings(ui, *info, &mut password.0, *ask_both, busy, actions),
@@ -3956,6 +3957,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::EnableEncryption { .. } => "Enable encryption",
         Dialog::DisableEncryption { .. } => "Turn encryption off?",
         Dialog::ChangePassword { .. } => "Change encryption password",
+        Dialog::RemovePassword { .. } => "Remove password?",
         Dialog::Recovery { .. } => "Password recovery",
         Dialog::RecoveryKey { .. } => "Your recovery key",
         Dialog::Recover { .. } => "Set a new password",
@@ -3981,6 +3983,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. }
+        | Dialog::RemovePassword { drive, .. }
         | Dialog::Recovery { drive, .. }
         | Dialog::Recover { drive, .. }
         | Dialog::KeepOffline { drive, .. }
@@ -4303,6 +4306,8 @@ mod tests {
 
     use super::*;
     use crate::i18n::Lang;
+
+    mod password_removal;
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
     use telefs_ipc::protocol::{
         AuthInfo, AvailableUpdate, ChatDocumentInfo, ChatInfo, ChatKind,

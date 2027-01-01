@@ -4711,3 +4711,5 @@ fn a_new_limit_shows_at_once_and_a_refused_one_is_asked_again() {
         r.toast_texts()
     );
 }
+
+mod password_removal;

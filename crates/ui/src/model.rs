@@ -347,6 +347,11 @@ pub enum Dialog {
         hint: SecretText,
         error: Option<String>,
     },
+    RemovePassword {
+        drive: DriveId,
+        password: SecretText,
+        error: Option<String>,
+    },
     /// How the drive's password can be recovered; `info` is `None` while the agent is asked.
     Recovery {
         drive: DriveId,
@@ -541,6 +546,8 @@ pub enum Action {
     ConfirmDisableEncryption,
     AskChangePassword(DriveId),
     SubmitChangePassword,
+    AskRemovePassword(DriveId),
+    SubmitRemovePassword,
     AskRecovery(DriveId),
     /// Requiring both asks first: the same action again sends it.
     SubmitRecovery(RecoveryChange),
@@ -2577,6 +2584,7 @@ impl Model {
                     );
                 }
             }
+            Action::AskRemovePassword(_) | Action::SubmitRemovePassword => {}
             Action::CloseDialog => {
                 // A dialog with a request in flight stays until the answer arrives.
                 if !self.dialog_busy() {

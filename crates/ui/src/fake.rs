@@ -1030,6 +1030,116 @@ mod tests {
         );
     }
 
+    fn vault_remove(a: &FakeAgent, password: &str) -> Result<ResponseBody, ErrorBody> {
+        run(
+            a,
+            RequestBody::RemovePassword {
+                drive: "vault".into(),
+                password: Secret::new(password),
+            },
+        )
+    }
+
+    #[test]
+    fn removing_a_password_follows_the_contract() {
+        use telefs_ipc::protocol::{NO_PASSWORD, PASSWORD_REMOVED};
+        let a = FakeAgent::demo();
+        let err = vault_remove(&a, "wrong").unwrap_err();
+        assert_eq!(err.code, ErrorCode::Locked);
+
+        let mut events = a.subscribe();
+        assert_eq!(
+            vault_remove(&a, "correct horse").unwrap(),
+            ResponseBody::Ack
+        );
+        let Ok(Event::Drive(d)) = events.try_recv() else {
+            panic!("no drive event")
+        };
+        assert!(d.encrypted && d.password_removed);
+        assert_eq!((d.state, d.password_hint), (DriveState::Stopped, None));
+
+        let vault = || "vault".to_owned();
+        let password = || Secret::new("correct horse");
+        let cases = [
+            (
+                RequestBody::RemovePassword {
+                    drive: vault(),
+                    password: password(),
+                },
+                NO_PASSWORD,
+            ),
+            (
+                RequestBody::RemovePassword {
+                    drive: "photos".into(),
+                    password: password(),
+                },
+                NO_PASSWORD,
+            ),
+            (
+                RequestBody::ChangePassword {
+                    drive: vault(),
+                    old: password(),
+                    new: password(),
+                    hint: None,
+                },
+                NO_PASSWORD,
+            ),
+            (
+                RequestBody::SetRecovery {
+                    drive: vault(),
+                    password: password(),
+                    change: RecoveryChange::NewKey,
+                },
+                NO_PASSWORD,
+            ),
+            (
+                RequestBody::RecoverDrive {
+                    drive: vault(),
+                    key: None,
+                    new: password(),
+                },
+                NO_PASSWORD,
+            ),
+            (
+                RequestBody::SetEncryption {
+                    drive: vault(),
+                    enabled: true,
+                    password: password(),
+                    hint: None,
+                },
+                PASSWORD_REMOVED,
+            ),
+            (
+                RequestBody::SetEncryption {
+                    drive: vault(),
+                    enabled: false,
+                    password: Secret::new(""),
+                    hint: None,
+                },
+                PASSWORD_REMOVED,
+            ),
+            (
+                RequestBody::RemoveEncryptedFiles { drive: vault() },
+                PASSWORD_REMOVED,
+            ),
+        ];
+        for (request, message) in cases {
+            let err = run(&a, request.clone()).unwrap_err();
+            assert_eq!(
+                (err.code, err.message.as_str()),
+                (ErrorCode::Conflict, message),
+                "{request:?}"
+            );
+        }
+        assert_eq!(
+            run(&a, RequestBody::GetRecovery { drive: vault() }).unwrap(),
+            ResponseBody::Recovery {
+                info: RecoveryInfo::default(),
+                key: None
+            }
+        );
+    }
+
     #[test]
     fn drives_follow_the_agent_rules() {
         let a = FakeAgent::demo();
