@@ -4883,7 +4883,11 @@ mod tests {
                 state,
             );
         harness.run();
-        harness.get_by_label("This PC holds half of the password recovery");
+        // a banner's heading is also its visible text: ask for the announced one
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Status,
+            "This PC holds half of the password recovery",
+        );
 
         harness.state_mut().model.dialog = Some(Dialog::Recovery {
             drive: "drive-1".into(),
@@ -4893,7 +4897,10 @@ mod tests {
             error: None,
         });
         harness.run();
-        harness.get_by_label("The recovery key was never confirmed as written down");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Status,
+            "The recovery key was never confirmed as written down",
+        );
     }
 
     #[test]
