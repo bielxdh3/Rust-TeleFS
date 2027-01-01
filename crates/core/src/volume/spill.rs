@@ -1116,7 +1116,7 @@ impl<S: RemoteStorage> Volume<S> {
             c.execute(
                 "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset, keep_until)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                (
+                rusqlite::params![
                     id as i64,
                     target as i64,
                     idx,
@@ -1134,7 +1134,7 @@ impl<S: RemoteStorage> Volume<S> {
                     place.1,
                     place.2,
                     keep_until,
-                ),
+                ],
             )?;
             c.execute(
                 "DELETE FROM upload_attempts WHERE upload_id = ?1",
