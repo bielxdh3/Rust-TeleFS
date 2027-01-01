@@ -36,6 +36,12 @@ private class Later : CoroutineDispatcher() {
         holding = false
         while (tasks.isNotEmpty()) tasks.removeFirst().run()
     }
+
+    /** As on a phone, where a copy can run while Telegram is still answering the removal. */
+    fun releaseNewestFirst() {
+        holding = false
+        while (tasks.isNotEmpty()) tasks.removeLast().run()
+    }
 }
 
 private class LeavingCopies : KeptFiles {
@@ -125,7 +131,7 @@ class DriveLeavingTest {
         copies.holding = true
         model.removeDrive()
         model.addFiles { picked("a.txt") }
-        copies.release()
+        copies.releaseNewestFirst()
 
         assertEquals(listOf("remove a"), registry.takenOff)
         assertEquals(emptyList<String>(), names())
@@ -137,7 +143,7 @@ class DriveLeavingTest {
         copies.holding = true
         model.deleteDrive()
         model.receive { picked("shared.txt") }
-        copies.release()
+        copies.releaseNewestFirst()
 
         assertEquals(Screen.Drives, model.state.screen)
         assertEquals(emptyList<String>(), names())
