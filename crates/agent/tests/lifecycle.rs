@@ -11849,3 +11849,380 @@ async fn the_transfers_count_the_files_that_are_only_in_memory() {
     release_uploads(&fx.transport);
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proof_old_set_up_unchanged() {
+    async fn sync_on(agent: &Ag, drive: &str) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled: true,
+            },
+        )
+        .await;
+    }
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    sync_on(&first.agent, &original.id).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/a.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    second.set_bundle_limit(1 << 20);
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+    // a head newer than the one B started from
+    write_file(&a, "/a2.txt", b"more from a").await;
+    eventually("A to publish its second file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a2.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    // While a lone file is on its way, the upload pass takes no other small file, so the three
+    // written meanwhile are queued together and make one grouped send. The holds match the
+    // bytes: the first PC sends in the background too, and must not be the one held.
+    let (lone, release_lone) = first.transport.hold_upload_of(b"alone");
+    write_file(&b, "/b0.txt", b"alone").await;
+    lone.notified().await;
+    for path in ["/b1.txt", "/b2.txt", "/b3.txt"] {
+        write_file(&b, path, b"from b").await;
+    }
+    assert_eq!(b.stats().unwrap().queue.queued, 3);
+    let (reached, release) = first.transport.hold_upload_of(b"from bfrom bfrom b");
+    release_lone.send_replace(true);
+    reached.notified().await;
+    assert_eq!(b.stats().unwrap().queue.uploading, 3);
+    sync_on(&second, &adopted.id).await;
+
+    let busy = second
+        .handle(RequestBody::SnapshotNow {
+            drive: adopted.id.clone(),
+        })
+        .await;
+    release.send_replace(true);
+    let busy = busy.unwrap_err();
+    assert_ne!(busy.code, ErrorCode::Conflict, "{busy:?}");
+    // only a pass that found the bundle lock taken answers this
+    assert!(busy.message.contains("busy sending files"), "{busy:?}");
+
+    second.shutdown().await;
+    first.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proof_old_set_up_at_the_moment() {
+    async fn sync_on(agent: &Ag, drive: &str) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled: true,
+            },
+        )
+        .await;
+    }
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    sync_on(&first.agent, &original.id).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/a.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    second.set_bundle_limit(1 << 20);
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+    // a head newer than the one B started from
+    write_file(&a, "/a2.txt", b"more from a").await;
+    eventually("A to publish its second file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a2.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    // While a lone file is on its way, the upload pass takes no other small file, so the three
+    // written meanwhile are queued together and make one grouped send. The holds match the
+    // bytes: the first PC sends in the background too, and must not be the one held.
+    let (lone, release_lone) = first.transport.hold_upload_of(b"alone");
+    write_file(&b, "/b0.txt", b"alone").await;
+    lone.notified().await;
+    write_file(&b, "/b1.txt", b"from b").await;
+    eventually("the pass to take b1", || async {
+        b.stats().unwrap().queue.uploading == 2
+    })
+    .await;
+    for path in ["/b2.txt", "/b3.txt"] {
+        write_file(&b, path, b"from b").await;
+    }
+    assert_eq!(b.stats().unwrap().queue.queued, 3);
+    let (reached, release) = first.transport.hold_upload_of(b"from bfrom bfrom b");
+    release_lone.send_replace(true);
+    reached.notified().await;
+    assert_eq!(b.stats().unwrap().queue.uploading, 3);
+    sync_on(&second, &adopted.id).await;
+
+    let busy = second
+        .handle(RequestBody::SnapshotNow {
+            drive: adopted.id.clone(),
+        })
+        .await;
+    release.send_replace(true);
+    let busy = busy.unwrap_err();
+    assert_ne!(busy.code, ErrorCode::Conflict, "{busy:?}");
+    // only a pass that found the bundle lock taken answers this
+    assert!(busy.message.contains("busy sending files"), "{busy:?}");
+
+    second.shutdown().await;
+    first.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proof_fixed_set_up_with_a_delay() {
+    async fn sync_on(agent: &Ag, drive: &str) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled: true,
+            },
+        )
+        .await;
+    }
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    sync_on(&first.agent, &original.id).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/a.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    second.set_bundle_limit(1 << 20);
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+    // a head newer than the one B started from
+    write_file(&a, "/a2.txt", b"more from a").await;
+    eventually("A to publish its second file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a2.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    // The three must make one grouped send. The upload pass takes a small file as soon as it is
+    // queued, even while another is on its way, so they are written with uploads paused and let
+    // go together. The hold matches the bytes: the first PC sends in the background too, and
+    // must not be the one held.
+    b.pause_all_uploads().unwrap();
+    write_file(&b, "/b1.txt", b"from b").await;
+    // many polls of the upload pass: paused, it must not take b1
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for path in ["/b2.txt", "/b3.txt"] {
+        write_file(&b, path, b"from b").await;
+    }
+    assert_eq!(b.stats().unwrap().queue.queued, 3);
+    let (reached, release) = first.transport.hold_upload_of(b"from bfrom bfrom b");
+    b.resume_all_uploads().unwrap();
+    reached.notified().await;
+    assert_eq!(b.stats().unwrap().queue.uploading, 3);
+    sync_on(&second, &adopted.id).await;
+
+    let busy = second
+        .handle(RequestBody::SnapshotNow {
+            drive: adopted.id.clone(),
+        })
+        .await;
+    release.send_replace(true);
+    let busy = busy.unwrap_err();
+    assert_ne!(busy.code, ErrorCode::Conflict, "{busy:?}");
+    // only a pass that found the bundle lock taken answers this
+    assert!(busy.message.contains("busy sending files"), "{busy:?}");
+
+    second.shutdown().await;
+    first.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn proof_sibling_package_with_a_claimed_file() {
+    let fx = fixture(fast(), true).await;
+    fx.agent.set_bundle_limit(1 << 20);
+    let drive = add(&fx.agent, "packages", "X:").await;
+    fx.transport.close_gate("save_file_part");
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/large.bin", &vec![1u8; (1 << 20) + 1]).await;
+    for i in 0..3 {
+        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+        if i == 0 {
+            eventually("the pass to take small-0", || async {
+                volume.stats().unwrap().queue.uploading == 2
+            })
+            .await;
+        }
+    }
+    let progress = || async {
+        let request = RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        };
+        match ok(&fx.agent, request).await {
+            ResponseBody::UploadProgress { mut drives } => drives.remove(0),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let listed = progress().await;
+    let names: Vec<_> = listed.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["large.bin"]);
+    assert_eq!(listed.omitted.files, 3);
+    let [pack] = &listed.packs[..] else {
+        panic!("{:?}", listed.packs);
+    };
+    assert_eq!(
+        (pack.number, pack.of, pack.files, pack.bytes),
+        (1, 1, 3, 12)
+    );
+
+    let page = ok(
+        &fx.agent,
+        RequestBody::UploadPackFiles {
+            drive: drive.id.clone(),
+            pack: pack.pack,
+            offset: 1,
+        },
+    )
+    .await;
+    let ResponseBody::UploadPackFiles { total, files, .. } = page else {
+        panic!("{page:?}");
+    };
+    assert_eq!(total, 3);
+    let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["small-1.txt", "small-2.txt"]);
+
+    let all = Some(drive.id.clone());
+    ok(
+        &fx.agent,
+        RequestBody::PauseAllUploads { drive: all.clone() },
+    )
+    .await;
+    assert_eq!(progress().await.packs[0].paused, 3);
+    let resume = RequestBody::ResumeUploadPack {
+        drive: drive.id.clone(),
+        pack: pack.pack,
+    };
+    ok(&fx.agent, resume).await;
+    assert_eq!(progress().await.packs[0].paused, 0);
+    ok(&fx.agent, RequestBody::CancelAllUploads { drive: all }).await;
+    let after = progress().await;
+    assert!(
+        after.packs.is_empty() && after.files.is_empty(),
+        "{after:?}"
+    );
+
+    fx.transport.open_gate("save_file_part");
+    fx.transport.open_gate("send_document");
+    fx.agent.shutdown().await;
+}
