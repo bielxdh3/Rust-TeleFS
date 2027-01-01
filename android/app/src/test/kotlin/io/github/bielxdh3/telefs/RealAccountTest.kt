@@ -233,6 +233,11 @@ internal class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     override fun deleteEverywhere(id: String, leftovers: DriveLeftovers, cancel: Cancellation) =
         takeOff("delete", id, leftovers)
 
+    /** Removals the app died in, which the registry still has to finish. */
+    var unfinished = listOf<String>()
+
+    override fun finishRemovals(leftovers: DriveLeftovers) = unfinished.forEach { takeOff("finish", it, leftovers) }
+
     private fun takeOff(how: String, id: String, leftovers: DriveLeftovers) {
         refusal?.let { throw BridgeException.Failed(it, null) }
         leftovers.remove(id)

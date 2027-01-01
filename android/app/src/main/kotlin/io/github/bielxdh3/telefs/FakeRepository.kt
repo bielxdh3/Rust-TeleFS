@@ -50,6 +50,9 @@ interface Repository {
     /** Whether other devices have drive [id] too. Asks Telegram: not for the main thread. */
     fun driveShared(id: Int): Boolean = false
 
+    /** Finishes the removals the app died in; [forget] is as in [removeDrive]. */
+    fun finishRemovals(forget: (String) -> Unit) = Unit
+
     /**
      * Takes drive [id] off this phone; Telegram keeps it. [forget] gets its key, once it is going,
      * to drop what the app keeps of it. Asks Telegram: not for the main thread.

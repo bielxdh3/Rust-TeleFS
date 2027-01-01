@@ -36,6 +36,11 @@ use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, BridgeError>;
 
 const LIST_VERSION: u32 = 1;
+/// A file of this name and a drive's id stands beside the list while the drive leaves the phone.
+const LEAVING: &str = "leaving-";
+/// What it holds when the channel is gone too.
+const DELETED: &str = "delete";
+const REMOVED: &str = "remove";
 const DEFAULT_READ_CACHE: u64 = 2 << 30;
 
 /// What the app reads from the phone before opening drives.
@@ -208,6 +213,8 @@ impl<T: Transport> Registry<T> {
         if drives.iter().any(|drive| drive.id == record.id) {
             return Err(ErrorCode::AlreadyExists.into());
         }
+        // Added again: a removal of it that failed is not to be finished later.
+        let _ = std::fs::remove_file(self.leaving_file(&record.id));
         drives.push(record);
         self.save(drives).map_err(|e| CoreError::Io(e).into())
     }
@@ -422,7 +429,7 @@ impl<T: Transport> Registry<T> {
         if holds && has_unconfirmed_local_data(&root)? {
             return Err(ErrorCode::Unsent.into());
         }
-        self.drop_local(id, forget)
+        self.drop_local(id, REMOVED, forget)
     }
 
     /// Delete the drive's channel, then everything of it here. There is no undo. Telegram first:
@@ -439,7 +446,45 @@ impl<T: Transport> Registry<T> {
         let gate = self.gate(id);
         let _turn = wait(cancellable(&token, gate.lock()))?;
         self.delete_channel(channel_of(&record), &token)?;
-        self.drop_local(id, forget)
+        self.drop_local(id, DELETED, forget)
+    }
+
+    /// Finish the removals the app died in: part of such a drive may be gone, so that it can no
+    /// longer be opened to be removed from its settings. Call it before the drives are listed.
+    pub fn finish_removals(&self, forget: &dyn Fn(&str) -> Result<()>) {
+        let Ok(files) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            // A name with a dot is what `write_atomic` was cut off writing.
+            let Some(id) = (name.to_str())
+                .and_then(|name| name.strip_prefix(LEAVING))
+                .filter(|id| !id.contains('.'))
+            else {
+                continue;
+            };
+            let gate = self.gate(id);
+            // Held: that removal is still running.
+            let Ok(_turn) = gate.try_lock() else {
+                continue;
+            };
+            let Ok(how) = std::fs::read_to_string(file.path()) else {
+                continue;
+            };
+            let root = self.folder(id).join("vol");
+            // Removing only from the phone failed, and the drive was used since: it stays.
+            if how != DELETED && matches!(has_unconfirmed_local_data(&root), Ok(true)) {
+                let _ = std::fs::remove_file(file.path());
+                continue;
+            }
+            // What fails stays marked, for the next start.
+            let _ = self.drop_local(id, &how, &|| forget(id));
+        }
+    }
+
+    fn leaving_file(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{LEAVING}{id}"))
     }
 
     fn delete_channel(&self, channel: ChannelRef, token: &CancellationToken) -> Result<()> {
@@ -459,7 +504,9 @@ impl<T: Transport> Registry<T> {
     }
 
     /// Stop the drive's uploads, close it and delete what is here. The caller holds its gate.
-    fn drop_local(&self, id: &str, forget: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn drop_local(&self, id: &str, how: &str, forget: &dyn Fn() -> Result<()>) -> Result<()> {
+        write_atomic(&self.dir, &format!("{LEAVING}{id}"), how.as_bytes())
+            .map_err(CoreError::Io)?;
         let closed = {
             let mut open = lock(&self.open);
             let closed = open.remove(id);
@@ -481,7 +528,10 @@ impl<T: Transport> Registry<T> {
         let _turn = lock(&self.list);
         let mut drives = self.drives()?;
         drives.retain(|drive| drive.id != id);
-        self.save(drives).map_err(|e| CoreError::Io(e).into())
+        self.save(drives).map_err(CoreError::Io)?;
+        // Left over, the next start only finds nothing more to do.
+        let _ = std::fs::remove_file(self.leaving_file(id));
+        Ok(())
     }
 
     fn folder(&self, id: &str) -> PathBuf {

@@ -81,6 +81,8 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         metered = Backend.metered,
         kept = Backend.kept,
         dropPartial = Backend.dropPartial,
+        // Counts the time the phone sleeps, which the sleep timer is about.
+        uptime = SystemClock::elapsedRealtime,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -217,12 +219,16 @@ class MainActivity : ComponentActivity() {
         viewModel.model.hasDefaultApp = { hasDefaultApp(app, it) }
         viewModel.model.onSignOut = {
             viewModel.ready = null
+            clearCopiedImage(app)
             deleteShares(app, 0)
         }
         viewModel.model.onDriveGone = {
             viewModel.ready = null
+            clearCopiedImage(app)
             deleteShares(app, 0)
         }
+        // Turning the phone comes through here: the copy on screen is not an old one.
+        viewModel.model.state.viewer?.parentFile?.setLastModified(System.currentTimeMillis())
         deleteShares(app, SHARE_KEPT_MS)
         val updater = viewModel.updater(this)
         setContent { App(viewModel.model, viewModel.state, lock, updater, ::ask) }

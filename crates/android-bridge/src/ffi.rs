@@ -882,6 +882,7 @@ trait DriveRegistryOps: Send + Sync {
         leftovers: &dyn DriveLeftovers,
         cancel: &runtime::Cancellation,
     ) -> Result<()>;
+    fn finish_removals(&self, leftovers: &dyn DriveLeftovers);
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
     fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation)
     -> Result<drives::DriveRecord>;
@@ -1007,6 +1008,10 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
         Ok(drives::Registry::delete_everywhere(
             self, id, &forget, cancel,
         )?)
+    }
+
+    fn finish_removals(&self, leftovers: &dyn DriveLeftovers) {
+        drives::Registry::finish_removals(self, &|id| forgetting(id, leftovers)())
     }
 
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>> {
@@ -1168,6 +1173,11 @@ impl DriveRegistry {
         cancel: Arc<Cancellation>,
     ) -> Result<()> {
         self.0.delete_everywhere(&id, leftovers.as_ref(), &cancel.0)
+    }
+
+    /// See `Registry::finish_removals`.
+    pub fn finish_removals(&self, leftovers: Arc<dyn DriveLeftovers>) {
+        self.0.finish_removals(leftovers.as_ref())
     }
 
     /// The drive channels of the signed-in account.
