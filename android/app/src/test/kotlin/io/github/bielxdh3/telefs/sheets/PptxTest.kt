@@ -109,4 +109,37 @@ class PptxTest {
         pptx(file, listOf("<a>".repeat(200) + "</a>".repeat(200)))
         assertThrows(Exception::class.java) { slides() }
     }
+
+    @Test
+    fun numberedListsKeepTheirKindAndStart() {
+        fun item(text: String, type: String, start: String = "") =
+            paragraph(text, """<a:pPr><a:buAutoNum type="$type"$start/></a:pPr>""")
+        pptx(
+            file,
+            listOf(
+                shape(item("a", "arabicPeriod", """ startAt="4"""") + item("b", "arabicPeriod", """ startAt="4"""")) +
+                    shape(item("c", "alphaLcParenR") + item("d", "alphaLcParenR")) +
+                    shape(item("e", "romanUcPeriod")) +
+                    shape(item("f", "arabicParenBoth")),
+            ),
+        )
+        val markers = slides().single().blocks.flatMap { block -> (block as TextBlock).paragraphs.map { it.marker } }
+        assertEquals(listOf("4.", "5.", "a)", "b)", "I.", "(1)"), markers)
+    }
+
+    @Test
+    fun rowsWithoutCellsAreNotKept() {
+        val cell = "<a:tc><a:txBody>${paragraph("a")}</a:txBody></a:tc>"
+        val rows = "<a:tr/>".repeat(10_000) + "<a:tr>$cell</a:tr>"
+        pptx(file, listOf("<p:graphicFrame><a:tbl>$rows</a:tbl></p:graphicFrame>"))
+        assertEquals(Table(listOf(listOf("a"))), slides().single().blocks.single())
+    }
+
+    // The pictures of a slide are decoded together: their number must have an end.
+    @Test
+    fun aSlideKeepsOnlySoManyPictures() {
+        val picture = """<p:pic><p:blipFill><a:blip r:embed="cat.png"/></p:blipFill></p:pic>"""
+        pptx(file, listOf(picture.repeat(200)), pictures = mapOf("cat.png" to "bytes"))
+        assertEquals(30, slides().single().blocks.size)
+    }
 }

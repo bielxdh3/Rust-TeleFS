@@ -2,12 +2,17 @@ package io.github.bielxdh3.telefs.ui
 
 import android.content.Intent
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -39,13 +44,13 @@ class DocxScreenTest {
     private val model = AppModel()
     private val handedOut = mutableListOf<File>()
 
-    private fun open(copy: File) {
+    private fun open(copy: File, show: (@Composable () -> Unit) -> Unit = { rule.setContent(it) }) {
         model.qrScanned()
         model.openDrive(model.state.drives.first().id)
         var state by mutableStateOf(model.state)
         model.onChange = { state = it }
         model.onShareReady = { handedOut += it }
-        rule.setContent { TeleFsTheme(false) { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } } }
+        show { TeleFsTheme(false) { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } } }
         rule.runOnUiThread {
             model.select(Tab.Files)
             val file = model.state.entries.first { !it.isFolder }
@@ -101,6 +106,19 @@ class DocxScreenTest {
         open(writeDocx(temp("long.docx"), (1..3000).joinToString("") { p("line $it") }))
         shows("line 1")
         rule.onNodeWithText("line 3000").assertDoesNotExist()
+    }
+
+    @Test
+    fun turningThePhoneKeepsThePlaceAndBackClosesTheDocument() {
+        val restoration = StateRestorationTester(rule)
+        open(writeDocx(temp("long.docx"), (1..3000).joinToString("") { p("line $it") }), restoration::setContent)
+        shows("line 1")
+        rule.onNode(hasScrollToIndexAction()).performScrollToIndex(2000)
+        restoration.emulateSavedInstanceStateRestore()
+        shows("line 2001")
+        rule.onNodeWithContentDescription("Back").performClick()
+        rule.waitForIdle()
+        assertNull(model.state.viewer)
     }
 
     @Test
