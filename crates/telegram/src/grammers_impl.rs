@@ -915,6 +915,8 @@ pub struct GrammersTransport {
     resent_upload_copies: AtomicU64,
     resend_tracker: UploadResendTracker,
     flood_waits: AtomicU64,
+    /// When the latest flood wait met outside the upload chunks ends.
+    noted_wait: Mutex<Option<std::time::Instant>>,
     chunk_permit_wait_ns: AtomicU64,
     chunk_permit_wait_count: AtomicU64,
     chunk_permit_wait_max_ns: AtomicU64,
@@ -956,6 +958,7 @@ impl GrammersTransport {
             resent_upload_copies: AtomicU64::new(0),
             resend_tracker: UploadResendTracker::default(),
             flood_waits: AtomicU64::new(0),
+            noted_wait: Mutex::new(None),
             chunk_permit_wait_ns: AtomicU64::new(0),
             chunk_permit_wait_count: AtomicU64::new(0),
             chunk_permit_wait_max_ns: AtomicU64::new(0),
@@ -1437,13 +1440,20 @@ impl Transport for GrammersTransport {
     }
 
     fn flood_wait_remaining(&self) -> Duration {
-        self.lanes
-            .pause_left(crate::lanes::now())
-            .unwrap_or_default()
+        let now = crate::lanes::now();
+        let noted = self.noted_wait.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = noted.map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
+        noted.max(self.lanes.pause_left(now).unwrap_or_default())
     }
 
-    fn note_flood_wait(&self) {
-        self.flood_waits.fetch_add(1, Ordering::Relaxed);
+    // not a pause of the upload lanes: chunks go on while publications wait
+    fn note_flood_wait(&self, wait: Duration) {
+        let now = crate::lanes::now();
+        let mut noted = self.noted_wait.lock().unwrap_or_else(|e| e.into_inner());
+        if noted.is_none_or(|until| until <= now) {
+            self.flood_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        *noted = (*noted).max(Some(now + wait));
     }
 
     fn upload_stats(&self) -> UploadTransportStats {
@@ -1474,10 +1484,7 @@ impl Transport for GrammersTransport {
             median_chunk_rtt,
             p95_chunk_rtt,
             flood_waits: self.flood_waits.load(Ordering::Relaxed),
-            flood_wait_remaining: self
-                .lanes
-                .pause_left(crate::lanes::now())
-                .unwrap_or_default(),
+            flood_wait_remaining: Transport::flood_wait_remaining(self),
             chunk_permit_wait_total: Duration::from_nanos(
                 self.chunk_permit_wait_ns.load(Ordering::Relaxed),
             ),

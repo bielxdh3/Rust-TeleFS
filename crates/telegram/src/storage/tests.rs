@@ -1679,7 +1679,11 @@ async fn publications_are_spaced_after_a_first_burst() {
     for _ in 0..20 {
         put(&s, &data(1000)).await;
     }
-    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
     for _ in 0..40 {
         put(&s, &data(1000)).await;
     }

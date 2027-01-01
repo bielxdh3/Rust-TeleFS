@@ -159,6 +159,7 @@ struct Inner<T> {
     chunk_progress: crate::lanes::Progress,
     /// When the latest flood wait answered to a request here ends.
     waiting_until: Mutex<Option<tokio::time::Instant>>,
+    pacer: Mutex<PublishPacer>,
     /// Bytes of upload chunks Telegram acknowledged, for the speed shown while parts are sent.
     uploaded_bytes: std::sync::atomic::AtomicU64,
     /// Data centers that already accept the account's copied authorization. Held across the
@@ -299,6 +300,71 @@ enum MessageSource {
     Dialog(i64),
 }
 
+/// Documents published at once before they are spaced: a small copy is not slowed.
+const PUBLISH_BURST: f64 = 20.0;
+/// The spacing after the burst. Telegram does not document a limit. A real account publishing
+/// about 3.4 documents a second was told to wait every few seconds, then for a quarter of an
+/// hour, so this stays well under it.
+const PUBLISH_GAP: Duration = Duration::from_millis(500);
+/// The spacing doubles on a flood wait, up to 20 a minute.
+const PUBLISH_GAP_MAX: Duration = Duration::from_secs(3);
+/// Without a flood wait for this long, the spacing is back to [`PUBLISH_GAP`].
+const PUBLISH_CALM: Duration = Duration::from_secs(600);
+
+/// When the next document may be published. Shared by every upload of this storage.
+struct PublishPacer {
+    tokens: f64,
+    refilled: tokio::time::Instant,
+    gap: Duration,
+    held_until: tokio::time::Instant,
+    flooded: Option<tokio::time::Instant>,
+}
+
+impl PublishPacer {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            tokens: PUBLISH_BURST,
+            refilled: now,
+            gap: PUBLISH_GAP,
+            held_until: now,
+            flooded: None,
+        }
+    }
+
+    /// Take a turn, or say how long until there may be one.
+    fn take(&mut self, now: tokio::time::Instant) -> Option<Duration> {
+        if self.held_until > now {
+            return Some(self.held_until - now);
+        }
+        if self.flooded.is_some_and(|at| now - at >= PUBLISH_CALM) {
+            self.flooded = None;
+            self.gap = PUBLISH_GAP;
+        }
+        let since = now.saturating_duration_since(self.refilled);
+        self.tokens =
+            (self.tokens + since.as_secs_f64() / self.gap.as_secs_f64()).min(PUBLISH_BURST);
+        self.refilled = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return None;
+        }
+        Some(self.gap.mul_f64(1.0 - self.tokens))
+    }
+
+    /// Telegram asked to wait: nobody publishes until then, and afterwards one at a time.
+    fn flood(&mut self, now: tokio::time::Instant, wait: Duration) {
+        // the publications already on their way are told about the same wait
+        if self.held_until <= now {
+            self.gap = (self.gap * 2).min(PUBLISH_GAP_MAX);
+        }
+        self.held_until = self.held_until.max(now + wait);
+        self.tokens = 1.0;
+        self.refilled = self.held_until;
+        self.flooded = Some(now);
+    }
+}
+
 #[derive(Default)]
 struct Retry {
     attempts: u32,
@@ -340,9 +406,15 @@ impl<T: Transport> Inner<T> {
             Action::Flood(secs) => {
                 let wait = Duration::from_secs(u64::from(secs));
                 st.floods += 1;
-                // the upload chunks count their own; a copy check is met only here
-                if op.starts_with("get_message") {
-                    self.t.note_flood_wait();
+                // the upload chunks count their own; these are met only here
+                if op.starts_with("get_message") || op == "publish" {
+                    self.t.note_flood_wait(wait);
+                }
+                if op == "publish" {
+                    self.pacer
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .flood(tokio::time::Instant::now(), wait);
                 }
                 {
                     let until = tokio::time::Instant::now() + wait;
@@ -521,6 +593,21 @@ impl<T: Transport> Inner<T> {
         Err(transient("cancelled"))
     }
 
+    /// Wait for a turn to publish; cancellation is left to the caller to notice.
+    async fn publish_turn(&self) {
+        loop {
+            let wait = self
+                .pacer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(tokio::time::Instant::now());
+            let Some(wait) = wait else { return };
+            if self.sleep(wait, true).await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Once a publish request is dispatched, wait for its result and retry with the same
     /// Telegram random_id so a lost response cannot turn into a second document.
     async fn publish<F, Fut>(
@@ -540,6 +627,8 @@ impl<T: Transport> Inner<T> {
         let marker = expect.marker;
         let mut st = Retry::default();
         loop {
+            // outside the attempt: waiting for a turn is neither a timeout nor active time
+            self.publish_turn().await;
             if self.cancel.is_cancelled() {
                 return self.settle_cancelled(channel, expect).await;
             }
@@ -853,6 +942,7 @@ impl<T: Transport> TelegramStorage<T> {
                 cancel,
                 chunk_progress: crate::lanes::Progress::default(),
                 waiting_until: Mutex::default(),
+                pacer: Mutex::new(PublishPacer::new()),
                 uploaded_bytes: Default::default(),
                 dc_auth: tokio::sync::Mutex::new(HashSet::new()),
             }),
