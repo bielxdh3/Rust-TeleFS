@@ -89,7 +89,7 @@ pub fn storage_config(config: &VolumeConfig) -> StorageConfig {
     StorageConfig {
         upload_parallelism: UPLOAD_PARALLELISM,
         upload_ram_budget: config.ram_budget.clone(),
-        speed_limits: Some(crate::speed::limits()),
+        speed_limits: Some(crate::speed::limits()).map(|_| Default::default()),
         ..StorageConfig::default()
     }
 }
