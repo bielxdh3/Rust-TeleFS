@@ -234,3 +234,215 @@ fn a_removed_password_takes_the_recovery_offer_with_it() {
     r.event(Event::Drive(removed(DriveState::Stopped)));
     assert_eq!(r.m().offered_recovery("d1"), None);
 }
+
+#[test]
+fn the_removal_is_asked_only_of_a_mounted_drive() {
+    for state in [DriveState::Stopped, DriveState::Locked, DriveState::Error] {
+        let mut r = Rig::logged_in(vec![encrypted(state)]);
+        r.act(Action::AskRemovePassword("d1".into()));
+        assert_eq!(r.m().dialog, None, "{state:?}");
+    }
+}
+
+#[test]
+fn a_drive_unmounted_meanwhile_says_to_mount_it() {
+    use crate::i18n::{Lang, set_lang};
+    for (lang, text) in [
+        (
+            Lang::EnUs,
+            "The drive is not mounted. Mount it, then try again.",
+        ),
+        (
+            Lang::PtBr,
+            "O drive não está montado. Monte o drive e tente de novo.",
+        ),
+    ] {
+        set_lang(lang);
+        let mut r = sending();
+        r.reply(
+            is_removal,
+            server(ErrorCode::Conflict, "the drive is not mounted"),
+        );
+        assert_eq!(shown(&r).1.as_deref(), Some(text));
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn mounting_from_the_removal_dialog_keeps_it_open() {
+    let mut r = sending();
+    r.reply(
+        is_removal,
+        server(ErrorCode::Conflict, "the drive is not mounted"),
+    );
+    list(&mut r, vec![encrypted(DriveState::Stopped)]);
+    r.mark();
+    r.act(Action::Mount("d1".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::Mount { drive: "d1".into() }]
+    );
+    assert_eq!(shown(&r), (String::new(), None));
+}
+
+/// A backup that cannot be published answers with the text the backup itself uses.
+#[test]
+fn a_removal_that_cannot_publish_says_why_in_both_languages() {
+    use crate::i18n::{Lang, set_lang};
+    use telefs_ipc::protocol::BACKUP_POSTPONED;
+    let moved =
+        "remote snapshot head 7 changed; the local catalog was kept as a conflict copy at C:/x.db";
+    for (lang, raw, text) in [
+        (Lang::EnUs, BACKUP_POSTPONED, BACKUP_POSTPONED),
+        (
+            Lang::PtBr,
+            BACKUP_POSTPONED,
+            "backup adiado até as alterações deste PC serem enviadas e informadas aos outros PCs; confira em Envios se há arquivos pausados ou com falha",
+        ),
+        (
+            Lang::EnUs,
+            moved,
+            "Remote snapshot head 7 changed; the local catalog was kept as a conflict copy at C:/x.db",
+        ),
+        (
+            Lang::PtBr,
+            moved,
+            "O cabeçalho remoto do instantâneo 7 mudou; o catálogo local foi preservado como cópia de conflito em C:/x.db",
+        ),
+    ] {
+        set_lang(lang);
+        let mut r = sending();
+        r.reply(is_removal, server(ErrorCode::Conflict, raw));
+        assert_eq!(shown(&r).1.as_deref(), Some(text));
+        assert_eq!(r.take_sent(), vec![RequestBody::ListDrives]);
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn an_older_agent_says_to_restart() {
+    let mut r = sending();
+    r.reply(is_removal, server(ErrorCode::BadRequest, "unknown request"));
+    assert_eq!(
+        shown(&r).1.as_deref(),
+        Some("The running TeleFS is older than this window. Restart TeleFS and try again.")
+    );
+}
+
+#[test]
+fn a_recovery_key_on_screen_goes_with_the_password() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Mounted)]);
+    r.c.model.dialog = Some(Dialog::RecoveryKey {
+        drive: "d1".into(),
+        key: Secret::new("AAAA-BBBB"),
+        written: false,
+    });
+    r.event(Event::Drive(removed(DriveState::Mounted)));
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(said(&r, REMOVED), 1);
+}
+
+/// A window that has not heard of the removal yet gets one of these two refusals.
+#[test]
+fn a_refusal_that_says_the_password_is_gone_reads_the_drive() {
+    use telefs_ipc::protocol::{NO_PASSWORD, PASSWORD_REMOVED};
+    let change: fn(&mut Rig) = |r| {
+        r.act(Action::AskChangePassword("d1".into()));
+        let Some(Dialog::ChangePassword {
+            old, new, confirm, ..
+        }) = &mut r.c.model.dialog
+        else {
+            panic!()
+        };
+        *old = SecretText("old password".into());
+        *new = SecretText("new password".into());
+        *confirm = SecretText("new password".into());
+        r.act(Action::SubmitChangePassword);
+    };
+    let recovery: fn(&mut Rig) = |r| {
+        r.act(Action::AskRecovery("d1".into()));
+        let held = RequestBody::GetRecovery { drive: "d1".into() };
+        r.reply(
+            |b| *b == held,
+            recovery_reply(recovery_of(false, false, false), None),
+        );
+        let Some(Dialog::Recovery { password, .. }) = &mut r.c.model.dialog else {
+            panic!()
+        };
+        *password = SecretText("the password".into());
+        r.mark();
+        r.act(Action::SubmitRecovery(RecoveryChange::NewKey));
+    };
+    let turn_off: fn(&mut Rig) = |r| {
+        r.act(Action::AskDisableEncryption("d1".into()));
+        r.act(Action::ConfirmDisableEncryption);
+    };
+    let delete_files: fn(&mut Rig) = |r| {
+        r.act(Action::AskDisableEncryption("d1".into()));
+        r.act(Action::ConfirmRemoveEncryptedFiles);
+    };
+    let recover: fn(&mut Rig) = |r| {
+        r.act(Action::AskUnlock("d1".into()));
+        let held = RequestBody::GetRecovery { drive: "d1".into() };
+        r.reply(
+            |b| *b == held,
+            recovery_reply(recovery_of(true, false, false), None),
+        );
+        r.act(Action::AskRecover("d1".into()));
+        let Some(Dialog::Recover {
+            key, new, confirm, ..
+        }) = &mut r.c.model.dialog
+        else {
+            panic!()
+        };
+        *key = SecretText("the key".into());
+        *new = SecretText("new password".into());
+        *confirm = SecretText("new password".into());
+        r.mark();
+        r.act(Action::SubmitRecover);
+    };
+    for (send, refusal, state) in [
+        (change, NO_PASSWORD, DriveState::Mounted),
+        (recovery, NO_PASSWORD, DriveState::Mounted),
+        (recover, NO_PASSWORD, DriveState::Locked),
+        (turn_off, PASSWORD_REMOVED, DriveState::Mounted),
+        (delete_files, PASSWORD_REMOVED, DriveState::Mounted),
+    ] {
+        let mut r = Rig::logged_in(vec![encrypted(state)]);
+        send(&mut r);
+        let sent = r.take_sent();
+        let request = sent.last().expect("nothing sent").clone();
+        r.reply(|b| *b == request, server(ErrorCode::Conflict, refusal));
+        assert!(
+            r.take_sent().contains(&RequestBody::ListDrives),
+            "{request:?}"
+        );
+        list(&mut r, vec![removed(DriveState::Mounted)]);
+        assert_eq!(r.m().dialog, None, "{request:?}");
+        assert_eq!(said(&r, REMOVED), 1, "{request:?}");
+    }
+}
+
+#[test]
+fn settings_left_open_across_a_removal_do_not_ask_to_remember_the_password() {
+    let mut r = Rig::logged_in(vec![encrypted(DriveState::Mounted)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings {
+        remember_password, ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    *remember_password = true;
+    r.event(Event::Drive(removed(DriveState::Mounted)));
+    r.mark();
+    r.act(Action::SubmitDriveSettings);
+    let sent = r.take_sent();
+    assert!(!sent.is_empty(), "the rest of the settings is saved");
+    assert!(
+        !sent
+            .iter()
+            .any(|b| matches!(b, RequestBody::SetRememberPassword { .. })),
+        "{sent:?}"
+    );
+}
