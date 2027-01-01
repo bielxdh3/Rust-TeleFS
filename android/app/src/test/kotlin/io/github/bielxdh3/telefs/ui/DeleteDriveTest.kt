@@ -80,7 +80,7 @@ private class Sends(var all: List<SavedSend>) : SendStore {
     override fun open(source: String): Int = throw java.io.IOException("no file")
 }
 
-private class Choices(override var folders: List<BackupFolder>) : BackupStore {
+private class Picks(override var folders: List<BackupFolder>) : BackupStore {
     override fun sent(folder: BackupFolder, path: String): String? = null
 
     override fun mark(folder: BackupFolder, path: String, stamp: String) = Unit
@@ -119,7 +119,7 @@ class DeleteDriveTest {
     private val copies = Copies()
     private val marks = MemoryMarks()
     private val sends = Sends(emptyList())
-    private val backups = Choices(listOf(BackupFolder("a", "tree-a", "A"), BackupFolder("b", "tree-b", "B")))
+    private val backups = Picks(listOf(BackupFolder("a", "tree-a", "A"), BackupFolder("b", "tree-b", "B")))
     private val keys by lazy { DriveKeys(dir.root) }
 
     private fun show(model: AppModel) {
@@ -143,7 +143,7 @@ class DeleteDriveTest {
         registry.records += DriveRecord("b", "Beta", 3L, 4L, false)
         for (id in listOf("a", "b")) {
             keys.save(id, byteArrayOf(1))
-            secrets.put("password:$id", byteArrayOf(1))
+            secrets.put("password:$id", "segredo".toByteArray())
         }
         marks.stars = listOf("a/1", "b/1")
         marks.kept = listOf("a/2", "b/2")
@@ -258,14 +258,14 @@ class DeleteDriveTest {
 
             override fun driveShared(id: Int) = true
         })
-        tap("Delete from Telegram")
+        rule.onNodeWithText("Delete from Telegram").performScrollTo().performClick()
         rule.onNodeWithText("on every device", substring = true).assertExists()
     }
 
     @Test
     fun aDriveOfThisPhoneAloneDoesNotSpeakOfOtherDevices() {
         demo()
-        tap("Delete from Telegram")
+        rule.onNodeWithText("Delete from Telegram").performScrollTo().performClick()
         rule.onNodeWithText("There is no undo", substring = true).assertExists()
         rule.onNodeWithText("on every device", substring = true).assertDoesNotExist()
     }

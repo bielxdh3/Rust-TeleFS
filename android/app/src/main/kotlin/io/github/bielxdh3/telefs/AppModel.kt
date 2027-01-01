@@ -57,6 +57,9 @@ enum class DriveNote { SearchFailed, NotReady, AddFailed }
 
 class DriveNotReady : Exception()
 
+/** Why the open drive was not removed or deleted. */
+enum class RemoveNote { Unsent, Unreachable, Busy, Failed }
+
 enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed, OpenFailed, KeepFailed }
 
 /** How long before the sign-in code can be asked for again, in seconds. */
@@ -195,6 +198,9 @@ data class AppState(
     val addNote: DriveNote? = null,
     val searchFailed: Boolean = false,
     val renameFailed: Boolean = false,
+    /** The open drive is being removed or deleted. */
+    val removing: Boolean = false,
+    val removeNote: RemoveNote? = null,
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
@@ -372,7 +378,7 @@ class AppModel(
 
     private fun send(id: Int, into: Destination, open: () -> Int) {
         val send = sending[id] ?: return
-        if (send.cancel != null) return
+        if (send.cancel != null || send.saved.drive == leaving) return
         if (send.saved.stopped) {
             send.saved = send.saved.copy(stopped = false)
             keepSend(send.saved)
@@ -1135,6 +1141,111 @@ class AppModel(
         }
     }
 
+    /** The key of the drive being removed or deleted: nothing of it starts meanwhile. */
+    private var leaving: String? = null
+
+    /** Share copies and what else the activity holds of a drive that is gone. */
+    var onDriveGone: () -> Unit = {}
+
+    /** Whether other devices have the open drive; when that cannot be known, they may. */
+    suspend fun driveShared(): Boolean {
+        val id = state.drive?.id ?: return true
+        return withContext(io) { runCatching { repository.driveShared(id) }.getOrDefault(true) }
+    }
+
+    /** Takes the open drive off this phone; Telegram keeps it. */
+    fun removeDrive() = takeDown(everywhere = false)
+
+    /** Deletes the open drive from Telegram and from this phone. There is no undo. */
+    fun deleteDrive() = takeDown(everywhere = true)
+
+    private fun takeDown(everywhere: Boolean) {
+        val drive = state.drive ?: return
+        if (state.screen != Screen.Main || state.removing) return
+        fun say(note: RemoveNote) = set(state.copy(removing = false, removeNote = note))
+        // A copy still being written would land after the drive's data was dropped.
+        if (asking || backingUp || state.keeping != null) return say(RemoveNote.Busy)
+        val key = repository.driveKey(drive)
+        if (!everywhere && key != null && sends.load().any { it.drive == key }) return say(RemoveNote.Unsent)
+        asking = true
+        leaving = key
+        // Stopped, not cancelled: if Telegram refuses, they go on from where they were.
+        for ((id, send) in sending) {
+            val cancel = send.cancel ?: continue
+            if (send.saved.drive != key) continue
+            paused[id] = cancel
+            cancel.pause()
+        }
+        set(state.copy(removing = true, removeNote = null))
+        val mine = session0
+        scope.launch {
+            val result = attempt {
+                if (everywhere) {
+                    repository.deleteDrive(drive.id, ::dropDriveData)
+                } else {
+                    repository.removeDrive(drive.id, ::dropDriveData)
+                }
+            }
+            asking = false
+            leaving = null
+            if (session0 !== mine) return@launch
+            result.fold(
+                { left(key) },
+                { failure ->
+                    say(
+                        when ((failure as? BridgeException.Failed)?.code) {
+                            "unsent" -> RemoveNote.Unsent
+                            "network_timeout", "network_transient" -> RemoveNote.Unreachable
+                            else -> RemoveNote.Failed
+                        },
+                    )
+                    resumeInterrupted()
+                },
+            )
+        }
+    }
+
+    /** What the app keeps of drive [key] outside the bridge: called while it is being removed. */
+    private fun dropDriveData(key: String) {
+        sends.save(sends.load().filterNot { it.drive == key })
+        backups.forget(key)
+        fun others(all: List<String>) = all.filterNot { it.startsWith("$key/") }
+        marks.stars = others(marks.stars)
+        marks.opened = others(marks.opened)
+        marks.folders = others(marks.folders)
+        marks.kept = others(marks.kept)
+        marks.left = others(marks.left)
+        kept.clear(key)
+        onDriveGone()
+    }
+
+    /** The open drive is gone: back to the list of those that are left. */
+    private fun left(key: String?) {
+        if (key != null) sending.values.removeAll { it.saved.drive == key }
+        picked.removeAll { it.startsWith("$key/") }
+        // A drive's number is its place in the list, which the later ones now take over.
+        thumbnails.evictAll()
+        pictureless.evictAll()
+        catalogs.clear()
+        listed.clear()
+        watched.clear()
+        place = null
+        preparing = null
+        opening = null
+        set(
+            state.copy(
+                screen = Screen.Drives, drives = repository.drives, drive = null, switchingFrom = null,
+                entries = emptyList(), folderId = null, fileId = null, viewer = null, query = "",
+                selected = emptySet(), uploads = emptyList(), cancelId = null, cancelled = null, trash = null,
+                backupFolders = emptyList(), backupUnreadable = emptySet(), stars = emptyList(),
+                keptFolders = emptyList(), unkept = emptySet(), opened = emptyList(), tab = Tab.Home,
+                removing = false, removeNote = null, passwordNote = null, renameFailed = false, readOnly = false,
+            ),
+        )
+        onUploadAction(false)
+        discover()
+    }
+
     private val thumbnails = object : android.util.LruCache<List<Any?>, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: List<Any?>, value: Bitmap) = value.byteCount
     }
@@ -1690,7 +1801,7 @@ class AppModel(
         scope.launch { attempt { newCancellation().use { login.logOut(it) } } }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
+    fun select(tab: Tab) = set(state.copy(tab = tab, removeNote = null, selected = emptySet(), fromGallery = false, viewer = null, askingSignOut = false, trash = null, emptyingTrash = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = "", selected = emptySet()))
 

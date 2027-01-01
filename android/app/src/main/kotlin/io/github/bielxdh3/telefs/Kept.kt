@@ -96,4 +96,8 @@ class KeptStore(
     override fun clear() {
         dir.deleteRecursively()
     }
+
+    override fun clear(drive: String) {
+        File(dir, drive).deleteRecursively()
+    }
 }

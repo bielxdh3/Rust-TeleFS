@@ -324,4 +324,20 @@
     <string name="keep_folder_failed">Some files could not be kept on the phone.</string>
     <string name="remove_download_named">Remove %1$s from the list</string>
     <string name="code_resent">Code sent again.</string>
+    <string name="drive_remove">Remove from this phone</string>
+    <string name="drive_remove_title">Remove from this phone?</string>
+    <string name="drive_remove_text">%1$s stays on Telegram and can be added again.</string>
+    <string name="drive_remove_confirm">Remove</string>
+    <string name="drive_delete">Delete from Telegram</string>
+    <string name="drive_delete_title">Delete “%1$s”?</string>
+    <string name="drive_delete_text">This erases the drive and all its files. There is no undo.</string>
+    <string name="drive_delete_shared">This erases the drive and all its files on every device. There is no undo.</string>
+    <string name="drive_delete_name">Type the drive\’s name</string>
+    <string name="drive_delete_confirm">Delete drive</string>
+    <string name="drive_delete_wait">Delete drive (%1$d)</string>
+    <string name="drive_removing">Removing…</string>
+    <string name="drive_remove_unsent">Some files have not reached Telegram yet. Nothing was removed.</string>
+    <string name="drive_remove_offline">Telegram could not be reached. Nothing was removed.</string>
+    <string name="drive_remove_busy">Wait for the files being copied to finish, then try again.</string>
+    <string name="drive_remove_failed">That did not finish. Try again.</string>
 </resources>

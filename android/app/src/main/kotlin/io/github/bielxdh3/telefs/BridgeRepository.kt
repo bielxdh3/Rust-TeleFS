@@ -13,6 +13,7 @@ import uniffi.telefs_android_bridge.BridgeException
 import uniffi.telefs_android_bridge.Cancellation
 import uniffi.telefs_android_bridge.Drive as RemoteDrive
 import uniffi.telefs_android_bridge.DriveKeyStore
+import uniffi.telefs_android_bridge.DriveLeftovers
 import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.Node
@@ -53,7 +54,10 @@ class BridgeRepository(
     /** Counts the opens asked for: a slow one that a newer one passed is dropped. */
     private val asked = AtomicInteger()
 
-    /** The list only grows, so a drive's place in it names it. */
+    /**
+     * A drive's place in the list names it. Removing one moves the later ones up, so whatever was
+     * read by place is read again.
+     */
     private fun listed(index: Int, record: DriveRecord) = Drive(index + 1, record.name, record.encrypted)
 
     override val drives: List<Drive> get() = registry.drives().mapIndexed(::listed)
@@ -61,6 +65,32 @@ class BridgeRepository(
     private fun added(record: DriveRecord) = drives[registry.drives().indexOfFirst { it.id == record.id }]
 
     override fun discover() = Cancellation().use { registry.discover(it) }
+
+    override fun driveShared(id: Int): Boolean =
+        Cancellation().use { registry.shared(registry.drives()[id - 1].id, it) }
+
+    override fun removeDrive(id: Int, forget: (String) -> Unit) = takeOff(id, forget, registry::removeFromPhone)
+
+    override fun deleteDrive(id: Int, forget: (String) -> Unit) = takeOff(id, forget, registry::deleteEverywhere)
+
+    private fun takeOff(id: Int, forget: (String) -> Unit, how: (String, DriveLeftovers, Cancellation) -> Unit) {
+        val record = registry.drives()[id - 1].id
+        val leftovers = object : DriveLeftovers {
+            override fun remove(driveId: String) = try {
+                // Closed first, with any opening of it still on its way.
+                if (claim() == driveId) close()
+                passwords?.remove(driveId)
+                (keys as? DriveKeys)?.remove(driveId)
+                forget(driveId)
+            } catch (_: Exception) {
+                // The bridge takes only its own error from a callback.
+                throw StoreException.Failed()
+            }
+        }
+        Cancellation().use { how(record, leftovers, it) }
+        // Other apps list the drives: once more, now that it is off the list.
+        onOpen(open)
+    }
 
     override fun adopt(channelId: Long): Drive = try {
         added(Cancellation().use { registry.adopt(channelId, it) })
@@ -390,6 +420,12 @@ class DriveKeys(private val dir: File) : DriveKeyStore {
             it.fd.sync()
         }
         if (!aside.renameTo(File(dir, driveId))) throw IOException("rename")
+    }
+
+    fun remove(driveId: String) {
+        for (file in listOf(File(dir, driveId), File(dir, "$driveId.new"))) {
+            if (!file.delete() && file.exists()) throw IOException("delete")
+        }
     }
 
     /** The bridge takes only its own error from a callback. */
