@@ -8660,14 +8660,12 @@ async fn next_drive(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Dri
     .expect("the drive's state is sent")
 }
 
-/// The setting the window saves turns grouping on for drives mounted afterwards.
+/// Grouping is on for someone who never touched the setting. Turned off, it stays off after the
+/// agent restarts.
 #[tokio::test]
-async fn the_saved_setting_groups_small_files_from_the_next_mount() {
+async fn small_files_are_grouped_until_turned_off_also_after_a_restart() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "small files", "X:").await;
-    // saved while the agent runs: the next mount reads it
-    std::fs::create_dir_all(fx.paths.root()).unwrap();
-    std::fs::write(fx.paths.root().join("group-small-files"), []).unwrap();
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     for i in 0..20 {
@@ -8679,10 +8677,27 @@ async fn the_saved_setting_groups_small_files_from_the_next_mount() {
         .await;
     }
     settled(&fx.agent, &drive.id).await;
-
     let sends = fx.transport.calls("send_document");
     assert!(sends <= 3, "{sends} documents were sent for 20 small files");
+
+    // what the window saves when the switch is turned off
+    std::fs::write(fx.paths.root().join("group-small-files-off"), []).unwrap();
     fx.agent.shutdown().await;
+    let (restarted, mounter) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    for i in 0..10 {
+        write_file(
+            &volume,
+            &format!("/alone-{i}.txt"),
+            format!("alone {i}").as_bytes(),
+        )
+        .await;
+    }
+    settled(&restarted, &drive.id).await;
+    assert_eq!(fx.transport.calls("send_document") - sends, 10);
+    restarted.shutdown().await;
 }
 
 /// Regression: the setting was read only at a mount. Turned on or off, it reaches a mounted drive
@@ -8691,7 +8706,10 @@ async fn the_saved_setting_groups_small_files_from_the_next_mount() {
 async fn turning_grouping_on_or_off_reaches_a_mounted_drive_at_once() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "small files", "X:").await;
-    let setting = fx.paths.root().join("group-small-files");
+    // present while the switch is off
+    let off = fx.paths.root().join("group-small-files-off");
+    std::fs::create_dir_all(fx.paths.root()).unwrap();
+    std::fs::write(&off, []).unwrap();
     fx.transport.close_gate("send_document");
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -8716,9 +8734,9 @@ async fn turning_grouping_on_or_off_reaches_a_mounted_drive_at_once() {
             other => panic!("{other:?}"),
         }
     };
-    assert!(packages().await.is_empty(), "grouping is off by default");
+    assert!(packages().await.is_empty(), "grouping is turned off");
 
-    std::fs::write(&setting, []).unwrap();
+    std::fs::remove_file(&off).unwrap();
     eventually("the upload list to show packages", || async {
         !packages().await.is_empty()
     })
@@ -8728,7 +8746,7 @@ async fn turning_grouping_on_or_off_reaches_a_mounted_drive_at_once() {
     let sends = fx.transport.calls("send_document");
     assert!(sends < 20, "{sends} documents were sent for 40 small files");
 
-    std::fs::remove_file(&setting).unwrap();
+    std::fs::write(&off, []).unwrap();
     eventually("grouping to stop", || async { volume.bundle_limit() == 0 }).await;
     assert!(packages().await.is_empty());
     for i in 0..10 {
@@ -8753,7 +8771,6 @@ async fn an_unmount_does_not_wait_for_a_group_to_fill() {
     )
     .await;
     let drive = add(&fx.agent, "Grouped unmount", "X:").await;
-    std::fs::write(fx.paths.root().join("group-small-files"), []).unwrap();
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     let data = vec![0x58; 64 << 10];

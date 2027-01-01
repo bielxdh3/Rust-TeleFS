@@ -521,17 +521,17 @@ mod tests {
     }
 
     #[test]
-    fn grouping_small_files_is_off_until_chosen_and_survives_a_restart() {
+    fn grouping_small_files_is_on_until_turned_off_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
-        assert!(!file.group_small_files());
-        file.set_group_small_files(false).unwrap();
-
+        assert!(file.group_small_files());
         file.set_group_small_files(true).unwrap();
+
+        file.set_group_small_files(false).unwrap();
         file.save(&UiPrefs::default()).unwrap();
 
-        assert!(PrefsFile::new(file.path()).group_small_files());
-        file.set_group_small_files(false).unwrap();
-        assert!(!file.group_small_files());
+        assert!(!PrefsFile::new(file.path()).group_small_files());
+        file.set_group_small_files(true).unwrap();
+        assert!(file.group_small_files());
     }
 }
