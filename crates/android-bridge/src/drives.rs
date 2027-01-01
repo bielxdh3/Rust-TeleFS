@@ -519,7 +519,7 @@ impl<T: Transport> Registry<T> {
             wait(opened.volume.stop_part_uploads(Duration::ZERO));
         }
         forget()?;
-        match std::fs::remove_dir_all(self.folder(id)) {
+        match std::fs::remove_dir_all(self.dir.join("drives")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(CoreError::Io(e).into());
             }

@@ -27,7 +27,7 @@ impl Default for SpeedLimit {
 impl SpeedLimit {
     /// The rate to hold transfers to; 0 is no limit.
     pub fn rate(self) -> u64 {
-        if self.on { self.bytes_per_sec } else { 0 }
+        self.bytes_per_sec
     }
 }
 

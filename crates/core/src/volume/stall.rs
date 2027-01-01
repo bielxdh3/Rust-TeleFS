@@ -41,7 +41,7 @@ pub(super) fn within<T>(
     attempt: Option<Arc<Attempt>>,
     work: impl Future<Output = T>,
 ) -> impl Future<Output = T> {
-    // boxed here and in `unless_stalled`, so that no layer holds the upload itself inline
+    // boxed for the same reason as in `unless_stalled`
     let work = Box::pin(work);
     async move {
         match attempt {
@@ -113,13 +113,17 @@ impl<S: RemoteStorage> Volume<S> {
         &self,
         work: impl Future<Output = T>,
     ) -> impl Future<Output = Option<T>> {
-        let attempt = Arc::<Attempt>::default();
-        let mut work = Box::pin(ATTEMPT.scope(attempt.clone(), work));
+        // boxed before the state machine: held by value it is in there twice, and an upload is
+        // large enough for that to overflow a 2 MiB thread stack
+        let work = Box::pin(work);
         async move {
+            let attempt = Arc::<Attempt>::default();
+            let work = ATTEMPT.scope(attempt.clone(), work);
+            tokio::pin!(work);
             let mark = || {
                 let others = match attempt.on_wire.load(Ordering::Relaxed) {
-                    0 => self.inner.moved.load(Ordering::Relaxed),
-                    _ => 0,
+                    u64::MAX => 0,
+                    _ => self.inner.moved.load(Ordering::Relaxed),
                 };
                 (attempt.moved.load(Ordering::Relaxed), others)
             };

@@ -3644,11 +3644,7 @@ impl Model {
                 }
             }
             // an older agent refuses the request, and then there is nothing to show
-            (Pending::SpeedLimits, r) => {
-                if let Ok(ResponseBody::SpeedLimits { limits }) = r {
-                    self.set_speed(Some(limits));
-                }
-            }
+            (Pending::SpeedLimits, _) => {}
             (Pending::SetSpeedLimits, r) => {
                 if let Err(e) = r {
                     self.toast(ToastKind::Error, e.message().to_owned());

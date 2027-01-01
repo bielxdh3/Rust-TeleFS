@@ -46,7 +46,7 @@ impl ProxyForm {
             return Ok(());
         }
         // a link or a URL: tg://proxy, https://t.me/proxy?..., http://...
-        if host.contains(['/', '?']) {
+        if host.contains(['\\', '|']) {
             return Err(
                 "Only a SOCKS5 proxy works. MTProto (tg://proxy) and HTTP proxies are not supported.",
             );
