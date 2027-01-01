@@ -99,7 +99,7 @@ class RecoveryModel(
         }
         busy = true
         note = null
-        ask({ repository.recover(drive, given, newPassword) }) { result ->
+        ask({ repository.recover(drive, given, newPassword); Unit }) { result ->
             busy = false
             result.fold(
                 { done() },
@@ -107,6 +107,8 @@ class RecoveryModel(
             )
         }
     }
+
+    fun cancel() = Unit
 
     fun written() {
         key = null

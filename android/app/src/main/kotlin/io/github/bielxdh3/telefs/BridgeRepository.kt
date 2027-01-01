@@ -45,6 +45,9 @@ class BridgeRepository(
     /** Whether the recycle bin's folder shows among the files; the bin itself is there either way. */
     private val showsTrashFolder: () -> Boolean = { true },
     private val kept: KeptStore? = null,
+    /** What a trusted phone keeps to set a new password; null offers no recovery. */
+    private val recoverySecrets: AndroidSecretStore? = null,
+    private val cancellations: () -> Cancellation = { Cancellation() },
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
