@@ -2902,6 +2902,47 @@ async fn a_deleted_message_is_forgotten_by_the_copy_checks() {
     assert!(v.check_copies(&refs).await[0].is_err());
 }
 
+/// Regression: reading copies, which add nothing to send, used up the time a group has to fill,
+/// so the new files queued among them went out in several small packs.
+#[tokio::test]
+async fn copies_do_not_use_up_the_time_a_group_has_to_fill() {
+    let mut fx = Fx::new(1 << 30);
+    fx.cfg.part_size = 32 * MIB;
+    let v = fx.open("boot");
+    v.set_bundle_limit(512);
+    v.inner
+        .bundle_gather_ms
+        .store(600_000, std::sync::atomic::Ordering::SeqCst);
+    let add = async |path: String, n: usize| {
+        let h = put(&v, &path, format!("{n:>100}").as_bytes()).await;
+        v.close(h).unwrap();
+    };
+    for i in 0..30 {
+        add(format!("/old{i}"), i).await;
+    }
+    upload_all(&v).await;
+    let before = fx.storage.calls(Op::Put);
+    add("/new0".into(), 100).await;
+    add("/new1".into(), 101).await;
+    for i in 0..30 {
+        add(format!("/again{i}"), i).await;
+    }
+    add("/new2".into(), 102).await;
+    add("/new3".into(), 103).await;
+    v.inner
+        .bundle_gather_ms
+        .store(2000, std::sync::atomic::Ordering::SeqCst);
+    v.set_hook(|point| {
+        if point == "bundle.member" {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    upload_all(&v).await;
+
+    assert_eq!(fx.storage.calls(Op::Put) - before, 1);
+}
+
 /// Write and close `n` distinct small files named `prefix{i}`, numbered from `first`.
 async fn small_files(v: &Vol, prefix: &str, first: usize, n: usize) {
     for i in first..first + n {
