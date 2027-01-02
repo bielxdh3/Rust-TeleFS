@@ -15,7 +15,8 @@ use telefs_ipc::protocol::{
     UploadThroughputSample,
 };
 use telefs_ui::i18n::Lang;
-use telefs_ui::model::{Connection, Model, Page, UiPrefs};
+use telefs_ui::model::{Connection, Model, Page};
+use telefs_ui::settings::UiPrefs;
 use telefs_ui::uploads::Tones;
 use telefs_ui::view::{ViewCache, render};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetCursorPos, SetForegroundWindow};
