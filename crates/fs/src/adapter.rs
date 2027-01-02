@@ -150,7 +150,10 @@ fn st_for_create(e: &CoreError) -> NTSTATUS {
 
 #[track_caller]
 fn logged(e: &CoreError, status: NTSTATUS) -> NTSTATUS {
-    eprintln!("PROBE {} {status:#010x} {e}", std::panic::Location::caller());
+    eprintln!(
+        "PROBE {} {status:#010x} {e}",
+        std::panic::Location::caller()
+    );
     if status::is_fault(e.kind()) {
         let status_hex = format_args!("{status:#010x}");
         tracing::warn!(reason = %e, status = %status_hex, "returning an error to Windows");
