@@ -1574,6 +1574,27 @@ fn installer_finish_page_opens_telefs() {
 }
 
 #[test]
+fn installer_finish_page_offers_a_desktop_icon() {
+    let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
+    for expected in [
+        "!define MUI_FINISHPAGE_SHOWREADME \"\"\n",
+        "!define MUI_FINISHPAGE_SHOWREADME_TEXT \"$(FINISH_DESKTOP)\"\n",
+        "!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut\n",
+        "LangString FINISH_DESKTOP ${LANG_ENGLISH} \"Add a desktop icon\"",
+        "LangString FINISH_DESKTOP ${LANG_PORTUGUESEBR} \"Adicionar ícone na área de trabalho\"",
+        "Function CreateDesktopShortcut\n  SetShellVarContext current\n  CreateShortCut \"$DESKTOP\\TeleFS.lnk\" \"$INSTDIR\\telefs.exe\"\nFunctionEnd",
+        // a silent install has no finish page
+        "Section -SilentDesktopShortcut\n  ${If} ${Silent}\n    Call CreateDesktopShortcut\n  ${EndIf}\nSectionEnd",
+    ] {
+        assert!(installer.contains(expected), "missing: {expected}");
+    }
+    assert!(
+        !installer.contains("SecDesktop"),
+        "asked once, on the finish page"
+    );
+}
+
+#[test]
 fn installer_has_the_usual_installer_features() {
     let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
     for expected in [
@@ -1586,10 +1607,7 @@ fn installer_has_the_usual_installer_features() {
         "VIAddVersionKey /LANG=${LANG_ENGLISH} \"LegalCopyright\" \"Copyright (c) 2026 GabrielM\"",
         // shortcuts
         "CreateShortCut \"$SMPROGRAMS\\TeleFS.lnk\" \"$INSTDIR\\telefs.exe\"",
-        "Section \"$(SEC_DESKTOP)\" SecDesktop",
         "CreateShortCut \"$DESKTOP\\TeleFS.lnk\" \"$INSTDIR\\telefs.exe\"",
-        "LangString SEC_DESKTOP ${LANG_ENGLISH} \"Desktop shortcut\"",
-        "LangString SEC_DESKTOP ${LANG_PORTUGUESEBR} \"Atalho na área de trabalho\"",
         "Delete \"$SMPROGRAMS\\TeleFS.lnk\"",
         "Delete \"$DESKTOP\\TeleFS.lnk\"",
         // Installed apps entry

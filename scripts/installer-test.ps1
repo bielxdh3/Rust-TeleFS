@@ -108,6 +108,10 @@ foreach ($file in 'telefs.exe', 'telefs-agent.exe', 'telefs-fs-host.exe', 'Unins
 $entry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS' -ErrorAction SilentlyContinue
 if ($entry.InstallLocation -ne $app) { $failures += 'TeleFS uninstall entry missing' }
 
+# The finish page's ticked boxes: a desktop icon, and the app opened. A silent install adds the icon too.
+$desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'TeleFS.lnk'
+if (-not (Test-Path $desktop)) { $failures += 'desktop icon missing' }
+
 # The finish page opens the app.
 Get-Process telefs, telefs-agent, telefs-fs-host -ErrorAction SilentlyContinue | Stop-Process -Force
 

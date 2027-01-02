@@ -13,13 +13,14 @@ use std::sync::atomic::AtomicUsize;
 use tokio::io::AsyncReadExt;
 use tokio::sync::OwnedSemaphorePermit;
 
-/// Most files in one bundle: bounds the time its members wait and its catalog work.
-const MAX_MEMBERS: usize = 1000;
 /// A part row whose file is still there. A deleted file's row stays `live` for as long as
 /// another file shares its document, so that state alone does not say what is in use. `:cut` is
 /// the time before which a deletion is past its grace.
 const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
     SELECT 1 FROM nodes n WHERE n.id = p.node AND n.deleted = 1 AND n.deleted_at <= :cut)";
+/// Most copies one gathering reads: they take no room in a document, but their files wait for
+/// it, and the next gathering waits for this one.
+const MAX_COPIES: usize = 10_000;
 /// Most times a small group waits for more files, however steadily they keep coming.
 const MAX_WAITS: u32 = 5;
 /// The least time between two questions about the messages of copies: those of the files that
@@ -32,8 +33,6 @@ pub(super) const COPY_BATCH_LIMIT: u64 = 1 << 20;
 const COPY_CHECK_VALID: Duration = Duration::from_secs(30);
 /// When a copy the remote could not answer about is tried again, if it named no time.
 const COPY_CHECK_RETRY: Duration = Duration::from_secs(30);
-/// Due small jobs looked at for one bundle; those of other folders are left for theirs.
-const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
 struct Member {
     node: NodeId,
@@ -264,10 +263,13 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn set_bundle_limit(&self, limit: u64) {
         self.inner.bundle_limit.store(limit, Ordering::SeqCst);
         if let Some(budget) = &self.inner.cfg.ram_budget {
+            // a full part for each document on the way, if an eighth of the buffer holds that
             budget.set_bundle_max(if limit == 0 {
                 0
             } else {
-                self.part_geometry().2
+                self.part_geometry()
+                    .2
+                    .saturating_mul(self.inner.max_upload_parts.max(1) as u64)
             });
         }
     }
@@ -288,28 +290,29 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Let a small group grow while files keep arriving: they are usually part of one copy.
-    async fn await_more_files(&self, limit: u64) -> Result<()> {
+    async fn await_more_files(&self, limit: u64, full: u64) -> Result<()> {
         let wait = self.bundle_wait();
         if wait.is_zero() {
             return Ok(());
         }
+        // how many files are due, and whether they already fill a document
         let due = || {
-            self.inner
-                .queue
-                .due_small(limit, CANDIDATES)
-                .map(|d| d.len())
+            self.inner.queue.due_small(limit).map(|due| {
+                let bytes: u64 = due.iter().map(|&(_, size)| size).sum();
+                (due.len(), bytes >= full)
+            })
         };
-        let mut seen = due()?;
+        let (mut seen, mut filled) = due()?;
         for _ in 0..MAX_WAITS {
-            if seen >= MAX_MEMBERS {
+            if filled {
                 break;
             }
             tokio::time::sleep(wait).await;
-            let now = due()?;
+            let (now, now_filled) = due()?;
             if now <= seen {
                 break;
             }
-            seen = now;
+            (seen, filled) = (now, now_filled);
         }
         Ok(())
     }
@@ -510,10 +513,16 @@ impl<S: RemoteStorage> Volume<S> {
         let grouping = self.bundle_limit() > 0;
         let budget = self.inner.cfg.ram_budget.as_ref().filter(|_| grouping);
         let limit = self.gather_limit().min(room);
-        // each document takes its part of the share, so several are on the way at once; a share
-        // too small to split still holds one of the largest files
+        // a document takes a full part when the share holds one; a smaller share is split, so
+        // several are on the way at once, and still holds one of the largest files
         let slots = self.inner.max_upload_parts.max(1) as u64;
-        let most = |share: u64| (share / slots).max(share.min(stored(limit)));
+        let most = |share: u64| {
+            if share >= stored(room) {
+                stored(room)
+            } else {
+                (share / slots).max(share.min(stored(limit)))
+            }
+        };
         let _bundling = loop {
             let bundling = self.inner.bundling.lock().await;
             let Some(budget) = budget else {
@@ -577,17 +586,26 @@ impl<S: RemoteStorage> Volume<S> {
         let mut copies = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
         let mut started = std::time::Instant::now();
+        // spent on copies, which add nothing to send: not part of the time a document has to fill
+        let mut copying = Duration::ZERO;
         let budget_ms = self.inner.bundle_gather_ms.load(Ordering::SeqCst);
         let mut pending = VecDeque::from([first]);
         let mut waited = false;
         while let Some(id) = pending.pop_front() {
-            // reading a thousand files can take minutes on a slow PC: send what is ready
-            if members.len() + copies.len() >= MAX_MEMBERS
+            // reading thousands of files can take minutes on a slow PC: send what is ready
+            // with no new file yet there is nothing to fill, and the copies are what waits
+            let spent = if members.is_empty() {
+                started.elapsed()
+            } else {
+                started.elapsed().saturating_sub(copying)
+            };
+            if copies.len() >= MAX_COPIES
                 || ((members.len() >= 2 || !copies.is_empty())
-                    && started.elapsed().as_millis() >= u128::from(budget_ms))
+                    && spent.as_millis() >= u128::from(budget_ms))
             {
                 break;
             }
+            let began = std::time::Instant::now();
             self.hook("bundle.member");
             if id != first {
                 let node = match self.inner.catalog.get(id) {
@@ -595,8 +613,14 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(CoreError::NotFound) => continue,
                     Err(e) => return Err(e),
                 };
-                if plain + node.size > room
-                    || data.len() as u64 + stored(node.size) > largest
+                let too_big =
+                    plain + node.size > room || data.len() as u64 + stored(node.size) > largest;
+                // all but full: the rest of a long queue is not worth looking through
+                let left = (room - plain).min(largest.saturating_sub(data.len() as u64));
+                if too_big && left < room.min(largest) / 32 {
+                    break;
+                }
+                if too_big
                     || !self.inner.storage.same_destination(
                         namespace.as_deref(),
                         upload_namespace(&self.inner.catalog, &node)?.as_deref(),
@@ -647,6 +671,7 @@ impl<S: RemoteStorage> Volume<S> {
                 Ok(Prepared::Copy(member, source)) => {
                     charged.pop(); // nothing of it stays in the buffer
                     copies.push((member, source));
+                    copying += began.elapsed();
                 }
                 Ok(Prepared::Done(outcome)) => {
                     claims.end(id);
@@ -667,11 +692,17 @@ impl<S: RemoteStorage> Volume<S> {
             if id == first && !waited {
                 waited = true;
                 if copies.is_empty() {
-                    self.await_more_files(limit).await?;
+                    self.await_more_files(limit, room.min(largest)).await?;
                 }
-                let others = self.inner.queue.due_small(limit, CANDIDATES)?;
-                pending.extend(others.into_iter().filter(|id| *id != first));
+                let others = self.inner.queue.due_small(limit)?;
+                pending.extend(
+                    others
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .filter(|id| *id != first),
+                );
                 started = std::time::Instant::now();
+                copying = Duration::ZERO;
             }
         }
         tracing::info!(

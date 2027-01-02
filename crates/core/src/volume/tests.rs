@@ -2901,3 +2901,90 @@ async fn a_deleted_message_is_forgotten_by_the_copy_checks() {
 
     assert!(v.check_copies(&refs).await[0].is_err());
 }
+
+/// Regression: reading copies, which add nothing to send, used up the time a group has to fill,
+/// so the new files queued among them went out in several small packs.
+#[tokio::test]
+async fn copies_do_not_use_up_the_time_a_group_has_to_fill() {
+    let mut fx = Fx::new(1 << 30);
+    fx.cfg.part_size = 32 * MIB;
+    let v = fx.open("boot");
+    v.set_bundle_limit(512);
+    v.inner
+        .bundle_gather_ms
+        .store(600_000, std::sync::atomic::Ordering::SeqCst);
+    let add = async |path: String, n: usize| {
+        let h = put(&v, &path, format!("{n:>100}").as_bytes()).await;
+        v.close(h).unwrap();
+    };
+    for i in 0..30 {
+        add(format!("/old{i}"), i).await;
+    }
+    upload_all(&v).await;
+    let before = fx.storage.calls(Op::Put);
+    add("/new0".into(), 100).await;
+    add("/new1".into(), 101).await;
+    for i in 0..30 {
+        add(format!("/again{i}"), i).await;
+    }
+    add("/new2".into(), 102).await;
+    add("/new3".into(), 103).await;
+    v.inner
+        .bundle_gather_ms
+        .store(2000, std::sync::atomic::Ordering::SeqCst);
+    v.set_hook(|point| {
+        if point == "bundle.member" {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    upload_all(&v).await;
+
+    assert_eq!(fx.storage.calls(Op::Put) - before, 1);
+}
+
+/// Write and close `n` distinct small files named `prefix{i}`, numbered from `first`.
+async fn small_files(v: &Vol, prefix: &str, first: usize, n: usize) {
+    for i in first..first + n {
+        let h = put(v, &format!("{prefix}{i}"), format!("{i:>100}").as_bytes()).await;
+        v.close(h).unwrap();
+    }
+}
+
+/// A grouping volume with the app's part size, whose groups are never cut by a slow runner.
+fn grouping(fx: &mut Fx) -> Vol {
+    fx.cfg.part_size = 32 * MIB;
+    let v = fx.open("b1");
+    v.set_bundle_limit(512);
+    v.inner.bundle_gather_ms.store(600_000, Ordering::SeqCst);
+    v
+}
+
+/// Regression: a group stopped at 1000 files, far below the part size.
+#[tokio::test]
+async fn a_group_takes_more_than_a_thousand_files() {
+    let mut fx = Fx::new(1 << 30);
+    let v = grouping(&mut fx);
+    small_files(&v, "/f", 0, 1100).await;
+
+    upload_all(&v).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+}
+
+/// Regression: copies of published files, which send nothing, took room in the group.
+#[tokio::test]
+async fn copies_take_no_room_in_a_group() {
+    let mut fx = Fx::new(1 << 30);
+    let v = grouping(&mut fx);
+    small_files(&v, "/old", 0, 600).await;
+    upload_all(&v).await;
+    for i in 0..600 {
+        small_files(&v, "/new", 600 + i, 1).await;
+        small_files(&v, "/again", i, 1).await;
+    }
+
+    upload_all(&v).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 2, "one document per run");
+}

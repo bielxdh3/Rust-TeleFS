@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.1
+
+- "Confirmed today" no longer goes down when sent files are deleted or edited.
+- The installer's last page has a checkbox to add a desktop icon.
+- "Cancel all" during a copy in Explorer no longer ends in an "invalid handle" error; the copy ends as an aborted operation.
+- Hovering a bar of the speed chart shows its speed at once, even if the mouse is not perfectly still.
+- Packs of small files now fill up to the 32 MB part size: no more limit of 1000 files, reused copies take no room, and the RAM write buffer no longer cuts a pack to a quarter of that.
+- The open window reserves about 240 MiB less memory.
+- In the light theme the titles of the first-run and sign-in screens are readable again.
+
 ## 1.2.0
 
 - Uploads no longer lists or counts unsent files of a drive that was unmounted.

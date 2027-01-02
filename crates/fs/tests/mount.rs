@@ -1286,6 +1286,207 @@ fn cancelled_copy(fx: Fx) {
     );
 }
 
+/// "Cancel all" in the app while Windows copies into the drive: the copy ends as "the operation
+/// was aborted", never with another error such as an invalid handle, and leaves no file.
+#[test]
+fn cancel_all_in_the_app_ends_a_running_copy_cleanly() {
+    let mut failures = Vec::new();
+    // disk and RAM write buffer; early in the copy, and when every byte is already written
+    for ram in [false, true] {
+        for at in [4u64 << 20, 64 << 20] {
+            let mut fx = fx!(host_full(1 << 20, 10_000, ram.then_some(8 << 20), ram));
+            let (ok, error, left) = copy_cancelled_in_the_app(&mut fx, at);
+            let aborted = ok || error == ERROR_OPERATION_ABORTED;
+            if !aborted || left.is_some() {
+                failures.push(format!(
+                    "ram {ram}, at {at}: copy ok {ok}, Windows error {error}, left {left:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+const ERROR_OPERATION_ABORTED: u32 = 995;
+
+/// A drive in RAM mode that sends 4 MiB a second: a copy soon waits for room in the buffer.
+fn slow_ram_drive() -> Option<Fx> {
+    host_args(
+        1 << 20,
+        10_000,
+        Some(8 << 20),
+        true,
+        &["--upload-rate", &(4u64 << 20).to_string()],
+    )
+}
+
+fn cancel_all_once_sending(fx: &mut Fx) {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        fx.send("puts");
+        if fx.wait_line("PUTS", 10) != "PUTS 0" {
+            break;
+        }
+        assert!(Instant::now() < end, "the copy never reached the remote");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // by now the writer is waiting for the upload to free the buffer
+    std::thread::sleep(Duration::from_millis(500));
+    fx.send("cancel-all");
+    let answer = fx.wait_line("CANCEL", 10);
+    assert_ne!(answer, "CANCELLED 0", "nothing was cancelled");
+}
+
+fn files_under(path: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(path) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                files_under(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+/// The same while the copy waits for the upload, with Windows' two ways of copying: one file, and
+/// Explorer's own engine over a folder.
+#[test]
+fn cancel_all_in_the_app_ends_a_copy_waiting_for_the_upload_cleanly() {
+    let mut failures = Vec::new();
+
+    let mut fx = fx!(slow_ram_drive());
+    let source = fx._state.path().join("one.bin");
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    let target = fx.p("one.bin");
+    let copy = std::thread::spawn({
+        let (source, target) = (source.clone(), target.clone());
+        move || fs::copy(source, target).map_err(|e| e.raw_os_error())
+    });
+    cancel_all_once_sending(&mut fx);
+    let copied = copy.join().unwrap();
+    if !matches!(copied, Ok(_) | Err(Some(995))) || target.exists() {
+        failures.push(format!(
+            "one file: {copied:?}, left behind: {}",
+            target.exists()
+        ));
+    }
+    drop(fx);
+
+    let mut fx = fx!(slow_ram_drive());
+    let folder = fx._state.path().join("many");
+    fs::create_dir(&folder).unwrap();
+    for name in 0..6 {
+        fs::File::create(folder.join(format!("{name}.bin")))
+            .unwrap()
+            .set_len(16 << 20)
+            .unwrap();
+    }
+    let into = fx.root.clone();
+    let copy = std::thread::spawn(move || shell_copy(&folder, &into));
+    cancel_all_once_sending(&mut fx);
+    let code = copy.join().unwrap();
+    let left = files_under(&fx.p("many"));
+    if !matches!(code, 0 | 995) || !left.is_empty() {
+        failures.push(format!("folder: shell error {code}, left behind: {left:?}"));
+    }
+
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Copies 64 MiB with CopyFileExW and presses "Cancel all" once `at` bytes went through. Returns
+/// whether the copy reported success, its Windows error, and the size of a file left behind.
+fn copy_cancelled_in_the_app(fx: &mut Fx, at: u64) -> (bool, u32, Option<u64>) {
+    use std::sync::mpsc::Sender;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    };
+    struct Pause {
+        at: u64,
+        reached: Option<Sender<()>>,
+        resume: Receiver<()>,
+    }
+    unsafe extern "system" fn pause_once(
+        _total: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: windows_sys::Win32::Foundation::HANDLE,
+        _dst: windows_sys::Win32::Foundation::HANDLE,
+        data: *const core::ffi::c_void,
+    ) -> u32 {
+        // SAFETY: `data` is the `Pause` of the CopyFileExW call below, used by its thread only.
+        let pause = unsafe { &mut *data.cast_mut().cast::<Pause>() };
+        if transferred as u64 >= pause.at
+            && let Some(reached) = pause.reached.take()
+        {
+            let _ = reached.send(());
+            let _ = pause.resume.recv_timeout(Duration::from_secs(10));
+        }
+        0 // PROGRESS_CONTINUE
+    }
+    let source = fx._state.path().join("app-cancel-source.bin");
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    let wide = |p: &std::path::Path| {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    };
+    let target = fx.p("copy.bin");
+    let (src, dst) = (wide(&source), wide(&target));
+    let (reached_tx, reached) = channel();
+    let (resume, resume_rx) = channel();
+    let copy = std::thread::spawn(move || {
+        let mut pause = Pause {
+            at,
+            reached: Some(reached_tx),
+            resume: resume_rx,
+        };
+        // SAFETY: both paths are NUL-terminated and `pause` outlives the call.
+        let ok = unsafe {
+            CopyFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                Some(pause_once),
+                (&raw mut pause).cast_const().cast(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // SAFETY: reads the calling thread's last error.
+        (ok != 0, unsafe { GetLastError() })
+    });
+    reached
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the copy got under way");
+    fx.send("cancel-all");
+    assert_ne!(
+        fx.wait_line("CANCEL", 10),
+        "CANCELLED 0",
+        "nothing was cancelled"
+    );
+    let _ = resume.send(());
+    let (ok, error) = copy.join().unwrap();
+    let left = fs::metadata(&target).ok().map(|m| m.len());
+    (ok, error, left)
+}
+
 /// NTFS checks the read-only attribute when a file is opened, not on the handle that created it.
 #[test]
 fn a_file_created_read_only_takes_its_content_through_that_handle() {
