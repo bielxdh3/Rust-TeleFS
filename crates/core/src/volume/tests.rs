@@ -2877,3 +2877,27 @@ async fn a_delete_whose_commit_fails_keeps_the_local_copy() {
     v.close(h).unwrap();
     upload_all(&v).await;
 }
+
+/// A message this app deleted is no longer taken as confirmed.
+#[tokio::test]
+async fn a_deleted_message_is_forgotten_by_the_copy_checks() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = put(&v, "/a", &pattern(100)).await;
+    v.close(h).unwrap();
+    upload_all(&v).await;
+    let remote: String = v
+        .inner
+        .db
+        .with(|c| Ok(c.query_row("SELECT remote_ref FROM parts", [], |r| r.get(0))?))
+        .unwrap();
+    let refs = [RemoteRef(remote)];
+    assert!(v.check_copies(&refs).await[0].is_ok());
+
+    v.delete("/a").unwrap();
+    v.purge_tombstones().unwrap();
+    while v.process_deletions(100).await.unwrap() > 0 {}
+    assert_eq!(fx.storage.part_count(), 0);
+
+    assert!(v.check_copies(&refs).await[0].is_err());
+}

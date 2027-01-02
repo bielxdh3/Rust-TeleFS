@@ -40,6 +40,7 @@ O **Rust TeleFS** leva um drive conectado ao Telegram para o Explorador de Arqui
 - Veja na tela Transferências o que está na fila, sendo enviado, em nova tentativa, confirmado ou com falha.
 - Pause ou retome um envio ou todos os envios. O estado pausado continua após reiniciar o aplicativo, as partes confirmadas são mantidas e o arquivo local continua legível enquanto o envio está pausado.
 - Envie muitos arquivos pequenos em paralelo. Listagens, consultas e exclusões continuam responsivas enquanto há uma fila grande de envios ativa.
+- Arquivos grandes vão em pedaços de 32 MB: se a conexão cair, só os pedaços em andamento são enviados de novo (no modo que guarda no SSD, isso vale também se o app fechar).
 
 ### Organize arquivos com o Telegram
 
@@ -58,6 +59,23 @@ O **Rust TeleFS** leva um drive conectado ao Telegram para o Explorador de Arqui
 
 - Procure atualizações quando quiser; a consulta não envia telemetria e confere o instalador pelo hash SHA-256 publicado.
 - Acompanhe o estado da conexão com o Telegram durante a inicialização, para que uma conexão lenta não deixe a janela indisponível.
+
+## Por que o TeleFS
+
+**Um drive de verdade no Explorador: leve, sem anúncios e que poupa seu SSD ao enviar.**
+
+| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Telegram Drive](https://github.com/caamer20/Telegram-Drive) |
+|---|---|---|---|
+| **Anúncios** | **Nenhum** | Nenhum encontrado | **Sim:** anúncios de patrocinador na versão gratuita; uma licença de US$ 5 os remove |
+| Poupa o SSD (TBW) ao enviar | **Sim, por padrão:** a cópia vai para a RAM. É rápida enquanto o arquivo cabe no buffer (1 GB, menos em PCs com pouca RAM); acima disso, anda na velocidade do envio. Até o Telegram confirmar, deixe o PC ligado | Envio direto, sem disco, mas a cópia é mais lenta; a cópia rápida usa cache em disco | Envia a partir dos arquivos originais; sem unidade no Explorador (WebDAV opcional) |
+| Download do instalador | **cerca de 13 MB** | cerca de 138 MB | cerca de 35 MB |
+| RAM parado (coluna "Memória" do Gerenciador de Tarefas, antes do login) | **cerca de 14 MB** | cerca de 32 MB | cerca de 43 MB |
+| Feito com | Rust, interface nativa | JavaScript, Electron, rclone | Rust e Tauri (interface web) |
+| Criptografia opcional | XChaCha20-Poly1305: arquivo adulterado é detectado | AES-256-CTR: o conteúdo não é autenticado | XChaCha20-Poly1305 (beta, sem auditoria) |
+| Unidade no Explorador de Arquivos | **Sim** | Sim | Não (janela própria; WebDAV opcional) |
+| Chave de API do Telegram | Dispensada no instalador oficial | Você cria e informa | Você cria e informa |
+
+Com base nas páginas e no código públicos de cada projeto em 31 de dezembro de 2026. A velocidade não foi comparada. RAM: mediana de 3 execuções numa máquina Windows do GitHub, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2. No mesmo teste, a memória privada comprometida (Private Bytes), que não é o mesmo que RAM em uso, foi maior no TeleFS: 302 MB, contra 139 MB do Tele2Drive e 123 MB do Telegram Drive.
 
 ## Como os arquivos circulam
 
@@ -84,7 +102,7 @@ Um envio fica pendente até o Telegram confirmá-lo. O agente pode continuar a t
 | Item | Detalhes |
 |---|---|
 | Sistema | Windows 10 ou 11, 64 bits |
-| Drive virtual | [WinFsp](https://winfsp.dev/) instalado |
+| Drive virtual | [WinFsp](https://winfsp.dev/); instale antes do TeleFS |
 | Conta | Uma conta do Telegram |
 
 ## Segurança e privacidade dos dados

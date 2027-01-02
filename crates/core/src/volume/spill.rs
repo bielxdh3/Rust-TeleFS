@@ -905,7 +905,15 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             None
         };
-        let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
+        let placed = tokio::select! {
+            placed = self.placed_part(&node, upload_id, reused) => placed,
+            () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
+        };
+        let (reused, is_copy) = match placed {
+            // no answer yet: a writer's part is sent rather than the writer made to fail
+            Err(CoreError::Storage(_)) => (None, false),
+            placed => placed?,
+        };
         let (remote, h, place) = if let Some(source) = reused {
             (source.remote, source.hashes, source.place)
         } else {

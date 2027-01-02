@@ -562,3 +562,33 @@ async fn a_writer_part_waiting_for_its_check_holds_no_upload_slot() {
 
     assert!(sent, "the new file is sent while the writer part waits");
 }
+
+/// A folder copied again while its first copy is still going up: each content is sent once,
+/// whether its original is on the way or still queued.
+#[tokio::test]
+async fn copies_of_files_still_going_up_are_not_sent_twice() {
+    const FILES: u32 = 60;
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.vol.set_bundle_limit(2 << 10);
+    fx.vol.mkdir("/d").unwrap();
+    fx.vol.mkdir("/again").unwrap();
+    for i in 0..FILES {
+        put(&fx, "/d", i).await;
+    }
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(8).await.map(drop) });
+    while fx.storage.calls(Op::Put) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for i in 0..FILES {
+        put(&fx, "/again", i).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fx.storage.open_gate(Op::Put);
+    uploading.await.unwrap().unwrap();
+
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_eq!(fx.storage.stored_bytes(), u64::from(FILES) * 200);
+    assert_all_read(&fx, "/again", FILES).await;
+}
