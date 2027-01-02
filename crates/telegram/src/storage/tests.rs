@@ -1696,6 +1696,23 @@ async fn publications_are_spaced_only_after_telegram_asks_to_wait() {
     );
 }
 
+/// A wait as long as the quiet spell that ends the spacing: the spell counts from the end of the
+/// wait, so what was held does not go out all at once.
+#[tokio::test(start_paused = true)]
+async fn publications_stay_spaced_after_a_long_wait() {
+    let (t, s) = setup();
+    t.fail_next("send_document", 1, flood(900));
+    let start = tokio::time::Instant::now();
+    for _ in 0..41 {
+        put(&s, &data(1000)).await;
+    }
+    let took = start.elapsed();
+    assert!(
+        took > Duration::from_secs(909) && took < Duration::from_secs(940),
+        "{took:?}"
+    );
+}
+
 /// The wait one publication is told about holds the others too, and shows in the numbers the
 /// diagnostics log.
 #[tokio::test(start_paused = true)]
