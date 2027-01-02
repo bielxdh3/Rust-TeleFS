@@ -34,6 +34,8 @@ pub enum Command {
     /// Refuse every change from now on, as a drive whose login is not confirmed yet does;
     /// answer `BLOCKED`.
     Block,
+    /// The app's "Cancel all"; answer `CANCELLED <n>`.
+    CancelAll,
     /// Unmount and exit; answer `BYE drained=<bool> left=<n>`.
     Quit,
     Unknown(String),
@@ -45,6 +47,7 @@ pub fn parse_command(line: &str) -> Command {
         "puts" => Command::Puts,
         "listings" => Command::Listings,
         "block" => Command::Block,
+        "cancel-all" => Command::CancelAll,
         "quit" => Command::Quit,
         other => Command::Unknown(other.to_owned()),
     }

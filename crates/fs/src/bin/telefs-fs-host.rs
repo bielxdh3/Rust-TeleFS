@@ -165,6 +165,10 @@ mod host {
                     vol.set_write_blocked(true);
                     say("BLOCKED");
                 }
+                Ok(Command::CancelAll) => match vol.cancel_all_uploads() {
+                    Ok(n) => say(&format!("CANCELLED {n}")),
+                    Err(e) => say(&format!("CANCEL_FAILED {e}")),
+                },
                 Ok(Command::Listings) => say(&format!("LISTINGS {}", mount.listings_built())),
                 Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Unknown(c)) => eprintln!("unknown command {c:?}"),
