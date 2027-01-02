@@ -1881,7 +1881,18 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, 
         Some(bar_tip((*buckets.get(index)?)?, buckets.len() - 1 - index))
     });
     if let Some(tip) = hovered {
-        response.on_hover_text_at_pointer(tip);
+        // At once, and while the pointer moves: egui's own hover text waits for a pointer that has
+        // been perfectly still, which a hand on a mouse seldom is.
+        egui::Tooltip::always_open(
+            ui.ctx().clone(),
+            ui.layer_id(),
+            response.id,
+            egui::PopupAnchor::Pointer,
+        )
+        .gap(12.0)
+        .show(|ui| {
+            ui.label(tip);
+        });
     }
 }
 
