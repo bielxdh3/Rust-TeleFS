@@ -1670,13 +1670,13 @@ fn flood(secs: u32) -> TgError {
     TgError::rpc(420, "FLOOD_WAIT", Some(secs))
 }
 
-/// A small copy publishes at once; a long run of documents is spaced out before Telegram
-/// answers with long waits.
+/// Nothing is spaced until Telegram asks to wait; after that the documents that follow are, so
+/// the account is not driven into longer waits.
 #[tokio::test(start_paused = true)]
-async fn publications_are_spaced_after_a_first_burst() {
+async fn publications_are_spaced_only_after_telegram_asks_to_wait() {
     let (t, s) = setup();
     let start = tokio::time::Instant::now();
-    for _ in 0..20 {
+    for _ in 0..200 {
         put(&s, &data(1000)).await;
     }
     assert!(
@@ -1684,13 +1684,16 @@ async fn publications_are_spaced_after_a_first_burst() {
         "{:?}",
         start.elapsed()
     );
-    for _ in 0..40 {
+    t.fail_next("send_document", 1, flood(5));
+    let start = tokio::time::Instant::now();
+    for _ in 0..41 {
         put(&s, &data(1000)).await;
     }
     let took = start.elapsed();
-    assert!(took >= Duration::from_secs(19), "{took:?}");
-    assert!(took <= Duration::from_secs(30), "{took:?}");
-    assert_eq!(t.calls("send_document"), 60);
+    assert!(
+        took > Duration::from_secs(24) && took < Duration::from_secs(40),
+        "{took:?}"
+    );
 }
 
 /// The wait one publication is told about holds the others too, and shows in the numbers the

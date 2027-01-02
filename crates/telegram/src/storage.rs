@@ -302,9 +302,10 @@ enum MessageSource {
 
 /// Documents published at once before they are spaced: a small copy is not slowed.
 const PUBLISH_BURST: f64 = 20.0;
-/// The spacing after the burst. Telegram does not document a limit. A real account publishing
-/// about 3.4 documents a second was told to wait every few seconds, then for a quarter of an
-/// hour, so this stays well under it.
+/// The spacing after the burst, once Telegram has asked to wait; before that nothing is spaced.
+/// Telegram does not document a limit. A real account publishing about 3.4 documents a second
+/// was told to wait every few seconds, then for a quarter of an hour, so this stays well under
+/// it.
 const PUBLISH_GAP: Duration = Duration::from_millis(500);
 /// The spacing doubles on a flood wait, up to 20 a minute.
 const PUBLISH_GAP_MAX: Duration = Duration::from_secs(3);
@@ -341,6 +342,7 @@ impl PublishPacer {
             self.flooded = None;
             self.gap = PUBLISH_GAP;
         }
+        self.flooded?;
         let since = now.saturating_duration_since(self.refilled);
         self.tokens =
             (self.tokens + since.as_secs_f64() / self.gap.as_secs_f64()).min(PUBLISH_BURST);
@@ -355,7 +357,7 @@ impl PublishPacer {
     /// Telegram asked to wait: nobody publishes until then, and afterwards one at a time.
     fn flood(&mut self, now: tokio::time::Instant, wait: Duration) {
         // the publications already on their way are told about the same wait
-        if self.held_until <= now {
+        if self.held_until <= now && self.flooded.is_some() {
             self.gap = (self.gap * 2).min(PUBLISH_GAP_MAX);
         }
         self.held_until = self.held_until.max(now + wait);
