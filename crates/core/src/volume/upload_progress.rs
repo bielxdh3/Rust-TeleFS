@@ -183,7 +183,12 @@ fn unlisted_files(
 
 fn count_confirmed(c: &rusqlite::Connection, since_ms: i64) -> Result<u64> {
     let count = c.query_row(
-        "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
+        // the jobs still there, plus the confirmations whose job is gone or back in the queue
+        "SELECT (SELECT COUNT(*) FROM upload_jobs
+                  WHERE state = 'remote_confirmed' AND updated_at >= ?1)
+              + (SELECT COUNT(*) FROM confirmed_gone g WHERE g.at >= ?1 AND NOT EXISTS(
+                  SELECT 1 FROM upload_jobs j WHERE j.node = g.node
+                     AND j.state = 'remote_confirmed' AND j.updated_at >= ?1))",
         [since_ms],
         |row| row.get::<_, i64>(0),
     )?;

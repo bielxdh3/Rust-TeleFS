@@ -178,7 +178,7 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts; DELETE FROM bundle_members;
+            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts; DELETE FROM bundle_members; DELETE FROM confirmed_gone;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
@@ -519,6 +519,24 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
     // Files a restart lost because they were only in RAM, until the user dismisses the list.
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS lost_files(node INTEGER PRIMARY KEY, path TEXT NOT NULL)",
+    )?;
+    // A confirmation outlives its job: the job goes when the file is deleted, and goes back to
+    // the queue when it is edited, and "confirmed today" must not go down. Kept for two days,
+    // which covers any local day.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS confirmed_gone(node INTEGER PRIMARY KEY, at INTEGER NOT NULL);
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_confirmed_deleted AFTER DELETE ON upload_jobs
+         WHEN OLD.state = 'remote_confirmed' BEGIN
+             DELETE FROM confirmed_gone WHERE node = OLD.node
+                 OR at < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 172800000;
+             INSERT INTO confirmed_gone(node, at) VALUES (OLD.node, OLD.updated_at);
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_confirmed_reopened AFTER UPDATE OF state ON upload_jobs
+         WHEN OLD.state = 'remote_confirmed' AND NEW.state <> 'remote_confirmed' BEGIN
+             DELETE FROM confirmed_gone WHERE node = OLD.node
+                 OR at < CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 172800000;
+             INSERT INTO confirmed_gone(node, at) VALUES (OLD.node, OLD.updated_at);
+         END;",
     )?;
     tx.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_job AFTER INSERT ON upload_jobs BEGIN
