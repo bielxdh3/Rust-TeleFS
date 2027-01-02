@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use std::time::Duration;
+use telefs_core::storage::Op;
 
 const MIB: u64 = 1 << 20;
 
@@ -98,5 +99,32 @@ async fn a_copy_keeps_its_data_when_the_waiting_original_is_deleted() {
         }
         upload_until_idle(&fx).await;
         assert_reads(&fx, "/b", 4).await;
+    }
+}
+
+/// Uploads held by a wait on the remote must not hold up a copy over the same files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_being_sent_can_be_copied_over_without_waiting_for_the_upload() {
+    for group in [false, true] {
+        let fx = originals_and_copies(12, group).await;
+        fx.storage.close_gate(Op::Put);
+        let vol = fx.vol.clone();
+        let uploads = tokio::spawn(async move { vol.run_uploads(8).await });
+        wait_until(|| fx.vol.stats().unwrap().queue.uploading > 0).await;
+        let over = async {
+            for i in 0..12 {
+                let h = fx.vol.open_file(&format!("/a/f{i}")).unwrap();
+                fx.vol.truncate(h, 0).await.unwrap();
+                fx.vol.write(h, 0, &content(100 + i)).await.unwrap();
+                let _ = fx.vol.flush(h);
+                fx.vol.close(h).unwrap();
+                fx.vol.delete(&format!("/b/f{i}")).unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), over)
+            .await
+            .unwrap_or_else(|_| panic!("grouping {group}: the copy waited for the upload"));
+        fx.storage.open_gate(Op::Put);
+        uploads.await.unwrap().unwrap();
     }
 }
