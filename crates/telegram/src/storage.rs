@@ -300,7 +300,7 @@ enum MessageSource {
     Dialog(i64),
 }
 
-/// Documents published at once before they are spaced: a small copy is not slowed.
+/// The most documents a quiet spell saves up to send at once while publications are spaced.
 const PUBLISH_BURST: f64 = 20.0;
 /// The spacing after the burst, once Telegram has asked to wait; before that nothing is spaced.
 /// Telegram does not document a limit. A real account publishing about 3.4 documents a second
