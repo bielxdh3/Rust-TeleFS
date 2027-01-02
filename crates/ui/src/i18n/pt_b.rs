@@ -1469,6 +1469,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "cache is full of unconfirmed data",
         "o cache está cheio de dados não confirmados",
     ),
+    (
+        "transient storage error: no progress for five minutes: try the copy again",
+        "erro temporário do Telegram: cinco minutos sem avançar, copie de novo",
+    ),
     ("i/o error: ", "erro de leitura ou gravação: "),
     ("database error: ", "erro no banco de dados: "),
     ("transient storage error: ", "erro temporário do Telegram: "),

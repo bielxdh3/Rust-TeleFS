@@ -3411,6 +3411,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             ui.add_space(theme::space::M);
                             error_message(ui, error);
                         }
+                        direct_warning(ui, direct_running);
                         dialog_buttons(
                             ui,
                             actions,
