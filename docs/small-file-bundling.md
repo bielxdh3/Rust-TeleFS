@@ -13,7 +13,8 @@ Packed into 32 MiB documents it is about 160, so the send rate and FloodWait sto
 - A bundle is one remote document: the stored bytes of each member, one after the other.
 - A bundle takes the small files that are due when the uploader reaches the first of them, up to the
   part size, however many files that is; copies of published files send nothing and take no room.
-  One that takes over 5 s to read is sent with what it has. Files queued while a bundle is being
+  One whose new files take over 5 s to read is sent with what it has (time spent on copies does not
+  count), and one gathering reads at most 10,000 copies. Files queued while a bundle is being
   sent form the next one. With a wait
   set (the app uses 2 s), a group still growing is held until no new small file is due for that
   long, at most five times.

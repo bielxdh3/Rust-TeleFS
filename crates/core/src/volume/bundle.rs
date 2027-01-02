@@ -18,6 +18,9 @@ use tokio::sync::OwnedSemaphorePermit;
 /// the time before which a deletion is past its grace.
 const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
     SELECT 1 FROM nodes n WHERE n.id = p.node AND n.deleted = 1 AND n.deleted_at <= :cut)";
+/// Most copies one gathering reads: they take no room in a document, but their files wait for
+/// it, and the next gathering waits for this one.
+const MAX_COPIES: usize = 10_000;
 /// Most times a small group waits for more files, however steadily they keep coming.
 const MAX_WAITS: u32 = 5;
 /// The least time between two questions about the messages of copies: those of the files that
@@ -583,16 +586,26 @@ impl<S: RemoteStorage> Volume<S> {
         let mut copies = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
         let mut started = std::time::Instant::now();
+        // spent on copies, which add nothing to send: not part of the time a document has to fill
+        let mut copying = Duration::ZERO;
         let budget_ms = self.inner.bundle_gather_ms.load(Ordering::SeqCst);
         let mut pending = VecDeque::from([first]);
         let mut waited = false;
         while let Some(id) = pending.pop_front() {
             // reading thousands of files can take minutes on a slow PC: send what is ready
-            if (members.len() >= 2 || !copies.is_empty())
-                && started.elapsed().as_millis() >= u128::from(budget_ms)
+            // with no new file yet there is nothing to fill, and the copies are what waits
+            let spent = if members.is_empty() {
+                started.elapsed()
+            } else {
+                started.elapsed().saturating_sub(copying)
+            };
+            if copies.len() >= MAX_COPIES
+                || ((members.len() >= 2 || !copies.is_empty())
+                    && spent.as_millis() >= u128::from(budget_ms))
             {
                 break;
             }
+            let began = std::time::Instant::now();
             self.hook("bundle.member");
             if id != first {
                 let node = match self.inner.catalog.get(id) {
@@ -658,6 +671,7 @@ impl<S: RemoteStorage> Volume<S> {
                 Ok(Prepared::Copy(member, source)) => {
                     charged.pop(); // nothing of it stays in the buffer
                     copies.push((member, source));
+                    copying += began.elapsed();
                 }
                 Ok(Prepared::Done(outcome)) => {
                     claims.end(id);
@@ -688,6 +702,7 @@ impl<S: RemoteStorage> Volume<S> {
                         .filter(|id| *id != first),
                 );
                 started = std::time::Instant::now();
+                copying = Duration::ZERO;
             }
         }
         tracing::info!(
