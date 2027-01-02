@@ -1,0 +1,38 @@
+# TEMPORARY: measures the mounted intake path, this tree and v1.0.1. Removed before finishing.
+name: intake-probe
+on:
+  push:
+    branches: ["rust/12-sonnet-manysmall"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [head, v1.0.1]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: choco install winfsp -y --no-progress
+      - name: Build
+        shell: bash
+        run: |
+          cargo build --release -p telefs-fs --bin zz_probe
+          echo "HOST=$PWD/target/release/zz_probe.exe" >> "$GITHUB_ENV"
+          if [ "${{ matrix.tree }}" != head ]; then
+            git worktree add ../v101 ${{ matrix.tree }}
+            sed -e '/\/\/NEW$/d' -e 's|//OLD ||' crates/fs/src/bin/zz_probe.rs > ../v101/crates/fs/src/bin/zz_probe.rs
+            (cd ../v101 && cargo build --release -p telefs-fs --bin zz_probe)
+            echo "HOST=$PWD/../v101/target/release/zz_probe.exe" >> "$GITHUB_ENV"
+          fi
+      - name: Probe
+        shell: bash
+        timeout-minutes: 25
+        working-directory: ${{ runner.temp }}
+        run: '"$GITHUB_WORKSPACE/target/release/zz_probe.exe" client "$(cygpath -w "$HOST")"'
