@@ -12,7 +12,9 @@ Packed into 32 MiB documents it is about 160, so the send rate and FloodWait sto
 - A file whose whole content is at most 1 MiB. Larger files keep their own parts.
 - A bundle is one remote document: the stored bytes of each member, one after the other.
 - A bundle takes the small files that are due when the uploader reaches the first of them, up to the
-  part size or 1000 files. Files queued while a bundle is being sent form the next one. With a wait
+  part size, however many files that is; copies of published files send nothing and take no room.
+  One that takes over 5 s to read is sent with what it has. Files queued while a bundle is being
+  sent form the next one. With a wait
   set (the app uses 2 s), a group still growing is held until no new small file is due for that
   long, at most five times.
 - Members share one remote destination, which the adapter decides from the first-level folder's
@@ -111,7 +113,8 @@ The document name and size reveal how much was bundled, not the file names or bo
 - One worker gathers a bundle at a time; while it does, the others upload larger files. The next
   bundle is gathered while earlier ones are sent.
 - The bundle buffer is charged to the RAM write budget. Writers leave a share of it free for that
-  (one part, at most an eighth of the buffer), which also caps a bundle's size.
+  (one part per document on the way, at most an eighth of the buffer). A share smaller than a part
+  is split between those documents, which caps their size.
 - Sync records must carry `ref_offset` before the sync branch and bundling are combined.
 
 ## Setting
