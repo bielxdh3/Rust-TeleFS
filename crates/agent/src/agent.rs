@@ -220,6 +220,20 @@ fn fit_one_frame(drives: &mut [DriveUploadProgress], now_ms: i64) {
     }
 }
 
+/// Turn grouping on or off on a mounted drive. Files still waiting follow it: each is asked
+/// about when a worker claims it.
+fn apply_bundle_limit<S: RemoteStorage>(volume: &Volume<S>, limit: u64) {
+    if volume.bundle_limit() == limit {
+        return;
+    }
+    volume.set_bundle_wait(if limit > 0 {
+        BUNDLE_WAIT
+    } else {
+        Duration::ZERO
+    });
+    volume.set_bundle_limit(limit);
+}
+
 /// The rows, packages and sums of one drive's reply.
 fn drive_rows(
     window: UploadWindow,
@@ -1990,6 +2004,9 @@ const BUNDLE_MAX_FILE: u64 = 1 << 20;
 /// With bundling on, how long a small group of files waits for more of them.
 const BUNDLE_WAIT: Duration = Duration::from_secs(2);
 
+/// How often the grouping setting is looked for, so a change is felt at once.
+const GROUPING_CHECK: Duration = Duration::from_millis(500);
+
 /// Finished imports kept for `ImportStatus`.
 const KEPT_IMPORTS: usize = 32;
 
@@ -2644,7 +2661,52 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         });
         Self::spawn_upload_diagnostics(&agent);
+        Self::spawn_grouping_watch(&agent);
         Ok(agent)
+    }
+
+    /// The window only writes or removes the grouping setting's file: this carries the change to
+    /// the drives already mounted.
+    fn spawn_grouping_watch(agent: &Arc<Self>) {
+        let weak = Arc::downgrade(agent);
+        let stop = agent.shutting_down.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(GROUPING_CHECK);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
+                let Some(agent) = weak.upgrade() else {
+                    return;
+                };
+                let limit = agent.wanted_bundle_limit();
+                for drive in lock(&agent.drives).values() {
+                    // one being mounted or unmounted is seen at the next tick
+                    let Ok(run) = drive.run.try_lock() else {
+                        continue;
+                    };
+                    if let Some(volume) = &run.volume {
+                        apply_bundle_limit(volume, limit);
+                    }
+                }
+            }
+        });
+    }
+
+    /// The largest file a drive should group, 0 while grouping is off.
+    fn wanted_bundle_limit(&self) -> u64 {
+        let limit = self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst);
+        let off = self
+            .paths
+            .root()
+            .join(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE);
+        if off.is_file() {
+            limit
+        } else {
+            limit.max(BUNDLE_MAX_FILE)
+        }
     }
 
     fn spawn_upload_diagnostics(agent: &Arc<Self>) {
@@ -2816,8 +2878,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         });
     }
 
-    /// Upload files of up to `limit` bytes together, many in one document, on drives mounted
-    /// from now on. Off (0) unless set: see `docs/small-file-bundling.md`.
+    /// Group files of up to `limit` bytes even with the setting turned off, or larger ones than
+    /// it groups: see `docs/small-file-bundling.md`.
     pub fn set_bundle_limit(&self, limit: u64) {
         self.bundle_limit
             .store(limit, std::sync::atomic::Ordering::SeqCst);
@@ -4308,15 +4370,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
             .map_err(core_err)?;
-        let mut bundle_limit = self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst);
-        if self
-            .paths
-            .root()
-            .join(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
-            .is_file()
-        {
-            bundle_limit = bundle_limit.max(BUNDLE_MAX_FILE);
-        }
         // deleted files wait 30 days in /.Trash unless the person chose otherwise
         volume.default_trash_days(30).map_err(core_err)?;
         let skip = telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE;
@@ -4326,10 +4379,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume.set_verify_uploads(true);
         // RAM staging would otherwise cap it lower
         volume.set_part_size(u64::from(UPLOAD_PART_SIZE_MB) << 20);
-        volume.set_bundle_limit(bundle_limit);
-        if bundle_limit > 0 {
-            volume.set_bundle_wait(BUNDLE_WAIT);
-        }
+        apply_bundle_limit(&volume, self.wanted_bundle_limit());
         // An edit held in RAM could be stranded there by a rejected login.
         volume.set_write_blocked(local_startup_mount && ram_buffer);
         // nothing is asked of Telegram for a drive until its login is confirmed
@@ -7401,6 +7451,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             body @ Diagnostics { .. } => Ok(ResponseBody::Logs {
                 lines: logging::diagnostics(&self.paths.logs_dir(), &body),
             }),
+            ClearLogs => match logging::clear(&self.paths.logs_dir()) {
+                Ok(()) => Ok(ResponseBody::Ack),
+                Err(e) => {
+                    tracing::warn!("logs not cleared: {e}");
+                    Err(err(
+                        ErrorCode::Internal,
+                        "the log files could not be cleared",
+                    ))
+                }
+            },
             Subscribe => Ok(ResponseBody::Subscribed), // answered by the server loop itself
             Shutdown => {
                 self.prepare_shutdown().await?;

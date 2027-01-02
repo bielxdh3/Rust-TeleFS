@@ -515,7 +515,9 @@ async fn a_thousand_tiny_files_keep_seven_upload_connections_busy() {
     for index in 0..FILES {
         let path = format!("/tiny-{index:04}.bin");
         let handle = volume.create(&path).unwrap();
-        volume.write(handle, 0, b"tiny").await.unwrap();
+        // their own bytes: identical ones are sent once, and would not overlap
+        let tiny = format!("{index:04}");
+        volume.write(handle, 0, tiny.as_bytes()).await.unwrap();
         volume.close(handle).unwrap();
     }
     assert_eq!(volume.stats().unwrap().queue.queued, FILES as u64);

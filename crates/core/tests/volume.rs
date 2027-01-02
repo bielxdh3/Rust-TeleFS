@@ -2391,7 +2391,7 @@ async fn remote_concurrency_is_bounded_by_the_configuration() {
     cfg.max_remote_concurrency = 2;
     let fx = Fx::with_config(cfg);
     for i in 0..6 {
-        fx.put_file(&format!("/f{i}"), &pattern(900)).await;
+        fx.put_file(&format!("/f{i}"), &pattern(900 + i)).await;
     }
     fx.storage.set_latency(Duration::from_millis(30));
     // Both permitted calls must be in flight together before the peak is read.

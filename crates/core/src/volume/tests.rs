@@ -2374,8 +2374,9 @@ async fn a_settled_bundle_member_is_not_released_again() {
     let fx = Fx::new(1 << 20);
     let v = fx.open("boot");
     v.set_bundle_limit(1000);
+    // their own bytes: identical ones would be sent once, not share a document
     for path in ["/a", "/b"] {
-        let h = put(&v, path, b"data").await;
+        let h = put(&v, path, path.as_bytes()).await;
         v.close(h).unwrap();
     }
     let (a, b) = (v.stat("/a").unwrap().id, v.stat("/b").unwrap().id);

@@ -25,7 +25,7 @@ const MAX_WAITS: u32 = 5;
 /// The least time between two questions about the messages of copies.
 const COPY_CHECK_SPACING: Duration = Duration::from_secs(1);
 /// With grouping off, copies up to this size are still gathered to be checked together.
-const COPY_BATCH_LIMIT: u64 = 1 << 20;
+pub(super) const COPY_BATCH_LIMIT: u64 = 1 << 20;
 /// How long a message the remote confirmed is not asked about again. Kept short: one removed
 /// meanwhile from outside this program would still be referenced by the next copy.
 const COPY_CHECK_VALID: Duration = Duration::from_secs(30);
@@ -53,6 +53,8 @@ struct Member {
     epoch: u64,
     /// No other upload of the file runs beside this one.
     _uploading: tokio::sync::OwnedMutexGuard<()>,
+    /// Nor of another file with the same bytes; see `Inner::arriving`.
+    _arriving: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// The jobs a bundle worker has claimed and not ended. They are given back when it stops early,
@@ -902,10 +904,19 @@ impl<S: RemoteStorage> Volume<S> {
             seal: (reuse::OWN_PLACE.0, reuse::OWN_PLACE.1),
             epoch,
             _uploading: uploading,
+            _arriving: None,
         };
+        // taken before looking: the one holding it publishes before it lets go
+        let turn = self.content_lock(hashes.content).try_lock_owned().ok();
         let Some(source) =
             self.identical_part(0, 0, node.size, block_size, overhead, hashes.content, false)?
         else {
+            // the same bytes are on their way: taken again once they arrived
+            let Some(turn) = turn else {
+                data.truncate(at);
+                return Ok(Prepared::Alone);
+            };
+            member._arriving = Some(turn);
             return Ok(Prepared::Member(member));
         };
         data.truncate(at);
@@ -1314,6 +1325,7 @@ impl<S: RemoteStorage> Volume<S> {
                 seal: (reuse::OWN_PLACE.0, reuse::OWN_PLACE.1),
                 epoch: lock(&self.guard(node)).epoch,
                 _uploading: uploading,
+                _arriving: None,
             };
             let unchanged = self.still_the_same(&member).await?.then_some(member.epoch);
             members.push((member, unchanged));
@@ -1388,19 +1400,17 @@ impl<S: RemoteStorage> Volume<S> {
         };
         // Other PCs refer to synced documents; enrollment protects the gap before the first
         // sync record is published, and compaction would send them no move record.
-        let synced: bool = self.inner.db.with(|c| {
+        // Not `queue.stats()`: a whole-queue report would hold up this runtime thread.
+        let busy_or_synced: bool = self.inner.db.with(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sync_nodes)
-                    OR EXISTS (SELECT 1 FROM meta_text WHERE key = 'sync_device')",
+                    OR EXISTS (SELECT 1 FROM meta_text WHERE key = 'sync_device')
+                    OR EXISTS (SELECT 1 FROM upload_jobs WHERE state IN ('queued', 'uploading'))",
                 [],
                 |r| r.get(0),
             )?)
         })?;
-        if synced {
-            return Ok(());
-        }
-        let waiting = self.inner.queue.stats()?;
-        if waiting.queued + waiting.uploading > 0 {
+        if busy_or_synced {
             return Ok(());
         }
         let Some(old) = self.mostly_dead_document()? else {

@@ -524,7 +524,7 @@ fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Opti
     }
 }
 
-/// Set when the TeleFS window should come up: a refused shutdown, or the block window opened.
+/// Set when the TeleFS window should come up: a refused shutdown, or a close sent to the guard.
 #[cfg(windows)]
 static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -538,10 +538,10 @@ unsafe extern "system" fn refuse_shutdown(
     refuse: usize,
 ) -> isize {
     use windows_sys::Win32::UI::Shell::DefSubclassProc;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_QUERYENDSESSION, WM_QUERYOPEN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_QUERYENDSESSION};
 
-    // The window stays minimized and alive; restoring or closing it shows TeleFS instead.
-    if refuse != 0 && matches!(message, WM_QUERYENDSESSION | WM_QUERYOPEN | WM_CLOSE) {
+    // The window stays alive; a close sent to it (`taskkill`, say) shows TeleFS instead.
+    if refuse != 0 && matches!(message, WM_QUERYENDSESSION | WM_CLOSE) {
         SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
         return 0;
     }
@@ -550,7 +550,10 @@ unsafe extern "system" fn refuse_shutdown(
 }
 
 /// Windows ignores a refusal from an app with no visible window, so while there is a reason to
-/// wait TeleFS keeps a minimized one, titled with the reason; `window` is null without one.
+/// wait TeleFS keeps one titled with it; `window` is null without one. It is visible to Windows
+/// only: a tool window (no taskbar button or Alt+Tab entry) that never takes the focus, off every
+/// screen. Never minimize it: a minimized tool window is drawn on the desktop. Its title must not
+/// be `TeleFS`, which [`reveal_existing_desktop_window`] looks for.
 #[cfg(windows)]
 fn sync_block_window(
     window: &mut windows_sys::Win32::Foundation::HWND,
@@ -559,8 +562,8 @@ fn sync_block_window(
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::UI::Shell::RemoveWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CW_USEDEFAULT, CreateWindowExW, DestroyWindow, SW_SHOWMINNOACTIVE, SetWindowTextW,
-        ShowWindow, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, SW_SHOWNA, SetWindowTextW, ShowWindow, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     let Some(reason) = reason else {
@@ -586,14 +589,14 @@ fn sync_block_window(
     // SAFETY: a predefined class and NUL-terminated strings; no parent, so it is top-level.
     *window = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -607,7 +610,7 @@ fn sync_block_window(
     }
     set_shutdown_block(*window, Some(reason));
     // SAFETY: the window just made.
-    unsafe { ShowWindow(*window, SW_SHOWMINNOACTIVE) };
+    unsafe { ShowWindow(*window, SW_SHOWNA) };
     Ok(())
 }
 
@@ -1484,11 +1487,13 @@ mod shutdown_block_tests {
     use eframe::App as _;
     use std::sync::Arc;
     use telefs_ipc::protocol::{AuthInfo, TransferInfo};
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, EnumThreadWindows, IsWindow, IsWindowVisible, SendMessageW,
-        WM_CLOSE, WM_QUERYENDSESSION, WM_QUERYOPEN, WS_OVERLAPPED,
+        CreateWindowExW, DestroyWindow, EnumThreadWindows, GWL_EXSTYLE, GetSystemMetrics,
+        GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendMessageW, WM_CLOSE,
+        WM_QUERYENDSESSION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
     use windows_sys::core::BOOL;
 
@@ -1556,10 +1561,47 @@ mod shutdown_block_tests {
         found
     }
 
-    // Windows ignores a refusal from an app with no visible window, and eframe runs only
-    // `App::logic` for a minimized window.
+    /// Nothing of `window` can reach the person: no taskbar button, no Alt+Tab entry, no focus by
+    /// clicking, not minimized (which draws a title bar on the desktop), and no part on a screen.
+    fn assert_out_of_reach(window: HWND) {
+        // SAFETY: a live window of this thread; `rect` is valid for the call.
+        let (style, minimized, rect) = unsafe {
+            let mut rect: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(window, &mut rect), 0);
+            (
+                GetWindowLongW(window, GWL_EXSTYLE) as u32,
+                IsIconic(window) != 0,
+                rect,
+            )
+        };
+        assert_eq!(
+            style & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | WS_EX_NOACTIVATE),
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            "the window must have no taskbar button, Alt+Tab entry or focus"
+        );
+        assert!(!minimized, "the window must not be minimized");
+        // SAFETY: no pointers.
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        assert!(
+            rect.right <= left
+                || rect.bottom <= top
+                || rect.left >= left + width
+                || rect.top >= top + height,
+            "the window must be off every screen"
+        );
+    }
+
+    // Windows ignores a refusal from an app with no visible window (`WS_VISIBLE`), which the
+    // person need not be able to see.
     #[test]
-    fn pending_files_are_guarded_by_a_visible_window_while_telefs_is_in_the_tray() {
+    fn pending_files_are_guarded_by_a_window_out_of_reach_while_telefs_is_in_the_tray() {
         let nonce = format!("telefs-block-test-{}", std::process::id());
         let instance = super::claim_named_instance(
             &format!(r"Local\{nonce}"),
@@ -1595,20 +1637,21 @@ mod shutdown_block_tests {
         app.logic(&ctx, &mut frame);
         let shown = blockers();
         assert_eq!(shown.len(), 1, "files only in memory need a visible window");
+        assert_out_of_reach(shown[0]);
 
-        // Closing it must not drop the block; opening it opens TeleFS instead.
+        // `blockers` asked about a shutdown, which brings TeleFS up: take that first.
+        app.logic(&ctx, &mut frame);
+        app.controller.model.take_effects();
+        // A stray close (`taskkill`, say) must not drop the block; it opens TeleFS instead.
         // SAFETY: a live window of this thread.
         unsafe { SendMessageW(shown[0], WM_CLOSE, 0, 0) };
-        app.controller.model.take_effects();
-        // SAFETY: as above.
-        assert_eq!(unsafe { SendMessageW(shown[0], WM_QUERYOPEN, 0, 0) }, 0);
         app.logic(&ctx, &mut frame);
         assert!(
             app.controller
                 .model
                 .take_effects()
                 .contains(&Effect::ShowWindow),
-            "opening it shows the TeleFS window"
+            "closing it shows the TeleFS window"
         );
         assert_eq!(blockers(), shown);
 

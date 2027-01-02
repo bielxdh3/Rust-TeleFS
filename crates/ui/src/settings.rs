@@ -76,9 +76,6 @@ pub struct UiPrefs {
     pub write_mode: WriteMode,
     /// RAM buffer for `SaveSsd` of each drive without its own value; at most the PC's memory.
     pub write_buffer_mb: u16,
-    /// Part size for uploads started after the next drive mount.
-    /// Time ranges of the log (as it writes times) that "Clear logs" removed from the screen.
-    pub logs_cleared: Vec<(String, String)>,
     /// Show a Windows notification when an upload fails.
     pub notify_upload_failures: bool,
 }
@@ -101,7 +98,6 @@ impl Default for UiPrefs {
                 telefs_ipc::write_buffer::machine_cap_mb(),
                 1,
             ),
-            logs_cleared: Vec::new(),
             notify_upload_failures: true,
         }
     }
@@ -182,13 +178,13 @@ impl PrefsFile {
         &self.path
     }
 
-    /// Whether the experimental grouping of small files is on (off unless chosen).
+    /// Whether small files are grouped into one upload (on unless turned off).
     pub fn group_small_files(&self) -> bool {
-        self.group_small_files_file().is_file()
+        !self.group_small_files_off_file().is_file()
     }
 
     pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
-        set_marker(&self.group_small_files_file(), on)
+        set_marker(&self.group_small_files_off_file(), !on)
     }
 
     /// Whether uploads are read back to check them (on unless switched off).
@@ -219,8 +215,8 @@ impl PrefsFile {
         )
     }
 
-    fn group_small_files_file(&self) -> PathBuf {
-        self.marker(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
+    fn group_small_files_off_file(&self) -> PathBuf {
+        self.marker(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE)
     }
 
     /// A setting the agent reads as the presence of a file.
@@ -382,7 +378,6 @@ mod tests {
             first_drive_created: true,
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
-            logs_cleared: Vec::new(),
             notify_upload_failures: false,
         };
         f.save(&p).unwrap();
@@ -590,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn grouping_small_files_is_off_until_chosen_and_survives_a_restart() {
+    fn grouping_small_files_is_on_until_turned_off_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
         assert!(file.trash_folder(), "shown by default");
@@ -598,14 +593,14 @@ mod tests {
         assert!(!PrefsFile::new(file.path()).trash_folder());
         file.set_trash_folder(true).unwrap();
         assert!(file.trash_folder());
-        assert!(!file.group_small_files());
-        file.set_group_small_files(false).unwrap();
-
+        assert!(file.group_small_files());
         file.set_group_small_files(true).unwrap();
+
+        file.set_group_small_files(false).unwrap();
         file.save(&UiPrefs::default()).unwrap();
 
-        assert!(PrefsFile::new(file.path()).group_small_files());
-        file.set_group_small_files(false).unwrap();
-        assert!(!file.group_small_files());
+        assert!(!PrefsFile::new(file.path()).group_small_files());
+        file.set_group_small_files(true).unwrap();
+        assert!(file.group_small_files());
     }
 }
