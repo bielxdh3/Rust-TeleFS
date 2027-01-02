@@ -6,7 +6,7 @@
 /// with a virtual display adapter) the OpenGL path opened a window that stayed completely white
 /// while the UI logic kept running. `wgpu` draws correctly on the same machine.
 pub fn native_options() -> eframe::NativeOptions {
-    eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("TeleFS")
             .with_inner_size([1160.0, 780.0])
@@ -14,7 +14,19 @@ pub fn native_options() -> eframe::NativeOptions {
             .with_icon(std::sync::Arc::new(app_icon())),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
+    };
+    // The defaults commit about 240 MiB for drawing this window never does: large memory blocks
+    // and a table for a million resource descriptors.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        let default_descriptor = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = default_descriptor(adapter);
+            descriptor.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+            descriptor.required_limits.max_non_sampler_bindings = 65_536;
+            descriptor
+        });
     }
+    options
 }
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../distribution/icons/telefs-256.png");
