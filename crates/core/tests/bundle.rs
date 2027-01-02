@@ -1635,3 +1635,25 @@ async fn files_in_a_bundle_count_as_sent_only_once_it_is_confirmed() {
     fx.storage.open_gate(Op::Put);
     uploading.await.unwrap().unwrap();
 }
+
+/// Regression: with the RAM write buffer on, a document was capped at a quarter of the part size.
+#[tokio::test]
+async fn with_the_ram_buffer_a_bundle_still_fills_the_part_size() {
+    let budget = telefs_core::cache::RamBudget::new(1024 * MIB);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(1024 * MIB);
+    cfg.max_remote_concurrency = 4;
+    cfg.ram_budget = Some(budget);
+    let fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    // 12 MiB: more than a quarter of a part, less than one
+    for i in 0..48u8 {
+        fx.put_file(&format!("/f{i}"), &vec![i; 256 << 10]).await;
+    }
+    assert_eq!(fx.storage.calls(Op::Put), 0);
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+}
