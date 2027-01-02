@@ -26,7 +26,6 @@ pub const UNSUCCESSFUL: NtStatus = 0xC000_0001u32 as i32;
 pub const NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 pub const WRONG_PASSWORD: NtStatus = 0xC000_006Au32 as i32;
 pub const FILE_TOO_LARGE: NtStatus = 0xC000_0904u32 as i32;
-pub const REQUEST_ABORTED: NtStatus = 0xC000_0240u32 as i32;
 
 /// Every `ErrorKind`, so tests can prove the table is total.
 pub const ALL_KINDS: [ErrorKind; 22] = [
@@ -87,20 +86,14 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
 }
 
 /// Like [`status_of`] for a write through an open handle. There "not found" means the file was
-/// deleted under it (cancelled in the app): the application is told the request was aborted,
-/// which ends its copy instead of starting it again.
+/// deleted under it (cancelled in the app): the application is told the operation was cancelled,
+/// which ends its copy. Not "request aborted": Explorer's copy reports that one as an invalid
+/// handle.
 pub fn status_of_open_file(kind: ErrorKind) -> NtStatus {
     match kind {
-        ErrorKind::NotFound => probe("PROBE_WRITE"),
+        ErrorKind::NotFound => CANCELLED,
         other => status_of(other),
     }
-}
-
-fn probe(name: &str) -> NtStatus {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| u32::from_str_radix(&v, 16).ok())
-        .map_or(REQUEST_ABORTED, |v| v as i32)
 }
 
 /// Failures of the drive itself (not ordinary answers like "not found"): each one Windows gets
@@ -121,8 +114,6 @@ pub fn is_fault(kind: ErrorKind) -> bool {
 pub fn status_of_for_create(kind: ErrorKind) -> NtStatus {
     match kind {
         ErrorKind::NotFound => OBJECT_PATH_NOT_FOUND,
-        // refused after "Cancel all": the copy ends instead of going on with the next file
-        ErrorKind::Cancelled => probe("PROBE_CREATE"),
         other => status_of(other),
     }
 }
@@ -141,20 +132,20 @@ mod tests {
 
     /// A file deleted under an open copy (cancelled in the app) must end that copy.
     #[test]
-    fn a_write_to_a_cancelled_file_aborts_the_request() {
+    fn a_write_to_a_cancelled_file_cancels_the_operation() {
         assert_eq!(
             status_of_open_file(ErrorKind::NotFound),
-            0xC000_0240u32 as i32
+            0xC000_0120u32 as i32
         );
         assert_eq!(status_of_open_file(ErrorKind::NoSpace), DISK_FULL);
     }
 
     /// A create refused after "Cancel all" must end the copy, like a cancelled write.
     #[test]
-    fn a_refused_create_aborts_the_request() {
+    fn a_refused_create_cancels_the_operation() {
         assert_eq!(
             status_of_for_create(ErrorKind::Cancelled),
-            0xC000_0240u32 as i32
+            0xC000_0120u32 as i32
         );
     }
 

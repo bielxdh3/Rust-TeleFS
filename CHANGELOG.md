@@ -4,6 +4,7 @@
 
 - "Confirmed today" no longer goes down when sent files are deleted or edited.
 - The installer's last page has a checkbox to add a desktop icon.
+- "Cancel all" during a copy in Explorer no longer ends in an "invalid handle" error; the copy ends as an aborted operation.
 
 ## 1.2.0
 

@@ -1286,7 +1286,7 @@ fn cancelled_copy(fx: Fx) {
     );
 }
 
-/// "Cancel all" in the app while Windows copies into the drive: the copy ends as "the request
+/// "Cancel all" in the app while Windows copies into the drive: the copy ends as "the operation
 /// was aborted", never with another error such as an invalid handle, and leaves no file.
 #[test]
 fn cancel_all_in_the_app_ends_a_running_copy_cleanly() {
@@ -1296,7 +1296,7 @@ fn cancel_all_in_the_app_ends_a_running_copy_cleanly() {
         for at in [4u64 << 20, 64 << 20] {
             let mut fx = fx!(host_full(1 << 20, 10_000, ram.then_some(8 << 20), ram));
             let (ok, error, left) = copy_cancelled_in_the_app(&mut fx, at);
-            let aborted = ok || error == ERROR_REQUEST_ABORTED;
+            let aborted = ok || error == ERROR_OPERATION_ABORTED;
             if !aborted || left.is_some() {
                 failures.push(format!(
                     "ram {ram}, at {at}: copy ok {ok}, Windows error {error}, left {left:?}"
@@ -1307,7 +1307,7 @@ fn cancel_all_in_the_app_ends_a_running_copy_cleanly() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-const ERROR_REQUEST_ABORTED: u32 = 1235;
+const ERROR_OPERATION_ABORTED: u32 = 995;
 
 /// A drive in RAM mode that sends 4 MiB a second: a copy soon waits for room in the buffer.
 fn slow_ram_drive() -> Option<Fx> {
@@ -1373,7 +1373,7 @@ fn cancel_all_in_the_app_ends_a_copy_waiting_for_the_upload_cleanly() {
     });
     cancel_all_once_sending(&mut fx);
     let copied = copy.join().unwrap();
-    if !matches!(copied, Ok(_) | Err(Some(1235))) || target.exists() {
+    if !matches!(copied, Ok(_) | Err(Some(995))) || target.exists() {
         failures.push(format!(
             "one file: {copied:?}, left behind: {}",
             target.exists()
@@ -1395,7 +1395,7 @@ fn cancel_all_in_the_app_ends_a_copy_waiting_for_the_upload_cleanly() {
     cancel_all_once_sending(&mut fx);
     let code = copy.join().unwrap();
     let left = files_under(&fx.p("many"));
-    if !matches!(code, 0 | 1235) || !left.is_empty() {
+    if !matches!(code, 0 | 995) || !left.is_empty() {
         failures.push(format!("folder: shell error {code}, left behind: {left:?}"));
     }
 
@@ -1632,41 +1632,4 @@ fn a_folder_with_a_read_only_file_is_deleted_by_the_shell() {
     assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
     assert!(!folder.exists());
     assert!(fx.finish().0);
-}
-
-#[test]
-fn zz_probe_shell_codes() {
-    let mut codes = Vec::new();
-    for (write, create) in [
-        ("C0000240", "C0000240"),
-        ("C0000120", "C0000120"),
-        ("C0000120", "C0000240"),
-        ("C0000240", "C0000120"),
-        ("C0000022", "C0000022"),
-        ("C000007F", "C000007F"),
-    ] {
-        // SAFETY: temporary probe; the C runtime locks the environment on Windows.
-        unsafe {
-            std::env::set_var("PROBE_WRITE", write);
-            std::env::set_var("PROBE_CREATE", create);
-        }
-        let mut fx = fx!(slow_ram_drive());
-        let folder = fx._state.path().join("many");
-        fs::create_dir(&folder).unwrap();
-        for name in 0..6 {
-            fs::File::create(folder.join(format!("{name}.bin")))
-                .unwrap()
-                .set_len(16 << 20)
-                .unwrap();
-        }
-        let into = fx.root.clone();
-        let copy = std::thread::spawn(move || shell_copy(&folder, &into));
-        cancel_all_once_sending(&mut fx);
-        let code = copy.join().unwrap();
-        codes.push(format!(
-            "write {write} create {create}: code {code}, left {}",
-            files_under(&fx.p("many")).len()
-        ));
-    }
-    panic!("SHELLCODES {codes:#?}");
 }
