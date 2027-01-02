@@ -359,6 +359,7 @@ async fn disabling_sync_stops_active_and_queued_passes_before_they_publish_or_re
         tmp: dir.path().join("tmp"),
         ledger: dir.path().join("snapshots.json"),
         cursor_file: dir.path().join("snapshot-state.json"),
+        hint_file: dir.path().join("hint.txt"),
         pending_publish_file: dir.path().join("snapshot-publish.pending.json"),
         conflicts: dir.path().join("conflicts"),
         lock: Arc::new(AsyncMutex::new(())),
@@ -436,6 +437,7 @@ async fn sync_off_while_waiting_for_upload_slot_does_not_start_document_send() {
         tmp: dir.path().join("tmp"),
         ledger: dir.path().join("snapshots.json"),
         cursor_file: dir.path().join("snapshot-state.json"),
+        hint_file: dir.path().join("hint.txt"),
         pending_publish_file: dir.path().join("snapshot-publish.pending.json"),
         conflicts: dir.path().join("conflicts"),
         lock: Arc::new(AsyncMutex::new(())),
@@ -510,6 +512,7 @@ async fn sync_off_while_part_send_is_suspended_does_not_start_document_send() {
         tmp: dir.path().join("tmp"),
         ledger: dir.path().join("snapshots.json"),
         cursor_file: dir.path().join("snapshot-state.json"),
+        hint_file: dir.path().join("hint.txt"),
         pending_publish_file: dir.path().join("snapshot-publish.pending.json"),
         conflicts: dir.path().join("conflicts"),
         lock: Arc::new(AsyncMutex::new(())),
@@ -1012,7 +1015,11 @@ fn assert_routes_of_before_the_recovery(fx: &Routed) {
 #[tokio::test(flavor = "current_thread")]
 async fn a_mount_that_cannot_save_the_recovered_cursor_keeps_the_saved_routes() {
     let fx = about_to_recover_the_catalog_on_mount().await;
-    let cursor = fx.agent.paths.drive_dir("d1").join("backup-cursor.json");
+    let cursor = fx
+        .agent
+        .paths
+        .drive_dir("d1")
+        .join(telefs_core::upgrade::BACKUP_CURSOR);
     let _ = std::fs::remove_file(&cursor);
     std::fs::create_dir(&cursor).unwrap();
 
@@ -1035,6 +1042,27 @@ async fn a_mount_that_cannot_install_the_recovered_catalog_keeps_the_saved_route
     fx.agent.do_mount(&fx.drive, false).await.unwrap();
     let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
     assert!(saved[0].folder_channels.contains_key("docs"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_drive_still_in_the_folder_of_1_2_is_not_removed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let previous = fx.agent.paths.drive_dir("d1").join("vol-v28");
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::write(previous.join("catalog.db"), b"not upgraded").unwrap();
+
+    let error = fx
+        .agent
+        .handle(RequestBody::RemoveDrive { drive: "d1".into() })
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.message.contains("not upgraded yet"),
+        "{}",
+        error.message
+    );
+    assert!(previous.join("catalog.db").exists());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1255,7 +1283,7 @@ async fn a_backup_that_cannot_note_its_publication_puts_the_ledger_back() {
         .agent
         .paths
         .drive_dir("d1")
-        .join("backup-pending.json.tmp");
+        .join("backup-pending-v30.json.tmp");
     std::fs::create_dir_all(note).unwrap();
 
     assert!(fx.agent.snapshot_now("d1").await.is_err());

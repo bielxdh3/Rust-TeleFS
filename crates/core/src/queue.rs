@@ -457,6 +457,18 @@ impl Queue {
         })
     }
 
+    /// When the earliest job an upload pass may take is due (unix milliseconds).
+    pub(crate) fn next_due(&self) -> Result<Option<i64>> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT MIN(next_attempt_at) FROM upload_jobs
+                 WHERE state = 'queued' AND blocked = 0 AND paused = 0",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Atomically take the next due queued job (queued -> uploading).
     pub fn claim_next(&self) -> Result<Option<NodeId>> {
         Ok(self.claim_next_up_to(u64::MAX)?.map(|(node, _)| node))
@@ -550,6 +562,30 @@ impl Queue {
                 return Ok(());
             }
             set_state(c, node, JobState::Queued)
+        })
+    }
+
+    /// Requeue a job to be tried again after `delay`, without counting a failed attempt.
+    pub(crate) fn defer(&self, node: NodeId, delay: Duration) -> Result<()> {
+        let delay = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        self.requeue(node)?;
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET next_attempt_at = ?1 WHERE node = ?2 AND state = 'queued'",
+                (now_ms().saturating_add(delay), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Make a deferred job due at once.
+    pub(crate) fn run_now(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET next_attempt_at = 0 WHERE node = ?1 AND state = 'queued'",
+                [node as i64],
+            )?;
+            Ok(())
         })
     }
 

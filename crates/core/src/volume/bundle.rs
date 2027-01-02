@@ -326,7 +326,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(true);
         }
         Ok(!lock(&self.inner.not_copies).contains(&id)
-            && self.has_reuse_candidate(0, 0, size, block_size, overhead)?)
+            && self.has_reuse_candidate(0, 0, size, block_size, overhead, false)?)
     }
 
     /// `turn` is held while the files are gathered, not while the remote is asked about them
@@ -838,6 +838,10 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
+            // the ordinary path sends its parts and puts off publishing them
+            if st.partial_write {
+                return Ok(Prepared::Alone);
+            }
             if self.inner.cache.write_pending(id)? {
                 self.inner.queue.mark_unverified(id)?;
                 return Ok(Prepared::Done(UploadOutcome::Cancelled));
@@ -905,7 +909,7 @@ impl<S: RemoteStorage> Volume<S> {
         // taken before looking: the one holding it publishes before it lets go
         let turn = self.content_lock(hashes.content).try_lock_owned().ok();
         let Some(source) =
-            self.identical_part(0, 0, node.size, block_size, overhead, hashes.content)?
+            self.identical_part(0, 0, node.size, block_size, overhead, hashes.content, false)?
         else {
             // the same bytes are on their way: taken again once they arrived
             let Some(turn) = turn else {
@@ -1021,12 +1025,7 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         let put = {
             let _active = ActiveUploadPart::new(&self.inner.active_upload_parts);
-            let send = self.inner.storage.put_part_with_id_to(
-                namespace,
-                upload_id,
-                data.len() as u64,
-                data.as_slice(),
-            );
+            let send = self.send_part(namespace, upload_id, data.len() as u64, data.as_slice());
             // cut: the journal stays, so the next pass asks the remote first
             tokio::select! {
                 biased;
@@ -1285,6 +1284,13 @@ impl<S: RemoteStorage> Volume<S> {
             .map(|r| r.3 + r.4 + r.4.div_ceil(r.6.max(1)) * r.8)
             .max()
             .unwrap_or(0);
+        // found after a crash, so never read back yet
+        if self.verifying() {
+            for r in &rows {
+                let stored = r.4 + r.4.div_ceil(r.6.max(1)) * r.8;
+                self.confirm_part(remote, r.3, stored, &r.5).await?;
+            }
+        }
         self.record_document(remote, len)?;
         let mut members = Vec::new();
         for (
@@ -1546,9 +1552,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(());
         };
         let new = self
-            .inner
-            .storage
-            .put_part_with_id_to(namespace, upload_id, len, data.as_slice())
+            .send_part(namespace, upload_id, len, data.as_slice())
             .await?;
         self.inner.db.tx_durable(|c| {
             let at = next_retention_timestamp_tx(c)?;

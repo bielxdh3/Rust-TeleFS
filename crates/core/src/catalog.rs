@@ -387,6 +387,15 @@ fn rename(
             ));
         }
         tombstone(c, existing.id)?;
+        // saving by replacing must not lose "keep offline": the mark moves to the new node
+        c.execute(
+            "UPDATE OR IGNORE offline_pins SET node = ?1 WHERE node = ?2",
+            (id as i64, existing.id as i64),
+        )?;
+        c.execute(
+            "DELETE FROM offline_pins WHERE node = ?1",
+            [existing.id as i64],
+        )?;
         replaced = Some(existing.id);
     }
     c.execute(
@@ -412,6 +421,21 @@ fn in_remote_view(c: &Connection, node: &Node) -> Result<bool> {
         |row| row.get(0),
     )
     .map_err(CoreError::from)
+}
+
+/// [`Catalog::delete_within`], inside the caller's transaction.
+pub(crate) fn delete_within(c: &Connection, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
+    let mut at = get(c, id)?.parent;
+    if at != Some(parent) {
+        return Err(CoreError::NotFound);
+    }
+    while at != Some(top) {
+        let Some(folder) = at else {
+            return Err(CoreError::NotFound);
+        };
+        at = get(c, folder)?.parent;
+    }
+    delete(c, id)
 }
 
 pub(crate) fn delete(c: &Connection, id: NodeId) -> Result<()> {
@@ -643,6 +667,18 @@ impl Catalog {
         })
     }
 
+    /// Whether the content of `id` never arrived: it is being created or imported, or was lost.
+    pub(crate) fn is_incomplete(&self, id: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM nodes
+                               WHERE id = ?1 AND content_lost <> 0 AND version = 0)",
+                [id as i64],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn list(&self, dir_id: NodeId) -> Result<Vec<Node>> {
         self.db.read(|c| {
             dir(c, dir_id)?;
@@ -684,6 +720,12 @@ impl Catalog {
     /// Logical delete. Non-empty directories fail with `NotEmpty`.
     pub fn delete(&self, id: NodeId) -> Result<()> {
         self.db.tx(|c| delete(c, id))
+    }
+
+    /// [`Catalog::delete`], only while `id` is still in `parent` and `parent` still in `top` (or is
+    /// `top`); `NotFound` once moved away. Checked and deleted in one transaction.
+    pub fn delete_within(&self, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
+        self.db.tx(|c| delete_within(c, id, parent, top))
     }
 
     /// Set any of the creation, modification and access times (ms since the Unix epoch);
@@ -732,6 +774,15 @@ impl Catalog {
             )
             .optional()?
             .map(RemoteRef))
+        })
+    }
+
+    /// Every existing remote document some read-only view is backed by.
+    pub fn remote_view_refs(&self) -> Result<Vec<RemoteRef>> {
+        self.db.with(|c| {
+            let mut query = c.prepare("SELECT remote_ref FROM remote_view_files")?;
+            let refs = query.query_map([], |row| row.get::<_, String>(0).map(RemoteRef))?;
+            Ok(refs.collect::<std::result::Result<_, _>>()?)
         })
     }
 
@@ -864,6 +915,10 @@ pub(crate) fn set_size_tx(c: &Connection, id: NodeId, size: u64) -> Result<()> {
         Ok(())
     }
 }
+
+mod trash;
+pub use trash::TRASH_DIR;
+pub(crate) use trash::{holds_trash, in_trash, is_trash_uid, restore};
 
 #[cfg(test)]
 mod tests;

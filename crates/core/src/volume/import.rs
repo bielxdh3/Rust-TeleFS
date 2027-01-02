@@ -46,6 +46,11 @@ pub struct ImportOptions {
     /// during its retry backoff. A part interrupted in flight keeps its journal entry, so the
     /// reconciliation pass settles whatever the remote accepted.
     pub cancel: CancellationToken,
+    /// Keep what a failed or killed import sent, and skip it when the same content is imported
+    /// again. Cancelling still removes it.
+    pub resume: bool,
+    /// Cancelled before `cancel` to pause: what was sent is then kept.
+    pub pause: CancellationToken,
     /// Replace an existing file of the same name that has no unconfirmed changes.
     pub replace: bool,
     /// Called after every confirmed part with `(bytes of this file sent, size of the file)`.
@@ -64,7 +69,8 @@ pub struct ImportReport {
 /// What the source looked like when the import began.
 #[derive(Clone)]
 struct Stamp {
-    path: PathBuf,
+    /// `None` for a source known only by its open file.
+    path: Option<PathBuf>,
     len: u64,
     modified: Option<SystemTime>,
 }
@@ -76,7 +82,11 @@ struct ImportedPart {
     remote: RemoteRef,
     hashes: PartHashes,
     upload_id: UploadId,
+    /// Where an encrypted part was sealed, when it was not sent this time.
+    place: reuse::Place,
     resent_parts: u64,
+    /// Kept until a reused part is recorded.
+    _claim: Option<reuse::Claim>,
 }
 
 struct ImportPartJob {
@@ -90,22 +100,28 @@ struct ImportPartJob {
     len: u64,
     block_size: u64,
     overhead: u64,
+    resume: bool,
 }
 
 impl Stamp {
-    /// The open handle and the path must still describe the file we began with.
+    fn name(&self) -> String {
+        match &self.path {
+            Some(path) => path.display().to_string(),
+            None => "the source".into(),
+        }
+    }
+
+    /// The open handle, and the path if there is one, must still describe the file we began with.
     fn check(&self, file: &File) -> Result<()> {
-        let changed = |why: &str| {
-            Err(CoreError::SourceChanged(format!(
-                "{}: {why}",
-                self.path.display()
-            )))
-        };
+        let changed = |why: &str| Err(CoreError::SourceChanged(format!("{}: {why}", self.name())));
         let open = file.metadata()?;
         if open.len() != self.len || open.modified().ok() != self.modified {
             return changed("the file was modified while it was being copied");
         }
-        match std::fs::metadata(&self.path) {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        match std::fs::metadata(path) {
             Ok(now) if now.len() == self.len && now.modified().ok() == self.modified => Ok(()),
             Ok(_) => changed("the file was replaced while it was being copied"),
             Err(_) => changed("the file was moved or deleted while it was being copied"),
@@ -131,7 +147,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::TooLarge);
         }
         let stamp = Stamp {
-            path: src.to_path_buf(),
+            path: Some(src.to_path_buf()),
             len: meta.len(),
             modified: meta.modified().ok(),
         };
@@ -151,21 +167,123 @@ impl<S: RemoteStorage> Volume<S> {
             ),
             Err(e) => return Err(e),
         };
-        let id = node.id;
-        let mut result = self.import_into(id, &file, &stamp, opts).await;
+        self.import_node(node.id, created, &file, &stamp, opts)
+            .await
+    }
+
+    /// [`Volume::import_file`] from a file the caller already opened, such as one Android got
+    /// from a content URI, as the new file `name` in the folder `parent`. A source that cannot
+    /// be read by position, such as a pipe, is [`CoreError::NeedsStaging`].
+    pub async fn import_open(
+        &self,
+        file: File,
+        parent: NodeId,
+        name: &str,
+        opts: &ImportOptions,
+    ) -> Result<Node> {
+        self.require_writable()?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CoreError::NeedsStaging);
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(CoreError::TooLarge);
+        }
+        let stamp = Stamp {
+            path: None,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        let parent = self.inner.catalog.get(parent)?;
+        if self.inner.catalog.in_remote_view(&parent)? {
+            return Err(CoreError::InvalidMove(
+                "cannot create a child in a read-only directory",
+            ));
+        }
+        let node = self
+            .inner
+            .catalog
+            .create_import_placeholder(parent.id, name)?;
+        self.import_node(node.id, true, &file, &stamp, opts).await?;
+        self.inner.catalog.get(node.id)
+    }
+
+    /// Send the content of `id`; a placeholder `created` for it goes away if that fails.
+    async fn import_node(
+        &self,
+        id: NodeId,
+        created: bool,
+        file: &File,
+        stamp: &Stamp,
+        opts: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let mut result = self.import_into(id, file, stamp, opts).await;
         // an empty file publishes no parts; any other one lost its marker with its publication,
         // so nothing that can fail comes after it
         if created && stamp.len == 0 {
             result = result.and_then(|report| self.content_complete(id).map(|()| report));
         }
         if result.is_err() {
+            let cancelled = opts.resume && opts.cancel.is_cancelled() && !opts.pause.is_cancelled();
+            let placed = cancelled.then(|| self.inner.catalog.get(id)).transpose();
             self.abandon_import(id);
             if created {
                 // the placeholder was ours: do not leave an empty file behind
                 let _ = self.inner.catalog.delete(id);
             }
+            if let Ok(Some(node)) = placed
+                && let Some(parent) = node.parent
+                && let Err(error) = self.discard_import(parent, &node.name).await
+            {
+                tracing::warn!("could not remove what a cancelled import sent: {error}");
+            }
         }
         result
+    }
+
+    /// Delete from the remote what abandoned imports of `name` in the folder `parent` sent.
+    pub async fn discard_import(&self, parent: NodeId, name: &str) -> Result<()> {
+        let remotes = self.inner.db.with(|c| {
+            // Only what no file, past or present, refers to.
+            let mut query = c.prepare(
+                "SELECT DISTINCT p.remote_ref FROM parts p JOIN nodes n ON n.id = p.node
+                 WHERE n.parent = ?1 AND n.name = ?2 AND n.deleted = 1 AND n.content_lost = 4
+                   AND p.state = 'obsolete' AND NOT EXISTS (
+                       SELECT 1 FROM parts q JOIN nodes m ON m.id = q.node
+                       WHERE q.remote_ref = p.remote_ref
+                         AND NOT (m.deleted = 1 AND m.content_lost = 4 AND q.state = 'obsolete'))",
+            )?;
+            let rows = query.query_map((parent as i64, name), |r| Ok(RemoteRef(r.get(0)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        for remote in remotes {
+            let Some(_claim) = self.claim_delete(&remote) else {
+                continue; // an import is taking it over
+            };
+            // an import may have taken it since the list was made
+            let used = self.inner.db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM parts q JOIN nodes m ON m.id = q.node
+                         WHERE q.remote_ref = ?1
+                           AND NOT (m.deleted = 1 AND m.content_lost = 4 AND q.state = 'obsolete'))",
+                    [&remote.0],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+            if used {
+                continue;
+            }
+            self.inner.storage.delete(&remote).await?;
+            self.inner.db.tx(|c| {
+                c.execute(
+                    "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'",
+                    [&remote.0],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Upload a folder tree. Symbolic links and other special files are skipped.
@@ -237,6 +355,8 @@ impl<S: RemoteStorage> Volume<S> {
         stamp: &Stamp,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        // cancelled when the file is deleted or replaced; taken first, so neither is missed
+        let gone = self.node_cancel(id);
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
         let guard = self.guard(id);
@@ -260,7 +380,9 @@ impl<S: RemoteStorage> Volume<S> {
         if size == 0 {
             if node.size > 0 {
                 let h = self.new_handle(id);
-                let cut = self.truncate_node(id, 0, true, None).await;
+                let cut = self
+                    .truncate_node(id, 0, true, &self.inner.quiesce, None)
+                    .await;
                 let _ = self.close(h);
                 cut?;
             }
@@ -304,6 +426,7 @@ impl<S: RemoteStorage> Volume<S> {
                     len,
                     block_size: bs,
                     overhead,
+                    resume: opts.resume,
                 },
             )?;
             next_idx += 1;
@@ -316,6 +439,11 @@ impl<S: RemoteStorage> Volume<S> {
                     tasks.abort_all();
                     while tasks.join_next().await.is_some() {}
                     return Err(CoreError::Cancelled);
+                }
+                () = gone.cancelled() => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Err(CoreError::NotFound);
                 }
                 done = tasks.join_next() => done,
             };
@@ -342,6 +470,7 @@ impl<S: RemoteStorage> Volume<S> {
                 &part.hashes,
                 "staged",
                 part.upload_id,
+                part.place,
             )?;
             report.parts += 1;
             report.resent_parts += part.resent_parts;
@@ -367,6 +496,7 @@ impl<S: RemoteStorage> Volume<S> {
                         len,
                         block_size: bs,
                         overhead,
+                        resume: opts.resume,
                     },
                 )?;
                 next_idx += 1;
@@ -442,7 +572,43 @@ impl<S: RemoteStorage> Volume<S> {
             len,
             block_size,
             overhead,
+            resume,
         } = job;
+        if resume && self.has_reuse_candidate(idx, offset, len, block_size, overhead, true)? {
+            let (reader, _) = PartReader::new(
+                file.try_clone()?,
+                offset,
+                len,
+                block_size,
+                state.clone(),
+                0,
+                None,
+            );
+            let content = reader.drain()?.content;
+            let found =
+                self.identical_part(idx, offset, len, block_size, overhead, content, true)?;
+            let node = self.inner.catalog.get(id)?;
+            let new_id = publication_id.for_part(idx, offset, len, block_size, overhead, target);
+            let claim = match &found {
+                Some(part) => self.claim_reuse(&part.remote)?,
+                None => None,
+            };
+            let found = found.filter(|_| claim.is_some());
+            if let (Some(source), _) = self.placed_part(&node, new_id, found).await? {
+                stamp.check(&file)?;
+                return Ok(ImportedPart {
+                    idx,
+                    offset,
+                    len,
+                    remote: source.remote,
+                    hashes: source.hashes,
+                    upload_id: new_id,
+                    place: source.place,
+                    resent_parts: 0,
+                    _claim: claim,
+                });
+            }
+        }
         let mut upload_id = publication_id.for_part(idx, offset, len, block_size, overhead, target);
         let remote_len = len + len.div_ceil(block_size) * overhead;
         let crypt = |upload_id: UploadId| {
@@ -495,7 +661,7 @@ impl<S: RemoteStorage> Volume<S> {
                 biased;
                 // The entry stays: the remote may have taken the part before cancellation.
                 () = cancel.cancelled() => return Err(CoreError::Cancelled),
-                put = self.inner.storage.put_part_with_id_to(namespace.clone(), upload_id, remote_len, reader) => put,
+                put = self.send_part(namespace.clone(), upload_id, remote_len, reader) => put,
             };
             drop(permit);
             let remote = match put {
@@ -543,7 +709,9 @@ impl<S: RemoteStorage> Volume<S> {
                     remote,
                     hashes: sent,
                     upload_id,
+                    place: reuse::OWN_PLACE,
                     resent_parts,
+                    _claim: None,
                 });
             }
             // Keep the reference only to retire it; a changed source needs a new identity.
@@ -556,6 +724,7 @@ impl<S: RemoteStorage> Volume<S> {
                 &sent,
                 "obsolete",
                 upload_id,
+                reuse::OWN_PLACE,
             )?;
             resent_parts += 1;
             upload_id =
@@ -564,7 +733,7 @@ impl<S: RemoteStorage> Volume<S> {
                 stamp.check(&file)?;
                 return Err(CoreError::SourceChanged(format!(
                     "{}: the file kept changing while it was being copied",
-                    stamp.path.display()
+                    stamp.name()
                 )));
             }
         }
@@ -613,6 +782,7 @@ impl<S: RemoteStorage> Volume<S> {
         h: &PartHashes,
         state: &str,
         upload_id: UploadId,
+        place: reuse::Place,
     ) -> Result<()> {
         self.inner.db.tx_durable(|c| {
             if state == "staged" {
@@ -628,8 +798,8 @@ impl<S: RemoteStorage> Volume<S> {
                 0
             };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 (
                     id as i64,
                     target as i64,
@@ -644,6 +814,9 @@ impl<S: RemoteStorage> Volume<S> {
                     overhead as i64,
                     at,
                     h.content.as_slice(),
+                    place.0,
+                    place.1,
+                    place.2,
                 ),
             )?;
             c.execute(

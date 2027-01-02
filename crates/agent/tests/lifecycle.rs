@@ -10,7 +10,9 @@ use telefs_agent::drive::{DriveRecord, FileKeyStore, load_drives, save_drives};
 use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
 use telefs_core::crypto::{KdfParams, create_key};
+use telefs_core::db::CURRENT_SCHEMA_VERSION;
 use telefs_core::storage::MemoryStorage;
+use telefs_core::upgrade::{BACKUP_CURSOR, BACKUP_LEDGER, BACKUP_PENDING};
 use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
@@ -1944,6 +1946,71 @@ async fn start_add_mount_write_upload_snapshot_shutdown() {
     );
 }
 
+async fn channel_titles(fx: &Fx) -> Vec<String> {
+    telefs_telegram::channel::ChannelManager::new(fx.transport.clone())
+        .discover()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.channel.title)
+        .collect()
+}
+
+#[tokio::test]
+async fn renaming_a_drive_renames_its_label_and_its_channel() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "My volume", "X:").await;
+    let rename = |name: &str| RequestBody::RenameDrive {
+        drive: d.id.clone(),
+        name: name.into(),
+    };
+
+    fx.transport
+        .fail_next("set_title", 1, TgError::Io("offline".into()));
+    assert!(fx.agent.handle(rename("Lost")).await.is_err());
+    let saved = load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].name, "My volume", "nothing changed");
+
+    let ResponseBody::Drive(renamed) = ok(&fx.agent, rename("  Trabalho ")).await else {
+        panic!()
+    };
+    assert_eq!(renamed.name, "Trabalho");
+    assert_eq!(renamed.options.label, "Trabalho");
+    let saved = load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].name, "Trabalho");
+    assert_eq!(saved[0].options.label, "Trabalho");
+    assert_eq!(channel_titles(&fx).await, ["Trabalho"]);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn renaming_a_drive_to_the_title_its_channel_already_has_saves_the_name() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "My volume", "X:").await;
+    let channel = telefs_telegram::channel::ChannelManager::new(fx.transport.clone())
+        .discover()
+        .await
+        .unwrap()[0]
+        .channel
+        .channel;
+    // Another PC renamed the channel first; this one still has the old name.
+    fx.transport.set_title(channel, "Trabalho").await.unwrap();
+
+    let rename = RequestBody::RenameDrive {
+        drive: d.id.clone(),
+        name: "Trabalho".into(),
+    };
+    let ResponseBody::Drive(renamed) = ok(&fx.agent, rename).await else {
+        panic!()
+    };
+    assert_eq!(renamed.name, "Trabalho");
+    assert_eq!(renamed.options.label, "Trabalho");
+    let saved = load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].name, "Trabalho");
+    assert_eq!(saved[0].options.label, "Trabalho");
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_new_pc_adopting_a_drive_restores_its_pinned_snapshot_before_mount() {
     let owner = fixture(fast(), true).await;
@@ -2064,7 +2131,7 @@ async fn damaged_latest_snapshot_records_the_fallback_head_as_the_restore_cursor
     mount(&agent, &adopted.id).await;
 
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(paths.drive_dir(&adopted.id).join("backup-cursor.json")).unwrap(),
+        &std::fs::read(paths.drive_dir(&adopted.id).join(BACKUP_CURSOR)).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -3524,7 +3591,7 @@ async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
     let hash = blake3::hash(&published_bytes).to_hex().to_string();
     let drive_root = fx.paths.drive_dir(&drive.id);
     std::fs::write(
-        drive_root.join("backup-cursor.json"),
+        drive_root.join(BACKUP_CURSOR),
         serde_json::to_vec(&serde_json::json!({
             "head_message_id": base_head_id,
             "catalog_hash": base_catalog_hash,
@@ -3536,7 +3603,7 @@ async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
     )
     .unwrap();
     std::fs::write(
-        drive_root.join("backup-pending.json"),
+        drive_root.join(BACKUP_PENDING),
         serde_json::to_vec(&serde_json::json!({
             "version": 1,
             "base_head_id": base_head_id,
@@ -3607,9 +3674,8 @@ async fn a_head_fork_after_pin_keeps_its_snapshot_parts_protected() {
         0,
         "the forked snapshot still needs the previous file parts"
     );
-    let ledger = telefs_agent::snapshots::Ledger::load(
-        &fx.paths.drive_dir(&drive.id).join("backup-ledger.json"),
-    );
+    let ledger =
+        telefs_agent::snapshots::Ledger::load(&fx.paths.drive_dir(&drive.id).join(BACKUP_LEDGER));
     assert!(ledger.pending.is_some(), "the head fork is not reconciled");
     fx.agent.shutdown().await;
 }
@@ -3737,6 +3803,7 @@ async fn a_remembered_encrypted_drive_auto_mounts_after_a_restart() {
             drive: d.id,
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -4319,6 +4386,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
             drive: d.id.clone(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await
@@ -4357,6 +4425,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
             drive: d.id.clone(),
             old: Secret::new("password1"),
             new: Secret::new("password2"),
+            hint: None,
         },
     )
     .await;
@@ -4404,7 +4473,8 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         a3.handle(RequestBody::SetEncryption {
             drive: d.id.clone(),
             enabled: false,
-            password: Secret::default()
+            password: Secret::default(),
+            hint: None,
         })
         .await
         .unwrap_err()
@@ -4430,6 +4500,7 @@ async fn disabling_encryption_cannot_race_an_unlock() {
             drive: d.id.clone(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -4452,6 +4523,7 @@ async fn disabling_encryption_cannot_race_an_unlock() {
             drive: d.id.clone(),
             enabled: false,
             password: Secret::default(),
+            hint: None,
         },
     )
     .await;
@@ -4480,6 +4552,7 @@ async fn a_new_pc_unlocks_the_existing_master_key_before_restoring() {
             drive: drive.id.clone(),
             enabled: true,
             password: Secret::new("same-password"),
+            hint: None,
         },
     )
     .await;
@@ -4521,6 +4594,7 @@ async fn a_new_pc_unlocks_the_existing_master_key_before_restoring() {
             drive: adopted.id.clone(),
             enabled: true,
             password: Secret::new("same-password"),
+            hint: None,
         },
     )
     .await;
@@ -4629,6 +4703,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
         routing: forged_routes,
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     let text = format!("telefs:1 head {}", serde_json::to_string(&head).unwrap());
     let head_message = transport.send_text(primary, &text).await.unwrap();
@@ -4804,7 +4879,7 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
         .unwrap()
         .unwrap()
         .0;
-    std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap();
+    std::fs::remove_file(fx.paths.drive_dir(&drive.id).join(BACKUP_CURSOR)).unwrap();
 
     let (restored, _mounter) = build(&fx.paths, &fx.transport, fast());
     restored.start().await;
@@ -4839,7 +4914,7 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
         }]
     );
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap(),
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join(BACKUP_CURSOR)).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -4962,7 +5037,7 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
     telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
 
     let root = fx.paths.volume_dir(&drive.id);
-    let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("backup-cursor.json"));
+    let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join(BACKUP_CURSOR));
     std::fs::copy(&staged, root.join("catalog.db.restore-pending")).unwrap();
     let journal = serde_json::json!({
         "version": 1,
@@ -4993,7 +5068,7 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
     );
     recovered_vol.close(h).unwrap();
     let cursor: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fx.paths.drive_dir(&drive.id).join("backup-cursor.json")).unwrap(),
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join(BACKUP_CURSOR)).unwrap(),
     )
     .unwrap();
     assert_eq!(cursor["head_message_id"].as_i64(), Some(i64::from(head_id)));
@@ -5269,7 +5344,7 @@ async fn remove_drive_refuses_a_missing_catalog_with_an_external_cache_orphan() 
     ok(&fx.agent, options).await;
 
     let marker = custom_cache
-        .join(format!("{}-v28", d.id))
+        .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
         .join("orphan.dat");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(&marker, b"external cache bytes").unwrap();
@@ -5580,6 +5655,7 @@ async fn encryption_toggles_on_a_mounted_drive_which_comes_back_by_itself() {
                 drive: d.id.clone(),
                 enabled,
                 password: Secret::new(if enabled { "password" } else { "" }),
+                hint: None,
             },
         )
         .await
@@ -6042,6 +6118,7 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
         } else {
             Secret::default()
         },
+        hint: None,
     };
     // nothing was written yet: switching back and forth is fine
     ok(&fx.agent, set(true)).await;
@@ -6092,6 +6169,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
             drive: d.id.clone(),
             enabled: true,
             password: Secret::new("password"),
+            hint: None,
         },
     )
     .await;
@@ -6132,6 +6210,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
                 drive: d.id,
                 enabled: false,
                 password: Secret::default(),
+                hint: None,
             })
             .await
             .unwrap_err()
@@ -6465,7 +6544,9 @@ async fn removing_a_drive_deletes_only_its_subfolder_of_a_custom_cache_folder() 
     mount(&fx.agent, &d.id).await;
     snapshot_then_unmount(&fx, &d.id).await;
     assert!(
-        custom.join(format!("{}-v28", d.id)).exists(),
+        custom
+            .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
+            .exists(),
         "the drive cached into its subfolder"
     );
 
@@ -6477,7 +6558,11 @@ async fn removing_a_drive_deletes_only_its_subfolder_of_a_custom_cache_folder() 
     )
     .await;
 
-    assert!(!custom.join(format!("{}-v28", d.id)).exists());
+    assert!(
+        !custom
+            .join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))
+            .exists()
+    );
     assert!(custom.join("keep.txt").exists(), "the shared folder stays");
     assert!(!fx.paths.drive_dir(&d.id).exists());
     fx.agent.shutdown().await;
@@ -6549,7 +6634,7 @@ async fn removing_a_drive_with_a_missing_or_damaged_snapshot_ledger_deletes_noth
         let d = add(&fx.agent, "v", "X:").await;
         mount(&fx.agent, &d.id).await;
         snapshot_then_unmount(&fx, &d.id).await;
-        let ledger = fx.paths.drive_dir(&d.id).join("backup-ledger.json");
+        let ledger = fx.paths.drive_dir(&d.id).join(BACKUP_LEDGER);
         assert!(ledger.exists(), "a published snapshot leaves a ledger");
         if damage {
             std::fs::write(&ledger, b"{not json").unwrap();
@@ -6579,8 +6664,12 @@ async fn a_folder_that_cannot_be_deleted_is_reported_not_swallowed() {
     mount(&fx.agent, &d.id).await;
     snapshot_then_unmount(&fx, &d.id).await;
     // the drive's cache subfolder is replaced by a plain file: deleting it as a folder fails
-    std::fs::remove_dir_all(custom.join(format!("{}-v28", d.id))).unwrap();
-    std::fs::write(custom.join(format!("{}-v28", d.id)), b"x").unwrap();
+    std::fs::remove_dir_all(custom.join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id))).unwrap();
+    std::fs::write(
+        custom.join(format!("{}-v{CURRENT_SCHEMA_VERSION}", d.id)),
+        b"x",
+    )
+    .unwrap();
     let mut events = fx.agent.subscribe();
 
     ok(
@@ -7406,6 +7495,7 @@ async fn logout_does_not_wait_for_an_encryption_key_lookup() {
                 drive,
                 enabled: true,
                 password: Secret::new("password1"),
+                hint: None,
             })
             .await
     });
@@ -8934,12 +9024,11 @@ async fn a_busy_sync_pass_is_not_a_conflict() {
         },
     )
     .await;
-    // While a lone file is on its way, the upload pass takes no other small file, so the three
-    // written meanwhile are queued together and make one grouped send. The holds match the
-    // bytes: the first PC sends in the background too, and must not be the one held.
-    let (lone, release_lone) = first.transport.hold_upload_of(b"alone");
-    write_file(&b, "/b0.txt", b"alone").await;
-    lone.notified().await;
+    // The three must make one grouped send. The upload pass takes a small file as soon as it is
+    // queued, even while another is on its way, so they are written with uploads paused and let
+    // go together. The hold matches the bytes: the first PC sends in the background too, and
+    // must not be the one held.
+    b.pause_all_uploads().unwrap();
     for path in ["/b1.txt", "/b2.txt", "/b3.txt"] {
         write_file(&b, path, format!("from {path}").as_bytes()).await;
     }
@@ -8947,7 +9036,7 @@ async fn a_busy_sync_pass_is_not_a_conflict() {
     let (reached, release) = first
         .transport
         .hold_upload_of(b"from /b1.txtfrom /b2.txtfrom /b3.txt");
-    release_lone.send_replace(true);
+    b.resume_all_uploads().unwrap();
     reached.notified().await;
     assert_eq!(b.stats().unwrap().queue.uploading, 3);
     sync_on(&second, &adopted.id).await;
@@ -9541,7 +9630,7 @@ async fn a_daily_backup_of_a_synced_drive_is_made_after_pending_uploads() {
     said.expect("the window is told why there is no backup");
     assert_eq!(remote_head(&fx.transport, channel).await, None);
     // a postponed backup must not go on holding back the deletion of replaced parts
-    let ledger = std::fs::read(fx.paths.drive_dir(&d.id).join("backup-ledger.json")).unwrap();
+    let ledger = std::fs::read(fx.paths.drive_dir(&d.id).join(BACKUP_LEDGER)).unwrap();
     let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
     assert!(
         ledger["pending"].is_null(),
@@ -9918,6 +10007,7 @@ async fn a_remembered_drive_password_opens_the_drive_after_a_restart_until_forgo
             drive: id.into(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -10043,6 +10133,7 @@ async fn a_password_that_cannot_be_deleted_keeps_being_remembered() {
             drive: id.into(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -10118,6 +10209,115 @@ async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
             fx.agent.shutdown().await;
         }
     }
+}
+
+#[tokio::test]
+async fn files_past_the_trash_retention_are_purged_while_the_drive_is_mounted() {
+    let timings = Timings {
+        purge_every: Duration::from_millis(50),
+        // the trash keeps files for 30 days: this PC's clock is 31 days ahead
+        clock: telefs_agent::schedule::Clock::new(|| {
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+            (now + 31 * 86_400, 0)
+        }),
+        ..fast()
+    };
+    let fx = fixture(timings, true).await;
+    let id = add(&fx.agent, "d", "T:").await.id;
+    mount(&fx.agent, &id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/old.txt", b"deleted long ago").await;
+    settled(&fx.agent, &id).await;
+    vol.delete("/old.txt").unwrap();
+    eventually("the expired file to leave the trash", || async {
+        vol.trash().unwrap().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_trash_is_listed_restored_and_emptied_on_request() {
+    let fx = fixture(fast(), true).await;
+    let id = add(&fx.agent, "d", "T:").await.id;
+    mount(&fx.agent, &id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/a.txt", b"kept in the trash").await;
+    settled(&fx.agent, &id).await;
+    let list = || async {
+        match ok(&fx.agent, RequestBody::ListTrash { drive: id.clone() }).await {
+            ResponseBody::Trash { entries } => entries,
+            other => panic!("{other:?}"),
+        }
+    };
+
+    vol.delete("/a.txt").unwrap();
+    let entries = list().await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].path.as_str(), entries[0].size), ("/a.txt", 17));
+    let restore = RequestBody::RestoreTrash {
+        drive: id.clone(),
+        id: entries[0].id,
+    };
+    assert!(matches!(ok(&fx.agent, restore).await, ResponseBody::Ack));
+    assert_eq!(vol.stat("/a.txt").unwrap().size, 17);
+
+    vol.delete("/a.txt").unwrap();
+    let empty = RequestBody::EmptyTrash { drive: id.clone() };
+    assert!(matches!(ok(&fx.agent, empty).await, ResponseBody::Ack));
+    assert!(list().await.is_empty());
+}
+
+/// Uploads are read back unless the person switched it off before the drive was mounted.
+#[tokio::test]
+async fn uploads_are_read_back_unless_switched_off() {
+    for off in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "checked", "X:").await;
+        std::fs::create_dir_all(fx.paths.root()).unwrap();
+        if off {
+            std::fs::write(fx.paths.root().join("skip-upload-check"), []).unwrap();
+        }
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        let before = fx.transport.calls("get_file");
+        write_file(&volume, "/a.txt", b"checked after upload").await;
+        settled(&fx.agent, &drive.id).await;
+
+        assert_eq!(
+            fx.transport.calls("get_file") == before,
+            off,
+            "switched off: {off}"
+        );
+        fx.agent.shutdown().await;
+    }
+}
+
+/// The switch also reaches a drive that is already mounted, both ways.
+#[tokio::test]
+async fn the_upload_check_switch_applies_to_a_mounted_drive() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "switched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let marker = fx.paths.root().join("skip-upload-check");
+
+    for (path, off) in [("/a.txt", false), ("/b.txt", true), ("/c.txt", false)] {
+        if off {
+            std::fs::write(&marker, []).unwrap();
+        } else if marker.is_file() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+        let before = fx.transport.calls("get_file");
+        write_file(&volume, path, path.as_bytes()).await;
+        settled(&fx.agent, &drive.id).await;
+
+        assert_eq!(
+            fx.transport.calls("get_file") == before,
+            off,
+            "switched off: {off}, {path}"
+        );
+    }
+    fx.agent.shutdown().await;
 }
 
 /// An imported chat is listed in full once; later passes, and a restart, only ask for what is
@@ -10585,6 +10785,7 @@ async fn an_emptied_drive_can_turn_encryption_off() {
         drive: drive.id.clone(),
         enabled,
         password: Secret::new(password),
+        hint: None,
     };
     ok(&fx.agent, set(true, "password")).await;
     mount(&fx.agent, &drive.id).await;
@@ -10593,13 +10794,25 @@ async fn an_emptied_drive_can_turn_encryption_off() {
     settled(&fx.agent, &drive.id).await;
     volume.delete("/secret.txt").unwrap();
     settled(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    ok(&fx.agent, unmount()).await;
+
+    // the file waits in the trash, and only the key can bring it back
+    let refused = fx.agent.handle(set(false, "")).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+
+    mount(&fx.agent, &drive.id).await;
     ok(
         &fx.agent,
-        RequestBody::Unmount {
+        RequestBody::EmptyTrash {
             drive: drive.id.clone(),
         },
     )
     .await;
+    settled(&fx.agent, &drive.id).await;
+    ok(&fx.agent, unmount()).await;
 
     ok(&fx.agent, set(false, "")).await;
     // and the drive still opens, without a password
@@ -10817,29 +11030,36 @@ async fn the_upload_progress_of_many_files_fits_one_ipc_frame() {
     assert!(!drives[0].files.is_empty());
 }
 
-/// 1.0.1 publishes over any head its `snapshot-state.json` names, so this release must never
-/// write there: after a downgrade the old release has to see a head it does not know.
+/// An older release publishes over any head its own cursor names, so this release must never write
+/// there: after a downgrade the old release has to see a head it does not know.
 #[tokio::test]
 async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
+    downgrade_keeps_the_newer_backup("vol", "snapshot-state.json", "snapshots.json").await;
+}
+
+/// 1.2 keeps its state under other names than 1.0.x.
+#[tokio::test]
+async fn a_downgrade_to_1_2_does_not_take_the_newer_backup_as_its_own() {
+    downgrade_keeps_the_newer_backup("vol-v28", "backup-cursor.json", "backup-ledger.json").await;
+}
+
+async fn downgrade_keeps_the_newer_backup(old_vol: &str, old_cursor: &str, old_ledger: &str) {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "d", "X:").await;
     mount(&fx.agent, &drive.id).await;
     snapshot_then_unmount(&fx, &drive.id).await;
     fx.agent.shutdown().await;
 
-    // the folder as 1.0.1 leaves it
+    // the folder as the old release leaves it
     let drive_dir = fx.paths.drive_dir(&drive.id);
-    std::fs::rename(fx.paths.volume_dir(&drive.id), drive_dir.join("vol")).unwrap();
-    for (new, old) in [
-        ("backup-cursor.json", "snapshot-state.json"),
-        ("backup-ledger.json", "snapshots.json"),
-    ] {
+    std::fs::rename(fx.paths.volume_dir(&drive.id), drive_dir.join(old_vol)).unwrap();
+    for (new, old) in [(BACKUP_CURSOR, old_cursor), (BACKUP_LEDGER, old_ledger)] {
         if drive_dir.join(new).exists() {
             std::fs::rename(drive_dir.join(new), drive_dir.join(old)).unwrap();
         }
     }
     let seen_by_old = |drive_dir: &std::path::Path| {
-        let bytes = std::fs::read(drive_dir.join("snapshot-state.json")).unwrap();
+        let bytes = std::fs::read(drive_dir.join(old_cursor)).unwrap();
         let cursor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         cursor["head_message_id"].as_i64().unwrap()
     };
@@ -10881,7 +11101,7 @@ async fn a_downgraded_release_does_not_take_the_newer_backup_as_its_own() {
         "this release published a newer head"
     );
     assert_eq!(seen_by_old(&drive_dir), before);
-    assert!(!drive_dir.join("snapshots.json").exists());
+    assert!(!drive_dir.join(old_ledger).exists());
     upgraded.shutdown().await;
 }
 
@@ -11083,6 +11303,535 @@ async fn an_upgrade_keeps_an_older_folder_changed_since_it_was_copied() {
     fx.agent.shutdown().await;
 }
 
+/// Owner, 27/12: a watched folder on the PC is sent to the drive; on a move the original goes
+/// once the drive has it.
+#[tokio::test]
+async fn a_watched_folder_is_sent_and_a_move_deletes_the_original() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let out = tempfile::tempdir().unwrap();
+    let camera = out.path().join("Camera");
+    std::fs::create_dir_all(camera.join("trip")).unwrap();
+    std::fs::write(camera.join("trip").join("a.jpg"), b"picture").unwrap();
+    let watch = |remove_originals| RequestBody::SetWatchFolder {
+        drive: drive.id.clone(),
+        folder: Some(telefs_ipc::protocol::WatchFolder {
+            path: camera.to_string_lossy().into_owned(),
+            remove_originals,
+        }),
+    };
+    let on_drive = |path: &str, size: u64| volume.stat(path).is_ok_and(|n| n.size == size);
+
+    ok(&fx.agent, watch(false)).await;
+    eventually("the copy", || async {
+        on_drive("/Backup/Camera/trip/a.jpg", 7)
+    })
+    .await;
+    assert!(camera.join("trip").join("a.jpg").exists());
+
+    ok(&fx.agent, watch(true)).await;
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    eventually("the move", || async { !camera.join("b.jpg").exists() }).await;
+    assert!(on_drive("/Backup/Camera/b.jpg", 6));
+    // what a copy had already sent is left where it is
+    assert!(camera.join("trip").join("a.jpg").exists());
+}
+
+/// Review 6550924143: the setting that counts is the one in force when the original would go.
+#[tokio::test]
+async fn a_move_turned_off_while_a_file_uploads_keeps_the_original() {
+    // watching stopped, and Move turned into copy
+    for remove_originals in [None, Some(false)] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "Watched", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        let out = tempfile::tempdir().unwrap();
+        let camera = out.path().join("Camera");
+        std::fs::create_dir_all(&camera).unwrap();
+        std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+        let watch = |remove: Option<bool>| RequestBody::SetWatchFolder {
+            drive: drive.id.clone(),
+            folder: remove.map(|remove_originals| telefs_ipc::protocol::WatchFolder {
+                path: camera.to_string_lossy().into_owned(),
+                remove_originals,
+            }),
+        };
+
+        hold_uploads(&fx.transport);
+        ok(&fx.agent, watch(Some(true))).await;
+        eventually("the upload", || async {
+            fx.transport.in_flight("save_file_part") + fx.transport.in_flight("send_document") > 0
+        })
+        .await;
+        ok(&fx.agent, watch(remove_originals)).await;
+        release_uploads(&fx.transport);
+        eventually("the copy", || async {
+            volume
+                .stat("/Backup/Camera/a.jpg")
+                .is_ok_and(|n| n.size == 7)
+        })
+        .await;
+        // many ticks: long enough for the backup that used to precede the deletion
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert!(camera.join("a.jpg").exists(), "{remove_originals:?}");
+        fx.agent.shutdown().await;
+    }
+}
+
+/// Review 6550924143: what was sent is remembered across a restart, so a file changed
+/// meanwhile is sent even when its size is the same.
+#[tokio::test]
+async fn a_file_changed_across_a_restart_is_sent_again_at_the_same_size() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let out = tempfile::tempdir().unwrap();
+    let camera = out.path().join("Camera");
+    std::fs::create_dir_all(&camera).unwrap();
+    std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetWatchFolder {
+            drive: drive.id.clone(),
+            folder: Some(telefs_ipc::protocol::WatchFolder {
+                path: camera.to_string_lossy().into_owned(),
+                remove_originals: false,
+            }),
+        },
+    )
+    .await;
+    {
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        eventually("the copy", || async {
+            volume
+                .stat("/Backup/Camera/a.jpg")
+                .is_ok_and(|n| n.size == 7)
+        })
+        .await;
+    }
+    // long enough for a few looks after the upload
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let fx = restarted(fx).await;
+    std::fs::write(camera.join("a.jpg"), b"PICTURE").unwrap();
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    eventually("the changed file", || async {
+        volume
+            .stat("/Backup/Camera/a (2).jpg")
+            .is_ok_and(|n| n.size == 7)
+    })
+    .await;
+    // a new file is not taken to be one of the same name and size that was never sent from here
+    let elsewhere = out.path().join("other.jpg");
+    std::fs::write(&elsewhere, b"theirs!").unwrap();
+    volume
+        .import_file(&elsewhere, "/Backup/Camera/b.jpg", &Default::default())
+        .await
+        .unwrap();
+    std::fs::write(camera.join("b.jpg"), b"mine!!!").unwrap();
+    eventually("the new file", || async {
+        volume
+            .stat("/Backup/Camera/b (2).jpg")
+            .is_ok_and(|n| n.size == 7)
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+/// A watched folder "Camera" holding `a.jpg`, on a mounted drive.
+async fn drive_and_camera() -> (Fx, DriveInfo, tempfile::TempDir, std::path::PathBuf) {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let out = tempfile::tempdir().unwrap();
+    let camera = out.path().join("Camera");
+    std::fs::create_dir_all(&camera).unwrap();
+    std::fs::write(camera.join("a.jpg"), b"picture").unwrap();
+    (fx, drive, out, camera)
+}
+
+fn watch_request(drive: &str, path: &std::path::Path, remove_originals: bool) -> RequestBody {
+    RequestBody::SetWatchFolder {
+        drive: drive.into(),
+        folder: Some(telefs_ipc::protocol::WatchFolder {
+            path: path.to_string_lossy().into_owned(),
+            remove_originals,
+        }),
+    }
+}
+
+/// Review 6550924143: a move cut short by a restart is finished after it.
+#[tokio::test]
+async fn an_original_sent_before_a_restart_is_still_moved_after_it() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    // the file list is not backed up until the pin goes through
+    fx.transport.close_gate("pin_message");
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    eventually("the backup", || async {
+        fx.transport.in_flight("pin_message") > 0
+    })
+    .await;
+    assert!(camera.join("a.jpg").exists());
+
+    let fx = restarted(fx).await;
+    fx.transport.open_gate("pin_message");
+    mount(&fx.agent, &drive.id).await;
+
+    eventually("the move", || async { !camera.join("a.jpg").exists() }).await;
+    fx.agent.shutdown().await;
+}
+
+/// The original goes only while the drive still holds what was sent: its size proves nothing.
+#[tokio::test]
+async fn a_move_keeps_an_original_whose_drive_copy_was_replaced_at_the_same_size() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    // the file list is not backed up until the pin goes through
+    fx.transport.close_gate("pin_message");
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    eventually("the backup", || async {
+        fx.transport.in_flight("pin_message") > 0
+    })
+    .await;
+    let other = out.path().join("other.jpg");
+    std::fs::write(&other, b"changed").unwrap();
+    let replace = telefs_core::volume::ImportOptions {
+        replace: true,
+        ..Default::default()
+    };
+    volume
+        .import_file(&other, "/Backup/Camera/a.jpg", &replace)
+        .await
+        .unwrap();
+    fx.transport.open_gate("pin_message");
+
+    // b.jpg going shows that the originals were gone through
+    eventually("the move", || async { !camera.join("b.jpg").exists() }).await;
+    assert!(camera.join("a.jpg").exists());
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: a move deletes what is in the folder, so it never holds a drive's cache,
+/// however the path is written.
+#[tokio::test]
+async fn a_cache_folder_is_not_watched_and_a_watched_folder_holds_no_cache() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let store = out.path().join("store");
+    let base = store.join("cache-base");
+    std::fs::create_dir_all(&base).unwrap();
+    let mut options = opts("Y:");
+    options.cache_dir = Some(base.to_string_lossy().into_owned());
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "Own cache".into(),
+            channel: None,
+            options,
+        }),
+    )
+    .await;
+    std::fs::create_dir_all(fx._dir.path().join("x")).unwrap();
+    let dotted = fx._dir.path().join("x").join("..").join("agent");
+
+    for path in [&store, &base, &dotted] {
+        let refused = fx.agent.handle(watch_request(&drive.id, path, true)).await;
+        assert!(refused.is_err(), "{}", path.display());
+    }
+    // nor does a cache move into a folder that is already watched
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    let body = serde_json::from_value::<RequestBody>(serde_json::json!({
+        "type": "set_storage_options",
+        "drive": drive.id,
+        "cache_limit": 20_000_000_000_u64,
+        "read_cache": true,
+        "cache_dir": camera.join("cache").to_string_lossy(),
+    }))
+    .unwrap();
+    assert!(fx.agent.handle(body).await.is_err());
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: only two backups of the file list are kept, so a move does not publish
+/// one for every file that arrives.
+#[tokio::test]
+async fn a_move_does_not_back_up_the_file_list_for_every_file() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    ok(&fx.agent, watch_request(&drive.id, &camera, true)).await;
+    eventually("the first move", || async {
+        !camera.join("a.jpg").exists()
+    })
+    .await;
+    let moved = Instant::now();
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    eventually("the second move", || async {
+        !camera.join("b.jpg").exists()
+    })
+    .await;
+    // 60 ticks of 20 ms in the tests
+    assert!(
+        moved.elapsed() >= Duration::from_millis(800),
+        "{:?}",
+        moved.elapsed()
+    );
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: the whole folder is not gone through every tick.
+#[tokio::test]
+async fn a_watched_folder_is_not_looked_at_every_tick() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let asked = Instant::now();
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the copy", || async {
+        volume.stat("/Backup/Camera/a.jpg").is_ok()
+    })
+    .await;
+    // two looks, each 6 ticks of 20 ms after the one before
+    assert!(
+        asked.elapsed() >= Duration::from_millis(240),
+        "{:?}",
+        asked.elapsed()
+    );
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: a file that cannot be sent is said, not only logged.
+#[tokio::test]
+async fn a_watched_file_that_cannot_be_sent_is_said() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    // a file where the folder of the copies would be
+    let blocker = out.path().join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    volume
+        .import_file(&blocker, "/Backup", &Default::default())
+        .await
+        .unwrap();
+    let mut events = fx.agent.subscribe();
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+
+    let said = async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message.starts_with("Watched folder: ")
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), said)
+        .await
+        .expect("no notice");
+    fx.agent.shutdown().await;
+}
+
+/// Review 6550924143: a file that keeps failing is tried less and less often.
+#[tokio::test]
+async fn a_watched_file_that_keeps_failing_is_not_sent_every_pass() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    let before = fx.transport.calls("save_file_part");
+    fx.transport.fail_next(
+        "save_file_part",
+        1000,
+        TgError::rpc(400, "FILE_PARTS_INVALID", None),
+    );
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let tries = fx.transport.calls("save_file_part") - before;
+    assert!((1..=10).contains(&tries), "{tries} tries in 3 s");
+    fx.agent.shutdown().await;
+}
+
+/// Review 6552545999: a cache that holds the watched folder, accepted when watching, does not
+/// lock the drive settings.
+#[tokio::test]
+async fn drive_settings_are_saved_with_the_watched_folder_inside_the_cache_location() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let settings = |cache_limit: u64| {
+        serde_json::from_value::<RequestBody>(serde_json::json!({
+            "type": "set_storage_options",
+            "drive": drive.id,
+            "cache_limit": cache_limit,
+            "read_cache": true,
+            "cache_dir": out.path().to_string_lossy(),
+        }))
+        .unwrap()
+    };
+    ok(&fx.agent, settings(20_000_000_000)).await;
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    ok(&fx.agent, settings(30_000_000_000)).await;
+    fx.agent.shutdown().await;
+}
+
+/// The names in the record of what a watched folder has sent.
+fn sent_names(record: &std::path::Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(record) else {
+        return Vec::new();
+    };
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    record["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let path = std::path::Path::new(entry[0].as_str().unwrap());
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// Review 6552545999: the record is saved in batches, not rewritten for every file sent.
+#[tokio::test]
+async fn the_record_of_what_was_sent_is_not_rewritten_for_every_file() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    std::fs::write(camera.join("b.jpg"), b"second").unwrap();
+    let record = fx.paths.drive_dir(&drive.id).join("watch-sent.json");
+    let (reached, release) = fx.transport.hold_upload_of(b"second");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the second file was not sent");
+    // a.jpg has been sent, and the same pass is still busy with b.jpg
+    assert_eq!(sent_names(&record), Vec::<String>::new());
+
+    release.send(true).unwrap();
+    eventually("the end of the pass", || async {
+        sent_names(&record).len() == 2
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+/// Review 6552545999: a file that is gone from the folder leaves the record.
+#[tokio::test]
+async fn a_deleted_file_leaves_the_record_of_what_was_sent() {
+    let (fx, drive, _out, camera) = drive_and_camera().await;
+    let record = fx.paths.drive_dir(&drive.id).join("watch-sent.json");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the record", || async { sent_names(&record) == ["a.jpg"] }).await;
+
+    std::fs::remove_file(camera.join("a.jpg")).unwrap();
+    eventually("the record without it", || async {
+        sent_names(&record).is_empty()
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+/// Whether the record says the folder's first looks are over.
+fn past_adopting(record: &std::path::Path) -> bool {
+    std::fs::read(record).is_ok_and(|bytes| {
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["adopt"] == false
+    })
+}
+
+/// Review 6553661686: a folder that lists empty for a while (an unmounted volume) does not
+/// have its files sent a second time when they are back.
+#[tokio::test]
+async fn files_back_after_the_folder_listed_empty_are_not_sent_twice() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let record = fx.paths.drive_dir(&drive.id).join("watch-sent.json");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the first looks", || async { past_adopting(&record) }).await;
+
+    let away = out.path().join("away.jpg");
+    std::fs::rename(camera.join("a.jpg"), &away).unwrap();
+    eventually("the empty folder", || async {
+        sent_names(&record).is_empty()
+    })
+    .await;
+    std::fs::rename(&away, camera.join("a.jpg")).unwrap();
+    eventually("the file again", || async {
+        sent_names(&record) == ["a.jpg"]
+    })
+    .await;
+
+    assert!(volume.stat("/Backup/Camera/a (2).jpg").is_err());
+    fx.agent.shutdown().await;
+}
+
+/// The files that say what was sent, as they are on disk.
+fn sent_files(drive_dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    std::fs::read_dir(drive_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("watch-sent")
+        })
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect()
+}
+
+/// Review 6553661686: a crash in the middle of a pass does not send again what had arrived.
+#[tokio::test]
+async fn a_crash_in_the_middle_of_a_pass_does_not_send_a_file_twice() {
+    let (fx, drive, out, camera) = drive_and_camera().await;
+    let drive_dir = fx.paths.drive_dir(&drive.id);
+    let record = drive_dir.join("watch-sent.json");
+    ok(&fx.agent, watch_request(&drive.id, &camera, false)).await;
+    eventually("the first looks", || async { past_adopting(&record) }).await;
+
+    // both arrive at once, so one pass takes them
+    let both = out.path().join("both");
+    std::fs::create_dir_all(&both).unwrap();
+    std::fs::write(both.join("b.jpg"), b"second").unwrap();
+    std::fs::write(both.join("c.jpg"), b"third file").unwrap();
+    let (reached, release) = fx.transport.hold_upload_of(b"third file");
+    std::fs::rename(&both, camera.join("new")).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the second file was not sent");
+    // what a crash here would leave
+    let left = sent_files(&drive_dir);
+    release.send(true).unwrap();
+
+    let fx = restarted(fx).await;
+    for (path, _) in sent_files(&drive_dir) {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, bytes) in left {
+        std::fs::write(path, bytes).unwrap();
+    }
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    eventually("the pass after the crash", || async {
+        sent_names(&record).len() == 3
+    })
+    .await;
+
+    assert!(volume.stat("/Backup/Camera/new/b (2).jpg").is_err());
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn telefs_data_is_not_a_folder_to_watch() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Watched", "X:").await;
+    let data = fx.paths.drive_dir(&drive.id);
+    let refused = fx
+        .agent
+        .handle(RequestBody::SetWatchFolder {
+            drive: drive.id.clone(),
+            folder: Some(telefs_ipc::protocol::WatchFolder {
+                path: data.to_string_lossy().into_owned(),
+                remove_originals: true,
+            }),
+        })
+        .await;
+    assert!(refused.is_err());
+}
+
 /// Regression: the periodic backup of a mounted drive kept the key envelope read at mount, so
 /// after a password change it went on publishing the one the old password opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11097,6 +11846,7 @@ async fn the_periodic_backup_carries_the_key_of_the_changed_password() {
             drive: drive.id.clone(),
             enabled: true,
             password: Secret::new("password1"),
+            hint: None,
         },
     )
     .await;
@@ -11107,6 +11857,7 @@ async fn the_periodic_backup_carries_the_key_of_the_changed_password() {
             drive: drive.id.clone(),
             old: Secret::new("password1"),
             new: Secret::new("password2"),
+            hint: Some(Secret::new("the second one")),
         },
     )
     .await;
@@ -11139,7 +11890,59 @@ async fn the_periodic_backup_carries_the_key_of_the_changed_password() {
     let (_, head) = store.latest().await.unwrap().unwrap();
     let key_file = fx.paths.drive_dir(&drive.id).join("key.bin");
     assert_eq!(head.key_envelope, Some(std::fs::read(key_file).unwrap()));
+    assert_eq!(head.password_hint.as_deref(), Some("the second one"));
     fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_password_hint_is_shown_on_a_new_pc_and_never_holds_the_password() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "secret", "X:").await;
+    let set = |hint: &str| RequestBody::SetEncryption {
+        drive: drive.id.clone(),
+        enabled: true,
+        password: Secret::new("same-password"),
+        hint: Some(Secret::new(hint)),
+    };
+    let refused = owner.agent.handle(set("it is same-password")).await;
+    assert!(
+        matches!(&refused, Err(e) if e.code == ErrorCode::BadRequest),
+        "{refused:?}"
+    );
+    ok(&owner.agent, set("the usual one")).await;
+    mount(&owner.agent, &drive.id).await;
+    let local = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local, "/secret.txt", b"hinted").await;
+    settled(&owner.agent, &drive.id).await;
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, _mounter) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "secret".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&adopted, ResponseBody::Drive(d) if d.password_hint.as_deref() == Some("the usual one")),
+        "{adopted:?}"
+    );
+    agent.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11153,5 +11956,373 @@ async fn the_transfers_count_the_files_that_are_only_in_memory() {
     let counted = transfers_of(ok(&fx.agent, RequestBody::Transfers { drive: None }).await);
     assert_eq!(counted.ram_only_files, 1);
     release_uploads(&fx.transport);
+    fx.agent.shutdown().await;
+}
+
+/// What the person is told when a later TeleFS saved the drive.
+const NEWER_DRIVE: &str =
+    "This drive was saved by a newer version of TeleFS. Update TeleFS on this device";
+
+fn drive_channel(paths: &Paths, drive: &str) -> ChannelRef {
+    // the saved list is in no particular order
+    let records = load_drives(&paths.drives_file()).unwrap();
+    let record = records.iter().find(|record| record.id == drive).unwrap();
+    ChannelRef {
+        id: record.channel_id,
+        access_hash: record.access_hash,
+    }
+}
+
+/// Pin a file list as a later TeleFS might write it: only its `v` is sure to be there.
+async fn pin_newer(transport: &FakeTransport, channel: ChannelRef) -> i32 {
+    let message = transport
+        .send_text(channel, "telefs:1 head {\"v\":3}")
+        .await
+        .unwrap();
+    transport.pin_message(channel, message.id).await.unwrap();
+    message.id
+}
+
+/// How many times the person was told since the last look.
+fn newer_notices(events: &mut tokio::sync::broadcast::Receiver<Event>) -> usize {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut said = 0;
+    loop {
+        match events.try_recv() {
+            Ok(Event::Notice { message, .. }) => said += usize::from(message == NEWER_DRIVE),
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => return said,
+        }
+    }
+}
+
+async fn told_to_update(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message == NEWER_DRIVE
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the window is told to update");
+}
+
+#[tokio::test]
+async fn a_pc_neither_publishes_over_nor_restores_past_a_newer_file_list() {
+    for older in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        write_file(&volume, "/a.txt", b"content").await;
+        settled(&fx.agent, &drive.id).await;
+        drop(volume);
+        let backup = || RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        };
+        if older {
+            ok(&fx.agent, backup()).await;
+        }
+        let channel = drive_channel(&fx.paths, &drive.id);
+        pin_newer(&fx.transport, channel).await;
+        let before = (
+            fx.transport.message_ids(channel.id),
+            fx.transport.calls("pin_message"),
+        );
+
+        let refused = fx.agent.handle(backup()).await.unwrap_err();
+        assert_eq!(refused.message, NEWER_DRIVE, "older list: {older}");
+
+        ok(
+            &fx.agent,
+            RequestBody::Unmount {
+                drive: drive.id.clone(),
+            },
+        )
+        .await;
+        fx.mounter.mounted.lock().unwrap().clear();
+        let restore = RequestBody::RestoreCatalog {
+            drive: drive.id.clone(),
+        };
+        let refused = fx.agent.handle(restore).await.unwrap_err();
+        assert_eq!(refused.message, NEWER_DRIVE, "older list: {older}");
+
+        // another PC, with nothing of the drive yet
+        let other = tempfile::tempdir().unwrap();
+        let paths = Paths::new(other.path().join("agent"));
+        let (second, _mounter) = build(&paths, &fx.transport, fast());
+        second.start().await;
+        let request = RequestBody::AddDrive(AddDrive {
+            name: "v".into(),
+            channel: Some(channel.id),
+            options: opts("Y:"),
+        });
+        let ResponseBody::Drive(adopted) = ok(&second, request).await else {
+            panic!()
+        };
+        let mounting = RequestBody::Mount {
+            drive: adopted.id.clone(),
+        };
+        let refused = second.handle(mounting).await.unwrap_err();
+        assert_eq!(refused.message, NEWER_DRIVE, "older list: {older}");
+        assert!(!paths.volume_dir(&adopted.id).join("catalog.db").exists());
+        assert_eq!(
+            (
+                fx.transport.message_ids(channel.id),
+                fx.transport.calls("pin_message"),
+            ),
+            before
+        );
+        second.shutdown().await;
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pc_keeps_unsent_files_under_a_newer_list_and_sends_them_once_it_can_be_read() {
+    for synced in [false, true] {
+        let mut timings = fast();
+        timings.remote_check_every = Duration::from_millis(100);
+        let fx = fixture(timings, true).await;
+        let drive = add(&fx.agent, "v", "X:").await;
+        let other = add(&fx.agent, "other", "Y:").await;
+        mount(&fx.agent, &drive.id).await;
+        mount(&fx.agent, &other.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        let mut events = fx.agent.subscribe();
+        if synced {
+            let request = RequestBody::SetDriveSync {
+                drive: drive.id.clone(),
+                enabled: true,
+            };
+            ok(&fx.agent, request).await;
+            // in the change log before the newer list is there
+            loop {
+                if let Ok(Event::Sync(status)) = events.recv().await
+                    && status.on
+                    && status.remote_check_succeeded
+                {
+                    break;
+                }
+            }
+        }
+        let channel = drive_channel(&fx.paths, &drive.id);
+        let newer = pin_newer(&fx.transport, channel).await;
+        told_to_update(&mut events).await;
+        let messages = fx.transport.message_ids(channel.id);
+
+        write_file(&volume, "/later.txt", b"made while held").await;
+        volume.mkdir("/later").unwrap();
+        // several looks at the channel and many upload passes
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert_eq!(fx.transport.message_ids(channel.id), messages, "{synced}");
+        assert!(volume.stats().unwrap().queue.pending_bytes > 0);
+        if synced {
+            assert!(!volume.sync_pending().unwrap().is_empty());
+        }
+        assert_eq!(newer_notices(&mut events), 0, "said once");
+        // the other drive of the account is not held
+        let request = RequestBody::SnapshotNow {
+            drive: other.id.clone(),
+        };
+        ok(&fx.agent, request).await;
+
+        fx.transport.unpin_for_test(channel.id, newer);
+        settled(&fx.agent, &drive.id).await;
+        assert!(fx.transport.message_ids(channel.id).len() > messages.len());
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pc_deletes_no_remote_part_while_the_list_is_newer() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let channel = drive_channel(&fx.paths, &drive.id);
+    let empty = fx.transport.message_ids(channel.id);
+    write_file(&volume, "/a.txt", b"first").await;
+    settled(&fx.agent, &drive.id).await;
+    let mut first = fx.transport.message_ids(channel.id);
+    first.retain(|id| !empty.contains(id));
+    assert_eq!(first.len(), 1);
+    drop(volume);
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    fx.mounter.mounted.lock().unwrap().clear();
+    // replaced while nothing was collecting: the first part now waits to be deleted
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let local = Volume::open(
+        &fx.paths.volume_dir(&drive.id),
+        Arc::new(storage),
+        VolumeConfig::default(),
+    )
+    .unwrap();
+    overwrite(&local, "/a.txt", b"second").await;
+    local.run_uploads(1).await.unwrap();
+    assert!(local.stats().unwrap().queue.obsolete_parts > 0);
+    drop(local);
+    let newer = pin_newer(&fx.transport, channel).await;
+    let mut events = fx.agent.subscribe();
+
+    mount(&fx.agent, &drive.id).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    assert!(fx.transport.message_ids(channel.id).contains(&first[0]));
+    assert_eq!(newer_notices(&mut events), 1);
+    fx.transport.unpin_for_test(channel.id, newer);
+    eventually("the replaced part to be deleted", || async {
+        !fx.transport.message_ids(channel.id).contains(&first[0])
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+/// With the RAM write buffer, what cannot be sent is kept on disk when the drive stops: the
+/// update that sends it closes TeleFS.
+#[tokio::test]
+async fn a_ram_buffer_drive_stops_under_a_newer_list_and_keeps_its_unsent_file() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let mode = RequestBody::SetWriteMode {
+        mode: WriteMode::SaveSsd,
+        buffer_limit_mb: 8,
+        upload_part_size_mb: None,
+    };
+    ok(&fx.agent, mode).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let channel = drive_channel(&fx.paths, &drive.id);
+    let mut events = fx.agent.subscribe();
+    let newer = pin_newer(&fx.transport, channel).await;
+    told_to_update(&mut events).await;
+    write_file(&volume, "/later.txt", b"made while held").await;
+    drop(volume);
+    let messages = fx.transport.message_ids(channel.id);
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(fx.transport.message_ids(channel.id), messages);
+
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.transport.unpin_for_test(channel.id, newer);
+    mount(&fx.agent, &drive.id).await;
+    settled(&fx.agent, &drive.id).await;
+    assert!(fx.transport.message_ids(channel.id).len() > messages.len());
+    fx.agent.shutdown().await;
+}
+
+/// A drive with its catalog on disk, to be mounted again: nothing has read its file list then.
+async fn unmounted_drive(fx: &Fx, synced: bool) -> DriveInfo {
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    if synced {
+        let mut events = fx.agent.subscribe();
+        let request = RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        };
+        ok(&fx.agent, request).await;
+        loop {
+            if let Ok(Event::Sync(status)) = events.recv().await
+                && status.on
+                && status.remote_check_succeeded
+            {
+                break;
+            }
+        }
+    }
+    let request = RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    ok(&fx.agent, request).await;
+    fx.mounter.mounted.lock().unwrap().clear();
+    drive
+}
+
+#[tokio::test]
+async fn a_drive_with_nothing_to_send_does_not_ask_for_the_file_list() {
+    let fx = fixture(fast(), true).await;
+    let drive = unmounted_drive(&fx, false).await;
+    let reads = fx.transport.calls("pinned_messages");
+
+    mount(&fx.agent, &drive.id).await;
+    // many upload passes
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(fx.transport.calls("pinned_messages"), reads);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_flood_wait_on_the_first_read_of_the_file_list_is_waited_out() {
+    for synced in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = unmounted_drive(&fx, synced).await;
+        let flood = TgError::rpc(420, "FLOOD_WAIT", Some(2));
+        fx.transport.fail_next("pinned_messages", 1, flood);
+        let reads = fx.transport.calls("pinned_messages");
+
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        // a change for the log, and a file to send
+        volume.mkdir("/new").unwrap();
+        write_file(&volume, "/a.txt", b"waits").await;
+        eventually("the file list to be asked for", || async {
+            fx.transport.calls("pinned_messages") > reads
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(fx.transport.calls("pinned_messages"), reads + 1, "{synced}");
+        let queue = volume.stats().unwrap().queue;
+        assert_eq!((queue.queued, queue.retries), (1, 0), "{synced}");
+        settled(&fx.agent, &drive.id).await;
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_queued_file_goes_once_the_file_list_can_be_read() {
+    let fx = fixture(fast(), true).await;
+    let drive = unmounted_drive(&fx, false).await;
+    let offline = TgError::Io("offline".into());
+    fx.transport.fail_next("pinned_messages", 6, offline);
+    let reads = fx.transport.calls("pinned_messages");
+
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"waits").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // each failed read waits longer than the one before
+    assert!(fx.transport.calls("pinned_messages") - reads <= 5);
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(fx.transport.calls("pinned_messages"), reads + 7);
+    assert_eq!(volume.stats().unwrap().queue.retries, 0);
     fx.agent.shutdown().await;
 }

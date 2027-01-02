@@ -7,7 +7,7 @@
 use crate::backend::{Backend, Incoming, ReplyError, Tag};
 use crate::forms::{self, AddDriveForm};
 use crate::i18n::{Lang, tr};
-use crate::settings::{ThemeChoice, UiPrefs};
+use crate::settings::{AccentChoice, ThemeChoice, UiPrefs};
 use crate::tf;
 use crate::{
     format, phone,
@@ -16,12 +16,14 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
+use telefs_core::crypto::hint_is_safe;
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, DriveId, DriveInfo,
-    DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
-    MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
-    TransferInfo, UploadFileState, WriteMode,
+    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatImportOptions, ChatInfo, CodeDelivery,
+    CodeVia, DriveId, DriveInfo, DriveState, ErrorCode, Event, FolderChannelInfo, ImportedChatInfo,
+    MAX_SNAPSHOT_INTERVAL_SECS, MAX_TRASH_LISTED, MIN_SNAPSHOT_INTERVAL_SECS, RequestBody,
+    ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState,
+    WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -124,10 +126,13 @@ pub struct LoginForm {
     pub method: LoginMethod,
     pub phone: SecretText,
     pub code: SecretText,
+    pub email: SecretText,
     pub password: SecretText,
     pub error: Option<String>,
     /// The normalised number the code was requested for (shown on the code step).
     pub code_sent_to: Option<SecretText>,
+    /// How the code was sent, and when that answer arrived.
+    pub code_delivery: Option<(CodeDelivery, Instant)>,
     qr_started: bool,
     qr_requested_at: Option<Instant>,
 }
@@ -187,6 +192,7 @@ pub enum Busy {
     FolderRoute(DriveId),
     Restore(DriveId),
     Unverified(DriveId),
+    Trash(DriveId),
     Logs,
     LogsPoll,
     WriteMode,
@@ -254,8 +260,27 @@ pub enum Dialog {
         drive: DriveId,
         name: String,
     },
+    KeepOffline {
+        drive: DriveId,
+        name: String,
+        path: String,
+    },
+    WatchFolder {
+        drive: DriveId,
+        name: String,
+        path: String,
+        remove: bool,
+        /// A folder is being watched now.
+        watching: bool,
+    },
+    Trash {
+        drive: DriveId,
+        name: String,
+        confirm_empty: bool,
+    },
     DriveSettings {
         drive: DriveId,
+        name: String,
         cache_gb: u32,
         size: forms::DriveSize,
         preview_gb: u32,
@@ -277,6 +302,8 @@ pub enum Dialog {
         drive: DriveId,
         password: SecretText,
         confirm: SecretText,
+        /// Optional; a secret until it is checked, as it may hold the password by mistake.
+        hint: SecretText,
         understood: bool,
         error: Option<String>,
     },
@@ -288,6 +315,7 @@ pub enum Dialog {
         old: SecretText,
         new: SecretText,
         confirm: SecretText,
+        hint: SecretText,
         error: Option<String>,
     },
     Restore {
@@ -344,6 +372,8 @@ pub struct TrayEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Navigate(Page),
+    GoBack,
+    GoForward,
     OpenUploads(DriveId),
     CancelUpload {
         drive: DriveId,
@@ -399,6 +429,8 @@ pub enum Action {
     SetLoginMethod(LoginMethod),
     SubmitPhone,
     SubmitCode,
+    ResendCode,
+    SubmitLoginEmail,
     SubmitPassword,
     RestartLogin,
     RefreshQr,
@@ -414,6 +446,23 @@ pub enum Action {
     ConfirmRemove,
     AskClearCache(DriveId),
     ConfirmClearCache,
+    OpenTrash(DriveId),
+    RestoreTrash {
+        drive: DriveId,
+        id: u64,
+    },
+    AskEmptyTrash,
+    ShowKeepOffline(DriveId),
+    ShowWatchFolder(DriveId),
+    SubmitWatchFolder,
+    StopWatchFolder,
+    /// The switch: keep the file or folder downloaded, or stop doing so.
+    SetCompressOffline(bool),
+    SetKeepOffline {
+        path: String,
+        keep: bool,
+    },
+    ConfirmEmptyTrash,
     OpenDriveSettings(DriveId),
     SubmitDriveSettings,
     AskUnlock(DriveId),
@@ -475,8 +524,10 @@ pub enum Action {
     ConfirmRestore,
     // settings
     SetTheme(ThemeChoice),
+    SetAccent(AccentChoice),
     SetZoom(f32),
     SetCloseToTray(bool),
+    SetNotifyUploadFailures(bool),
     SetStartAgent(bool),
     /// Turn start-with-Windows on (an explicit yes) or off (an opt-out that is remembered).
     SetAutostart(bool),
@@ -488,6 +539,8 @@ pub enum Action {
     SetWriteMode(WriteMode),
     SetWriteBufferMb(u16),
     SetGroupSmallFiles(bool),
+    SetVerifyUploads(bool),
+    SetTrashFolder(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -515,6 +568,8 @@ pub enum Action {
 /// Work for the platform layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// This many uploads just gave up.
+    NotifyUploadFailed(u64),
     OpenPath(String),
     OpenUrl(String),
     PickMountFolder,
@@ -526,6 +581,8 @@ pub enum Effect {
     EnableAutostartByDefault,
     SaveSettings(UiPrefs),
     SaveGroupSmallFiles(bool),
+    SaveVerifyUploads(bool),
+    SaveTrashFolder(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -552,6 +609,7 @@ enum Pending {
     CancelAllUploads,
     AuthStatus,
     Login,
+    CodeDelivery,
     StartQr,
     AddDrive,
     Mount(DriveId),
@@ -563,11 +621,21 @@ enum Pending {
     WriteMode(WriteMode, u16),
     DriveWriteBuffer(DriveId, Option<u16>),
     RememberPassword(DriveId, bool),
+    RenameDrive(DriveId),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
+    ListTrash(DriveId),
+    /// With the text of the path field when this request adds a mark.
+    KeepOffline(DriveId, Option<String>),
+    /// The position the compression switch was moved to.
+    CompressOffline(DriveId, bool),
+    /// True when the request changes what is watched.
+    WatchFolder(DriveId, bool),
+    RestoreTrash(DriveId, u64),
+    EmptyTrash(DriveId),
     Snapshot(DriveId),
     AvailableChats,
     ImportedChats,
@@ -604,6 +672,7 @@ impl Pending {
                 | Self::WriteMode(..)
                 | Self::DriveWriteBuffer(..)
                 | Self::RememberPassword(..)
+                | Self::RenameDrive(_)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
@@ -710,6 +779,10 @@ fn date_start(text: &str, lang: Lang) -> Option<i64> {
 pub struct Model {
     /// On unless turned off: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
+    /// Read every upload back before reporting it done.
+    pub verify_uploads: bool,
+    /// The recycle bin is also a folder in the drive.
+    pub trash_folder: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -725,6 +798,9 @@ pub struct Model {
     pub sync: BTreeMap<DriveId, SyncStatus>,
     pub uploads: UploadsState,
     pub page: Page,
+    /// Screens visited before and after this one, for the mouse side buttons.
+    back: Vec<Page>,
+    forward: Vec<Page>,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
     pub busy: BTreeSet<Busy>,
@@ -737,6 +813,11 @@ pub struct Model {
     /// The card error that came from a backup, so a published one clears it and nothing else.
     backup_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
+    pub trash: BTreeMap<DriveId, Vec<TrashItem>>,
+    /// Paths kept offline, as last answered by the agent.
+    pub keep_offline: BTreeMap<DriveId, Vec<String>>,
+    /// Drives whose offline copies are stored compressed.
+    pub compress_offline: std::collections::BTreeSet<DriveId>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
     pub available_chats_error: Option<String>,
@@ -754,6 +835,8 @@ pub struct Model {
     pub logs: Vec<String>,
     pub update_info: Option<telefs_ipc::protocol::UpdateInfo>,
     pub update_error: Option<String>,
+    /// Whether a folder is on a spinning disk; the window asks Windows, tests answer.
+    pub on_hard_disk: fn(&str) -> bool,
     pub prefs: UiPrefs,
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
@@ -804,6 +887,9 @@ pub(crate) fn localized_message(message: &str) -> String {
         "could not delete the local files of the removed drive: {}",
         "Could not refresh imported chat {}",
         "cannot inspect the mount folder {}",
+        "Watched folder: {}",
+        "backup before a move failed: {}",
+        "could not make {}",
         "cannot remove the old link in the mount folder {}",
     ] {
         if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
@@ -918,6 +1004,8 @@ impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
             group_small_files: true,
+            verify_uploads: true,
+            trash_folder: true,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -930,6 +1018,8 @@ impl Model {
             sync: BTreeMap::new(),
             uploads: UploadsState::default(),
             page: Page::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
             dialog: None,
             toasts: Vec::new(),
             busy: BTreeSet::new(),
@@ -938,6 +1028,9 @@ impl Model {
             encrypted_files_note: None,
             backup_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
+            trash: BTreeMap::new(),
+            keep_offline: BTreeMap::new(),
+            compress_offline: Default::default(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
             available_chats_error: None,
@@ -952,6 +1045,7 @@ impl Model {
             logs: Vec::new(),
             update_info: None,
             update_error: None,
+            on_hard_disk: |_| false,
             prefs,
             env,
             quitting: false,
@@ -1297,6 +1391,7 @@ impl Model {
                 self.pending
                     .retain(|_, pending| pending.keep_after_disconnect());
                 self.busy.retain(Busy::keep_after_disconnect);
+                self.close_unlisted_trash();
                 self.login.qr_started = false;
                 self.login.qr_requested_at = None;
                 let restore_dialog_is_pending = matches!(
@@ -1332,6 +1427,7 @@ impl Model {
                     self.sync.insert(status.drive.clone(), status);
                 }
                 Event::Transfers(t) => {
+                    self.note_failed_uploads(&t.drive, t.stats.failed);
                     self.transfers.insert(t.drive, t.stats);
                 }
                 Event::NoticeCleared { drive, message } => {
@@ -1365,25 +1461,51 @@ impl Model {
         }
     }
 
+    /// Record leaving the current screen for another one.
+    fn visit(&mut self, page: Page) {
+        if page != self.page {
+            self.back.push(self.page);
+            self.forward.clear();
+        }
+    }
+
+    fn show_page(&mut self, p: Page) {
+        self.page = p;
+        if p == Page::About {
+            self.logs_emptied = false;
+        }
+        if p == Page::Uploads {
+            self.uploads.drive_filter = None;
+            self.uploads.ensure_selection();
+            self.last_upload_refresh = self.now;
+            self.load_upload_progress();
+        }
+        if p == Page::Backup {
+            self.last_routes_refresh = self.now;
+            self.load_sync_data(false);
+        }
+    }
+
     pub fn act(&mut self, action: Action) {
         match action {
             Action::Navigate(p) => {
-                self.page = p;
-                if p == Page::About {
-                    self.logs_emptied = false;
+                self.visit(p);
+                self.show_page(p);
+            }
+            Action::GoBack => {
+                if let Some(p) = self.back.pop() {
+                    self.forward.push(self.page);
+                    self.show_page(p);
                 }
-                if p == Page::Uploads {
-                    self.uploads.drive_filter = None;
-                    self.uploads.ensure_selection();
-                    self.last_upload_refresh = self.now;
-                    self.load_upload_progress();
-                }
-                if p == Page::Backup {
-                    self.last_routes_refresh = self.now;
-                    self.load_sync_data(false);
+            }
+            Action::GoForward => {
+                if let Some(p) = self.forward.pop() {
+                    self.back.push(self.page);
+                    self.show_page(p);
                 }
             }
             Action::OpenUploads(drive) => {
+                self.visit(Page::Uploads);
                 self.page = Page::Uploads;
                 self.uploads.drive_filter = Some(drive);
                 self.uploads.ensure_selection();
@@ -1522,7 +1644,7 @@ impl Model {
             }
             Action::DismissLostFiles(drive) => {
                 if let Some(d) = self.drives.iter_mut().find(|d| d.id == drive) {
-                    d.lost = Default::default();
+                    *d.lost = Default::default();
                 }
                 self.request(
                     RequestBody::DismissLostFiles { drive },
@@ -1629,9 +1751,45 @@ impl Model {
                 }
                 self.login.error = None;
                 self.busy.insert(Busy::Login);
+                let code = Secret::new(code);
+                let confirming_email = self
+                    .login
+                    .code_delivery
+                    .is_some_and(|(d, _)| d.via == CodeVia::EmailSetupSent);
                 self.request(
-                    RequestBody::AuthSubmitCode {
-                        code: Secret::new(code),
+                    if confirming_email {
+                        RequestBody::AuthConfirmLoginEmail { code }
+                    } else {
+                        RequestBody::AuthSubmitCode { code }
+                    },
+                    Pending::Login,
+                );
+            }
+            Action::ResendCode => {
+                if self.is_busy(&Busy::Login) || self.resend_wait_secs() != Some(0) {
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                self.request(RequestBody::AuthResendCode, Pending::Login);
+            }
+            Action::SubmitLoginEmail => {
+                if self.is_busy(&Busy::Login) {
+                    return;
+                }
+                let email = self.login.email.0.trim().to_owned();
+                let valid = email
+                    .split_once('@')
+                    .is_some_and(|(name, host)| !name.is_empty() && host.contains('.'));
+                if !valid || email.len() > 254 {
+                    self.login.error = Some(tr("Enter a valid e-mail address.").into_owned());
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                self.request(
+                    RequestBody::AuthLoginEmail {
+                        email: Secret::new(email),
                     },
                     Pending::Login,
                 );
@@ -1771,6 +1929,7 @@ impl Model {
                     ) as u32;
                     self.dialog = Some(Dialog::DriveSettings {
                         drive: id,
+                        name: d.name.clone(),
                         cache_gb: gb,
                         size: forms::DriveSize::from_bytes(d.options.size_bytes),
                         preview_gb: (d.options.preview_limit / forms::GB) as u32,
@@ -1787,6 +1946,7 @@ impl Model {
             Action::SubmitDriveSettings => {
                 if let Some(Dialog::DriveSettings {
                     drive,
+                    name,
                     cache_gb,
                     size,
                     preview_gb,
@@ -1799,6 +1959,18 @@ impl Model {
                     error,
                 }) = &mut self.dialog
                 {
+                    let name = name.trim().to_owned();
+                    if name.is_empty() {
+                        *error = Some(crate::i18n::tr("Give the drive a name.").into_owned());
+                        return;
+                    }
+                    if name.len() > forms::MAX_NAME {
+                        *error = Some(tf!(
+                            "The name can use at most {} UTF-8 bytes.",
+                            forms::MAX_NAME
+                        ));
+                        return;
+                    }
                     if !forms::CACHE_GB_RANGE.contains(cache_gb) {
                         *error = Some(tf!(
                             "The local cache must be between {} and {} GB.",
@@ -1828,9 +2000,20 @@ impl Model {
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
                     let write_buffer_mb = *write_buffer_mb;
                     let remember = *remember_password;
-                    let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
+                    let Some((old_name, mut options)) =
+                        self.drive(&id).map(|d| (d.name.clone(), d.options.clone()))
+                    else {
                         return;
                     };
+                    if name != old_name && !self.is_busy(&Busy::Drive(id.clone())) {
+                        self.request(
+                            RequestBody::RenameDrive {
+                                drive: id.clone(),
+                                name,
+                            },
+                            Pending::RenameDrive(id.clone()),
+                        );
+                    }
                     options.cache_limit = limit;
                     options.read_cache = enabled;
                     options.cache_dir = cache_dir.clone();
@@ -1914,6 +2097,7 @@ impl Model {
                         drive: id,
                         password: SecretText::default(),
                         confirm: SecretText::default(),
+                        hint: SecretText::default(),
                         understood: false,
                         error: None,
                     });
@@ -1924,12 +2108,17 @@ impl Model {
                     drive,
                     password,
                     confirm,
+                    hint,
                     understood,
                     error,
                 }) = &mut self.dialog
                 {
                     if let Err(e) = forms::check_new_password(&password.0, &confirm.0) {
                         *error = Some(e);
+                        return;
+                    }
+                    if !hint_is_safe(&password.0, hint.0.trim()) {
+                        *error = Some(tr(HINT_REVEALS).into_owned());
                         return;
                     }
                     if !*understood {
@@ -1942,12 +2131,14 @@ impl Model {
                     *error = None;
                     confirm.clear();
                     let (id, password) = (drive.clone(), password.take());
+                    let hint = chosen_hint(hint);
                     self.drive_request(
                         &id,
                         RequestBody::SetEncryption {
                             drive: id.clone(),
                             enabled: true,
                             password,
+                            hint,
                         },
                         Pending::SetEncryption(id.clone(), true),
                     );
@@ -1978,6 +2169,7 @@ impl Model {
                             drive: id.clone(),
                             enabled: false,
                             password: Secret::new(""),
+                            hint: None,
                         },
                         Pending::SetEncryption(id.clone(), false),
                     );
@@ -1990,6 +2182,7 @@ impl Model {
                         old: SecretText::default(),
                         new: SecretText::default(),
                         confirm: SecretText::default(),
+                        hint: SecretText::default(),
                         error: None,
                     });
                 }
@@ -2000,6 +2193,7 @@ impl Model {
                     old,
                     new,
                     confirm,
+                    hint,
                     error,
                 }) = &mut self.dialog
                 {
@@ -2011,8 +2205,14 @@ impl Model {
                         *error = Some(e);
                         return;
                     }
+                    let typed = hint.0.trim();
+                    if !hint_is_safe(&new.0, typed) || !hint_is_safe(&old.0, typed) {
+                        *error = Some(tr(HINT_REVEALS).into_owned());
+                        return;
+                    }
                     *error = None;
                     confirm.clear();
+                    let hint = chosen_hint(hint);
                     let (id, old, new) = (drive.clone(), old.take(), new.take());
                     self.drive_request(
                         &id,
@@ -2020,6 +2220,7 @@ impl Model {
                             drive: id.clone(),
                             old,
                             new,
+                            hint,
                         },
                         Pending::ChangePassword(id.clone()),
                     );
@@ -2029,6 +2230,153 @@ impl Model {
                 // A dialog with a request in flight stays until the answer arrives.
                 if !self.dialog_busy() {
                     self.dialog = None;
+                }
+            }
+            Action::OpenTrash(id) => {
+                if let Some(name) = self.drive(&id).map(|d| d.name.clone()) {
+                    // an earlier listing may be out of date
+                    self.trash.remove(&id);
+                    self.dialog = Some(Dialog::Trash {
+                        drive: id.clone(),
+                        name,
+                        confirm_empty: false,
+                    });
+                    self.busy.insert(Busy::Trash(id.clone()));
+                    self.request(
+                        RequestBody::ListTrash { drive: id.clone() },
+                        Pending::ListTrash(id),
+                    );
+                }
+            }
+            Action::RestoreTrash { drive, id } => {
+                if self.busy.insert(Busy::Trash(drive.clone())) {
+                    self.request(
+                        RequestBody::RestoreTrash {
+                            drive: drive.clone(),
+                            id,
+                        },
+                        Pending::RestoreTrash(drive, id),
+                    );
+                }
+            }
+            Action::ShowKeepOffline(id) => {
+                if let Some(d) = self.drive(&id) {
+                    let name = d.name.clone();
+                    self.dialog = Some(Dialog::KeepOffline {
+                        drive: id.clone(),
+                        name,
+                        path: String::new(),
+                    });
+                    self.request(
+                        RequestBody::ListKeepOffline { drive: id.clone() },
+                        Pending::KeepOffline(id, None),
+                    );
+                }
+            }
+            Action::ShowWatchFolder(id) => {
+                if let Some(d) = self.drive(&id) {
+                    let name = d.name.clone();
+                    self.dialog = Some(Dialog::WatchFolder {
+                        drive: id.clone(),
+                        name,
+                        path: String::new(),
+                        remove: false,
+                        watching: false,
+                    });
+                    self.request(
+                        RequestBody::GetWatchFolder { drive: id.clone() },
+                        Pending::WatchFolder(id, false),
+                    );
+                }
+            }
+            Action::SubmitWatchFolder => {
+                if let Some(Dialog::WatchFolder {
+                    drive,
+                    path,
+                    remove,
+                    ..
+                }) = &self.dialog
+                {
+                    let folder = telefs_ipc::protocol::WatchFolder {
+                        path: path.trim().trim_matches('"').to_owned(),
+                        remove_originals: *remove,
+                    };
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetWatchFolder {
+                            drive: drive.clone(),
+                            folder: Some(folder),
+                        },
+                        Pending::WatchFolder(drive, true),
+                    );
+                }
+            }
+            Action::StopWatchFolder => {
+                if let Some(Dialog::WatchFolder { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetWatchFolder {
+                            drive: drive.clone(),
+                            folder: None,
+                        },
+                        Pending::WatchFolder(drive, true),
+                    );
+                }
+            }
+            Action::SetKeepOffline { path, keep } => {
+                if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
+                    let sent = keep.then(|| path.clone());
+                    let Some(path) = drive_path(&path) else {
+                        return;
+                    };
+                    let drive = drive.clone();
+                    self.request(
+                        RequestBody::SetKeepOffline {
+                            drive: drive.clone(),
+                            path,
+                            keep,
+                        },
+                        Pending::KeepOffline(drive, sent),
+                    );
+                }
+            }
+            Action::SetCompressOffline(on) => {
+                if let Some(Dialog::KeepOffline { drive, .. }) = &self.dialog {
+                    let drive = drive.clone();
+                    // the switch moves now; the answer confirms it
+                    self.show_compress_offline(&drive, on);
+                    self.request(
+                        RequestBody::SetOfflineCompression {
+                            drive: drive.clone(),
+                            on,
+                        },
+                        Pending::CompressOffline(drive, on),
+                    );
+                }
+            }
+            Action::AskEmptyTrash => {
+                if let Some(Dialog::Trash { confirm_empty, .. }) = &mut self.dialog {
+                    *confirm_empty = true;
+                }
+            }
+            Action::ConfirmEmptyTrash => {
+                if let Some(Dialog::Trash {
+                    drive,
+                    confirm_empty,
+                    ..
+                }) = &mut self.dialog
+                    && *confirm_empty
+                {
+                    *confirm_empty = false;
+                    let drive = drive.clone();
+                    if self.busy.insert(Busy::Trash(drive.clone())) {
+                        self.request(
+                            RequestBody::EmptyTrash {
+                                drive: drive.clone(),
+                            },
+                            Pending::EmptyTrash(drive),
+                        );
+                    }
                 }
             }
             Action::LoadUnverified(id) => {
@@ -2305,6 +2653,10 @@ impl Model {
                 self.prefs.theme = t;
                 self.save_prefs();
             }
+            Action::SetAccent(accent) => {
+                self.prefs.accent = accent;
+                self.save_prefs();
+            }
             Action::SetZoom(z) => {
                 self.prefs.zoom = z;
                 self.prefs = self
@@ -2313,9 +2665,21 @@ impl Model {
                     .sanitized_with_cap(self.write_buffer_cap_mb());
                 self.zoom_save_at = Some(self.now + ZOOM_SAVE_DELAY);
             }
+            Action::SetNotifyUploadFailures(b) => {
+                self.prefs.notify_upload_failures = b;
+                self.save_prefs();
+            }
             Action::SetCloseToTray(b) => {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
+            }
+            Action::SetTrashFolder(b) => {
+                self.trash_folder = b;
+                self.effects.push(Effect::SaveTrashFolder(b));
+            }
+            Action::SetVerifyUploads(b) => {
+                self.verify_uploads = b;
+                self.effects.push(Effect::SaveVerifyUploads(b));
             }
             Action::SetGroupSmallFiles(b) => {
                 self.group_small_files = b;
@@ -2554,6 +2918,35 @@ impl Model {
         }
     }
 
+    /// Called with a drive's new count before it replaces the known one. The first count of a
+    /// drive is not news.
+    fn note_failed_uploads(&mut self, drive: &str, failed: u64) {
+        let Some(known) = self.transfers.get(drive) else {
+            return;
+        };
+        if failed > known.failed && self.prefs.notify_upload_failures {
+            self.effects
+                .push(Effect::NotifyUploadFailed(failed - known.failed));
+        }
+    }
+
+    fn show_compress_offline(&mut self, drive: &DriveId, on: bool) {
+        if on {
+            self.compress_offline.insert(drive.clone());
+        } else {
+            self.compress_offline.remove(drive);
+        }
+    }
+
+    /// A bin with no listing to come would say "Loading…" for ever.
+    fn close_unlisted_trash(&mut self) {
+        if let Some(Dialog::Trash { drive, .. }) = &self.dialog
+            && !self.trash.contains_key(drive)
+        {
+            self.dialog = None;
+        }
+    }
+
     fn show_logs(&mut self, lines: Vec<String>) {
         // the automatic update goes on, but shows nothing until the user asks
         if self.logs_emptied {
@@ -2728,6 +3121,7 @@ impl Model {
                 | Dialog::DisableEncryption { drive }
                 | Dialog::ChangePassword { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
+            Some(Dialog::Trash { drive, .. }) => self.is_busy(&Busy::Trash(drive.clone())),
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
             Some(Dialog::UnmountBeforeRestore { drive, .. }) => {
                 self.is_busy(&Busy::Drive(drive.clone()))
@@ -2803,12 +3197,17 @@ impl Model {
                 if was_logged_in {
                     self.login = LoginForm::default();
                     self.page = Page::Drives;
+                    self.back.clear();
+                    self.forward.clear();
                     self.dialog = None;
                 }
                 self.maybe_start_qr();
             }
             AuthInfo::QrPending { .. } => self.login.qr_requested_at = None,
-            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
+            AuthInfo::CodeSent => {
+                self.request(RequestBody::AuthCodeInfo, Pending::CodeDelivery);
+            }
+            AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
         }
         self.load_upload_progress();
     }
@@ -2822,6 +3221,18 @@ impl Model {
         {
             self.start_qr();
         }
+    }
+
+    fn set_code_delivery(&mut self, delivery: Option<CodeDelivery>) {
+        self.login.code_delivery = delivery.map(|d| (d, self.now));
+    }
+
+    /// Seconds until the code may be sent again; `None` when there is no way to.
+    pub fn resend_wait_secs(&self) -> Option<u64> {
+        let (delivery, at) = self.login.code_delivery?;
+        delivery.next?;
+        let waited = self.now.saturating_duration_since(at).as_secs();
+        Some(u64::from(delivery.wait_secs).saturating_sub(waited))
     }
 
     fn start_qr(&mut self) {
@@ -2839,6 +3250,7 @@ impl Model {
             Ok(n) => {
                 self.login.error = None;
                 self.login.code_sent_to = Some(SecretText(n.clone()));
+                self.login.code_delivery = None;
                 self.busy.insert(Busy::Login);
                 self.request(
                     RequestBody::AuthRequestCode {
@@ -2953,6 +3365,9 @@ impl Model {
             (Pending::Transfers, r) => {
                 self.busy.remove(&Busy::Refresh);
                 if let Ok(ResponseBody::Transfers { transfers }) = r {
+                    for t in &transfers {
+                        self.note_failed_uploads(&t.drive, t.stats.failed);
+                    }
                     self.transfers = transfers.into_iter().map(|t| (t.drive, t.stats)).collect();
                 }
             }
@@ -3046,9 +3461,15 @@ impl Model {
                 self.login.error = Some(login_error(&e));
                 self.login.qr_started = false;
             }
+            (Pending::CodeDelivery, Ok(ResponseBody::CodeDelivery { delivery })) => {
+                self.set_code_delivery(delivery);
+            }
             (Pending::Login, r) => {
                 self.busy.remove(&Busy::Login);
                 match r {
+                    Ok(ResponseBody::CodeDelivery { delivery }) => {
+                        self.set_code_delivery(delivery);
+                    }
                     Ok(ResponseBody::Auth(a)) => {
                         self.login.error = None;
                         self.set_auth(a);
@@ -3103,6 +3524,130 @@ impl Model {
                 }
                 Err(e) => self.fail(&id, &e),
             },
+            (Pending::RenameDrive(id), r) => match r {
+                Ok(ResponseBody::Drive(drive)) => self.upsert(drive),
+                Ok(_) => {}
+                Err(e) => self.fail(&id, &e),
+            },
+            (Pending::WatchFolder(id, changed), r) => match r {
+                Ok(ResponseBody::WatchFolder { folder }) => {
+                    let Some(Dialog::WatchFolder {
+                        drive,
+                        path,
+                        remove,
+                        watching,
+                        ..
+                    }) = &mut self.dialog
+                    else {
+                        return;
+                    };
+                    if *drive != id {
+                        return;
+                    }
+                    if changed {
+                        self.dialog = None;
+                    } else if let Some(folder) = folder {
+                        *path = folder.path;
+                        *remove = folder.remove_originals;
+                        *watching = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(&id, &e),
+            },
+            (Pending::KeepOffline(id, sent), r) => match r {
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes,
+                    compress,
+                }) => {
+                    self.show_compress_offline(&id, compress);
+                    if short_bytes > 0 {
+                        self.toast(
+                            ToastKind::Error,
+                            tf!(
+                                "Not enough room on the cache disk: {} more needed.",
+                                crate::format::bytes(short_bytes)
+                            ),
+                        );
+                    }
+                    // accepted: empty the field, unless something else was typed meanwhile
+                    if let Some(Dialog::KeepOffline { drive, path, .. }) = &mut self.dialog
+                        && *drive == id
+                        && sent.as_ref() == Some(path)
+                    {
+                        path.clear();
+                    }
+                    self.keep_offline.insert(id, paths);
+                }
+                Ok(_) => {}
+                Err(e) => self.fail(&id, &e),
+            },
+            (Pending::CompressOffline(id, on), r) => match r {
+                Ok(ResponseBody::KeepOffline {
+                    paths, compress, ..
+                }) => {
+                    self.show_compress_offline(&id, compress);
+                    self.keep_offline.insert(id, paths);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.show_compress_offline(&id, !on);
+                    self.fail(&id, &e);
+                }
+            },
+            (Pending::ListTrash(id), r) => {
+                self.busy.remove(&Busy::Trash(id.clone()));
+                match r {
+                    Ok(ResponseBody::Trash { entries }) => {
+                        self.trash.insert(id, entries);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.close_unlisted_trash();
+                        self.fail(&id, &e);
+                    }
+                }
+            }
+            (Pending::RestoreTrash(drive, id), r) => {
+                self.busy.remove(&Busy::Trash(drive.clone()));
+                match r {
+                    Ok(_) => {
+                        if let Some(list) = self.trash.get_mut(&drive) {
+                            let full = list.len() >= MAX_TRASH_LISTED;
+                            list.retain(|e| e.id != id);
+                            // a full listing has older files waiting behind it
+                            if full {
+                                self.busy.insert(Busy::Trash(drive.clone()));
+                                self.request(
+                                    RequestBody::ListTrash {
+                                        drive: drive.clone(),
+                                    },
+                                    Pending::ListTrash(drive),
+                                );
+                            }
+                        }
+                        self.toast(
+                            ToastKind::Success,
+                            tr("The file was restored.").into_owned(),
+                        );
+                    }
+                    Err(e) => self.fail(&drive, &e),
+                }
+            }
+            (Pending::EmptyTrash(id), r) => {
+                self.busy.remove(&Busy::Trash(id.clone()));
+                match r {
+                    Ok(_) => {
+                        self.trash.insert(id, Vec::new());
+                        self.toast(
+                            ToastKind::Success,
+                            tr("The recycle bin was emptied.").into_owned(),
+                        );
+                    }
+                    Err(e) => self.fail(&id, &e),
+                }
+            }
             (Pending::ListUnverified(id), r) => {
                 self.busy.remove(&Busy::Unverified(id.clone()));
                 match r {
@@ -3461,6 +4006,7 @@ impl Model {
                         self.drives.retain(|d| d.id != id);
                         self.transfers.remove(&id);
                         self.unverified.remove(&id);
+                        self.trash.remove(&id);
                         tf!("{} was removed from this PC.", name)
                     }
                     Pending::SetStorage(_, options) => {
@@ -3468,7 +4014,9 @@ impl Model {
                             // saved by its own request, which may have been refused
                             let write_buffer_mb = d.options.write_buffer_mb;
                             let remember = d.options.remember_password;
+                            let label = std::mem::take(&mut d.options.label);
                             d.options = *options;
+                            d.options.label = label;
                             d.options.write_buffer_mb = write_buffer_mb;
                             d.options.remember_password = remember;
                         }
@@ -3555,6 +4103,9 @@ impl Model {
             Some(
                 Dialog::RemoveDrive { drive, .. }
                 | Dialog::ClearCache { drive, .. }
+                | Dialog::Trash { drive, .. }
+                | Dialog::KeepOffline { drive, .. }
+                | Dialog::WatchFolder { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
@@ -3580,6 +4131,14 @@ impl Model {
     }
 }
 
+const HINT_REVEALS: &str = "The hint cannot contain the password.";
+
+fn chosen_hint(typed: &mut SecretText) -> Option<Secret> {
+    let text = typed.0.trim().to_owned();
+    typed.clear();
+    (!text.is_empty()).then(|| Secret::new(text))
+}
+
 /// `Locked` means a wrong password: say it plainly. Other errors keep the agent's words.
 fn locked_or(e: &ReplyError, wrong_password: &str) -> String {
     match e {
@@ -3601,6 +4160,24 @@ fn login_error(e: &ReplyError) -> String {
             "That code expired. Start over to get a new one.",
         ),
         ("PASSWORD_HASH_INVALID", "Wrong password. Try again."),
+        // the login e-mail and "send again"; after the PHONE_CODE_ names, which contain these
+        (
+            "EMAIL_VERIFY_EXPIRED",
+            "That code expired. Start over to get a new one.",
+        ),
+        (
+            "CODE_INVALID",
+            "That code is not right. Use the latest code Telegram sent.",
+        ),
+        ("EMAIL_INVALID", "Enter a valid e-mail address."),
+        (
+            "EMAIL_NOT_ALLOWED",
+            "Telegram does not accept this e-mail address. Use another one.",
+        ),
+        (
+            "SEND_CODE_UNAVAILABLE",
+            "Telegram has no other way to send the code. Start over to try again.",
+        ),
         (
             "PHONE_NUMBER_INVALID",
             "Telegram does not accept that phone number.",
@@ -3669,3 +4246,18 @@ mod session_tests;
 mod start_error_tests;
 #[cfg(test)]
 mod tests;
+
+/// The path inside the drive for what the person typed or pasted: `T:\Trip` and `Trip` are
+/// both `/Trip`. `None` for nothing.
+fn drive_path(typed: &str) -> Option<String> {
+    let typed = typed.trim().trim_matches('"');
+    if typed.is_empty() {
+        return None;
+    }
+    let typed = match typed.split_once(':') {
+        Some((letter, rest)) if letter.len() == 1 => rest,
+        _ => typed,
+    };
+    let joined = typed.replace('\\', "/");
+    Some(format!("/{}", joined.trim_matches('/')))
+}

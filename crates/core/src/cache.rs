@@ -34,6 +34,11 @@ pub trait SparseFiles: Send + Sync + std::fmt::Debug {
     fn punch_hole(&self, file: &File, off: u64, len: u64) -> std::io::Result<bool>;
     /// Disk space the file really occupies (diagnostics and tests).
     fn allocated_size(&self, file: &File) -> std::io::Result<Option<u64>>;
+    /// Turn the file system's own transparent compression on or off: the file reads and writes
+    /// as before. Does nothing where there is none.
+    fn set_compressed(&self, _file: &File, _on: bool) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The portable fallback: nothing is marked and nothing is released.
@@ -310,6 +315,8 @@ pub struct Cache {
     limit: u64,
     /// Cap on resident dirty bytes (the write queue), apart from the shared `limit`.
     staging_limit: AtomicU64,
+    /// See [`Cache::set_clean_limit`].
+    clean_limit: AtomicU64,
     /// Share (percent) of the cache disk that dirty data must leave free, and how to ask the disk.
     disk_reserve: Option<(u8, FreeSpace)>,
     /// The last dirty reservation was refused because it would cut into the disk reserve.
@@ -325,6 +332,15 @@ pub struct Cache {
     memory_peak_bytes: AtomicU64,
     #[cfg(test)]
     test_hook: Mutex<Option<CacheTestHook>>,
+}
+
+fn is_pinned(c: &Connection, node: NodeId) -> Result<bool> {
+    // shortcut: walks every marked folder per call; index the pinned set if marks reach ~100k files
+    Ok(c.query_row(
+        "SELECT ?1 IN (SELECT id FROM pinned_nodes)",
+        [node as i64],
+        |r| r.get(0),
+    )?)
 }
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
@@ -347,15 +363,42 @@ fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     .optional()?)
 }
 
+fn block_cached(c: &Connection, node: NodeId, version: u64, off: u64) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT 1 FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
+         WHERE p.node = ?1 AND p.off = ?2 AND e.version = ?3 AND e.dirty = 0",
+        (node as i64, off as i64, version as i64),
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
+}
+
+/// The clean bytes of the marked files but `?1`, which the size limits do not count. The join
+/// starts from the marks, so without any it reads no entry.
+macro_rules! pinned_clean_bytes {
+    () => {
+        "(SELECT COALESCE(SUM(cache_entries.bytes), 0) FROM pinned_nodes CROSS JOIN cache_entries
+          ON cache_entries.node = pinned_nodes.id
+          WHERE cache_entries.dirty = 0 AND cache_entries.node <> ?1)"
+    };
+}
+
 /// Read on every write of every file: the bytes of all the entries but `?1`'s.
-const OTHERS_BYTES: &str = "SELECT bytes - COALESCE(
-    (SELECT bytes FROM cache_entries WHERE node = ?1), 0) FROM cache_totals WHERE id = 1";
+const OTHERS_BYTES: &str = concat!(
+    "SELECT bytes - COALESCE((SELECT bytes FROM cache_entries WHERE node = ?1), 0) - ",
+    pinned_clean_bytes!(),
+    " FROM cache_totals WHERE id = 1"
+);
 const OTHERS_DIRTY_BYTES: &str = "SELECT dirty - COALESCE(
     (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 1), 0)
     FROM cache_totals WHERE id = 1";
-const OTHERS_CLEAN_BYTES: &str = "SELECT bytes - dirty - COALESCE(
-    (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 0), 0)
-    FROM cache_totals WHERE id = 1";
+const OTHERS_CLEAN_BYTES: &str = concat!(
+    "SELECT bytes - dirty - COALESCE(
+        (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 0), 0) - ",
+    pinned_clean_bytes!(),
+    " FROM cache_totals WHERE id = 1"
+);
 
 impl Cache {
     /// Open the cache directory, dropping stray files and clean entries whose file is gone.
@@ -366,6 +409,7 @@ impl Cache {
             dir,
             limit,
             staging_limit: AtomicU64::new(u64::MAX),
+            clean_limit: AtomicU64::new(u64::MAX),
             disk_reserve: None,
             reserve_blocked: AtomicBool::new(false),
             read_cache: true,
@@ -606,13 +650,15 @@ impl Cache {
                 |row| row.get(0),
             )?;
             let used: i64 = c.query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries",
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                 WHERE dirty = 1 OR node NOT IN (SELECT id FROM pinned_nodes)",
                 [],
                 |row| row.get(0),
             )?;
             let clean_other: i64 = c.query_row(
                 "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
-                 WHERE dirty = 0 AND node <> ?1",
+                 WHERE dirty = 0 AND node <> ?1
+                   AND node NOT IN (SELECT id FROM pinned_nodes)",
                 [node as i64],
                 |row| row.get(0),
             )?;
@@ -725,6 +771,17 @@ impl Cache {
         ))
     }
 
+    /// Transparent compression of the node's cache file. Best effort: on a disk without it, or
+    /// with no file there, the copy stays as it is.
+    pub fn set_compressed(&self, node: NodeId, on: bool) {
+        let done = self
+            .open_file(node, false)
+            .and_then(|f| self.sparse.set_compressed(&f, on));
+        if let Err(e) = done {
+            tracing::debug!("compression of {node}: {e}");
+        }
+    }
+
     fn file_name(&self, node: NodeId) -> String {
         format!("{node:016x}.dat")
     }
@@ -778,7 +835,10 @@ impl Cache {
     /// that already opened a block keeps its bytes.
     pub fn clear_clean(&self) -> Result<u64> {
         self.db.with(|c| {
-            let mut st = c.prepare("SELECT node, bytes FROM cache_entries WHERE dirty = 0")?;
+            let mut st = c.prepare(
+                "SELECT node, bytes FROM cache_entries
+                 WHERE dirty = 0 AND node NOT IN (SELECT id FROM pinned_nodes)",
+            )?;
             let victims = st
                 .query_map([], |r| {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
@@ -794,13 +854,50 @@ impl Cache {
         })
     }
 
+    /// Cap what is kept of published files (the read cache), apart from the shared `limit`.
+    /// What is over it goes now; dirty and pinned entries are not counted or touched.
+    pub fn set_clean_limit(&self, limit: u64) -> Result<u64> {
+        self.clean_limit.store(limit, Ordering::Relaxed);
+        self.trim_clean()
+    }
+
+    /// Drop the clean entries least recently used until they fit the clean limit; returns the
+    /// bytes freed. Publishing turns dirty entries clean, so this is run after uploads too.
+    pub fn trim_clean(&self) -> Result<u64> {
+        let limit = self.clean_limit.load(Ordering::Relaxed);
+        self.db.with(|c| {
+            let victims = c
+                .prepare(
+                    "SELECT node, bytes FROM cache_entries
+                     WHERE dirty = 0 AND node NOT IN (SELECT id FROM pinned_nodes)
+                     ORDER BY last_access DESC, node DESC",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let (mut kept, mut freed) = (0u64, 0u64);
+            for (node, bytes) in victims {
+                if kept.saturating_add(bytes) <= limit {
+                    kept += bytes;
+                } else {
+                    self.drop_entry(c, node)?;
+                    freed += bytes;
+                }
+            }
+            Ok(freed)
+        })
+    }
+
     /// Drop clean entries last opened before `cutoff_ms` and return the bytes freed. Dirty data
     /// is never touched.
     pub fn expire_clean(&self, cutoff_ms: i64) -> Result<u64> {
         self.db.with(|c| {
             let victims = c
                 .prepare(
-                    "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND last_access < ?1",
+                    "SELECT node, bytes FROM cache_entries
+                     WHERE dirty = 0 AND last_access < ?1
+                       AND node NOT IN (SELECT id FROM pinned_nodes)",
                 )?
                 .query_map([cutoff_ms], |r| {
                     Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
@@ -853,6 +950,7 @@ impl Cache {
         dirty: bool,
         bytes: u64,
     ) -> Result<()> {
+        let pinned = is_pinned(c, node)?;
         let others: i64 = c.query_row(OTHERS_BYTES, [node as i64], |r| r.get(0))?;
         let staging_limit = self.staging_limit();
         if dirty && staging_limit != u64::MAX {
@@ -867,7 +965,7 @@ impl Cache {
         let on_disk = !dirty || self.memory_staging.is_none();
         let mut short_of_reserve = 0;
         if on_disk
-            && (dirty || unlimited)
+            && (dirty || unlimited || pinned)
             && let Some((percent, space)) = &self.disk_reserve
             && let Some((free, total_disk)) = space.get()
         {
@@ -894,12 +992,25 @@ impl Cache {
                 }
             }
         }
-        let over_limit = (others as u64 + bytes).saturating_sub(self.limit);
-        let mut need = over_limit.max(short_of_reserve);
+        // a marked file may go past the size limit; only the disk bounds it
+        let over_limit = if pinned && !dirty {
+            0
+        } else {
+            (others as u64 + bytes).saturating_sub(self.limit)
+        };
+        let clean_limit = self.clean_limit.load(Ordering::Relaxed);
+        let over_clean = if dirty || pinned || clean_limit == u64::MAX {
+            0
+        } else {
+            let clean: i64 = c.query_row(OTHERS_CLEAN_BYTES, [node as i64], |r| r.get(0))?;
+            (clean as u64 + bytes).saturating_sub(clean_limit)
+        };
+        let mut need = over_limit.max(short_of_reserve).max(over_clean);
         if need > 0 {
             let mut victims = Vec::new();
             let mut st = c.prepare(
-                "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND node <> ?1 ORDER BY last_access, node",
+                "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND node <> ?1
+                 AND node NOT IN (SELECT id FROM pinned_nodes) ORDER BY last_access, node",
             )?;
             let mut rows = st.query([node as i64])?;
             while need > 0 {
@@ -935,20 +1046,17 @@ impl Cache {
     /// Is the block starting at file offset `off` cached for the published `version`?
     pub fn has_block(&self, node: NodeId, version: u64, off: u64) -> Result<bool> {
         self.db.with(|c| {
-            let hit = c
-                .query_row(
-                    "SELECT 1 FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
-                 WHERE p.node = ?1 AND p.off = ?2 AND e.version = ?3 AND e.dirty = 0",
-                    (node as i64, off as i64, version as i64),
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
+            let hit = block_cached(c, node, version, off)?;
             if hit {
                 Self::touch(c, node)?;
             }
             Ok(hit)
         })
+    }
+
+    /// [`Cache::has_block`] for background checks: it does not count as a use of the entry.
+    pub fn holds_block(&self, node: NodeId, version: u64, off: u64) -> Result<bool> {
+        self.db.with(|c| block_cached(c, node, version, off))
     }
 
     /// Open the cache file to read the block of the published `version` that covers
@@ -1072,7 +1180,7 @@ impl Cache {
             Done(bool),
             Write(File),
         }
-        if !self.read_cache {
+        if !self.read_cache && !self.db.with(|c| is_pinned(c, node))? {
             return Ok(false);
         }
         // An entry of another version, or whose file is gone, is obsolete. Its removal is committed
@@ -2048,6 +2156,7 @@ impl Cache {
     /// by a crash is quarantined as a stray at the next open. Either way it is never read as the
     /// node's data again.
     pub(crate) fn discard_file(&self, node: NodeId) -> Result<()> {
+        // a RAM-backed entry has no file: its blocks must go back to the budget here
         if let Some(staging) = &self.memory_staging {
             staging
                 .lock()

@@ -460,3 +460,40 @@ async fn sync_off_after_marker_search_skips_the_pending_record_publication() {
     assert_eq!(t.calls("send_document"), 0);
     assert!(!pc.vol.sync_pending().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn nothing_is_applied_or_posted_beside_a_newer_file_list() {
+    use telefs_telegram::snapshot::SnapshotError;
+    use telefs_telegram::sync_log::SyncError;
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let (a, b) = (pc(&t, channel, None), pc(&t, channel, None));
+    a.vol.mkdir("/theirs").unwrap();
+    publish_all("PC-A", &a).await;
+    // as a later TeleFS might write it: only `v` is sure to be there
+    let newer = t
+        .send_text(channel, "telefs:1 head {\"v\":3}")
+        .await
+        .unwrap();
+    t.pin_message(channel, newer.id).await.unwrap();
+    b.vol.mkdir("/mine").unwrap();
+    let posted = t.message_ids(channel.id);
+    let device = || Some("PC-B".to_owned());
+    let cancel = CancellationToken::new();
+
+    let refused = b.log.sync_once(&b.vol, device, &cancel).await;
+    assert!(
+        matches!(
+            refused,
+            Err(SyncError::Log(SnapshotError::UnsupportedVersion(3)))
+        ),
+        "{refused:?}"
+    );
+    assert!(b.vol.stat("/theirs").is_err());
+    assert_eq!(t.message_ids(channel.id), posted);
+
+    t.unpin_for_test(channel.id, newer.id);
+    b.log.sync_once(&b.vol, device, &cancel).await.unwrap();
+    assert!(b.vol.stat("/theirs").is_ok());
+    assert!(t.message_ids(channel.id).len() > posted.len());
+}

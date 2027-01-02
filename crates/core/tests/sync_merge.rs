@@ -478,3 +478,83 @@ async fn a_shared_folder_deleted_before_it_was_published_keeps_the_other_pcs_fil
     expected.insert("/Trip".into(), None);
     assert_eq!(pcs.agreed_tree().await, expected);
 }
+
+/// `/f.txt` on both PCs, each with the recycle bin on: deleting it there is a move.
+async fn shared_with_trash() -> Pcs {
+    let pcs = shared().await;
+    pcs.a.vol.set_trash_days(30).unwrap();
+    pcs.b.set_trash_days(30).unwrap();
+    pcs
+}
+
+/// The files both PCs see, folders left out.
+async fn agreed_files(pcs: &Pcs) -> BTreeMap<String, Option<String>> {
+    let mut tree = pcs.agreed_tree().await;
+    tree.retain(|_, data| data.is_some());
+    tree
+}
+
+#[tokio::test]
+async fn an_edit_is_not_left_in_the_other_pcs_recycle_bin() {
+    for editor in [0, 1] {
+        let mut pcs = shared_with_trash().await;
+        write(pcs.vol(editor), "/f.txt", "edited").await;
+        pcs.vol(1 - editor).delete("/f.txt").unwrap();
+        pcs.settle().await;
+        assert_eq!(
+            agreed_files(&pcs).await,
+            files(&[("/f.txt", "edited")]),
+            "PC {editor} edited"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_edit_published_after_reading_the_delete_is_not_left_in_the_recycle_bin() {
+    let mut pcs = shared_with_trash().await;
+    write(&pcs.b, "/f.txt", "edited").await;
+    pcs.a.vol.delete("/f.txt").unwrap();
+    pcs.publish(0).await;
+    pcs.receive(1);
+    pcs.settle().await;
+    assert_eq!(agreed_files(&pcs).await, files(&[("/f.txt", "edited")]));
+}
+
+#[tokio::test]
+async fn an_edit_survives_the_other_pc_emptying_its_recycle_bin() {
+    let mut pcs = shared_with_trash().await;
+    write(&pcs.b, "/f.txt", "edited").await;
+    pcs.a.vol.delete("/f.txt").unwrap();
+    pcs.publish(0).await;
+    pcs.a.vol.empty_trash().unwrap();
+    pcs.publish(1).await;
+    pcs.receive(0);
+    pcs.settle().await;
+    assert_eq!(agreed_files(&pcs).await, files(&[("/f.txt", "edited")]));
+}
+
+/// Emptying the bin, like restoring from it, drops the bin folders left empty; the next delete
+/// makes them again.
+#[tokio::test]
+async fn an_edit_is_not_left_in_a_recycle_bin_folder_made_again() {
+    for editor in [0, 1] {
+        let mut pcs = shared_with_trash().await;
+        pcs.a.vol.mkdir("/Photos").unwrap();
+        write(&pcs.a.vol, "/Photos/a.jpg", "a").await;
+        write(&pcs.a.vol, "/Photos/b.jpg", "b").await;
+        pcs.settle().await;
+        pcs.a.vol.delete("/Photos/b.jpg").unwrap();
+        pcs.settle().await;
+        pcs.a.vol.empty_trash().unwrap();
+        pcs.settle().await;
+
+        write(pcs.vol(editor), "/Photos/a.jpg", "edited").await;
+        pcs.vol(1 - editor).delete("/Photos/a.jpg").unwrap();
+        pcs.settle().await;
+        assert_eq!(
+            agreed_files(&pcs).await,
+            files(&[("/Photos/a.jpg", "edited"), ("/f.txt", "shared")]),
+            "PC {editor} edited"
+        );
+    }
+}

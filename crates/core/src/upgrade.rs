@@ -11,10 +11,11 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Where this release keeps what it knows about the remote backups, in the drive's folder.
-pub const BACKUP_CURSOR: &str = "backup-cursor.json";
-pub const BACKUP_PENDING: &str = "backup-pending.json";
-pub const BACKUP_LEDGER: &str = "backup-ledger.json";
+/// Where this release keeps what it knows about the remote backups, in the drive's folder. Named
+/// after the catalog schema, so no release takes another's head for its own.
+pub const BACKUP_CURSOR: &str = "backup-cursor-v30.json";
+pub const BACKUP_PENDING: &str = "backup-pending-v30.json";
+pub const BACKUP_LEDGER: &str = "backup-ledger-v30.json";
 
 /// Newest catalog schema of a released version that works in `vol` itself.
 const LAST_IN_PLACE: i64 = 16;
@@ -57,31 +58,51 @@ pub fn upgrade_volume(drive_dir: &Path, custom: Option<&Path>, free: Option<u64>
     Ok(())
 }
 
-/// Take over the older release's backup state under names it does not read. Releases up to 1.0.2
-/// publish over any head their `snapshot-state.json` names, so this one must never write there.
+/// Take over the newest older release's backup state under names it does not read. An older
+/// release publishes over any head its own cursor names, so this one must never write there.
 fn adopt_backup_state(drive_dir: &Path) -> std::io::Result<()> {
-    if !volume_dir(drive_dir).exists() {
+    let cursor = drive_dir.join(BACKUP_CURSOR);
+    // the cursor comes last: once it is there, what an older release writes is left alone
+    if !volume_dir(drive_dir).exists() || cursor.exists() {
         return Ok(());
     }
+    // newest first: releases by schema, then 1.2, then up to 1.0.2; each pending, ledger, cursor
+    let releases = (29..CURRENT_SCHEMA_VERSION)
+        .rev()
+        .map(|v| ["pending", "ledger", "cursor"].map(|what| format!("backup-{what}-v{v}.json")));
+    let unnumbered = [
+        [
+            "backup-pending.json",
+            "backup-ledger.json",
+            "backup-cursor.json",
+        ],
+        [
+            "snapshot-publish.pending.json",
+            "snapshots.json",
+            "snapshot-state.json",
+        ],
+    ]
+    .map(|set| set.map(String::from));
+    // one release's files only: never a ledger or pending publish from a staler one
+    let Some([pending, ledger, seen]) = releases
+        .chain(unnumbered)
+        .find(|set| set.iter().any(|name| drive_dir.join(name).exists()))
+    else {
+        return Ok(());
+    };
     // moved: without its ledger the older release deletes no remote part
-    for (old, new) in [
-        ("snapshot-publish.pending.json", BACKUP_PENDING),
-        ("snapshots.json", BACKUP_LEDGER),
-    ] {
+    for (old, new) in [(pending, BACKUP_PENDING), (ledger, BACKUP_LEDGER)] {
         let (old, new) = (drive_dir.join(old), drive_dir.join(new));
         if old.exists() && !new.exists() {
             std::fs::rename(old, new)?;
         }
     }
     // copied: the older release keeps the head it saw, so a newer one stops its backups
-    let (old, new) = (
-        drive_dir.join("snapshot-state.json"),
-        drive_dir.join(BACKUP_CURSOR),
-    );
-    if old.exists() && !new.exists() {
-        let tmp = new.with_extension("json.tmp");
-        crate::write_synced(&tmp, &std::fs::read(old)?)?;
-        std::fs::rename(tmp, new)?;
+    let seen = drive_dir.join(seen);
+    if seen.exists() {
+        let tmp = cursor.with_extension("json.tmp");
+        crate::write_synced(&tmp, &std::fs::read(seen)?)?;
+        std::fs::rename(tmp, cursor)?;
     }
     Ok(())
 }
@@ -283,7 +304,8 @@ fn other_volumes(drive_dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
     Ok(found)
 }
 
-fn cache_of(custom: &Path, schema: u32) -> PathBuf {
+/// The folder under a custom cache location of the release with catalog `schema` (0 for `vol`).
+pub fn cache_of(custom: &Path, schema: u32) -> PathBuf {
     if schema == 0 {
         return custom.to_path_buf();
     }

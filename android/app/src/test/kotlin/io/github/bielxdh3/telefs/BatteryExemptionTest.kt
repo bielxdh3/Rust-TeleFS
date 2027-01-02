@@ -1,0 +1,34 @@
+package io.github.bielxdh3.telefs
+
+import android.Manifest
+import android.content.Intent
+import android.provider.Settings
+import androidx.lifecycle.ViewModelProvider
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class BatteryExemptionTest {
+    @Test
+    fun theFirstUploadAsksOnceToBeExemptFromBatterySaving() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+        val model = ViewModelProvider(activity)[AppViewModel::class.java].model
+        fun asked() = generateSequence { shadowOf(activity).nextStartedActivity }
+            .count { it.action == Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS }
+
+        model.onUploadAction(true)
+        assertEquals(1, asked())
+
+        // Whatever was answered, it is not asked again.
+        model.onUploadAction(true)
+        assertEquals(0, asked())
+    }
+}

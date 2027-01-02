@@ -6,6 +6,34 @@
 use super::*;
 use crate::stream::PartHashes;
 
+/// Parts an import is about to reference and parts being deleted: never both at once.
+#[derive(Default)]
+pub(super) struct Claims {
+    reusing: HashMap<String, usize>,
+    deleting: HashSet<String>,
+}
+
+/// Held on one remote part; released on drop.
+pub(super) struct Claim {
+    all: Arc<Mutex<Claims>>,
+    remote: String,
+    deleting: bool,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut all = lock(&self.all);
+        if self.deleting {
+            all.deleting.remove(&self.remote);
+        } else if let Some(count) = all.reusing.get_mut(&self.remote) {
+            *count -= 1;
+            if *count == 0 {
+                all.reusing.remove(&self.remote);
+            }
+        }
+    }
+}
+
 /// `(seal_node, seal_version, ref_offset)`: how a part was sealed and where it starts in its
 /// document.
 pub(super) type Place = (i64, i64, i64);
@@ -28,6 +56,45 @@ pub(super) fn still_live(c: &Connection, remote: &RemoteRef) -> Result<bool> {
 }
 
 impl<S: RemoteStorage> Volume<S> {
+    /// Hold `remote` to reference it. `None` when it is being deleted or is already gone.
+    pub(super) fn claim_reuse(&self, remote: &RemoteRef) -> Result<Option<Claim>> {
+        let claim = {
+            let mut all = lock(&self.inner.claims);
+            if all.deleting.contains(&remote.0) {
+                return Ok(None);
+            }
+            *all.reusing.entry(remote.0.clone()).or_default() += 1;
+            Claim {
+                all: self.inner.claims.clone(),
+                remote: remote.0.clone(),
+                deleting: false,
+            }
+        };
+        // a deletion may have finished since the part was found
+        let known = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1)",
+                [&remote.0],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })?;
+        Ok(known.then_some(claim))
+    }
+
+    /// Hold `remote` to delete it, before checking its references one last time. `None` when
+    /// somebody else holds it.
+    pub(super) fn claim_delete(&self, remote: &RemoteRef) -> Option<Claim> {
+        let mut all = lock(&self.inner.claims);
+        if all.reusing.contains_key(&remote.0) || !all.deleting.insert(remote.0.clone()) {
+            return None;
+        }
+        Some(Claim {
+            all: self.inner.claims.clone(),
+            remote: remote.0.clone(),
+            deleting: true,
+        })
+    }
+
     /// Where an identical part ends up for `node`: referenced where it is when that is already
     /// the folder's channel, else forwarded there. `None` means upload it, also when a forward
     /// fails or the original's message is gone (one metadata request, only for a match). The flag says whether the part still points at the original's remote message.
@@ -73,8 +140,17 @@ impl<S: RemoteStorage> Volume<S> {
 
 // Index, offset, block size and overhead must match too: the index is part of what an encrypted
 // block authenticates, and reads rely on the rest.
-const SAME_PLACE: &str = "state = 'live' AND len = ?1 AND idx = ?2 AND offset = ?3
+const SAME_PLACE: &str = "len = ?1 AND idx = ?2 AND offset = ?3
     AND block_size = ?4 AND overhead = ?5";
+
+/// A part a file uses, or also one left by an import that did not finish.
+fn states(abandoned: bool) -> &'static str {
+    if abandoned {
+        "state IN ('live', 'obsolete')"
+    } else {
+        "state = 'live'"
+    }
+}
 
 impl<S: RemoteStorage> Volume<S> {
     /// Cheap check before the part is read to hash it.
@@ -85,10 +161,14 @@ impl<S: RemoteStorage> Volume<S> {
         len: u64,
         block_size: u64,
         overhead: u64,
+        abandoned: bool,
     ) -> Result<bool> {
         self.inner.db.with(|c| {
             Ok(c.query_row(
-                &format!("SELECT EXISTS (SELECT 1 FROM parts WHERE {SAME_PLACE})"),
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM parts WHERE {} AND {SAME_PLACE})",
+                    states(abandoned)
+                ),
                 (
                     len as i64,
                     idx,
@@ -101,6 +181,7 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn identical_part(
         &self,
         idx: u32,
@@ -109,6 +190,7 @@ impl<S: RemoteStorage> Volume<S> {
         block_size: u64,
         overhead: u64,
         content: [u8; 32],
+        abandoned: bool,
     ) -> Result<Option<SourcePart>> {
         self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -117,9 +199,10 @@ impl<S: RemoteStorage> Volume<S> {
                             CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
                             CASE WHEN seal_version < 0 THEN version ELSE seal_version END,
                             ref_offset
-                     FROM parts WHERE {SAME_PLACE}
+                     FROM parts WHERE {} AND {SAME_PLACE}
                        AND COALESCE(content_hash, CASE WHEN overhead = 0 THEN hash END) = ?6
-                     ORDER BY id DESC LIMIT 1"
+                     ORDER BY id DESC LIMIT 1",
+                    states(abandoned)
                 ),
                 (
                     len as i64,

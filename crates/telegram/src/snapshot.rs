@@ -11,7 +11,7 @@
 
 use crate::error::TgError;
 use crate::storage::{CAPTION_TAG, SnapshotReadError, TelegramStorage};
-use crate::transport::{ChannelRef, ChannelRoute, Transport};
+use crate::transport::{ChannelRef, ChannelRoute, Message, Transport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -26,6 +26,11 @@ const VERSION: u8 = 1;
 const HEADER_LEN: usize = 48;
 const FLAG_ENCRYPTED: u8 = 1;
 const HEAD_PREFIX: &str = "telefs:1 head ";
+/// The newest head format this build reads and the one it writes.
+const HEAD_VERSION: u32 = 2;
+/// What the person is told when a later TeleFS saved the drive.
+pub const NEWER_DRIVE: &str =
+    "This drive was saved by a newer version of TeleFS. Update TeleFS on this device";
 const ROUTING_MAGIC: &[u8; 4] = b"TFSP";
 const MAX_ROUTING_BYTES: usize = 1 << 20;
 
@@ -33,7 +38,7 @@ const MAX_ROUTING_BYTES: usize = 1 << 20;
 pub enum SnapshotError {
     #[error("not a TeleFS snapshot")]
     BadFormat,
-    #[error("snapshot format version {0} is newer than this build understands")]
+    #[error("{}", NEWER_DRIVE)]
     UnsupportedVersion(u8),
     #[error("the snapshot is encrypted and no key was given")]
     KeyRequired,
@@ -235,6 +240,10 @@ pub struct Head {
     /// password. The blob is authenticated and encrypted independently of the snapshot body.
     #[serde(default)]
     pub key_envelope: Option<Vec<u8>>,
+    /// What the person wrote to remember the drive's password by. In the clear, as it is read
+    /// before the password is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hint: Option<String>,
 }
 
 impl Head {
@@ -249,10 +258,21 @@ impl Head {
     }
 }
 
+/// The format a head message declares, whatever else it holds; `None`: not a head.
+fn head_version(text: &str) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct Declared {
+        v: u32,
+    }
+    let json = text.strip_prefix(HEAD_PREFIX)?;
+    serde_json::from_str::<Declared>(json).ok().map(|d| d.v)
+}
+
 pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
+    password_hint: Option<String>,
     sync_position: Option<i64>,
     trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
@@ -268,6 +288,7 @@ impl<T: Transport> SnapshotStore<T> {
             storage,
             key,
             key_envelope: None,
+            password_hint: None,
             sync_position: None,
             trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
@@ -283,6 +304,12 @@ impl<T: Transport> SnapshotStore<T> {
 
     pub fn with_key_envelope(mut self, key_envelope: Option<Vec<u8>>) -> Self {
         self.key_envelope = key_envelope;
+        self
+    }
+
+    /// `None` keeps the hint the current head has; an empty one takes it away.
+    pub fn with_password_hint(mut self, password_hint: Option<String>) -> Self {
+        self.password_hint = password_hint;
         self
     }
 
@@ -319,15 +346,38 @@ impl<T: Transport> SnapshotStore<T> {
         Err(SnapshotError::UntrustedLegacyRouting)
     }
 
-    /// The head message the channel currently points at, with its message id.
+    /// The head message the channel currently points at, with its message id. Never an older
+    /// list, or none, for a newer one: see [`SnapshotStore::latest_unless_newer`].
     pub async fn latest(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
-        Ok(self.heads().await?.into_iter().next())
+        self.latest_unless_newer().await
     }
 
-    async fn heads(&self) -> Result<Vec<(i32, Head)>, SnapshotError> {
+    /// An error when the newest head is in a format newer than this build's. The drive's storage
+    /// then sends and deletes nothing, until a look here finds a list this build reads.
+    pub async fn latest_unless_newer(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
+        let pinned = self.pinned().await?;
+        match pinned.iter().find_map(|m| head_version(&m.text)) {
+            Some(v) if v > HEAD_VERSION => Err(self.refused(v)),
+            _ => {
+                self.storage.set_newer_list(false);
+                Ok(Self::heads_in(pinned)?.into_iter().next())
+            }
+        }
+    }
+
+    fn refused(&self, v: u32) -> SnapshotError {
+        self.storage.set_newer_list(true);
+        SnapshotError::UnsupportedVersion(u8::try_from(v).unwrap_or(u8::MAX))
+    }
+
+    /// Newest first.
+    async fn pinned(&self) -> Result<Vec<Message>, SnapshotError> {
         let t = self.storage.transport();
+        Ok(t.pinned_messages(self.storage.channel()).await?)
+    }
+
+    fn heads_in(pinned: Vec<Message>) -> Result<Vec<(i32, Head)>, SnapshotError> {
         // Anyone may pin other messages afterwards: take the newest pinned message that is a head.
-        let pinned = t.pinned_messages(self.storage.channel()).await?;
         let heads: Vec<_> = pinned
             .into_iter()
             .filter_map(|m| {
@@ -335,7 +385,7 @@ impl<T: Transport> SnapshotStore<T> {
                     .text
                     .strip_prefix(HEAD_PREFIX)
                     .and_then(|j| serde_json::from_str::<Head>(j).ok())
-                    .filter(|h| h.v == 1 || h.v == 2)?;
+                    .filter(|h| h.v == 1 || h.v == HEAD_VERSION)?;
                 Some((m.id, head))
             })
             .collect();
@@ -403,7 +453,7 @@ impl<T: Transport> SnapshotStore<T> {
             return Err(SnapshotError::HeadChanged);
         }
         let head = Head {
-            v: 2,
+            v: HEAD_VERSION,
             seq: current.as_ref().map_or(1, |(_, h)| h.seq + 1),
             time: (self.clock)(),
             snapshot: SnapshotRef {
@@ -424,6 +474,9 @@ impl<T: Transport> SnapshotStore<T> {
                 .as_ref()
                 .map_or_else(RemoteRouting::default, |(_, head)| head.routing.clone()),
             key_envelope: self.key_envelope.clone(),
+            password_hint: (self.password_hint.clone())
+                .or_else(|| current.as_ref()?.1.password_hint.clone())
+                .filter(|hint| self.key.is_some() && !hint.is_empty()),
         };
         let text = format!(
             "{HEAD_PREFIX}{}",
@@ -433,8 +486,23 @@ impl<T: Transport> SnapshotStore<T> {
         let t = self.storage.transport();
         let ch = self.storage.channel();
         let head_msg = t.send_text(ch, &text).await?;
+        // A newer list can have arrived meanwhile: nothing is pinned over it.
+        self.latest().await?;
         t.pin_message(ch, head_msg.id).await?;
-        let pinned_heads = self.heads().await.map_err(|error| match error {
+        let pinned = self.pinned().await?;
+        let since = current.as_ref().map_or(0, |(id, _)| *id);
+        let theirs = pinned.iter().enumerate().find_map(|(at, m)| {
+            let v = head_version(&m.text).filter(|v| m.id > since && *v > HEAD_VERSION)?;
+            Some((at, v))
+        });
+        if let Some((at, v)) = theirs {
+            // Pinned on top of it, ours is taken back: theirs stays the latest.
+            if pinned[..at].iter().any(|m| m.id == head_msg.id) {
+                let _ = self.storage.delete_message(head_msg.id).await;
+            }
+            return Err(self.refused(v));
+        }
+        let pinned_heads = Self::heads_in(pinned).map_err(|error| match error {
             SnapshotError::HeadChanged => SnapshotError::HeadChangedAfterPin,
             other => other,
         })?;
@@ -542,7 +610,16 @@ impl<T: Transport> SnapshotStore<T> {
         &self,
         dest: &Path,
     ) -> Result<(u32, RemoteRouting, i32), SnapshotError> {
-        let (head_id, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
+        let latest = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
+        self.restore_head_to_with_routing(dest, latest).await
+    }
+
+    /// [`SnapshotStore::restore_to_with_routing`] for a head the caller has just read.
+    pub async fn restore_head_to_with_routing(
+        &self,
+        dest: &Path,
+        (head_id, head): (i32, Head),
+    ) -> Result<(u32, RemoteRouting, i32), SnapshotError> {
         let latest_error = match self.fetch(&head.snapshot).await {
             Ok((bytes, embedded, document_encrypted)) => {
                 let routing = self.restored_routing(embedded, &head.routing, document_encrypted)?;
@@ -611,6 +688,51 @@ impl<T: Transport> SnapshotStore<T> {
             report(result);
         }
     }
+}
+
+/// Set the active catalog and its SQLite sidecars aside as `*.before-restore`, then move `staged`
+/// in as `catalog.db`. If any step fails, whatever was already moved is put back, so the active
+/// catalog stays in use (a missing catalog.db would make the next mount start an empty one).
+pub fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
+    use std::path::PathBuf;
+    fn roll_back(moved: &[(PathBuf, PathBuf)]) {
+        for (from, to) in moved.iter().rev() {
+            if let Err(e) = std::fs::rename(to, from) {
+                tracing::error!(
+                    "could not move {} back to {}: {e}",
+                    to.display(),
+                    from.display()
+                );
+            }
+        }
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Nothing to set aside: an empty file must not replace an earlier backup.
+    if !telefs_core::volume::try_holds_a_catalog(root)? {
+        for ext in ["", "-wal", "-shm"] {
+            match std::fs::remove_file(root.join(format!("catalog.db{ext}"))) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    for ext in ["", "-wal", "-shm"] {
+        let from = root.join(format!("catalog.db{ext}"));
+        if !from.exists() {
+            continue;
+        }
+        let to = root.join(format!("catalog.db{ext}.before-restore"));
+        if let Err(e) = std::fs::rename(&from, &to) {
+            roll_back(&moved);
+            return Err(e);
+        }
+        moved.push((from, to));
+    }
+    if let Err(e) = std::fs::rename(staged, root.join("catalog.db")) {
+        roll_back(&moved);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Open the file read-only and return its schema version (the newest `schema_migrations` row).

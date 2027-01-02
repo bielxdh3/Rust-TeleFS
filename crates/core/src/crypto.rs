@@ -221,6 +221,34 @@ pub fn change_password(
     store.save(&wrap(&key, new, params)?)
 }
 
+/// Longest hint a drive password may have.
+pub const MAX_HINT_CHARS: usize = 100;
+
+/// Whether `hint` may be kept beside `password`'s drive: it is stored in the clear.
+pub fn hint_is_safe(password: &str, hint: &str) -> bool {
+    if hint.chars().count() > MAX_HINT_CHARS {
+        return false;
+    }
+    let letters = |text: &str| -> String {
+        (text.chars().filter(|c| c.is_alphanumeric()))
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let (mut word, mut text) = (letters(password), letters(hint));
+    // A password that is mostly symbols is compared as typed.
+    if word.chars().count() < 4 {
+        (word, text) = (password.to_lowercase(), hint.to_lowercase());
+    }
+    if word.is_empty() {
+        return true;
+    }
+    let backwards: String = word.chars().rev().collect();
+    let part = text.chars().count();
+    !(text.contains(&word)
+        || text.contains(&backwards)
+        || part >= 4 && part * 2 >= word.chars().count() && word.contains(&text))
+}
+
 /// Encrypt a standalone blob (e.g. a catalog snapshot) with caller-chosen authenticated data:
 /// `nonce(24) || ciphertext || tag(16)`, random nonce.
 pub fn seal_blob(key: &MasterKey, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {

@@ -4,7 +4,7 @@
 use crate::error::{Action, TgError, classify};
 use crate::secrets::ApiCreds;
 use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
-use crate::transport::{LoginToken, SignIn, Transport};
+use crate::transport::{CodeInfo, LoginToken, SignIn, Transport};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -19,7 +19,8 @@ pub const MAX_DC_MIGRATIONS: u32 = 3;
 /// Bound the first network request the agent makes before it can mount saved drives.
 const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `Debug` hides the QR URL: it carries a login token.
+/// `Debug` hides the QR URL, which carries a login token, and the 2FA hint, which the user wrote
+/// about their password.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthState {
     LoggedOut,
@@ -43,7 +44,7 @@ impl std::fmt::Debug for AuthState {
                 write!(f, "QrPending {{ url: <redacted>, expires: {expires} }}")
             }
             Self::CodeSent => f.write_str("CodeSent"),
-            Self::PasswordRequired { hint } => write!(f, "PasswordRequired {{ hint: {hint:?} }}"),
+            Self::PasswordRequired { .. } => f.write_str("PasswordRequired { hint: <redacted> }"),
             Self::LoggedIn => f.write_str("LoggedIn"),
         }
     }
@@ -274,6 +275,43 @@ impl<T: Transport> Auth<T> {
         Ok(())
     }
 
+    /// How the code being waited for was sent.
+    pub async fn code_info(&self) -> Option<CodeInfo> {
+        if self.state() != AuthState::CodeSent {
+            return None;
+        }
+        self.transport.code_info().await
+    }
+
+    /// Send the pending code again, the next way Telegram offers (SMS, phone call).
+    pub async fn resend_code(&self) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport.resend_code().await.map_err(map_err)
+    }
+
+    /// Set up the login e-mail Telegram requires before it sends a code.
+    pub async fn send_login_email(&self, email: &str) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport
+            .send_login_email(email.trim())
+            .await
+            .map_err(map_err)
+    }
+
+    pub async fn confirm_login_email(&self, code: &str) -> Result<(), AuthError> {
+        if self.state() != AuthState::CodeSent {
+            return Err(AuthError::WrongState("no code was requested"));
+        }
+        self.transport
+            .confirm_login_email(code.trim())
+            .await
+            .map_err(map_err)
+    }
+
     pub async fn submit_code(&self, code: &str) -> Result<AuthState, AuthError> {
         if self.state() != AuthState::CodeSent {
             return Err(AuthError::WrongState("no code was requested"));
@@ -311,6 +349,8 @@ impl<T: Transport> Auth<T> {
     /// `auth.logOut` and wipe the stored session. The user's api_id/api_hash are kept.
     /// The local session is wiped even when the server cannot be reached.
     pub async fn logout(&self) -> Result<(), AuthError> {
+        // Before the request too: an app closed while it waits must not start signed in.
+        let _ = self.secrets.remove(KEY_SESSION); // reported below
         let remote = self.transport.log_out().await;
         self.set(AuthState::LoggedOut);
         self.secrets.remove(KEY_SESSION)?;

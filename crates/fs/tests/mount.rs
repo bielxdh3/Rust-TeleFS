@@ -1393,6 +1393,36 @@ fn shell_copy(from: &std::path::Path, into: &std::path::Path) -> i32 {
     }
 }
 
+#[test]
+fn the_trash_folder_leaves_the_drive_while_it_is_kept_in_the_app() {
+    let data = tempfile::tempdir().unwrap();
+    let hide = data.path().join("hide-trash-folder");
+    let marker = hide.to_str().unwrap().to_owned();
+    let fx = fx!(host_args(
+        1 << 20,
+        10_000,
+        None,
+        false,
+        &["--hide-trash", &marker]
+    ));
+    fs::write(fx.p("a.txt"), b"kept").unwrap();
+    fs::remove_file(fx.p("a.txt")).unwrap();
+    let listed = || {
+        let mut entries = fs::read_dir(&fx.root).unwrap();
+        entries.any(|e| e.unwrap().file_name() == ".Trash")
+    };
+    assert!(listed(), "shown by default");
+
+    fs::write(&hide, []).unwrap();
+    assert!(!listed());
+    assert!(fs::metadata(fx.p(".Trash")).is_err());
+    assert!(fs::read(fx.p(".Trash\\a.txt")).is_err());
+
+    fs::remove_file(&hide).unwrap();
+    assert!(listed(), "shown again at once");
+    assert_eq!(fs::read(fx.p(".Trash\\a.txt")).unwrap(), b"kept");
+}
+
 /// As on NTFS: a read-only file can be opened to be deleted, so Explorer can warn about the
 /// attribute and clear it instead of asking for an administrator.
 #[test]

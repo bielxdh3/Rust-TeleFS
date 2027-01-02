@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark of distribution/icons/telefs.svg (128 units) at the same proportion of the 72dp
+     visible area, inside the 66dp safe zone. Also the monochrome layer: only its alpha is used. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.5625"
+        android:scaleY="0.5625"
+        android:translateX="18"
+        android:translateY="18">
+        <!-- The eight teeth; only the part outside the ring, so the centre stays a hole. -->
+        <group android:pivotX="64" android:pivotY="64" android:rotation="0">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="45">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="90">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="135">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="180">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="225">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="270">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <group android:pivotX="64" android:pivotY="64" android:rotation="315">
+            <path android:fillColor="#FFFFFF" android:pathData="M56,28V19Q56,16 59,16H69Q72,16 72,19V28Z" />
+        </group>
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M25,64a39,39 0,1 0,78 0a39,39 0,1 0,-78 0ZM37,64a27,27 0,1 0,54 0a27,27 0,1 0,-54 0Z" />
+        <path android:fillColor="#2AABEE" android:pathData="M41,64L85,46L72,84L59,74L76,55L52,69Z" />
+        <path android:fillColor="#0077CC" android:pathData="M52,69L76,55L59,74L55,81Z" />
+    </group>
+</vector>

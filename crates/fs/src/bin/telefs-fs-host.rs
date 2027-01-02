@@ -39,6 +39,8 @@ mod host {
         memory_staging: bool,
         /// Pace uploads to this many bytes per second (a slow network); 0 = unlimited.
         upload_rate: u64,
+        /// Turn the recycle bin on; while this file exists its folder is not in the drive.
+        hide_trash: Option<PathBuf>,
     }
 
     fn parse_args() -> Result<Args, String> {
@@ -46,6 +48,7 @@ mod host {
             (None, None, 1u64 << 20, 10_000u64, None);
         let mut memory_staging = false;
         let mut upload_rate = 0u64;
+        let mut hide_trash = None;
         let mut it = std::env::args().skip(1);
         while let Some(k) = it.next() {
             let v = it.next().ok_or(format!("missing value for {k}"))?;
@@ -57,6 +60,7 @@ mod host {
                 "--staging" => staging = Some(v.parse().map_err(|_| "bad --staging")?),
                 "--memory-staging" => memory_staging = v == "1",
                 "--upload-rate" => upload_rate = v.parse().map_err(|_| "bad --upload-rate")?,
+                "--hide-trash" => hide_trash = Some(PathBuf::from(v)),
                 _ => return Err(format!("unknown argument {k}")),
             }
         }
@@ -68,6 +72,7 @@ mod host {
             staging,
             memory_staging,
             upload_rate,
+            hide_trash,
         })
     }
 
@@ -115,6 +120,10 @@ mod host {
         let storage = Arc::new(MemoryStorage::new());
         storage.set_throughput(args.upload_rate);
         let vol = Volume::open(&args.state.join("vol"), storage.clone(), cfg).expect("open volume");
+        if let Some(marker) = args.hide_trash {
+            vol.default_trash_days(30).expect("recycle bin");
+            vol.set_trash_hidden_file(marker);
+        }
         let opts = MountOptions {
             mount_point: args.mount.clone(),
             drain_timeout: args.drain,

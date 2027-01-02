@@ -242,6 +242,18 @@ pub struct AddDrive {
     pub options: DriveOptions,
 }
 
+/// Longest Explorer volume label, in bytes.
+pub const MAX_LABEL_BYTES: usize = 32;
+
+/// A drive name as an Explorer volume label: cut to [`MAX_LABEL_BYTES`] between characters.
+pub fn volume_label(name: &str) -> String {
+    let mut end = name.len().min(MAX_LABEL_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].trim_end().to_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatKind {
@@ -319,6 +331,15 @@ pub enum FolderSyncState {
     Error,
 }
 
+/// A folder of this PC whose new and changed files are sent to a drive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFolder {
+    pub path: String,
+    /// Delete each original once the drive holds it and its file list is backed up.
+    #[serde(default)]
+    pub remove_originals: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RequestBody {
@@ -333,6 +354,11 @@ pub enum RequestBody {
     AddDrive(AddDrive),
     RemoveDrive {
         drive: DriveId,
+    },
+    /// Give a drive another name: in the app, as its Explorer label and on its Telegram channel.
+    RenameDrive {
+        drive: DriveId,
+        name: String,
     },
     Mount {
         drive: DriveId,
@@ -352,6 +378,18 @@ pub enum RequestBody {
         password: Secret,
     },
     AuthLogout,
+    /// How the login code being waited for was sent.
+    AuthCodeInfo,
+    /// Send the login code again, the next way Telegram offers.
+    AuthResendCode,
+    /// The e-mail to set up when Telegram requires one to sign in.
+    AuthLoginEmail {
+        email: Secret,
+    },
+    /// The code Telegram sent to that e-mail.
+    AuthConfirmLoginEmail {
+        code: Secret,
+    },
     Transfers {
         drive: Option<DriveId>,
     },
@@ -414,11 +452,46 @@ pub enum RequestBody {
         path: String,
         keep: bool,
     },
+    /// The files in a mounted drive's recycle bin.
+    ListTrash {
+        drive: DriveId,
+    },
+    /// Put one of them back where it was; nothing there is replaced.
+    RestoreTrash {
+        drive: DriveId,
+        id: u64,
+    },
+    /// Delete everything in the recycle bin for good.
+    EmptyTrash {
+        drive: DriveId,
+    },
     GetCacheOptions {
         drive: DriveId,
     },
     /// Drop the drive's clean read cache (mounted drives only). Pending uploads are kept.
     ClearCache {
+        drive: DriveId,
+    },
+    /// Mark (or unmark) a file or folder of a mounted drive to stay downloaded.
+    SetKeepOffline {
+        drive: DriveId,
+        path: String,
+        keep: bool,
+    },
+    ListKeepOffline {
+        drive: DriveId,
+    },
+    /// Store the drive's offline copies compressed on disk, or not.
+    SetOfflineCompression {
+        drive: DriveId,
+        on: bool,
+    },
+    /// Watch a folder of this PC into a drive, or (`None`) stop.
+    SetWatchFolder {
+        drive: DriveId,
+        folder: Option<WatchFolder>,
+    },
+    GetWatchFolder {
         drive: DriveId,
     },
     SetCacheOptions {
@@ -462,6 +535,9 @@ pub enum RequestBody {
         drive: DriveId,
         enabled: bool,
         password: Secret,
+        /// Kept in the clear to remember the password by; may not contain it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<Secret>,
     },
     /// Delete the files only the drive's key can read, then turn encryption off.
     RemoveEncryptedFiles {
@@ -471,6 +547,9 @@ pub enum RequestBody {
         drive: DriveId,
         old: Secret,
         new: Secret,
+        /// The new password's hint; without one the old hint is taken away.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<Secret>,
     },
     /// Unlock an encrypted drive so it can be mounted.
     UnlockDrive {
@@ -609,8 +688,14 @@ impl RequestBody {
             | Mount { drive }
             | Unmount { drive }
             | ListUnverified { drive }
+            | ListTrash { drive }
+            | RestoreTrash { drive, .. }
+            | EmptyTrash { drive }
             | GetCacheOptions { drive }
             | ClearCache { drive }
+            | ListKeepOffline { drive }
+            | SetOfflineCompression { drive, .. }
+            | GetWatchFolder { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
             ImportChat { options, .. } if !(options.photos || options.videos || options.other) => {
@@ -624,6 +709,14 @@ impl RequestBody {
                 } else {
                     Ok(())
                 }
+            }
+            RenameDrive { drive, name } => {
+                d(drive)?;
+                s("name", name, 128)?;
+                if name.trim().is_empty() {
+                    return Err("name is empty".into());
+                }
+                Ok(())
             }
             SetDriveSync { drive, .. } => d(drive),
             ForgetSyncDevice { drive, device } => {
@@ -666,6 +759,17 @@ impl RequestBody {
                 } else {
                     Ok(())
                 }
+            }
+            SetWatchFolder { drive, folder } => {
+                d(drive)?;
+                match folder {
+                    Some(folder) => s("folder", &folder.path, MAX_STRING),
+                    None => Ok(()),
+                }
+            }
+            SetKeepOffline { drive, path, .. } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)
             }
             SetCacheOptions { drive, cache_limit } => {
                 d(drive)?;
@@ -801,16 +905,31 @@ impl RequestBody {
             AuthRequestCode { phone } => s("phone", phone.expose(), 32),
             AuthSubmitCode { code } => s("code", code.expose(), 16),
             AuthSubmitPassword { password } => s("password", password.expose(), MAX_SECRET),
+            AuthLoginEmail { email } => s("email", email.expose(), 254),
+            AuthConfirmLoginEmail { code } => s("code", code.expose(), 16),
             SetEncryption {
-                drive, password, ..
+                drive,
+                password,
+                hint,
+                ..
+            } => {
+                d(drive)?;
+                s("password", password.expose(), MAX_SECRET)?;
+                s("hint", hint.as_ref().map_or("", |h| h.expose()), MAX_SECRET)
             }
-            | UnlockDrive { drive, password } => {
+            UnlockDrive { drive, password } => {
                 d(drive)?;
                 s("password", password.expose(), MAX_SECRET)
             }
             RemoveEncryptedFiles { drive } => d(drive),
-            ChangePassword { drive, old, new } => {
+            ChangePassword {
+                drive,
+                old,
+                new,
+                hint,
+            } => {
                 d(drive)?;
+                s("hint", hint.as_ref().map_or("", |h| h.expose()), MAX_SECRET)?;
                 s("old", old.expose(), MAX_SECRET)?;
                 s("new", new.expose(), MAX_SECRET)
             }
@@ -847,6 +966,8 @@ impl RequestBody {
             | AuthStatus
             | AuthStartQr
             | AuthLogout
+            | AuthCodeInfo
+            | AuthResendCode
             | ListAvailableChats
             | ListImportedChats
             | Diagnostics { .. }
@@ -944,9 +1065,12 @@ pub struct DriveInfo {
     /// Turning sync off removes the file.
     #[serde(default)]
     pub sync_setting_damaged: bool,
+    /// What the person wrote to remember the drive's password by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hint: Option<String>,
     /// Files a restart lost because they were only in memory, until the user dismisses them.
     #[serde(default)]
-    pub lost: LostFiles,
+    pub lost: Box<LostFiles>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -955,6 +1079,28 @@ pub struct LostFiles {
     /// The first of them; `total` counts them all.
     pub paths: Vec<String>,
     pub total: u64,
+}
+
+/// Where Telegram sends a login code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeVia {
+    App,
+    Sms,
+    Call,
+    Email,
+    EmailSetup,
+    EmailSetupSent,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeDelivery {
+    pub via: CodeVia,
+    /// What sending it again would use; `None` when it cannot be sent again.
+    pub next: Option<CodeVia>,
+    /// Seconds after sending before it may be sent again.
+    pub wait_secs: u32,
 }
 
 /// Login state. The QR url carries a login token: it is a `Secret`.
@@ -1254,6 +1400,21 @@ pub struct UpdateInfo {
     pub available: Option<AvailableUpdate>,
 }
 
+/// Most files one [`ResponseBody::Trash`] lists, the most recently deleted ones: more would not
+/// fit in one IPC frame.
+pub const MAX_TRASH_LISTED: usize = 1000;
+
+/// One file in a drive's recycle bin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashItem {
+    pub id: u64,
+    /// Where it was deleted from, relative to the drive.
+    pub path: String,
+    pub size: u64,
+    /// Milliseconds since the Unix epoch.
+    pub deleted_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
@@ -1264,6 +1425,9 @@ pub enum ResponseBody {
     },
     Drive(DriveInfo),
     Auth(AuthInfo),
+    CodeDelivery {
+        delivery: Option<CodeDelivery>,
+    },
     Transfers {
         transfers: Vec<DriveTransfers>,
     },
@@ -1284,9 +1448,21 @@ pub enum ResponseBody {
     Unverified {
         paths: Vec<String>,
     },
+    Trash {
+        entries: Vec<TrashItem>,
+    },
     Cache(CacheInfo),
     CacheCleared {
         freed_bytes: u64,
+    },
+    /// The marked paths, and how many bytes the cache disk is short of holding them all.
+    KeepOffline {
+        paths: Vec<String>,
+        short_bytes: u64,
+        compress: bool,
+    },
+    WatchFolder {
+        folder: Option<WatchFolder>,
     },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),
@@ -1382,6 +1558,7 @@ mod tests {
                 drive: "d1".into(),
                 old: Secret::new("hunter2"),
                 new: Secret::new("correct horse"),
+                hint: None,
             },
         };
         let s = format!("{r:?}");
@@ -1415,6 +1592,7 @@ mod tests {
                 drive: "d".into(),
                 enabled: true,
                 password: Secret::new("pw-secret"),
+                hint: None,
             },
         ] {
             let s = format!("{body:?}");
@@ -1740,6 +1918,7 @@ mod wire_tests {
             last_error: None,
             partly_unmounted: false,
             sync_setting_damaged: false,
+            password_hint: None,
             lost: Default::default(),
         }
     }

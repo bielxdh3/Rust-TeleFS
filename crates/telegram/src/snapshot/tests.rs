@@ -291,6 +291,7 @@ async fn encrypted_legacy_snapshot_refuses_untrusted_head_routes() {
         routing: routed_to("tampered", 99),
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -317,6 +318,7 @@ async fn encrypted_legacy_snapshot_does_not_trust_a_plaintext_head_flag() {
         routing: routed_to("tampered", 99),
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -354,6 +356,7 @@ async fn encrypted_legacy_fallback_refuses_untrusted_previous_routes() {
         routing: RemoteRouting::default(),
         prev_routing: routed_to("tampered-previous", 99),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -391,6 +394,7 @@ async fn encrypted_legacy_fallback_uses_document_encryption_not_head_flag() {
         routing: RemoteRouting::default(),
         prev_routing: routed_to("tampered-previous", 99),
         key_envelope: None,
+        password_hint: None,
     };
     pin_head(&transport, channel, &head).await;
 
@@ -571,6 +575,7 @@ async fn a_forked_snapshot_head_is_not_selected_as_the_writable_base() {
             routing: RemoteRouting::default(),
             prev_routing: parent.routing.clone(),
             key_envelope: None,
+            password_hint: None,
         };
         let text = format!("{HEAD_PREFIX}{}", serde_json::to_string(&head).unwrap());
         let message = transport.send_text(peer, &text).await.unwrap();
@@ -824,6 +829,7 @@ fn the_retention_floor_is_the_oldest_retained_snapshot() {
         routing: RemoteRouting::default(),
         prev_routing: RemoteRouting::default(),
         key_envelope: None,
+        password_hint: None,
     };
     assert_eq!(head(r(500), None).retention_floor_ms(), 500);
     assert_eq!(head(r(500), Some((7, r(300)))).retention_floor_ms(), 300);
@@ -847,4 +853,118 @@ async fn published_heads_remember_when_the_catalog_was_taken() {
         2_000,
         "the oldest generation is gone"
     );
+}
+
+/// A file list as a later TeleFS might write it: only its `v` is sure to be there.
+async fn pin_newer(t: &FakeTransport, channel: i64) -> i32 {
+    let channel = ChannelRef_of(channel);
+    let message = t
+        .send_text(channel, &format!("{HEAD_PREFIX}{{\"v\":3}}"))
+        .await
+        .unwrap();
+    t.pin_message(channel, message.id).await.unwrap();
+    message.id
+}
+
+async fn pinned_ids(t: &FakeTransport, channel: i64) -> Vec<i32> {
+    let pinned = t.pinned_messages(ChannelRef_of(channel)).await.unwrap();
+    pinned.into_iter().map(|message| message.id).collect()
+}
+
+fn newer<T: std::fmt::Debug>(result: Result<T, SnapshotError>) {
+    assert!(
+        matches!(result, Err(SnapshotError::UnsupportedVersion(3))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_published_over_a_newer_list() {
+    for older in [false, true] {
+        let (t, s, ch) = store(None);
+        if older {
+            s.publish(&catalog(5), 1).await.unwrap();
+            s.publish(&catalog(6), 2).await.unwrap();
+        }
+        pin_newer(&t, ch).await;
+        let before = (t.message_ids(ch), pinned_ids(&t, ch).await);
+
+        newer(s.publish(&catalog(7), 3).await);
+        assert_eq!((t.message_ids(ch), pinned_ids(&t, ch).await), before);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_restored_past_a_newer_list() {
+    for older in [false, true] {
+        let (t, s, ch) = store(None);
+        if older {
+            s.publish(&catalog(5), 1).await.unwrap();
+        }
+        pin_newer(&t, ch).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("restored.db");
+
+        newer(s.latest().await);
+        newer(s.restore().await);
+        newer(s.restore_to(&dest).await);
+        assert!(!dest.exists());
+    }
+}
+
+/// `op` is the publisher's call during which the newer list is pinned: the upload, the post of
+/// its own head, or the pin of it.
+#[tokio::test]
+async fn a_newer_list_that_arrives_during_a_publication_stays_the_latest() {
+    for op in ["send_document", "send_text", "pin_message"] {
+        let (t, s, ch) = store(None);
+        let first = s.publish(&catalog(5), 1).await.unwrap();
+        let (first_head, _) = s.latest().await.unwrap().unwrap();
+        s.publish(&catalog(6), 2).await.unwrap();
+        let (reached, release) = t.pause_next_call(op);
+        let pins = t.calls("pin_message");
+        let plain = catalog(7);
+        let mut publishing = Box::pin(s.publish(&plain, 3));
+        tokio::select! {
+            _ = &mut publishing => panic!("{op}: expected to wait"),
+            () = reached.notified() => {}
+        }
+        let theirs = pin_newer(&t, ch).await;
+        release.notify_one();
+
+        newer(publishing.await);
+        assert_eq!(pinned_ids(&t, ch).await[0], theirs, "{op}");
+        // the other PC's list, and the parts the older ones name, are all still there
+        let messages = t.message_ids(ch);
+        for kept in [theirs, first_head, first.snapshot.msg] {
+            assert!(messages.contains(&kept), "{op}: {kept} is gone");
+        }
+        if op != "pin_message" {
+            assert_eq!(t.calls("pin_message"), pins + 1, "{op}: ours was pinned");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_drive_sends_and_deletes_nothing_while_its_list_is_newer() {
+    use telefs_core::storage::RemoteStorage;
+    let (t, s, ch) = store(None);
+    let part = s.storage.put_part(5, &b"parts"[..]).await.unwrap();
+    let theirs = pin_newer(&t, ch).await;
+    newer(s.latest().await);
+    let before = t.message_ids(ch);
+
+    let refused = s.storage.put_part(4, &b"more"[..]).await.unwrap_err();
+    // a wait the server asked for: the queue's attempts are not spent on it
+    assert!(
+        refused.transient && refused.retry_after.is_some(),
+        "{refused:?}"
+    );
+    assert!(s.storage.delete(&part).await.is_err());
+    assert_eq!(t.message_ids(ch), before);
+    assert_eq!(s.storage.get_range(&part, 0, 5).await.unwrap(), b"parts");
+
+    t.unpin_for_test(ch, theirs);
+    assert!(s.latest().await.unwrap().is_none());
+    s.storage.delete(&part).await.unwrap();
 }

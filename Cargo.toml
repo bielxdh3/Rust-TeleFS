@@ -29,3 +29,8 @@ codegen-units = 1
 # operation ~10x slower, which pushes the mount tests past their 30 s watchdog.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
+
+# BLAKE3 is C intrinsics on ARM, compiled the same way: unoptimised, hashing alone takes a phone
+# more than the 90 s a 512 MiB staged write is given.
+[profile.dev.package.blake3]
+opt-level = 3

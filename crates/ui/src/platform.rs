@@ -668,6 +668,16 @@ impl PlatformRuntime {
             .is_some_and(PrefsFile::group_small_files)
     }
 
+    pub fn verify_uploads(&self) -> bool {
+        self.prefs_file
+            .as_ref()
+            .is_none_or(PrefsFile::verify_uploads)
+    }
+
+    pub fn trash_folder(&self) -> bool {
+        self.prefs_file.as_ref().is_none_or(PrefsFile::trash_folder)
+    }
+
     pub fn environment(&self) -> Environment {
         detect_environment()
     }
@@ -759,6 +769,24 @@ impl PlatformRuntime {
             Effect::EnableAutostartByDefault => self
                 .autostart_by_default()
                 .map(|env| env.map(PlatformOutput::Environment)),
+            Effect::SaveVerifyUploads(on) => self
+                .prefs_file
+                .as_ref()
+                .ok_or_else(|| {
+                    crate::i18n::tr("The per-user settings directory is unavailable").into_owned()
+                })?
+                .set_verify_uploads(on)
+                .map(|()| None)
+                .map_err(|e| e.to_string()),
+            Effect::SaveTrashFolder(on) => self
+                .prefs_file
+                .as_ref()
+                .ok_or_else(|| {
+                    crate::i18n::tr("The per-user settings directory is unavailable").into_owned()
+                })?
+                .set_trash_folder(on)
+                .map(|()| None)
+                .map_err(|e| e.to_string()),
             Effect::SaveGroupSmallFiles(on) => self
                 .prefs_file
                 .as_ref()
@@ -768,6 +796,14 @@ impl PlatformRuntime {
                 .set_group_small_files(on)
                 .map(|()| None)
                 .map_err(|e| e.to_string()),
+            Effect::NotifyUploadFailed(count) => {
+                #[cfg(windows)]
+                self.tray
+                    .notify("TeleFS", &crate::tf!("Uploads that failed: {}", count));
+                #[cfg(not(windows))]
+                let _ = count;
+                Ok(None)
+            }
             Effect::SaveSettings(prefs) => {
                 #[cfg(windows)]
                 if let Some(lang) = prefs.lang {
@@ -1133,6 +1169,72 @@ pub fn refresh_autostart_command() {
     }
 }
 
+/// Whether `folder` is on a spinning disk. Only a drive-letter path is looked at, and a disk
+/// Windows cannot answer for counts as not.
+// shortcut: a volume mounted inside a folder answers for its drive letter
+#[cfg(windows)]
+pub fn on_hard_disk(folder: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+
+    let &[letter, b':', ..] = folder.as_bytes() else {
+        return false;
+    };
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let volume: Vec<u16> = format!(r"\\.\{}:", char::from(letter))
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: a NUL-terminated name; no access is asked, so no elevation is needed.
+    let handle = unsafe {
+        CreateFileW(
+            volume.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut returned = 0;
+    // SAFETY: both buffers are live for the call and passed with their own sizes, and the
+    // handle is closed once.
+    let ok = unsafe {
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            std::ptr::from_ref(&query).cast(),
+            size_of_val(&query) as u32,
+            std::ptr::from_mut(&mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(handle);
+        ok
+    };
+    ok != 0 && answer.IncursSeekPenalty != 0
+}
+
 #[cfg(windows)]
 fn system_language() -> crate::i18n::Lang {
     use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
@@ -1246,6 +1348,33 @@ mod tray_support {
                 actions,
                 current: Vec::new(),
             })
+        }
+
+        /// A Windows notification from the tray icon. Windows may hold it back (focus assist);
+        /// there is nothing to do about a refusal, the Uploads screen shows the same failure.
+        pub fn notify(&self, title: &str, body: &str) {
+            use windows_sys::Win32::UI::Shell::{
+                NIF_INFO, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+            };
+            fn put(into: &mut [u16], text: &str) {
+                let room = into.len() - 1;
+                for (slot, unit) in into[..room].iter_mut().zip(text.encode_utf16()) {
+                    *slot = unit;
+                }
+            }
+            // SAFETY: a plain C struct for which all zeros is valid.
+            let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+            data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = self.icon.window_handle();
+            // shortcut: tray-icon keeps its id private and numbers icons from 1; this is the
+            // only one. A second tray icon would need the id from the library.
+            data.uID = 1;
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_WARNING;
+            put(&mut data.szInfoTitle, title);
+            put(&mut data.szInfo, body);
+            // SAFETY: `data` is initialised, sized, and names the live icon's window.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
         }
 
         pub fn drain(&self) -> Vec<TrayCommand> {

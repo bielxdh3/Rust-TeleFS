@@ -60,6 +60,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         partly_unmounted: false,
         lost: Default::default(),
         sync_setting_damaged: false,
+        password_hint: None,
     }
 }
 
@@ -892,6 +893,147 @@ fn drive_settings_change_the_cache_limit() {
 }
 
 #[test]
+fn a_code_can_be_asked_for_another_way_after_the_wait() {
+    use telefs_ipc::protocol::{CodeDelivery, CodeVia};
+    let delivery = |via, next, wait_secs| {
+        Ok(ResponseBody::CodeDelivery {
+            delivery: Some(CodeDelivery {
+                via,
+                next,
+                wait_secs,
+            }),
+        })
+    };
+    let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+    r.reply(
+        |b| *b == RequestBody::AuthCodeInfo,
+        delivery(CodeVia::App, Some(CodeVia::Sms), 60),
+    );
+    r.mark();
+    r.act(Action::ResendCode);
+    assert!(r.sent().is_empty(), "Telegram's wait is not over");
+    r.advance(61.0);
+    r.mark();
+    r.act(Action::ResendCode);
+    assert_eq!(r.sent(), vec![RequestBody::AuthResendCode]);
+    r.reply(
+        |b| *b == RequestBody::AuthResendCode,
+        delivery(CodeVia::Sms, None, 0),
+    );
+    assert_eq!(
+        r.m().login.code_delivery.map(|(d, _)| d.via),
+        Some(CodeVia::Sms)
+    );
+    r.mark();
+    r.act(Action::ResendCode);
+    assert!(r.sent().is_empty(), "there is no other way left");
+}
+
+#[test]
+fn a_required_login_email_is_asked_for_and_confirmed() {
+    use telefs_ipc::protocol::{CodeDelivery, CodeVia};
+    let delivery = |via| {
+        Ok(ResponseBody::CodeDelivery {
+            delivery: Some(CodeDelivery {
+                via,
+                next: None,
+                wait_secs: 0,
+            }),
+        })
+    };
+    let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+    r.reply(
+        |b| *b == RequestBody::AuthCodeInfo,
+        delivery(CodeVia::EmailSetup),
+    );
+    r.c.model.login.email = SecretText("not an address".into());
+    r.mark();
+    r.act(Action::SubmitLoginEmail);
+    assert!(r.sent().is_empty());
+    assert!(r.m().login.error.is_some());
+
+    r.c.model.login.email = SecretText(" a@b.example ".into());
+    r.act(Action::SubmitLoginEmail);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::AuthLoginEmail {
+            email: Secret::new("a@b.example")
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::AuthLoginEmail { .. }),
+        delivery(CodeVia::EmailSetupSent),
+    );
+    r.c.model.login.code = SecretText("123456".into());
+    r.mark();
+    r.act(Action::SubmitCode);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::AuthConfirmLoginEmail {
+            code: Secret::new("123456")
+        }]
+    );
+}
+
+#[test]
+fn drive_settings_rename_the_drive() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    let renames = |r: &Rig| -> Vec<RequestBody> {
+        r.sent()
+            .into_iter()
+            .filter(|b| matches!(b, RequestBody::RenameDrive { .. }))
+            .collect()
+    };
+    let type_name = |r: &mut Rig, typed: &str| {
+        r.act(Action::OpenDriveSettings("d1".into()));
+        let Some(Dialog::DriveSettings { name, .. }) = &mut r.c.model.dialog else {
+            panic!()
+        };
+        *name = typed.into();
+        r.mark();
+        r.act(Action::SubmitDriveSettings);
+    };
+
+    let saved = |r: &mut Rig| {
+        r.reply(
+            |b| matches!(b, RequestBody::SetStorageOptions { .. }),
+            Ok(ResponseBody::Ack),
+        );
+    };
+
+    type_name(&mut r, "Drive d1");
+    assert!(renames(&r).is_empty(), "an unchanged name is not sent");
+    saved(&mut r);
+
+    type_name(&mut r, "   ");
+    assert!(r.sent().is_empty(), "a drive keeps a name");
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::DriveSettings { error: Some(_), .. })
+    ));
+
+    type_name(&mut r, "  Work ");
+    assert_eq!(
+        renames(&r),
+        vec![RequestBody::RenameDrive {
+            drive: "d1".into(),
+            name: "Work".into(),
+        }]
+    );
+    // the rename is answered before the other settings, which were copied before it
+    let mut renamed = drive("d1", DriveState::Stopped);
+    renamed.name = "Work".into();
+    renamed.options.label = "Work".into();
+    r.reply(
+        |b| matches!(b, RequestBody::RenameDrive { .. }),
+        Ok(ResponseBody::Drive(renamed)),
+    );
+    saved(&mut r);
+    assert_eq!(r.m().drives[0].name, "Work");
+    assert_eq!(r.m().drives[0].options.label, "Work");
+}
+
+#[test]
 fn drive_settings_change_the_size_windows_shows() {
     use crate::forms::{DriveSize, SizeUnit};
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
@@ -999,7 +1141,8 @@ fn turning_encryption_on_needs_matching_passwords_and_an_acknowledgement() {
         vec![RequestBody::SetEncryption {
             drive: "d1".into(),
             enabled: true,
-            password: Secret::new("correct horse")
+            password: Secret::new("correct horse"),
+            hint: None,
         }]
     );
     let mut enc = drive("d1", DriveState::Stopped);
@@ -1036,7 +1179,8 @@ fn turning_encryption_off_only_affects_new_uploads_and_asks_first() {
         vec![RequestBody::SetEncryption {
             drive: "d1".into(),
             enabled: false,
-            password: Secret::new("")
+            password: Secret::new(""),
+            hint: None,
         }]
     );
 }
@@ -1071,7 +1215,8 @@ fn changing_the_password_checks_both_new_fields_and_the_old_one() {
         vec![RequestBody::ChangePassword {
             drive: "d1".into(),
             old: Secret::new("old password"),
-            new: Secret::new("new password")
+            new: Secret::new("new password"),
+            hint: None,
         }]
     );
     r.reply(
@@ -1370,6 +1515,10 @@ fn agent_messages_that_carry_a_value_are_translated() {
         (
             "could not delete the local files of the removed drive: denied",
             "Não foi possível apagar os arquivos locais do drive removido: denied",
+        ),
+        (
+            "Watched folder: could not send a.jpg: denied",
+            "Pasta vigiada: could not send a.jpg: denied",
         ),
     ] {
         assert_eq!(super::localized_message(message), expected, "{message}");
@@ -2922,6 +3071,138 @@ fn drive_settings_set_the_drives_own_ram_buffer_above_4_gib() {
 }
 
 #[test]
+fn the_recycle_bin_lists_restores_and_empties_only_after_asking() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenTrash("d1".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListTrash { drive: "d1".into() }]
+    );
+    let item = |id: u64| telefs_ipc::protocol::TrashItem {
+        id,
+        path: format!("/{id}.txt"),
+        size: 1,
+        deleted_ms: 0,
+    };
+    r.reply(
+        |b| matches!(b, RequestBody::ListTrash { .. }),
+        Ok(ResponseBody::Trash {
+            entries: vec![item(7), item(8)],
+        }),
+    );
+    assert_eq!(r.m().trash["d1"].len(), 2);
+    r.act(Action::RestoreTrash {
+        drive: "d1".into(),
+        id: 7,
+    });
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::RestoreTrash {
+            drive: "d1".into(),
+            id: 7
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::RestoreTrash { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().trash["d1"], vec![item(8)]);
+    // nothing is deleted before the person confirms
+    r.take_sent();
+    r.act(Action::AskEmptyTrash);
+    assert_eq!(r.take_sent(), vec![]);
+    r.act(Action::ConfirmEmptyTrash);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::EmptyTrash { drive: "d1".into() }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::EmptyTrash { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert!(r.m().trash["d1"].is_empty());
+}
+
+#[test]
+fn a_recycle_bin_that_cannot_be_listed_does_not_stay_loading() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenTrash("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::ListTrash { .. }),
+        server(ErrorCode::Internal, "disk error"),
+    );
+    assert_eq!(r.m().dialog, None, "the listing failed");
+
+    r.act(Action::OpenTrash("d1".into()));
+    r.incoming(Incoming::Disconnected {
+        reason: "gone".into(),
+    });
+    assert_eq!(r.m().dialog, None, "the listing was lost with the agent");
+}
+
+#[test]
+fn the_new_login_errors_are_said_in_words() {
+    for (name, words) in [
+        (
+            "CODE_INVALID",
+            "That code is not right. Use the latest code Telegram sent.",
+        ),
+        ("EMAIL_INVALID", "Enter a valid e-mail address."),
+        (
+            "EMAIL_NOT_ALLOWED",
+            "Telegram does not accept this e-mail address. Use another one.",
+        ),
+        (
+            "EMAIL_VERIFY_EXPIRED",
+            "That code expired. Start over to get a new one.",
+        ),
+        (
+            "SEND_CODE_UNAVAILABLE",
+            "Telegram has no other way to send the code. Start over to try again.",
+        ),
+    ] {
+        let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+        r.c.model.login.code = SecretText("123456".into());
+        r.act(Action::SubmitCode);
+        r.reply(
+            |b| matches!(b, RequestBody::AuthSubmitCode { .. }),
+            server(ErrorCode::BadRequest, &format!("rpc error 400 {name}")),
+        );
+        assert_eq!(r.m().login.error.as_deref(), Some(words), "{name}");
+    }
+}
+
+#[test]
+fn the_problems_of_a_watched_folder_are_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    for (message, expected) in [
+        (
+            "Watched folder: backup before a move failed: disk full",
+            "Pasta vigiada: falha no backup antes de mover: disk full",
+        ),
+        (
+            "Watched folder: could not make /Backup/a: denied",
+            "Pasta vigiada: não foi possível criar /Backup/a: denied",
+        ),
+    ] {
+        assert_eq!(super::localized_message(message), expected, "{message}");
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+#[test]
+fn the_accent_colour_is_chosen_and_saved() {
+    use crate::settings::AccentChoice;
+    let mut r = Rig::logged_in(Vec::new());
+    assert_eq!(r.m().prefs.accent, AccentChoice::Blue);
+    r.act(Action::SetAccent(AccentChoice::Purple));
+    assert_eq!(r.m().prefs.accent, AccentChoice::Purple);
+    assert!(
+        matches!(&r.effects()[..], [Effect::SaveSettings(p)] if p.accent == AccentChoice::Purple)
+    );
+}
+
+#[test]
 fn the_import_choice_goes_with_the_request() {
     let choice = |period, date: &str| ImportChoice {
         photos: false,
@@ -2981,6 +3262,94 @@ fn the_import_choice_goes_with_the_request() {
             },
         }]
     );
+}
+
+#[test]
+fn a_newly_failed_upload_notifies_once_unless_switched_off() {
+    let failed = |drive: &str, failed: u64| {
+        Event::Transfers(DriveTransfers {
+            drive: drive.into(),
+            stats: TransferInfo {
+                failed,
+                ..TransferInfo::default()
+            },
+        })
+    };
+    let notices = |r: &mut Rig| {
+        r.effects()
+            .into_iter()
+            .filter(|e| matches!(e, Effect::NotifyUploadFailed(_)))
+            .collect::<Vec<_>>()
+    };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    // what had failed before this window opened is not news
+    r.event(failed("d1", 1));
+    assert_eq!(notices(&mut r), vec![]);
+    r.event(failed("d1", 3));
+    assert_eq!(notices(&mut r), vec![Effect::NotifyUploadFailed(2)]);
+    r.event(failed("d1", 3));
+    assert_eq!(notices(&mut r), vec![]);
+
+    r.act(Action::SetNotifyUploadFailures(false));
+    assert!(!r.m().prefs.notify_upload_failures);
+    r.event(failed("d1", 4));
+    assert_eq!(notices(&mut r), vec![]);
+}
+
+#[test]
+fn keep_offline_takes_an_explorer_path() {
+    assert_eq!(
+        drive_path(r#""T:\Trip\a.bin""#).as_deref(),
+        Some("/Trip/a.bin")
+    );
+    assert_eq!(drive_path("Trip").as_deref(), Some("/Trip"));
+    assert_eq!(drive_path("  "), None);
+}
+
+#[test]
+fn keep_offline_keeps_the_typed_path_until_it_is_accepted() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowKeepOffline("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::ListKeepOffline { .. }),
+        Ok(ResponseBody::KeepOffline {
+            paths: vec![],
+            short_bytes: 0,
+            compress: false,
+        }),
+    );
+    let typed = |r: &Rig| match &r.m().dialog {
+        Some(Dialog::KeepOffline { path, .. }) => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    let add = |r: &mut Rig| {
+        if let Some(Dialog::KeepOffline { path, .. }) = &mut r.c.model.dialog {
+            *path = "Trpi".into();
+        }
+        r.mark();
+        r.act(Action::SetKeepOffline {
+            path: "Trpi".into(),
+            keep: true,
+        });
+    };
+    add(&mut r);
+    assert_eq!(typed(&r), "Trpi");
+    r.reply(
+        |b| matches!(b, RequestBody::SetKeepOffline { .. }),
+        server(ErrorCode::NotFound, "not found"),
+    );
+    assert_eq!(typed(&r), "Trpi");
+
+    add(&mut r);
+    r.reply(
+        |b| matches!(b, RequestBody::SetKeepOffline { .. }),
+        Ok(ResponseBody::KeepOffline {
+            paths: vec!["/Trpi".into()],
+            short_bytes: 0,
+            compress: false,
+        }),
+    );
+    assert_eq!(typed(&r), "");
 }
 
 #[test]
@@ -3067,6 +3436,76 @@ fn errors_from_the_drive_engine_are_explained_in_both_languages() {
         assert_eq!(super::localized_message(raw), pt);
     }
     set_lang(Lang::EnUs);
+}
+
+#[test]
+fn back_and_forward_walk_the_visited_screens() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Drives);
+    r.act(Action::Navigate(Page::Settings));
+    r.act(Action::Navigate(Page::Settings));
+    r.act(Action::OpenUploads("d1".into()));
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Settings);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Drives);
+    r.act(Action::GoForward);
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::Uploads);
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::Uploads);
+    // a new visit drops what was ahead
+    r.act(Action::GoBack);
+    r.act(Action::Navigate(Page::About));
+    r.act(Action::GoForward);
+    assert_eq!(r.m().page, Page::About);
+    r.act(Action::GoBack);
+    assert_eq!(r.m().page, Page::Settings);
+}
+
+/// Owner, 27/12: the watched folder is chosen on the PC, copy or move.
+#[test]
+fn a_watched_folder_is_shown_and_saved() {
+    use telefs_ipc::protocol::WatchFolder;
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowWatchFolder("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::GetWatchFolder { .. }),
+        Ok(ResponseBody::WatchFolder {
+            folder: Some(WatchFolder {
+                path: r"C:\Photos".into(),
+                remove_originals: false,
+            }),
+        }),
+    );
+    match &mut r.c.model.dialog {
+        Some(Dialog::WatchFolder {
+            path,
+            remove,
+            watching,
+            ..
+        }) => {
+            assert_eq!(
+                (path.as_str(), *remove, *watching),
+                (r"C:\Photos", false, true)
+            );
+            *remove = true;
+        }
+        other => panic!("{other:?}"),
+    }
+    r.mark();
+    r.act(Action::SubmitWatchFolder);
+    assert!(matches!(
+        r.take_sent().as_slice(),
+        [RequestBody::SetWatchFolder { folder: Some(f), .. }]
+            if f.remove_originals && f.path == r"C:\Photos"
+    ));
+    r.act(Action::StopWatchFolder);
+    assert!(matches!(
+        r.take_sent().as_slice(),
+        [RequestBody::SetWatchFolder { folder: None, .. }]
+    ));
 }
 
 #[test]
@@ -3178,6 +3617,40 @@ fn tray_quit_shows_the_window_with_its_confirmation() {
     assert!(matches!(r.m().dialog, Some(Dialog::StopAgent { .. })));
     assert!(r.m().window_visible);
     assert!(r.effects().contains(&Effect::ShowWindow));
+}
+
+/// Restoring from a full listing brings the next file into view.
+#[test]
+fn restoring_from_a_full_recycle_bin_lists_it_again() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::OpenTrash("d1".into()));
+    let entries = (0..telefs_ipc::protocol::MAX_TRASH_LISTED as u64)
+        .map(|id| telefs_ipc::protocol::TrashItem {
+            id,
+            path: format!("/{id}.txt"),
+            size: 1,
+            deleted_ms: 0,
+        })
+        .collect();
+    r.reply(
+        |b| matches!(b, RequestBody::ListTrash { .. }),
+        Ok(ResponseBody::Trash { entries }),
+    );
+    r.act(Action::RestoreTrash {
+        drive: "d1".into(),
+        id: 7,
+    });
+    r.take_sent();
+
+    r.reply(
+        |b| matches!(b, RequestBody::RestoreTrash { .. }),
+        Ok(ResponseBody::Ack),
+    );
+
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListTrash { drive: "d1".into() }]
+    );
 }
 
 fn load_logs(r: &mut Rig, lines: &[&str]) {
@@ -3302,6 +3775,77 @@ fn the_open_log_updates_by_itself() {
         "{:?}",
         r.sent()
     );
+}
+
+#[test]
+fn a_hint_holding_the_password_is_refused_where_it_is_chosen() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskEnableEncryption("d1".into()));
+    let Some(Dialog::EnableEncryption {
+        password,
+        confirm,
+        hint,
+        understood,
+        ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    *password = SecretText("correct horse".into());
+    *confirm = SecretText("correct horse".into());
+    *hint = SecretText("Correct Horse!".into());
+    *understood = true;
+    r.act(Action::SubmitEnableEncryption);
+    assert!(r.sent().is_empty());
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::EnableEncryption { error: Some(e), .. }) if e.contains("hint")
+    ));
+}
+
+#[test]
+fn compressing_offline_copies_is_a_switch_that_applies_at_once() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowKeepOffline("d1".into()));
+    let answer = |compress| {
+        Ok(ResponseBody::KeepOffline {
+            paths: vec![],
+            short_bytes: 0,
+            compress,
+        })
+    };
+    r.reply(
+        |b| matches!(b, RequestBody::ListKeepOffline { .. }),
+        answer(false),
+    );
+    assert!(!r.m().compress_offline.contains("d1"));
+    r.mark();
+    r.act(Action::SetCompressOffline(true));
+    r.reply(
+        |b| matches!(b, RequestBody::SetOfflineCompression { on: true, .. }),
+        answer(true),
+    );
+    assert!(r.m().compress_offline.contains("d1"));
+}
+
+#[test]
+fn a_refused_compression_switch_goes_back() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::ShowKeepOffline("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::ListKeepOffline { .. }),
+        Ok(ResponseBody::KeepOffline {
+            paths: vec![],
+            short_bytes: 0,
+            compress: false,
+        }),
+    );
+    r.act(Action::SetCompressOffline(true));
+    r.reply(
+        |b| matches!(b, RequestBody::SetOfflineCompression { .. }),
+        Err(ReplyError::Transport("request timed out".into())),
+    );
+    assert!(!r.m().compress_offline.contains("d1"));
 }
 
 /// Owner decision: after "Clear logs" the panel stays empty until the user asks again.

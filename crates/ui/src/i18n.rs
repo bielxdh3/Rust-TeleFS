@@ -314,6 +314,17 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_saved_by_a_newer_version_is_said_in_portuguese() {
+        assert_eq!(
+            tr_in(
+                Lang::PtBr,
+                "This drive was saved by a newer version of TeleFS. Update TeleFS on this device"
+            ),
+            "Este drive foi salvo por uma versão mais nova do TeleFS. Atualize o TeleFS neste aparelho"
+        );
+    }
+
+    #[test]
     fn settings_are_called_configuracoes_in_portuguese() {
         assert_eq!(
             tr_in(Lang::PtBr, "Drive settings"),

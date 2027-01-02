@@ -6,11 +6,13 @@
 use crate::config::Paths;
 use crate::distribution;
 use crate::drive::{
-    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes,
-    custom_cache_base, is_portuguese, load_drives, load_write_settings, local_data_dirs,
-    new_drive_id, read_sidecar, save_drives, volume_config, write_file_atomically,
+    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dir_for_drive,
+    cache_dirty_bytes, custom_cache_base, is_portuguese, load_drives, load_write_settings,
+    local_data_dirs, new_drive_id, read_sidecar, save_drives, volume_config, write_file_atomically,
 };
+use crate::folder_watch;
 use crate::listing::Listings;
+use crate::localday::day_start_ms;
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
 use crate::schedule::{Clock, latest_occurrence_day};
@@ -23,7 +25,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use telefs_core::cache::RamBudget;
 use telefs_core::crypto::{
-    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
+    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, hint_is_safe,
+    unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
@@ -48,7 +51,9 @@ use telefs_telegram::auth::{Auth, AuthError, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
+use telefs_telegram::snapshot::{
+    Head, NEWER_DRIVE, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
+};
 use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
 use telefs_telegram::sync_log::{SyncError, SyncLog};
 use telefs_telegram::transport::{
@@ -928,6 +933,31 @@ fn unreadable(file: &Path, e: &std::io::Error) -> String {
     format!("cannot read {}: {e}; try again", file.display())
 }
 
+const HINT_FILE: &str = "hint.txt";
+const HINT_REVEALS: &str = "The hint cannot contain the password.";
+
+/// What is kept of the drive's password hint: `None` when this PC never chose one, so the
+/// backup's stays; empty when it was taken away.
+fn saved_hint(drive_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(drive_dir.join(HINT_FILE)).ok()
+}
+
+fn keep_hint(drive_dir: &Path, hint: &str) -> Result<(), ErrorBody> {
+    std::fs::create_dir_all(drive_dir)
+        .and_then(|()| std::fs::write(drive_dir.join(HINT_FILE), hint))
+        .map_err(|e| err(ErrorCode::Internal, format!("cannot save the hint: {e}")))
+}
+
+/// The hint of a request, trimmed, once none of `passwords` is found in it.
+fn checked_hint(hint: Option<&Secret>, passwords: &[&Secret]) -> Result<String, ErrorBody> {
+    let hint = hint.map_or("", |h| h.expose()).trim();
+    if passwords.iter().all(|p| hint_is_safe(p.expose(), hint)) {
+        Ok(hint.to_owned())
+    } else {
+        Err(err(ErrorCode::BadRequest, HINT_REVEALS))
+    }
+}
+
 /// The drive's key envelope, which every backup carries; `None` for a drive without a password.
 fn key_envelope(drive_dir: &Path) -> Result<Option<Vec<u8>>, ErrorBody> {
     let file = drive_dir.join("key.bin");
@@ -1067,6 +1097,7 @@ struct SnapCtx<T: Transport> {
     key: Option<MasterKey>,
     /// Read at each publication: a password change rewrites the key file under a mounted drive.
     drive_dir: PathBuf,
+    hint_file: PathBuf,
     tmp: PathBuf,
     ledger: PathBuf,
     cursor_file: PathBuf,
@@ -1118,8 +1149,46 @@ impl<T: Transport> SnapCtx<T> {
         })
     }
 
+    /// Whether this drive may send: not while its file list is a newer TeleFS's. Until a read
+    /// has said, an upload that is due asks first. A read that failed is not repeated at once:
+    /// not before the wait Telegram asked for, else after a delay that grows up to `cap`.
+    /// `retry`: the reads that failed, and when the next one may be made.
+    async fn may_send(
+        &self,
+        retry: &mut (u32, Option<Instant>),
+        tick: Duration,
+        cap: Duration,
+    ) -> bool {
+        if let Some(newer) = self.storage.newer_list() {
+            return !newer;
+        }
+        let due =
+            matches!(self.volume.next_upload_due(), Ok(Some(at)) if at <= snapshots::now_ms());
+        let early = retry.1.is_some_and(|at| Instant::now() < at);
+        if !due || early || self.storage.looks_held() {
+            return false;
+        }
+        let store = SnapshotStore::new(self.storage.clone(), None);
+        let read = tokio::select! {
+            () = self.cancel.cancelled() => return false,
+            read = store.latest() => read,
+        };
+        if let Err(SnapshotError::Transport(error)) = read
+            && !self.storage.hold_looks(&error)
+        {
+            retry.0 = retry.0.saturating_add(1);
+            let delay = tick.saturating_mul(1 << (retry.0 - 1).min(16));
+            retry.1 = Some(Instant::now() + delay.min(cap));
+        }
+        self.storage.newer_list() == Some(false)
+    }
+
     /// Apply what the other PCs posted and post what changed here.
     async fn sync(&self) -> Result<SyncPassState, String> {
+        // a pass that says nothing: nothing is asked, applied, posted or deleted after it
+        if self.storage.newer_list() == Some(true) || self.storage.looks_held() {
+            return Ok(SyncPassState::Interrupted);
+        }
         let generation = self.sync_send_gate.generation();
         let enabled_at_start = self.sync_device()?.is_some();
         let result = SyncLog::new(
@@ -1134,7 +1203,12 @@ impl<T: Transport> SnapCtx<T> {
             &self.cancel,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if let SyncError::Log(SnapshotError::Transport(error)) = &e {
+                self.storage.hold_looks(error);
+            }
+            e.to_string()
+        })?;
         Ok(match result {
             Some(_) if generation == self.sync_send_gate.generation() => SyncPassState::Completed,
             None if !enabled_at_start
@@ -1179,6 +1253,7 @@ impl<T: Transport> Clone for SnapCtx<T> {
             sync_send_gate: self.sync_send_gate.clone(),
             key: self.key.clone(),
             drive_dir: self.drive_dir.clone(),
+            hint_file: self.hint_file.clone(),
             tmp: self.tmp.clone(),
             ledger: self.ledger.clone(),
             cursor_file: self.cursor_file.clone(),
@@ -1482,6 +1557,7 @@ impl<T: Transport> SnapCtx<T> {
     async fn check_remote(&self) -> Result<Option<ConflictNotice>, String> {
         let _one = self.lock.lock().await;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
+            .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
         self.preserve_if_stale(latest).await
@@ -1711,6 +1787,7 @@ impl<T: Transport> SnapCtx<T> {
         let envelope = key_envelope(&self.drive_dir).map_err(|e| e.message)?;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
             .with_key_envelope(envelope)
+            .with_password_hint(std::fs::read_to_string(&self.hint_file).ok())
             .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
         if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
@@ -2049,6 +2126,49 @@ fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
 
+/// What the window is told the recycle bin holds.
+fn trash_listing(mut entries: Vec<telefs_core::volume::TrashEntry>) -> Vec<TrashItem> {
+    if entries.len() > MAX_TRASH_LISTED {
+        entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_ms));
+        entries.truncate(MAX_TRASH_LISTED);
+    }
+    entries
+        .into_iter()
+        .map(|e| TrashItem {
+            id: e.id,
+            path: e.path,
+            size: e.size,
+            deleted_ms: e.deleted_ms,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod trash_listing_tests {
+    use super::*;
+
+    /// A deleted folder of small files must not make the bin too big to send.
+    #[test]
+    fn a_full_bin_lists_the_newest_files_within_one_frame() {
+        let count = 20_000_u64;
+        let entries = (0..count)
+            .map(|id| telefs_core::volume::TrashEntry {
+                id,
+                path: format!("/Photos/2026/holiday/picture-{id:05}.jpg"),
+                size: 1,
+                deleted_ms: id as i64,
+            })
+            .collect();
+
+        let listed = trash_listing(entries);
+
+        assert_eq!(listed.len(), MAX_TRASH_LISTED);
+        assert_eq!(listed[0].id, count - 1, "the newest first");
+        let sent = serde_json::to_vec(&ResponseBody::Trash { entries: listed }).unwrap();
+        assert!(sent.len() < telefs_ipc::frame::MAX_FRAME, "{}", sent.len());
+    }
+}
+
 /// Files of an imported chat the window lists, newest first.
 const LISTED_DOCUMENTS: usize = 2000;
 
@@ -2149,6 +2269,31 @@ fn tree_size(path: &Path) -> u64 {
     })
 }
 
+/// `path` with `..` and junctions resolved as far as it exists, for comparing.
+fn real(path: &Path) -> PathBuf {
+    let mut at = path;
+    let mut rest = Vec::new();
+    let mut found = loop {
+        if let Ok(found) = std::fs::canonicalize(at) {
+            break found;
+        }
+        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+            rest.clear();
+            break path.to_path_buf();
+        };
+        rest.push(name);
+        at = parent;
+    };
+    found.extend(rest.into_iter().rev());
+    PathBuf::from(found.to_string_lossy().to_lowercase())
+}
+
+/// Whether one folder is the other or holds it.
+fn overlap(a: &Path, b: &Path) -> bool {
+    let (a, b) = (real(a), real(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
 fn validate_cache_location(path: Option<&str>) -> Result<(), ErrorBody> {
     let Some(path) = path else {
         return Ok(());
@@ -2193,6 +2338,11 @@ const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memor
 /// What [`UNSAVED_EDITS`] turns into once the uploader of the refused stop has sent everything.
 const EDITS_UPLOADED: &str = "Everything is uploaded. Unmount this drive again to finish.";
 
+/// The watched folder is looked at once per this many ticks (half a minute in production).
+const WATCH_EVERY_TICKS: u32 = 6;
+/// A move backs up the file list at most once per this many ticks (five minutes in production).
+const MOVE_PUBLISH_EVERY_TICKS: u32 = 60;
+
 /// A preload pass runs once per this many ticks (one minute in production).
 const PREVIEW_EVERY_TICKS: u32 = 12;
 
@@ -2220,8 +2370,8 @@ async fn off_runtime<R: Send + 'static>(
 /// Names sent per drive, so that a drive list still fits one frame.
 const LOST_PATHS: usize = 500;
 
-fn lost_files<T: Transport>(volume: &Vol<T>) -> LostFiles {
-    match volume.lost_files() {
+fn lost_files<T: Transport>(volume: &Vol<T>) -> Box<LostFiles> {
+    Box::new(match volume.lost_files() {
         Ok(mut paths) => {
             let total = paths.len() as u64;
             paths.truncate(LOST_PATHS);
@@ -2231,7 +2381,7 @@ fn lost_files<T: Transport>(volume: &Vol<T>) -> LostFiles {
             tracing::warn!("could not read the list of lost files: {e}");
             LostFiles::default()
         }
-    }
+    })
 }
 
 fn transfer_info(s: &VolumeStats) -> TransferInfo {
@@ -2885,6 +3035,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         *lock(&self.auth_cancellation) = CancellationToken::new();
     }
 
+    async fn code_delivery(&self) -> ResponseBody {
+        use telefs_telegram::transport::CodeVia as Sent;
+        let via = |v| match v {
+            Sent::App => CodeVia::App,
+            Sent::Sms => CodeVia::Sms,
+            Sent::Call => CodeVia::Call,
+            Sent::Email => CodeVia::Email,
+            Sent::EmailSetup => CodeVia::EmailSetup,
+            Sent::EmailSetupSent => CodeVia::EmailSetupSent,
+            Sent::Other => CodeVia::Other,
+        };
+        ResponseBody::CodeDelivery {
+            delivery: self.auth.code_info().await.map(|info| CodeDelivery {
+                via: via(info.via),
+                next: info.next.map(via),
+                wait_secs: info.wait_secs,
+            }),
+        }
+    }
+
     async fn with_auth_transition<R>(
         &self,
         action: impl std::future::Future<Output = Result<R, ErrorBody>>,
@@ -3450,6 +3620,42 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Drive(info))
     }
 
+    /// The channel title goes first: it is what other devices read, and a failure there
+    /// leaves the name as it was everywhere. A mounted drive shows the new Explorer label
+    /// after its next mount.
+    async fn rename_drive(&self, id: &str, name: &str) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let name = name.trim();
+        let d = self.need_drive(id)?;
+        let _lifecycle = d.lifecycle.lock().await;
+        let channel = {
+            let rec = lock(&d.rec);
+            ChannelRef {
+                id: rec.channel_id,
+                access_hash: rec.access_hash,
+            }
+        };
+        self.transport
+            .set_title(channel, name)
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let previous = {
+            let mut rec = lock(&d.rec);
+            (
+                std::mem::replace(&mut rec.name, name.to_owned()),
+                std::mem::replace(&mut rec.options.label, volume_label(name)),
+            )
+        };
+        if let Err(e) = self.save() {
+            let mut rec = lock(&d.rec);
+            (rec.name, rec.options.label) = previous;
+            return Err(e);
+        }
+        let info = self.info(&d).await;
+        self.emit(Event::Drive(info.clone()));
+        Ok(ResponseBody::Drive(info))
+    }
+
     async fn set_drive_sync(&self, id: &str, enabled: bool) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
         let dir = self.paths.drive_dir(id);
@@ -3583,6 +3789,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             sync_send_gate: run.sync_send_gate.clone()?,
             key: run.key.clone(),
             drive_dir: self.paths.drive_dir(&id),
+            hint_file: self.paths.drive_dir(&id).join(HINT_FILE),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
             cursor_file: self.paths.drive_dir(&id).join(BACKUP_CURSOR),
@@ -3834,6 +4041,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let sync_setting_damaged = saved_sync_setting(&sync_file(&self.paths.drive_dir(&rec.id)))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData);
+        let d_id = rec.id.clone();
         DriveInfo {
             id: rec.id,
             name: rec.name,
@@ -3848,6 +4056,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             partly_unmounted: run.partly_unmounted(),
             lost: run.volume.as_ref().map(lost_files).unwrap_or_default(),
             sync_setting_damaged,
+            password_hint: saved_hint(&self.paths.drive_dir(&d_id)).filter(|h| !h.is_empty()),
         }
     }
 
@@ -4161,6 +4370,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
             .map_err(core_err)?;
+        // deleted files wait 30 days in /.Trash unless the person chose otherwise
+        volume.default_trash_days(30).map_err(core_err)?;
+        let skip = telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE;
+        volume.set_upload_check_off_file(self.paths.root().join(skip));
+        let hide = telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE;
+        volume.set_trash_hidden_file(self.paths.root().join(hide));
+        volume.set_verify_uploads(true);
         // RAM staging would otherwise cap it lower
         volume.set_part_size(u64::from(UPLOAD_PART_SIZE_MB) << 20);
         apply_bundle_limit(&volume, self.wanted_bundle_limit());
@@ -4181,6 +4397,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             sync_send_gate: sync_send_gate.clone(),
             key: run.key.clone(),
             drive_dir: self.paths.drive_dir(&rec.id),
+            hint_file: self.paths.drive_dir(&rec.id).join(HINT_FILE),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&rec.id),
             cursor_file: self.paths.drive_dir(&rec.id).join(BACKUP_CURSOR),
@@ -4246,7 +4463,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         let (events, id_s) = (self.events.clone(), id.to_owned());
         let (vol, c) = (volume.clone(), cancel.clone());
+        let clock = self.timings.clock.clone();
+        let sender = snap.clone();
         let work = tokio::spawn(async move {
+            let mut said_newer = false;
+            let mut retry = (0, None);
             let mut last: Option<TransferInfo> = None;
             let mut last_purge = Instant::now();
             if let Err(e) = vol.expire_read_cache() {
@@ -4257,11 +4478,30 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     () = c.cancelled() => return,
                     () = tokio::time::sleep(tick) => {}
                 }
-                if let Err(e) = vol.run_uploads_cancellable(UPLOAD_JOBS, &c).await {
+                // held files stay queued, and their attempts are not spent
+                if sender.may_send(&mut retry, tick, remote_check_every).await
+                    && let Err(e) = vol.run_uploads_cancellable(UPLOAD_JOBS, &c).await
+                {
                     tracing::warn!("uploads on {id_s}: {e}");
+                }
+                let newer = sender.storage.newer_list() == Some(true);
+                if newer != said_newer {
+                    said_newer = newer;
+                    let (drive, message) = (id_s.clone(), NEWER_DRIVE.to_owned());
+                    let _ = events.send(match newer {
+                        true => Event::Notice {
+                            drive: Some(drive),
+                            message,
+                        },
+                        false => Event::NoticeCleared { drive, message },
+                    });
                 }
                 if last_purge.elapsed() >= purge_every {
                     last_purge = Instant::now();
+                    // before the tombstone purge, which releases what expired
+                    if let Err(e) = vol.expire_trash(clock.now().0 * 1000) {
+                        tracing::warn!("trash retention on {id_s}: {e}");
+                    }
                     if let Err(e) = vol.purge_tombstones() {
                         tracing::warn!("purge on {id_s}: {e}");
                     }
@@ -4278,6 +4518,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             drive: id_s.clone(),
                             stats: t,
                         }));
+                    }
+                }
+            }
+        });
+        let (offline, offline_cancel, offline_id) = (volume.clone(), cancel.clone(), id.to_owned());
+        let keep_offline = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = offline_cancel.cancelled() => return,
+                    () = tokio::time::sleep(tick) => {}
+                }
+                tokio::select! {
+                    () = offline_cancel.cancelled() => return,
+                    // without internet this fails every pass, so it stays out of the warnings
+                    r = offline.fetch_offline() => if let Err(e) = r {
+                        tracing::debug!("keep offline on {offline_id}: {e}");
                     }
                 }
             }
@@ -4318,6 +4574,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     Err(e) => tracing::warn!("sync status of {sync_id}: {e}"),
                 }
                 let deletions = match sync_pass {
+                    // nothing is deleted before the file list was looked at, and read
+                    _ if synced.storage.newer_list() != Some(false) => None,
                     Some(SyncPassState::Completed) => {
                         synced
                             .sync_send_gate
@@ -4409,6 +4667,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             });
                             false
                         }
+                        // said once, by the upload loop
+                        Err(_) if snap_publish.storage.newer_list() == Some(true) => false,
                         Err(e) => {
                             tracing::warn!("snapshot of {id_s} failed: {e}");
                             let _ = events.send(Event::Notice {
@@ -4433,6 +4693,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         biased;
                         () = cancel.cancelled() => return,
                         () = tokio::time::sleep(remote_check_every) => {}
+                    }
+                    if snap.storage.looks_held() {
+                        continue;
                     }
                     match snap.check_remote().await {
                         Ok(Some(conflict)) => {
@@ -4721,6 +4984,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
+        let (watched, watch_volume, watch_cancel, watch_events, watch_id) = (
+            snap.clone(),
+            volume.clone(),
+            cancel.clone(),
+            self.events.clone(),
+            id.to_owned(),
+        );
         // Thumbnails and icons, in a task of their own so they never delay uploads.
         let previews = {
             let (vol, id_s, cancel) = (volume, id.to_owned(), cancel);
@@ -4740,13 +5010,81 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
+        let drive_dir = self.paths.drive_dir(id);
+        let watched_folder = tokio::spawn(async move {
+            let mut state = folder_watch::Watching::default();
+            let every = tick.saturating_mul(WATCH_EVERY_TICKS);
+            let publish_every = tick.saturating_mul(MOVE_PUBLISH_EVERY_TICKS);
+            let mut published_at: Option<Instant> = None;
+            let mut said = String::new();
+            let notice = |problem: &str| {
+                let _ = watch_events.send(Event::Notice {
+                    drive: Some(watch_id.clone()),
+                    message: format!("Watched folder: {problem}"),
+                });
+            };
+            loop {
+                tokio::select! {
+                    () = watch_cancel.cancelled() => return,
+                    () = tokio::time::sleep(every) => {}
+                }
+                let Some(folder) = folder_watch::load(&drive_dir) else {
+                    state = folder_watch::Watching::default();
+                    continue;
+                };
+                // its files wait in the folder, and are not reported one by one
+                if watched.storage.newer_list() == Some(true) {
+                    continue;
+                }
+                for problem in state
+                    .look(&watch_volume, &folder, &drive_dir, &watch_cancel)
+                    .await
+                {
+                    notice(&problem);
+                }
+                // only two backups are kept: the originals are collected, not published one by one
+                if !state.has_originals_to_remove()
+                    || published_at.is_some_and(|at| at.elapsed() < publish_every)
+                {
+                    continue;
+                }
+                let published = tokio::select! {
+                    () = watch_cancel.cancelled() => return,
+                    published = watched.publish() => published,
+                };
+                let problem = match published {
+                    Ok(SnapshotPublish::Published(_)) => {
+                        published_at = Some(Instant::now());
+                        said.clear();
+                        let _ = watch_events.send(Event::BackupPublished {
+                            drive: watch_id.clone(),
+                        });
+                        let now = folder_watch::load(&drive_dir);
+                        state
+                            .remove_originals(&watch_volume, now.as_ref(), &drive_dir)
+                            .await;
+                        continue;
+                    }
+                    // the originals wait for a later try
+                    Ok(_) => "the originals stay until the file list is backed up".to_owned(),
+                    Err(e) => format!("backup before a move failed: {e}"),
+                };
+                tracing::warn!("watched folder on {watch_id}: {problem}");
+                if said != problem {
+                    notice(&problem);
+                    said = problem;
+                }
+            }
+        });
         vec![
             work,
+            watched_folder,
             sync_work,
             snapshot_task,
             remote_watch,
             imported_views,
             previews,
+            keep_offline,
         ]
     }
 
@@ -4914,8 +5252,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // A drive whose login was never confirmed may hold nothing but queued data that is
             // already on disk: it stops like a disk-backed one, without sending anything.
             // A cut storage means the RAM held nothing to send.
+            // Under a newer list nothing can be sent: edits held in RAM go to disk, or the
+            // update that sends them could not be installed without losing them.
+            let held = storage.as_ref().and_then(|s| s.newer_list()) == Some(true);
             let on_disk_only =
-                cut_off() || run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
+                held || cut_off() || run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
             if run.ram_buffer && !on_disk_only {
                 // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
                 // stop waits for the uploads within its budget and otherwise is refused. A drain still
@@ -5138,6 +5479,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.require_login()?;
         validate_cache_limit(a.options.cache_limit)?;
         validate_cache_location(a.options.cache_dir.as_deref())?;
+        if let Some(cache) = a.options.cache_dir.as_deref() {
+            self.check_cache_apart_from_watched(&[Path::new(cache)])?;
+        }
         // One place decides which id form a request used; everything below sees the raw id.
         a.channel = a.channel.map(raw_channel_id).transpose()?;
         if Self::mount_point_taken(&lock(&self.drives), &a.options.mount_point) {
@@ -5247,6 +5591,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lock(&self.reserved_channels).remove(&channel.id);
         }
         self.resize_buffers().await;
+        if !fresh_channel {
+            let storage = TelegramStorage::new(
+                self.transport.clone(),
+                channel,
+                StorageConfig::default(),
+                CancellationToken::new(),
+            );
+            let latest = SnapshotStore::new(storage, None).latest().await;
+            // only a convenience: what fails here does not undo the drive
+            if let Ok(Some((_, head))) = latest
+                && let Some(hint) = head.password_hint
+                && let Err(e) = keep_hint(&self.paths.drive_dir(&rec.id), &hint)
+            {
+                tracing::warn!("{}", e.message);
+            }
+        }
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))
@@ -5427,7 +5787,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map_or(0, |duration| {
                 duration.as_millis().min(i64::MAX as u128) as i64
             });
-        let day_start_ms = sampled_at_ms.div_euclid(86_400_000) * 86_400_000;
+        let day_start_ms = day_start_ms(sampled_at_ms);
         let mut out = Vec::new();
         for (id, drive) in all {
             if only.as_ref().is_some_and(|selected| *selected != id) {
@@ -5534,13 +5894,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         offset: u64,
     ) -> Result<ResponseBody, ErrorBody> {
         let (_, volume) = self.volume_of(&drive).await?;
-        let day_start_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| {
-                duration.as_millis().min(i64::MAX as u128) as i64
-            })
-            .div_euclid(86_400_000)
-            * 86_400_000;
+        let day_start_ms = day_start_ms(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| {
+                    duration.as_millis().min(i64::MAX as u128) as i64
+                }),
+        );
         let mut files =
             off_runtime(move || volume.upload_pack_progress(day_start_ms, pack)).await?;
         files.retain(|file| file.size <= BUNDLE_MAX_FILE);
@@ -5709,6 +6069,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 })
             };
             let opts = ImportOptions {
+                resume: false,
+                pause: Default::default(),
                 cancel: job.cancel.clone(),
                 replace,
                 progress: Some(progress),
@@ -5763,6 +6125,70 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         for job in lock(&self.imports).values().filter(|j| j.drive == drive) {
             job.cancel.cancel();
         }
+    }
+
+    /// A folder that is safe to read from and, on a move, to delete from: not a whole disk, not
+    /// TeleFS's own data and not one of the drives.
+    fn check_watch_folder(&self, path: &str) -> Result<(), ErrorBody> {
+        let folder = Path::new(path);
+        let refuse = |why: &str| Err(err(ErrorCode::BadRequest, why));
+        if !folder.is_absolute() || !folder.is_dir() {
+            return refuse("Choose a folder that exists, with its full path.");
+        }
+        if folder.parent().is_none() {
+            return refuse("Choose a folder, not a whole disk.");
+        }
+        if overlap(folder, self.paths.root()) {
+            return refuse("That folder holds TeleFS's own data.");
+        }
+        let records: Vec<_> = lock(&self.drives)
+            .values()
+            .map(|d| lock(&d.rec).clone())
+            .collect();
+        let holds_a_cache = records.iter().any(|rec| {
+            custom_cache_base(&rec.options, &rec.id).is_some_and(|base| {
+                // the drive's folder, and the ones releases add a suffix to
+                overlap(folder, &base)
+                    || overlap(
+                        folder,
+                        &cache_dir_for_drive(&rec.options, self.paths.root(), &rec.id),
+                    )
+            })
+        });
+        if holds_a_cache {
+            return refuse("That folder holds a drive's cache.");
+        }
+        let chosen = PathBuf::from(folder.to_string_lossy().to_lowercase());
+        let target = real(folder);
+        let target = PathBuf::from(target.to_string_lossy().trim_start_matches("\\\\?\\"));
+        let on_a_drive = records.iter().any(|rec| {
+            let mount = rec.options.mount_point.to_lowercase();
+            let mount = mount.trim_end_matches('\\');
+            chosen.starts_with(mount) || target.starts_with(mount)
+        });
+        if on_a_drive {
+            return refuse("Choose a folder outside the TeleFS drives.");
+        }
+        Ok(())
+    }
+
+    /// A move deletes what is in a watched folder, so no cache goes into or around one.
+    fn check_cache_apart_from_watched(&self, caches: &[&Path]) -> Result<(), ErrorBody> {
+        let drives: Vec<String> = lock(&self.drives).keys().cloned().collect();
+        let watched = drives
+            .iter()
+            .filter_map(|id| folder_watch::load(&self.paths.drive_dir(id)))
+            .any(|watch| {
+                let watch = Path::new(&watch.path);
+                caches.iter().any(|cache| overlap(watch, cache))
+            });
+        if watched {
+            return Err(err(
+                ErrorCode::Conflict,
+                "Choose a cache folder away from the watched folders.",
+            ));
+        }
+        Ok(())
     }
 
     async fn volume_of(&self, id: &str) -> Result<(Arc<Drive<T>>, Vol<T>), ErrorBody> {
@@ -5889,6 +6315,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     run = relocked;
                     let latest = latest.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
                     if let Some((_, head)) = latest.filter(|(_, head)| head.encrypted) {
+                        if let Some(hint) = &head.password_hint {
+                            keep_hint(&self.paths.drive_dir(id), hint)?;
+                        }
                         let blob = head.key_envelope.ok_or_else(|| {
                             err(
                                 ErrorCode::Conflict,
@@ -6235,48 +6664,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 }
 
-/// Set the active catalog and its SQLite sidecars aside as `*.before-restore`, then move `staged`
-/// in as `catalog.db`. If any step fails, whatever was already moved is put back, so the active
-/// catalog stays in use (a missing catalog.db would make the next mount start an empty one).
-fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
-    use std::path::PathBuf;
-    fn roll_back(moved: &[(PathBuf, PathBuf)]) {
-        for (from, to) in moved.iter().rev() {
-            if let Err(e) = std::fs::rename(to, from) {
-                tracing::error!(
-                    "could not move {} back to {}: {e}",
-                    to.display(),
-                    from.display()
-                );
-            }
-        }
-    }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    // Nothing to set aside: an empty file must not replace an earlier backup.
-    if !try_holds_a_catalog(root)? {
-        for ext in ["", "-wal", "-shm"] {
-            remove_if_present(&root.join(format!("catalog.db{ext}")))?;
-        }
-    }
-    for ext in ["", "-wal", "-shm"] {
-        let from = root.join(format!("catalog.db{ext}"));
-        if !from.exists() {
-            continue;
-        }
-        let to = root.join(format!("catalog.db{ext}.before-restore"));
-        if let Err(e) = std::fs::rename(&from, &to) {
-            roll_back(&moved);
-            return Err(e);
-        }
-        moved.push((from, to));
-    }
-    if let Err(e) = std::fs::rename(staged, root.join("catalog.db")) {
-        roll_back(&moved);
-        return Err(e);
-    }
-    Ok(())
-}
-
 /// Paths of the nodes in `ids`, found by walking the tree (rare, user-driven action).
 fn paths_of<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
@@ -6530,6 +6917,37 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 })
                 .await
             }
+            AuthCodeInfo => Ok(self.code_delivery().await),
+            AuthResendCode => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .resend_code()
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
+                })
+                .await
+            }
+            AuthLoginEmail { email } => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .send_login_email(email.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
+                })
+                .await
+            }
+            AuthConfirmLoginEmail { code } => {
+                self.with_auth_transition(async {
+                    self.auth
+                        .confirm_login_email(code.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(self.code_delivery().await)
+                })
+                .await
+            }
             AuthLogout => {
                 self.cancel_auth_transitions();
                 let _auth_reset = AuthCancellationReset {
@@ -6562,6 +6980,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 offset,
             } => self.upload_pack_files(drive, pack, offset).await,
             ListUnverified { drive } => self.list_unverified(&drive).await,
+            ListTrash { drive } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                let entries = trash_listing(vol.trash().map_err(core_err)?);
+                Ok(ResponseBody::Trash { entries })
+            }
+            RestoreTrash { drive, id } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                vol.restore(id).map_err(core_err)?;
+                Ok(ResponseBody::Ack)
+            }
+            EmptyTrash { drive } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                vol.empty_trash().map_err(core_err)?;
+                Ok(ResponseBody::Ack)
+            }
             ResolveUnverified { drive, path, keep } => {
                 let (_, vol) = self.volume_of(&drive).await?;
                 vol.resolve_unverified(&path, keep).map_err(core_err)?;
@@ -6580,6 +7013,56 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
                     .map_err(core_err)?;
                 Ok(ResponseBody::CacheCleared { freed_bytes })
+            }
+            SetKeepOffline { drive, path, keep } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let short_bytes = volume.set_keep_offline(&path, keep).map_err(core_err)?;
+                let paths = volume.keep_offline_paths().map_err(core_err)?;
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes,
+                    compress: volume.compress_offline().map_err(core_err)?,
+                })
+            }
+            SetWatchFolder { drive, folder } => {
+                self.need_drive(&drive)?;
+                if let Some(folder) = &folder {
+                    self.check_watch_folder(&folder.path)?;
+                }
+                folder_watch::save(&self.paths.drive_dir(&drive), folder.as_ref())
+                    .map_err(|e| err(ErrorCode::Internal, e))?;
+                Ok(ResponseBody::WatchFolder { folder })
+            }
+            GetWatchFolder { drive } => {
+                self.need_drive(&drive)?;
+                Ok(ResponseBody::WatchFolder {
+                    folder: folder_watch::load(&self.paths.drive_dir(&drive)),
+                })
+            }
+            ListKeepOffline { drive } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let paths = volume.keep_offline_paths().map_err(core_err)?;
+                Ok(ResponseBody::KeepOffline {
+                    paths,
+                    short_bytes: 0,
+                    compress: volume.compress_offline().map_err(core_err)?,
+                })
+            }
+            SetOfflineCompression { drive, on } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                volume.choose_compress_offline(on).map_err(core_err)?;
+                // rewriting the copies already here can outlast a request
+                let vol = volume.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = vol.apply_compress_offline() {
+                        tracing::warn!("compressing offline copies: {e}");
+                    }
+                });
+                Ok(ResponseBody::KeepOffline {
+                    paths: volume.keep_offline_paths().map_err(core_err)?,
+                    short_bytes: 0,
+                    compress: on,
+                })
             }
             GetCacheOptions { drive } => {
                 let d = self.need_drive(&drive)?;
@@ -6616,7 +7099,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .map_or(0, |duration| {
                         duration.as_millis().min(i64::MAX as u128) as i64
                     });
-                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let day_start_ms = day_start_ms(cancelled_at_ms);
                 let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
                 let before_delete = files.into_iter().find(|file| file.path == path);
                 if let Some(file) = before_delete
@@ -6648,7 +7131,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .map_or(0, |duration| {
                         duration.as_millis().min(i64::MAX as u128) as i64
                     });
-                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let day_start_ms = day_start_ms(cancelled_at_ms);
                 let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
                 let before_delete = files
                     .into_iter()
@@ -6720,6 +7203,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 validate_cache_location(cache_dir.as_deref())?;
                 let d = self.need_drive(&drive)?;
                 let current = lock(&d.rec).options.clone();
+                // a location already in use was accepted by check_watch_folder: only a new one
+                // is checked, by the folders this drive would use in it
+                if current.cache_dir != cache_dir
+                    && let Some(cache) = cache_dir.as_deref()
+                {
+                    let base = Path::new(cache).join(&drive);
+                    let used = telefs_core::upgrade::custom_cache_dir(&base);
+                    self.check_cache_apart_from_watched(&[&base, &used])?;
+                }
                 // read when the drive is mounted; the size alone is applied to the running drive
                 let remount = current.cache_limit != cache_limit
                     || current.read_cache != read_cache
@@ -6855,21 +7347,42 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 drive,
                 enabled,
                 password,
+                hint,
             } => {
-                self.change_encryption(&drive, enabled, &password, false)
-                    .await
+                // refused before anything is unmounted or changed
+                let chosen = checked_hint(hint.as_ref(), &[&password])?;
+                let answer = self
+                    .change_encryption(&drive, enabled, &password, false)
+                    .await?;
+                if !enabled || chosen.is_empty() {
+                    return Ok(answer);
+                }
+                let d = self.need_drive(&drive)?;
+                keep_hint(&self.paths.drive_dir(&drive), &chosen)?;
+                self.emit_drive(&d).await;
+                Ok(ResponseBody::Drive(self.info(&d).await))
             }
             RemoveEncryptedFiles { drive } => {
                 self.change_encryption(&drive, false, &Secret::default(), true)
                     .await
             }
-            ChangePassword { drive, old, new } => {
+            ChangePassword {
+                drive,
+                old,
+                new,
+                hint,
+            } => {
                 let d = self.need_drive(&drive)?;
-                let _run = d.run.lock().await;
+                // the old one too: a backup may still carry the key it opens
+                let chosen = checked_hint(hint.as_ref(), &[&new, &old])?;
+                let run = d.run.lock().await;
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
                 change_password(&ks, old.expose(), new.expose(), self.timings.kdf)
                     .map_err(core_err)?;
                 self.remember_password(&d, &new);
+                keep_hint(&self.paths.drive_dir(&drive), &chosen)?;
+                drop(run);
+                self.emit_drive(&d).await;
                 Ok(ResponseBody::Ack)
             }
             SetRememberPassword { drive, remember } => {
@@ -6920,6 +7433,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Ack)
             }
             SetDriveSync { drive, enabled } => self.set_drive_sync(&drive, enabled).await,
+            RenameDrive { drive, name } => self.rename_drive(&drive, &name).await,
             SetSnapshotInterval {
                 drive,
                 interval_secs,

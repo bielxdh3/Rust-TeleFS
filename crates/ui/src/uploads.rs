@@ -719,6 +719,24 @@ fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
 }
 
 impl Tones {
+    /// The tones of the theme and accent the context currently shows.
+    pub fn current(ctx: &egui::Context) -> Self {
+        let theme = ctx.theme();
+        let tones = Self::for_theme(theme);
+        let palette = theme::Palette::current(ctx);
+        // the default blue keeps the tones this screen was designed with
+        if palette == theme::Palette::of(theme) {
+            return tones;
+        }
+        Self {
+            accent: palette.accent,
+            accent_soft: palette.accent_soft,
+            selected_fill: palette.accent_soft,
+            focus: palette.focus,
+            ..tones
+        }
+    }
+
     pub fn for_theme(theme: Theme) -> Self {
         match theme {
             Theme::Dark => Self {
@@ -849,7 +867,7 @@ fn page(
     write_mode: WriteMode,
 ) -> Vec<Action> {
     state.ensure_selection();
-    let tones = Tones::for_theme(ui.ctx().theme());
+    let tones = Tones::current(ui.ctx());
     let mut actions = Vec::new();
     let pause_all_drive = state.drive_filter.clone();
     let shown_packs: Vec<(DriveId, UploadPack)> = state

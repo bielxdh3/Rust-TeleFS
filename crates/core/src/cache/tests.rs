@@ -887,7 +887,7 @@ fn a_failed_residency_query_drops_no_ram_block() {
 #[test]
 fn the_bytes_of_the_other_entries_are_not_added_up_on_every_write() {
     let f = fx(1 << 30);
-    for query in [OTHERS_BYTES, OTHERS_DIRTY_BYTES] {
+    for query in [OTHERS_BYTES, OTHERS_DIRTY_BYTES, OTHERS_CLEAN_BYTES] {
         let plan: Vec<String> =
             f.db.with(|c| {
                 let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;

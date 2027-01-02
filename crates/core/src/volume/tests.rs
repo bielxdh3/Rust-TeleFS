@@ -1358,6 +1358,148 @@ async fn a_same_length_corrupt_preview_block_is_refetched_from_remote() {
     );
 }
 
+/// 32-bit targets cap a semaphore at `usize::MAX >> 3` permits (about 512 MiB of bytes): a
+/// larger upload budget must be clamped, not panic when the volume opens.
+#[test]
+fn an_upload_budget_over_the_semaphore_limit_is_clamped() {
+    let bytes = UploadBytes::new(usize::MAX);
+    assert!(bytes.weight(u64::MAX) as usize <= Semaphore::MAX_PERMITS);
+}
+
+// ---------- cancelled writes ----------
+
+/// The upload takes its snapshot between two chunks of a write, and the write is cancelled while
+/// that upload is still sending.
+#[tokio::test]
+async fn an_upload_that_started_mid_write_does_not_publish_it_once_cancelled() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.part_size = 2048;
+    fx.cfg.staging_limit = Some(4096);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern(2048)).await.unwrap();
+    v.close(h).unwrap();
+    let h = v.open_file("/f").unwrap();
+    fx.storage.close_gate(Op::Put);
+
+    let token = CancellationToken::new();
+    let upload = Arc::new(Mutex::new(None));
+    {
+        let (v2, storage) = (v.clone(), fx.storage.clone());
+        let (token, upload) = (token.clone(), upload.clone());
+        once_at(&v, "make_room.decide", move || {
+            let v3 = v2.clone();
+            let running = spawn_op(async move {
+                v3.run_uploads(1).await.unwrap();
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while storage.calls(Op::Put) == 0 {
+                assert!(std::time::Instant::now() < deadline, "no upload started");
+                std::thread::yield_now();
+            }
+            *lock(&upload) = Some(running);
+            token.cancel();
+        });
+    }
+    let res = v.write_cancellable(h, 2048, &pattern(8192), &token).await;
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::Cancelled);
+    v.close(h).unwrap();
+    fx.storage.open_gate(Op::Put);
+    let (thread, _done) = lock(&upload).take().expect("the writer waited for room");
+    thread.join().unwrap();
+    v.run_uploads(1).await.unwrap();
+
+    assert_eq!(v.stat("/f").unwrap().version, 0, "nothing published");
+    assert_eq!(v.unverified().unwrap().len(), 1);
+}
+
+/// An upload can finish before the cancelled writer gets to hold the file.
+#[tokio::test]
+async fn holding_a_write_that_an_upload_already_took_is_not_an_error() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    put(&v, "/f", b"content").await;
+    upload_all(&v).await;
+    let id = v.stat("/f").unwrap().id;
+
+    v.hold_partial_write(id).unwrap();
+    assert!(v.unverified().unwrap().is_empty(), "nothing local to hold");
+}
+
+/// A RAM-backed file whose next write is split in two, with an upload that runs from start to
+/// end between the chunks. `after` runs once that upload has ended, before the writer goes on.
+/// Returns what the upload reported.
+async fn upload_between_chunks(
+    fx: &mut Fx,
+    token: &CancellationToken,
+    after: impl FnOnce() + Send + 'static,
+) -> (Vol, Handle, Result<()>, Vec<UploadOutcome>) {
+    fx.cfg.part_size = 2048;
+    fx.cfg.staging_limit = Some(4096);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern(2048)).await.unwrap();
+    v.close(h).unwrap();
+    let h = v.open_file("/f").unwrap();
+
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (v2, outcomes) = (v.clone(), outcomes.clone());
+        once_at(&v, "make_room.decide", move || {
+            let v3 = v2.clone();
+            let seen = outcomes.clone();
+            let (thread, done) = spawn_op(async move {
+                let reports = v3.run_uploads(1).await.unwrap();
+                lock(&seen).extend(reports.into_iter().map(|r| r.outcome));
+            });
+            done.recv_timeout(Duration::from_secs(20))
+                .expect("the upload must not wait for the writer");
+            thread.join().unwrap();
+            after();
+        });
+    }
+    let res = v.write_cancellable(h, 2048, &pattern(8192), token).await;
+    let outcomes = lock(&outcomes).clone();
+    (v, h, res, outcomes)
+}
+
+/// The upload ends before the cancel arrives: it must not have published the half write.
+#[tokio::test]
+async fn an_upload_that_ends_mid_write_does_not_publish_half_of_it() {
+    let mut fx = Fx::new(1 << 20);
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let (v, h, res, _) = upload_between_chunks(&mut fx, &token, move || cancel.cancel()).await;
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::Cancelled);
+    v.close(h).unwrap();
+    v.run_uploads(1).await.unwrap();
+
+    assert_eq!(v.stat("/f").unwrap().version, 0, "nothing published");
+    assert_eq!(v.unverified().unwrap().len(), 1);
+}
+
+/// The deferred publication does not stall the writer at a buffer of two parts, and the whole
+/// write is published right after it ends.
+#[tokio::test]
+async fn publication_deferred_mid_write_does_not_stall_the_writer() {
+    let mut fx = Fx::new(1 << 20);
+    let token = CancellationToken::new();
+    let (v, h, res, outcomes) = upload_between_chunks(&mut fx, &token, || {}).await;
+    res.unwrap();
+    assert_eq!(outcomes, [UploadOutcome::Superseded], "publish deferred");
+    v.close(h).unwrap();
+    upload_all(&v).await;
+
+    let node = v.stat("/f").unwrap();
+    assert_eq!((node.version, node.size), (1, 10240));
+    let h = v.open_file("/f").unwrap();
+    let mut expected = pattern(2048);
+    expected.extend(pattern(8192));
+    assert_eq!(v.read(h, 0, 10240).await.unwrap(), expected);
+}
+
 #[test]
 fn a_new_file_and_its_incomplete_marker_are_committed_together() {
     let fx = Fx::new(1 << 20);
@@ -1421,7 +1563,7 @@ async fn lost_file(v: &Vol) -> (NodeId, Handle) {
             Ok(())
         })
         .unwrap();
-    (id, v.open_file("/lost.bin").unwrap())
+    (id, v.open_id(id).unwrap())
 }
 
 fn content_lost(v: &Vol, id: NodeId) -> i64 {
@@ -1446,10 +1588,28 @@ async fn a_failed_truncate_leaves_a_lost_file_lost_after_close() {
     v.close(h).unwrap();
     assert_eq!(content_lost(&v, id), 1);
     // saving over it for real still works
-    let h = v.open_file("/lost.bin").unwrap();
+    let h = v.open_id(id).unwrap();
     v.truncate(h, 0).await.unwrap();
     v.close(h).unwrap();
     assert_eq!(content_lost(&v, id), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_truncate_leaves_a_lost_file_lost_after_close() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, h) = lost_file(&v).await;
+    // the truncate waits for the writer lock held here, and is cancelled while it waits
+    let writer = v.write_lock(id).lock_owned().await;
+    let token = CancellationToken::new();
+    let (result, ()) = tokio::join!(v.truncate_cancellable(h, 5, &token), async {
+        token.cancel()
+    });
+    assert!(matches!(result, Err(CoreError::Cancelled)));
+    drop(writer);
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 1);
 }
 
 #[tokio::test]
@@ -1468,6 +1628,31 @@ async fn an_abandoned_truncate_leaves_a_lost_file_lost_after_close() {
     drop(writer);
     v.close(h).unwrap();
     assert_eq!(content_lost(&v, id), 1);
+}
+
+#[tokio::test]
+async fn cancelling_one_truncate_leaves_the_other_handle_to_save_a_lost_file() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, a) = lost_file(&v).await;
+    let b = v.open_id(id).unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let (first, second) = (CancellationToken::new(), CancellationToken::new());
+    let (cancelled, saved, ()) = tokio::join!(
+        v.truncate_cancellable(a, 5, &first),
+        v.truncate_cancellable(b, 5, &second),
+        async {
+            first.cancel();
+            drop(writer);
+        }
+    );
+    assert!(matches!(cancelled, Err(CoreError::Cancelled)));
+    saved.unwrap();
+    v.close(b).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+    v.close(a).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
 }
 
 /// Regression (review 5054518592): the second handle saw the first one's provisional marker and
@@ -1992,6 +2177,68 @@ async fn a_write_racing_the_shutdown_ram_spill_is_not_lost() {
     assert_eq!(v.read(h, 0, 6).await.unwrap(), b"racing");
 }
 
+/// A second writer of a file marks it as half written for its own split write. The first one,
+/// still returning, must not clear that mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_writer_does_not_clear_the_second_writers_partial_mark() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.part_size = 2048;
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    let parked = Arc::new(AtomicBool::new(false));
+    let (release, released) = mpsc::channel::<()>();
+    let racer: SpillRacer = Arc::new(Mutex::new(None));
+    {
+        let (v2, racer, parked) = (v.clone(), racer.clone(), parked.clone());
+        let released = Mutex::new(released);
+        let first_ended = AtomicBool::new(false);
+        v.set_hook(move |point| match point {
+            "write.ended" if !first_ended.swap(true, Ordering::SeqCst) => {
+                let v3 = v2.clone();
+                *lock(&racer) = Some(spawn_op(async move {
+                    v3.write(h, 0, &pattern(3000)).await.unwrap();
+                }));
+                // runs out when the second writer has to wait for the first one
+                let started = std::time::Instant::now();
+                while !parked.load(Ordering::SeqCst) && started.elapsed() < BLOCKED {
+                    std::thread::yield_now();
+                }
+            }
+            // the second writer stops here, its mark set, until the test has looked
+            "write.step"
+                if first_ended.load(Ordering::SeqCst) && !parked.swap(true, Ordering::SeqCst) =>
+            {
+                lock(&released)
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+            }
+            _ => {}
+        });
+    }
+    v.write(h, 0, &pattern(3000)).await.unwrap();
+
+    let started = std::time::Instant::now();
+    while !parked.load(Ordering::SeqCst) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no second writer"
+        );
+        std::thread::yield_now();
+    }
+    let marked = lock(&v.guard(id)).partial_write;
+    release.send(()).unwrap();
+    let (thread, _done) = lock(&racer).take().expect("the second writer started");
+    thread.join().unwrap();
+
+    assert!(marked, "the second writer is half way and lost its mark");
+    assert!(!lock(&v.guard(id)).partial_write, "both writes ended");
+}
+
 /// Regression: a catalog that could not be looked up was taken for none, and restoring removes
 /// what is not a catalog. A NUL byte makes the lookup itself fail on every system.
 #[test]
@@ -2251,6 +2498,21 @@ async fn deleted_files_are_counted_once_and_folders_are_not() {
     assert_eq!(v.take_deleted_files(), 0);
 }
 
+#[tokio::test]
+async fn a_file_moved_to_the_trash_is_counted_as_deleted() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    v.default_trash_days(30).unwrap();
+    let h = put(&v, "/a", b"data").await;
+    v.close(h).unwrap();
+
+    v.delete("/a").unwrap();
+
+    assert_eq!(v.trash().unwrap().len(), 1);
+    assert_eq!(v.take_deleted_files(), 1);
+    assert!(v.take_delete_costs().0 > Duration::ZERO);
+}
+
 /// A dirty file on disk that no one has flushed: its writer only closed it.
 async fn unflushed_file(v: &Vol) {
     let h = v.create("/a").unwrap();
@@ -2444,6 +2706,27 @@ async fn a_refused_truncate_does_not_hold_back_the_queued_file() {
     v.close(b).unwrap();
 }
 
+/// The same through the truncate that the caller can cancel.
+#[tokio::test]
+async fn a_refused_cancellable_truncate_does_not_hold_back_the_queued_file() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = put(&v, "/f", b"first version").await;
+    v.close(h).unwrap();
+    let b = v.open_file("/f").unwrap();
+
+    let token = CancellationToken::new();
+    let refused = v
+        .truncate_cancellable(b, MAX_FILE_SIZE + 1, &token)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::TooLarge);
+
+    upload_all(&v).await;
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    v.close(b).unwrap();
+}
+
 /// The same for a truncate that has to fetch a block and finds the remote out of reach.
 #[tokio::test]
 async fn a_truncate_that_cannot_fetch_does_not_hold_back_the_queued_file() {
@@ -2558,6 +2841,60 @@ async fn a_write_without_room_does_not_hold_back_the_queued_file() {
     upload_all(&v).await;
     assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
     v.close(b).unwrap();
+}
+
+/// A part is only confirmed once what the remote hands back is what was sent.
+#[tokio::test]
+async fn a_verified_upload_that_reads_back_wrong_is_sent_again() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("a");
+    v.set_verify_uploads(true);
+    v.close(put(&v, "/f", &pattern(500)).await).unwrap();
+    fx.storage.corrupt_next_gets(1);
+
+    let reports = v.run_uploads(1).await.unwrap();
+    assert_eq!(reports[0].outcome, UploadOutcome::Retry, "{reports:?}");
+    upload_all(&v).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 2);
+    assert_eq!(fx.storage.part_count(), 1, "the bad copy is removed");
+    assert_eq!(v.stats().unwrap().queue.pending_bytes, 0);
+}
+
+#[tokio::test]
+async fn a_verified_upload_that_never_reads_back_is_never_reported_done() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("a");
+    v.set_verify_uploads(true);
+    v.close(put(&v, "/f", &pattern(500)).await).unwrap();
+    fx.storage.corrupt_next_gets(100);
+
+    let reports = v.run_uploads(1).await.unwrap();
+
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome != UploadOutcome::Confirmed),
+        "{reports:?}"
+    );
+    let queue = v.stats().unwrap().queue;
+    assert_eq!(
+        (queue.failed, queue.failed_bytes),
+        (1, 500),
+        "kept, not dropped"
+    );
+}
+
+#[tokio::test]
+async fn verifying_reads_each_byte_back_once_and_is_opt_in_for_the_library() {
+    for (on, downloaded) in [(false, 0), (true, 500)] {
+        let fx = Fx::new(1 << 20);
+        let v = fx.open("a");
+        v.set_verify_uploads(on);
+        v.close(put(&v, "/f", &pattern(500)).await).unwrap();
+        upload_all(&v).await;
+        assert_eq!(fx.storage.get_bytes(), downloaded, "verify {on}");
+    }
 }
 
 /// Every write rotates the remote publication id, but the window holds the one it last listed.

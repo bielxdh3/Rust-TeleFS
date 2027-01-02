@@ -24,6 +24,7 @@ struct Inner {
     export: VecDeque<TgResult<LoginToken>>,
     import: VecDeque<TgResult<LoginToken>>,
     code: VecDeque<TgResult<()>>,
+    code_info: Option<CodeInfo>,
     sign_in: VecDeque<TgResult<SignIn>>,
     password: VecDeque<TgResult<()>>,
     authorized: bool,
@@ -231,6 +232,10 @@ impl FakeTransport {
     }
     pub fn push_code(&self, r: TgResult<()>) {
         self.g().code.push_back(r);
+    }
+    /// How the next requested code was sent.
+    pub fn set_code_info(&self, info: CodeInfo) {
+        self.g().code_info = Some(info);
     }
     pub fn push_sign_in(&self, r: TgResult<SignIn>) {
         self.g().sign_in.push_back(r);
@@ -1042,6 +1047,38 @@ impl Transport for FakeTransport {
         r
     }
 
+    async fn code_info(&self) -> Option<CodeInfo> {
+        self.g().code_info
+    }
+
+    async fn resend_code(&self) -> TgResult<()> {
+        self.enter("resend_code").await?;
+        let mut g = self.g();
+        if let Some(info) = &mut g.code_info
+            && let Some(next) = info.next.take()
+        {
+            info.via = next;
+            info.wait_secs = 0;
+        }
+        Ok(())
+    }
+
+    async fn send_login_email(&self, _email: &str) -> TgResult<()> {
+        self.enter("send_login_email").await?;
+        if let Some(info) = &mut self.g().code_info {
+            info.via = CodeVia::EmailSetupSent;
+        }
+        Ok(())
+    }
+
+    async fn confirm_login_email(&self, _code: &str) -> TgResult<()> {
+        self.enter("confirm_login_email").await?;
+        if let Some(info) = &mut self.g().code_info {
+            info.via = CodeVia::Email;
+        }
+        Ok(())
+    }
+
     async fn login_token_update(&self) {
         self.update.notified().await;
     }
@@ -1077,6 +1114,11 @@ impl Transport for FakeTransport {
         g.logged_out = true;
         g.authorized = false;
         Ok(())
+    }
+
+    async fn account(&self) -> TgResult<(String, String)> {
+        self.enter("account").await?;
+        Ok(("Test Account".into(), "10000000000".into()))
     }
 
     async fn is_premium(&self) -> TgResult<bool> {
@@ -1206,7 +1248,7 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
-    async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
+    async fn edit_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
         self.enter("set_title").await?;
         let mut g = self.g();
         let c = g
@@ -1214,6 +1256,9 @@ impl Transport for FakeTransport {
             .iter_mut()
             .find(|c| c.channel == channel)
             .ok_or_else(|| rpc(400, "CHANNEL_INVALID"))?;
+        if c.title == title {
+            return Err(rpc(400, "CHAT_NOT_MODIFIED"));
+        }
         c.title = title.to_owned();
         if let Some(dialog) = g.dialogs.iter_mut().find(|dialog| dialog.id == channel.id) {
             dialog.title = title.to_owned();
@@ -1444,7 +1489,12 @@ impl Transport for FakeTransport {
                     // real servers are lenient; the fake insists so tests catch a wrong choice
                     return Err(rpc(400, "FILE_PARTS_INVALID"));
                 }
-                let bytes: Vec<u8> = parts.values().flatten().copied().collect();
+                // whole slices: byte by byte, a debug build on a phone spends seconds on every part
+                let bytes = parts
+                    .values()
+                    .map(Vec::as_slice)
+                    .collect::<Vec<_>>()
+                    .concat();
                 g.parts.remove(&up.file_id);
                 g.next_id += 1;
                 let doc_id = g.next_id;

@@ -2464,10 +2464,29 @@ async fn a_copy_of_the_volume_taken_in_the_middle_of_an_upload_recovers() {
     assert_eq!(vol.read(h, 0, 4000).await.unwrap(), data);
 }
 
+#[tokio::test]
+async fn a_copy_of_the_volume_can_be_taken_while_the_database_is_being_written() {
+    let fx = Fx::new(1000, 1 << 20);
+    let data = pattern(3500);
+    fx.put_file("/f", &data).await;
+    // what the uploader holds while it records a part
+    let writer = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let crashed = fx.dir.path().join("crashed");
+    copy_dir(&fx.root(), &crashed);
+    let vol = Volume::open(&crashed, fx.storage.clone(), fx.cfg.clone()).unwrap();
+    let h = vol.open_file("/f").unwrap();
+    assert_eq!(vol.read(h, 0, 4000).await.unwrap(), data);
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
+        // SQLite's wal-index: byte-range locked while in use, and rebuilt on open after a crash
+        if e.file_name().to_string_lossy().ends_with("-shm") {
+            continue;
+        }
         let dest = to.join(e.file_name());
         if e.file_type().unwrap().is_dir() {
             copy_dir(&e.path(), &dest);

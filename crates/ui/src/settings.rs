@@ -38,10 +38,22 @@ pub fn write_buffer_choices(cap_mb: u16) -> Vec<u16> {
     choices
 }
 
+/// The colour of buttons, links and highlights; the same choices as on the phone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentChoice {
+    #[default]
+    Blue,
+    Green,
+    Purple,
+    Orange,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     pub theme: ThemeChoice,
+    pub accent: AccentChoice,
     pub zoom: f32,
     /// Closing the window keeps TeleFS in the notification area.
     pub close_to_tray: bool,
@@ -64,12 +76,15 @@ pub struct UiPrefs {
     pub write_mode: WriteMode,
     /// RAM buffer for `SaveSsd` of each drive without its own value; at most the PC's memory.
     pub write_buffer_mb: u16,
+    /// Show a Windows notification when an upload fails.
+    pub notify_upload_failures: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::System,
+            accent: AccentChoice::Blue,
             zoom: 1.0,
             close_to_tray: true,
             tray_hint_shown: false,
@@ -83,6 +98,7 @@ impl Default for UiPrefs {
                 telefs_ipc::write_buffer::machine_cap_mb(),
                 1,
             ),
+            notify_upload_failures: true,
         }
     }
 }
@@ -168,22 +184,44 @@ impl PrefsFile {
     }
 
     pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
-        let file = self.group_small_files_off_file();
-        if !on {
-            if let Some(folder) = file.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            return std::fs::write(file, []);
-        }
-        match std::fs::remove_file(file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        set_marker(&self.group_small_files_off_file(), !on)
+    }
+
+    /// Whether uploads are read back to check them (on unless switched off).
+    pub fn verify_uploads(&self) -> bool {
+        !self
+            .marker(telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE)
+            .is_file()
+    }
+
+    pub fn set_verify_uploads(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::SKIP_UPLOAD_CHECK_FILE),
+            !on,
+        )
+    }
+
+    /// Whether the recycle bin is also a folder in the drive (on unless switched off).
+    pub fn trash_folder(&self) -> bool {
+        !self
+            .marker(telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE)
+            .is_file()
+    }
+
+    pub fn set_trash_folder(&self, on: bool) -> std::io::Result<()> {
+        set_marker(
+            &self.marker(telefs_ipc::data_dir::HIDE_TRASH_FOLDER_FILE),
+            !on,
+        )
     }
 
     fn group_small_files_off_file(&self) -> PathBuf {
-        self.path
-            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE)
+        self.marker(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE)
+    }
+
+    /// A setting the agent reads as the presence of a file.
+    fn marker(&self, name: &str) -> PathBuf {
+        self.path.with_file_name(name)
     }
 
     /// Store installer choices under the same keys as the UI while preserving other preferences.
@@ -290,6 +328,19 @@ impl PrefsFile {
     }
 }
 
+fn set_marker(file: &Path, present: bool) -> std::io::Result<()> {
+    if present {
+        if let Some(folder) = file.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        return std::fs::write(file, []);
+    }
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod write_buffer_tests;
 
@@ -315,6 +366,7 @@ mod tests {
         assert_eq!(f.load(), UiPrefs::first_run());
         assert!(!f.load().setup_done);
         let p = UiPrefs {
+            accent: AccentChoice::Green,
             theme: ThemeChoice::Dark,
             zoom: 1.25,
             close_to_tray: false,
@@ -326,6 +378,7 @@ mod tests {
             first_drive_created: true,
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
+            notify_upload_failures: false,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
@@ -516,9 +569,30 @@ mod tests {
     }
 
     #[test]
+    fn checking_uploads_is_on_until_switched_off_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.verify_uploads());
+        file.set_verify_uploads(true).unwrap();
+
+        file.set_verify_uploads(false).unwrap();
+        file.save(&UiPrefs::default()).unwrap();
+
+        assert!(!PrefsFile::new(file.path()).verify_uploads());
+        assert!(file.path().with_file_name("skip-upload-check").is_file());
+        file.set_verify_uploads(true).unwrap();
+        assert!(file.verify_uploads());
+    }
+
+    #[test]
     fn grouping_small_files_is_on_until_turned_off_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.trash_folder(), "shown by default");
+        file.set_trash_folder(false).unwrap();
+        assert!(!PrefsFile::new(file.path()).trash_folder());
+        file.set_trash_folder(true).unwrap();
+        assert!(file.trash_folder());
         assert!(file.group_small_files());
         file.set_group_small_files(true).unwrap();
 

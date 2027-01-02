@@ -3,7 +3,7 @@
 //! Colour pairs were picked for WCAG AA contrast: body and muted text reach at least 4.5:1 on
 //! every surface they are drawn on, and the focus ring at least 3:1 against its background.
 
-use crate::settings::ThemeChoice;
+use crate::settings::{AccentChoice, ThemeChoice};
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Style, TextStyle, Theme,
     ThemePreference, Visuals,
@@ -85,7 +85,51 @@ pub const DARK: Palette = Palette {
     focus: Color32::from_rgb(0xA3, 0xB5, 0xFF),
 };
 
+const fn tinted(base: Palette, accent: u32, soft: u32) -> Palette {
+    const fn rgb(c: u32) -> Color32 {
+        Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+    }
+    Palette {
+        accent: rgb(accent),
+        accent_soft: rgb(soft),
+        focus: rgb(accent),
+        ..base
+    }
+}
+
+static LIGHT_GREEN: Palette = tinted(LIGHT, 0x17713F, 0xE0F2E8);
+static LIGHT_PURPLE: Palette = tinted(LIGHT, 0x7040C0, 0xEEE6FA);
+static LIGHT_ORANGE: Palette = tinted(LIGHT, 0x9A4B00, 0xFBEADB);
+static DARK_GREEN: Palette = tinted(DARK, 0x6FD29A, 0x17382A);
+static DARK_PURPLE: Palette = tinted(DARK, 0xB79BF2, 0x312450);
+static DARK_ORANGE: Palette = tinted(DARK, 0xF0A35C, 0x45301C);
+
+fn accent_id() -> egui::Id {
+    egui::Id::unique("telefs-accent")
+}
+
+/// The accent [`apply`] and [`Palette::current`] use from now on.
+pub fn set_accent(ctx: &egui::Context, accent: AccentChoice) {
+    ctx.data_mut(|d| d.insert_temp(accent_id(), accent));
+}
+
+fn accent(ctx: &egui::Context) -> AccentChoice {
+    ctx.data(|d| d.get_temp(accent_id())).unwrap_or_default()
+}
+
 impl Palette {
+    fn tinted_for(theme: Theme, accent: AccentChoice) -> &'static Palette {
+        match (theme, accent) {
+            (_, AccentChoice::Blue) => Self::of(theme),
+            (Theme::Light, AccentChoice::Green) => &LIGHT_GREEN,
+            (Theme::Light, AccentChoice::Purple) => &LIGHT_PURPLE,
+            (Theme::Light, AccentChoice::Orange) => &LIGHT_ORANGE,
+            (Theme::Dark, AccentChoice::Green) => &DARK_GREEN,
+            (Theme::Dark, AccentChoice::Purple) => &DARK_PURPLE,
+            (Theme::Dark, AccentChoice::Orange) => &DARK_ORANGE,
+        }
+    }
+
     pub fn of(theme: Theme) -> &'static Palette {
         match theme {
             Theme::Light => &LIGHT,
@@ -95,14 +139,17 @@ impl Palette {
 
     /// The palette of the theme the context currently shows.
     pub fn current(ctx: &egui::Context) -> &'static Palette {
-        Self::of(ctx.theme())
+        Self::tinted_for(ctx.theme(), accent(ctx))
     }
 }
 
 /// Install both styles and select the preferred theme and zoom.
 pub fn apply(ctx: &egui::Context, choice: ThemeChoice, zoom: f32) {
-    ctx.set_style_of(Theme::Light, style(&LIGHT, false));
-    ctx.set_style_of(Theme::Dark, style(&DARK, true));
+    let accent = accent(ctx);
+    let light = Palette::tinted_for(Theme::Light, accent);
+    let dark = Palette::tinted_for(Theme::Dark, accent);
+    ctx.set_style_of(Theme::Light, style(light, false));
+    ctx.set_style_of(Theme::Dark, style(dark, true));
     ctx.set_theme(match choice {
         ThemeChoice::System => ThemePreference::System,
         ThemeChoice::Light => ThemePreference::Light,
@@ -258,6 +305,32 @@ mod tests {
             assert!(contrast(p.danger, p.surface) >= 4.5);
             assert!(contrast(p.success, p.surface) >= 4.5);
             assert!(contrast(p.warning, p.surface) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn every_accent_is_readable_and_is_the_one_shown() {
+        use crate::settings::AccentChoice::{Blue, Green, Orange, Purple};
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        for accent in [Green, Purple, Orange, Blue] {
+            set_accent(&ctx, accent);
+            for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
+                apply(&ctx, choice, 1.0);
+                ctx.run_ui(egui::RawInput::default(), |_| {})
+                    .drop_without_applying_deltas();
+                let p = Palette::current(&ctx);
+                for bg in [p.bg, p.surface, p.surface_alt, p.accent_soft] {
+                    assert!(contrast(p.accent, bg) >= 4.5, "{accent:?} on {bg:?}");
+                }
+                for bg in [p.bg, p.surface, p.surface_alt] {
+                    assert!(contrast(p.focus, bg) >= 3.0, "{accent:?} focus on {bg:?}");
+                }
+                assert!(contrast(p.on_accent, p.accent) >= 4.5, "{accent:?} label");
+                assert_eq!(ctx.style_of(ctx.theme()).visuals.hyperlink_color, p.accent);
+                assert!(!seen.contains(&p.accent), "{accent:?} looks like another");
+                seen.push(p.accent);
+            }
         }
     }
 

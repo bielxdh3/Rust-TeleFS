@@ -34,6 +34,9 @@ struct State {
     available_chats: Vec<ChatInfo>,
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
+    kept: std::collections::BTreeSet<(DriveId, String)>,
+    compressed: std::collections::BTreeSet<DriveId>,
+    watched: BTreeMap<DriveId, WatchFolder>,
     passwords: BTreeMap<DriveId, String>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
@@ -81,6 +84,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         partly_unmounted: false,
         lost: Default::default(),
         sync_setting_damaged: false,
+        password_hint: None,
     }
 }
 
@@ -116,6 +120,9 @@ impl FakeAgent {
             ],
             imported_chats: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
+            kept: Default::default(),
+            compressed: Default::default(),
+            watched: BTreeMap::new(),
             passwords: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
@@ -296,6 +303,7 @@ impl FakeAgent {
                     partly_unmounted: false,
                     lost: Default::default(),
                     sync_setting_damaged: false,
+                    password_hint: None,
                 };
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
@@ -352,6 +360,10 @@ impl FakeAgent {
                 ))
             }
             AuthRequestCode { .. } => Ok(self.set_auth(&mut s, AuthInfo::CodeSent)),
+            AuthCodeInfo
+            | AuthResendCode
+            | AuthLoginEmail { .. }
+            | AuthConfirmLoginEmail { .. } => Ok(ResponseBody::CodeDelivery { delivery: None }),
             AuthSubmitCode { code } => {
                 if s.auth != AuthInfo::CodeSent {
                     return Err(err(ErrorCode::BadRequest, "request a code first"));
@@ -461,6 +473,10 @@ impl FakeAgent {
                 }
                 Ok(ResponseBody::Ack)
             }
+            ListTrash { .. } => Ok(ResponseBody::Trash {
+                entries: Vec::new(),
+            }),
+            RestoreTrash { .. } | EmptyTrash { .. } => Ok(ResponseBody::Ack),
             GetCacheOptions { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 let t = s.transfers.get(&drive).copied().unwrap_or_default();
@@ -469,6 +485,42 @@ impl FakeAgent {
                     cache_used: t.cache_used,
                     dirty_bytes: t.cache_dirty_bytes,
                 }))
+            }
+            SetKeepOffline { drive, path, keep } => {
+                Self::find(&mut s, &drive)?;
+                if keep {
+                    s.kept.insert((drive.clone(), path));
+                } else {
+                    s.kept.remove(&(drive.clone(), path));
+                }
+                Ok(kept(&s, &drive))
+            }
+            SetWatchFolder { drive, folder } => {
+                Self::find(&mut s, &drive)?;
+                match &folder {
+                    Some(folder) => s.watched.insert(drive, folder.clone()),
+                    None => s.watched.remove(&drive),
+                };
+                Ok(ResponseBody::WatchFolder { folder })
+            }
+            GetWatchFolder { drive } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::WatchFolder {
+                    folder: s.watched.get(&drive).cloned(),
+                })
+            }
+            ListKeepOffline { drive } => {
+                Self::find(&mut s, &drive)?;
+                Ok(kept(&s, &drive))
+            }
+            SetOfflineCompression { drive, on } => {
+                Self::find(&mut s, &drive)?;
+                if on {
+                    s.compressed.insert(drive.clone());
+                } else {
+                    s.compressed.remove(&drive);
+                }
+                Ok(kept(&s, &drive))
             }
             ClearCache { drive } => {
                 Self::find(&mut s, &drive)?;
@@ -526,6 +578,7 @@ impl FakeAgent {
                 drive,
                 enabled,
                 password,
+                hint,
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 if enabled {
@@ -542,14 +595,23 @@ impl FakeAgent {
                     }
                 }
                 s.drives[i].encrypted = enabled;
+                if let Some(hint) = hint {
+                    s.drives[i].password_hint = Some(hint.expose().into());
+                }
                 let d = s.drives[i].clone();
                 Ok(self.changed(&d))
             }
-            ChangePassword { drive, old, new } => {
-                Self::find(&mut s, &drive)?;
+            ChangePassword {
+                drive,
+                old,
+                new,
+                hint,
+            } => {
+                let i = Self::find(&mut s, &drive)?;
                 if s.passwords.get(&drive).map(String::as_str) != Some(old.expose()) {
                     return Err(err(ErrorCode::Locked, "wrong password"));
                 }
+                s.drives[i].password_hint = hint.map(|h| h.expose().into());
                 s.passwords.insert(drive, new.expose().into());
                 Ok(ResponseBody::Ack)
             }
@@ -593,6 +655,12 @@ impl FakeAgent {
                 Ok(ResponseBody::Ack)
             }
             SetDriveSync { .. } | ForgetSyncDevice { .. } => Ok(ResponseBody::Ack),
+            RenameDrive { drive, name } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].name = name;
+                let d = s.drives[i].clone();
+                Ok(self.changed(&d))
+            }
             SetSnapshotInterval {
                 drive,
                 interval_secs,
@@ -764,6 +832,19 @@ impl Handler for FakeAgent {
 
     fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
+    }
+}
+
+fn kept(s: &State, drive: &str) -> ResponseBody {
+    ResponseBody::KeepOffline {
+        compress: s.compressed.contains(drive),
+        paths: s
+            .kept
+            .iter()
+            .filter(|(d, _)| d == drive)
+            .map(|(_, path)| path.clone())
+            .collect(),
+        short_bytes: 0,
     }
 }
 
