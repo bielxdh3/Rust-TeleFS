@@ -2266,7 +2266,9 @@ impl<S: RemoteStorage> Volume<S> {
         loop {
             // one waiting for a copy check sends nothing: it does not take a job's place
             let waiting = self.inner.copy_queue.waiting.load(Ordering::SeqCst);
-            let jobs = workers.max(1) + waiting.min(bundle::MAX_COPY_WAITERS);
+            // however many wait: with a cap, a long flood wait on the question fills it and no
+            // new file is taken until the answer
+            let jobs = workers.max(1) + waiting;
             while set.len() < jobs && !token.is_cancelled() {
                 // nor does a large one waiting for its check keep other large files back
                 // shortcut: originals refused all at once are then sent side by side, held
@@ -2830,8 +2832,14 @@ impl<S: RemoteStorage> Volume<S> {
             };
             let checking = (reused.is_some() && node.size > self.window_filling())
                 .then(|| bundle::Waiting::on(&self.inner.copy_queue.large));
-            let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
+            let placed = tokio::select! {
+                placed = self.placed_part(&node, upload_id, reused) => Some(placed?),
+                () = node_cancel.cancelled() => None,
+            };
             drop(checking);
+            let Some((reused, is_copy)) = placed else {
+                return self.superseded(id);
+            };
             let (remote, h, place) = if let Some(source) = reused {
                 (source.remote, source.hashes, source.place)
             } else {
@@ -3303,7 +3311,10 @@ impl<S: RemoteStorage> Volume<S> {
                 if snapshot_protected {
                     continue;
                 }
-                self.inner.storage.delete(&remote).await
+                let deleted = self.inner.storage.delete(&remote).await;
+                // also after an error: the message may be gone all the same
+                lock(&self.inner.copy_queue.confirmed).remove(&remote.0);
+                deleted
             };
             self.inner.db.tx(|c| {
                 match &result {

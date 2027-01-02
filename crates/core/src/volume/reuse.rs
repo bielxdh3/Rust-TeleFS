@@ -31,6 +31,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Where an identical part ends up for `node`: referenced where it is when that is already
     /// the folder's channel, else forwarded there. `None` means upload it, also when a forward
     /// fails or the original's message is gone (one metadata request, only for a match). The flag says whether the part still points at the original's remote message.
+    /// A storage error means the remote could not say yet: try again rather than send.
     pub(super) async fn placed_part(
         &self,
         node: &Node,
@@ -52,6 +53,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .await
                 .pop()
             {
+                Some(Err(error)) if error.transient => Err(super::bundle::ask_later(&error).into()),
                 Some(Err(error)) => {
                     tracing::warn!("could not confirm a published part, uploading it: {error}");
                     Ok((None, false))
