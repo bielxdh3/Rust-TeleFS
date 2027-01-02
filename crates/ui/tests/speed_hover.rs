@@ -201,7 +201,8 @@ fn wait_for(seen: &Mutex<Seen>, what: impl Fn(&Seen) -> bool) -> bool {
 }
 
 /// Rests the system pointer on the newest tall bar and says what went wrong, if anything did.
-fn rest_on_a_bar(seen: &Mutex<Seen>) -> Option<String> {
+/// With `tremor`, it rests as a hand does: never more than a pixel away, never quite still.
+fn rest_on_a_bar(seen: &Mutex<Seen>, tremor: bool) -> Option<String> {
     let frame = seen.lock().unwrap().clone();
     let bar = *frame
         .bars
@@ -222,9 +223,17 @@ fn rest_on_a_bar(seen: &Mutex<Seen>) -> Option<String> {
     }
     std::thread::sleep(Duration::from_millis(300));
     on_screen(rest);
-    std::thread::sleep(Duration::from_secs(3));
+    let hold = || {
+        for step in 0..100 {
+            if tremor {
+                on_screen(rest + egui::vec2((step % 2) as f32 / frame.pixels_per_point, 0.0));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    hold();
     let before = seen.lock().unwrap().clone();
-    std::thread::sleep(Duration::from_secs(3));
+    hold();
     let after = seen.lock().unwrap().clone();
     let frames = after.frames - before.frames;
     let with_tooltip = after.tooltip_frames - before.tooltip_frames;
@@ -269,7 +278,7 @@ fn resting_the_pointer_on_a_speed_bar_paints_its_speed() {
             let ctx = creation.egui_ctx.clone();
             std::thread::spawn(move || {
                 let mut failures = Vec::new();
-                for arriving in [false, true] {
+                for (arriving, tremor) in [(false, false), (true, false), (false, true)] {
                     receiving.store(arriving, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_secs(2));
                     let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
@@ -283,8 +292,10 @@ fn resting_the_pointer_on_a_speed_bar_paints_its_speed() {
                         failures.push("no bar was painted".to_owned());
                         break;
                     }
-                    if let Some(failure) = rest_on_a_bar(&seen) {
-                        failures.push(format!("file arriving {arriving}: {failure}"));
+                    if let Some(failure) = rest_on_a_bar(&seen, tremor) {
+                        failures.push(format!(
+                            "file arriving {arriving}, tremor {tremor}: {failure}"
+                        ));
                     }
                 }
                 let _ = report.send(failures);

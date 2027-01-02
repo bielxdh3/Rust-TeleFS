@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- "Confirmed today" no longer goes down when sent files are deleted or edited.
+- The installer's last page has a checkbox to add a desktop icon.
+
 ## 1.2.0
 
 - Uploads no longer lists or counts unsent files of a drive that was unmounted.
