@@ -16,7 +16,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/made%20with-Rust-000000?logo=rust&logoColor=white" height="32" alt="Made with Rust">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?logo=windows&logoColor=white" height="32" alt="Windows 10 and 11 x64">
-  <img src="https://img.shields.io/badge/version-1.2.0-22E1FF" height="32" alt="Version 1.2.0">
+  <img src="https://img.shields.io/badge/version-1.2.1-22E1FF" height="32" alt="Version 1.2.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22E1FF" height="32" alt="MIT License"></a>
 </p>
 
