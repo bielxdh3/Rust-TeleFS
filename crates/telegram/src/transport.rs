@@ -122,6 +122,9 @@ pub struct ChatDocument {
     pub message_id: i32,
     pub name: String,
     pub size: u64,
+    pub mime_type: Option<String>,
+    /// True for TeleFS' own part, snapshot, and control documents.
+    pub telefs_owned: bool,
 }
 
 /// What a chat's file listing found. `truncated` means older files may exist that were not
@@ -132,6 +135,108 @@ pub struct ChatListing {
     pub truncated: bool,
 }
 
+/// Which documents of a chat a listing is after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Wanted {
+    pub photos: bool,
+    pub videos: bool,
+    pub other: bool,
+    /// Unix seconds; older messages are not wanted. 0 is the whole history.
+    pub since: i64,
+}
+
+impl Default for Wanted {
+    fn default() -> Self {
+        Self {
+            photos: true,
+            videos: true,
+            other: true,
+            since: 0,
+        }
+    }
+}
+
+impl Wanted {
+    pub fn keeps(&self, name: &str, mime_type: Option<&str>) -> bool {
+        match document_category(name, mime_type) {
+            "Photos" => self.photos,
+            "Videos" => self.videos,
+            _ => self.other,
+        }
+    }
+}
+
+/// The folder a chat's document is shown in.
+pub fn document_category(name: &str, mime_type: Option<&str>) -> &'static str {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let extension = leaf
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = mime_type.unwrap_or_default().to_ascii_lowercase();
+    let has_extension = |extensions: &[&str]| extensions.contains(&extension.as_str());
+
+    if has_extension(&[
+        "exe", "msi", "dll", "sys", "bat", "cmd", "ps1", "sh", "appx", "msix", "apk", "deb", "rpm",
+        "dmg", "pkg",
+    ]) || matches!(
+        mime.as_str(),
+        "application/x-msdownload" | "application/vnd.microsoft.portable-executable"
+    ) {
+        "Programs"
+    } else if has_extension(&[
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso",
+    ]) || matches!(
+        mime.as_str(),
+        "application/zip" | "application/x-7z-compressed" | "application/x-rar-compressed"
+    ) {
+        "Archives"
+    } else if mime.starts_with("image/")
+        || has_extension(&[
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif", "avif",
+        ])
+    {
+        "Photos"
+    } else if mime.starts_with("video/")
+        || has_extension(&[
+            "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpeg", "mpg", "3gp",
+        ])
+    {
+        "Videos"
+    } else if mime.starts_with("audio/")
+        || has_extension(&[
+            "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "alac",
+        ])
+    {
+        "Music"
+    } else if matches!(
+        extension.as_str(),
+        "pdf"
+            | "txt"
+            | "md"
+            | "rtf"
+            | "csv"
+            | "tsv"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+    ) || mime.starts_with("text/")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+        || matches!(mime.as_str(), "application/pdf" | "application/msword")
+    {
+        "Documents"
+    } else {
+        "Other"
+    }
+}
+
 /// Everything needed to download a document. `Debug` hides the access hash and file reference.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DocRef {
@@ -140,6 +245,8 @@ pub struct DocRef {
     pub file_reference: Vec<u8>,
     pub dc: i32,
     pub size: u64,
+    /// Set for an ordinary (compressed) photo: the size type to download. `None`: a document.
+    pub photo_size: Option<String>,
 }
 
 impl std::fmt::Debug for DocRef {
@@ -203,8 +310,16 @@ pub trait Transport: Send + Sync + 'static {
     fn main_call_stalled(&self) {}
 
     /// Snapshot upload connection and timing counters. Byte and wait counters are cumulative.
+    /// Count a flood wait met outside the upload chunks in [`UploadTransportStats`].
+    fn note_flood_wait(&self, _wait: Duration) {}
+
     fn upload_stats(&self) -> UploadTransportStats {
         UploadTransportStats::default()
+    }
+
+    /// Time left of a shared flood pause. Unlike [`Self::upload_stats`], reading it resets nothing.
+    fn flood_wait_remaining(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// Record time spent waiting for a storage-level upload chunk slot.
@@ -252,6 +367,57 @@ pub trait Transport: Send + Sync + 'static {
         dialog: i64,
         limit: usize,
     ) -> impl Future<Output = TgResult<ChatListing>> + Send;
+    /// The documents of `dialog` newer than message `after`, without walking the older history.
+    fn list_new_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send {
+        async move {
+            let mut listing = self.list_documents(dialog, usize::MAX).await?;
+            listing.documents.retain(|d| d.message_id > after);
+            Ok(listing)
+        }
+    }
+    /// The `wanted` documents of `dialog`: all newer than message `after`, or with `after` 0
+    /// the newest `limit`. The default cannot tell dates apart: real transports override it.
+    fn list_wanted_documents(
+        &self,
+        dialog: i64,
+        after: i32,
+        limit: usize,
+        wanted: Wanted,
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send {
+        async move {
+            let mut listing = if after == 0 {
+                self.list_documents(dialog, limit).await?
+            } else {
+                self.list_new_documents(dialog, after).await?
+            };
+            listing
+                .documents
+                .retain(|d| wanted.keeps(&d.name, d.mime_type.as_deref()));
+            Ok(listing)
+        }
+    }
+    /// Refresh document metadata in any explicitly selected dialog. The default supports
+    /// broadcast channels for transports that only implement the older channel lookup.
+    fn get_dialog_message(
+        &self,
+        dialog: i64,
+        id: i32,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send {
+        async move {
+            let channel = self
+                .list_dialogs()
+                .await?
+                .into_iter()
+                .find(|item| item.id == dialog)
+                .and_then(|item| item.channel)
+                .ok_or_else(|| TgError::Other("selected dialog cannot be read".into()))?;
+            self.get_message(channel, id).await
+        }
+    }
     /// Delete a channel created by this request when its local registration cannot be committed.
     fn delete_channel(&self, channel: ChannelRef) -> impl Future<Output = TgResult<()>> + Send;
     fn set_about(
@@ -259,6 +425,18 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         about: &str,
     ) -> impl Future<Output = TgResult<()>> + Send;
+    /// Rename an existing writable channel selected for a mapped drive folder.
+    fn set_title(
+        &self,
+        _channel: ChannelRef,
+        _title: &str,
+    ) -> impl Future<Output = TgResult<()>> + Send {
+        async {
+            Err(TgError::Other(
+                "channel title changes are not supported".into(),
+            ))
+        }
+    }
 
     // ----- messages and files -----
     fn save_file_part(
@@ -296,12 +474,48 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         id: i32,
     ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    /// The messages of `ids` (at most 100) that still exist, in one request where the transport
+    /// can.
+    fn get_messages(
+        &self,
+        channel: ChannelRef,
+        ids: &[i32],
+    ) -> impl Future<Output = TgResult<Vec<Message>>> + Send {
+        async move {
+            let mut found = Vec::new();
+            for &id in ids {
+                found.extend(self.get_message(channel, id).await?);
+            }
+            Ok(found)
+        }
+    }
     /// Every document whose caption contains the exact stable publication marker. A marker
     /// word is not proof of identity: the caller checks the whole caption before using one.
     fn find_document_by_marker(
         &self,
         channel: ChannelRef,
         marker: &str,
+    ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
+    /// Forward a document message into another channel. `None` when unsupported.
+    fn forward_document(
+        &self,
+        _from: ChannelRef,
+        _message: i32,
+        _to: ChannelRef,
+        _random_id: i64,
+    ) -> impl Future<Output = TgResult<Option<i32>>> + Send {
+        async { Ok(None) }
+    }
+    /// The dialog ID of a channel the account is in.
+    fn dialog_id(&self, channel: ChannelRef) -> i64 {
+        channel.id
+    }
+    /// Every message of the channel after message `after`, oldest first. It reads the history,
+    /// not the search index, which can show a later message before an earlier one.
+    fn history_after(
+        &self,
+        channel: ChannelRef,
+        after: i32,
     ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
     fn delete_messages(
         &self,
@@ -329,6 +543,25 @@ pub trait Transport: Send + Sync + 'static {
         offset: u64,
         limit: u32,
     ) -> impl Future<Output = TgResult<Vec<u8>>> + Send;
+    /// Fetch one aligned cell and copy the requested `skip..skip + output.len()` range directly
+    /// into `output`. Implementations may override this to avoid returning a per-cell `Vec`.
+    fn get_file_into(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+        skip: usize,
+        output: &mut [u8],
+    ) -> impl Future<Output = TgResult<usize>> + Send {
+        async move {
+            let bytes = self.get_file(doc, dc, offset, limit).await?;
+            let start = skip.min(bytes.len());
+            let copied = output.len().min(bytes.len() - start);
+            output[..copied].copy_from_slice(&bytes[start..start + copied]);
+            Ok(copied)
+        }
+    }
 }
 
 #[cfg(test)]

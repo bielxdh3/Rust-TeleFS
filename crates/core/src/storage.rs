@@ -19,6 +19,12 @@ impl UploadId {
         Ok(Self(id))
     }
 
+    /// The identity of something that is what it says: the same bytes are the same publication.
+    pub fn of_content(bytes: &[u8]) -> Self {
+        let hash = blake3::derive_key("telefs content identity v1", bytes);
+        Self(hash[..16].try_into().expect("fixed digest length"))
+    }
+
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
@@ -67,10 +73,26 @@ pub trait RemoteStorage: Send + Sync + 'static {
         u64::MAX
     }
 
+    /// Bytes of upload chunks the remote has acknowledged so far, counted as they are answered.
+    /// `None` when the backend only knows finished parts.
+    fn uploaded_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// Time left of a wait the remote asked for before it takes more requests.
+    fn wait_remaining(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Maximum chunk requests one part upload starts in parallel. The volume uses this to keep
     /// enough ready parts available for backends that split each part into concurrent requests.
     fn upload_chunks_per_part(&self) -> usize {
         1
+    }
+
+    /// Bytes one upload chunk request carries. The default sends a part as a single request.
+    fn upload_chunk_size(&self) -> u64 {
+        u64::MAX
     }
 
     /// Backend-wide upload chunk window. Backends without a shared request window leave the
@@ -110,6 +132,12 @@ pub trait RemoteStorage: Send + Sync + 'static {
         self.put_part(len, data)
     }
 
+    /// Whether uploads into these two namespaces land in the same place, so that files of both
+    /// may share one document.
+    fn same_destination(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        a == b
+    }
+
     /// Idempotent upload into the namespace chosen for a folder: [`put_part_with_id`] plus the
     /// routing of [`put_part_to`]. Backends with one namespace ignore `namespace`.
     ///
@@ -123,6 +151,20 @@ pub trait RemoteStorage: Send + Sync + 'static {
         data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
         self.put_part_with_id(id, len, data)
+    }
+
+    /// Copy the published part `source` into the namespace chosen for a folder without sending
+    /// its bytes. `len` is the part's stored length: a document holding more than that (a bundle)
+    /// is refused, so no other file's bytes travel with it. `None` when the backend has nothing to copy: it is already there, or there
+    /// is only one namespace.
+    fn forward_part(
+        &self,
+        _namespace: Option<String>,
+        _source: &RemoteRef,
+        _len: u64,
+        _id: UploadId,
+    ) -> impl Future<Output = Result<Option<RemoteRef>, StorageError>> + Send {
+        async { Ok(None) }
     }
 
     /// Resolve a prior upload identity without retransmitting its bytes. `None` means the
@@ -156,6 +198,25 @@ pub trait RemoteStorage: Send + Sync + 'static {
         offset: u64,
         len: u64,
     ) -> impl Future<Output = Result<Vec<u8>, StorageError>> + Send;
+    /// Ask the remote, not a local cache, whether the part is still there, without downloading
+    /// it. Called before a part is referenced instead of sent; an error means send it.
+    fn check_part(&self, _r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
+    /// [`RemoteStorage::check_part`] for many parts, in as few requests as the backend can; one
+    /// answer per part, in order.
+    fn check_parts(
+        &self,
+        refs: &[RemoteRef],
+    ) -> impl Future<Output = Vec<Result<(), StorageError>>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(refs.len());
+            for r in refs {
+                out.push(self.check_part(r).await);
+            }
+            out
+        }
+    }
     /// Deleting an already missing part succeeds.
     fn delete(&self, r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
@@ -191,12 +252,16 @@ struct Inner {
     upload_ids: HashMap<UploadId, RemoteRef>,
     next_id: u64,
     calls: [u64; 3],
+    check_requests: u64,
+    check_gate: Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>,
     rules: Vec<Rule>,
     corrupt_gets: u32,
     latency: Duration,
     /// Bytes per second an upload is paced to (0 = unlimited).
     throughput: u64,
     max_part_size: Option<u64>,
+    /// (chunk requests per part, bytes per chunk request); `None` sends a part in one request.
+    upload_chunks: Option<(usize, u64)>,
     get_bytes: u64,
     inflight: [u64; 3],
     max_inflight: [u64; 3],
@@ -206,6 +271,8 @@ struct Inner {
     gates: [Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>; 3],
     /// Per-op turnstile: each call waits (still counted as in flight) for one pass.
     turnstiles: [Option<std::sync::Arc<tokio::sync::Semaphore>>; 3],
+    /// Bytes an identified put reads before it waits for the gate.
+    stall_after: Option<(u64, std::sync::Arc<tokio::sync::watch::Sender<bool>>)>,
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -283,6 +350,11 @@ impl MemoryStorage {
         self.inner().max_part_size = Some(n);
     }
 
+    /// Split every upload into chunk requests, as a chunked backend does.
+    pub fn set_upload_chunks(&self, per_part: usize, size: u64) {
+        self.inner().upload_chunks = Some((per_part, size));
+    }
+
     /// Total bytes returned by `get_range`.
     pub fn get_bytes(&self) -> u64 {
         self.inner().get_bytes
@@ -341,6 +413,19 @@ impl MemoryStorage {
         }
     }
 
+    /// Make every identified put read `bytes` of its stream and then wait until
+    /// [`resume_puts`](MemoryStorage::resume_puts): a part caught half sent.
+    pub fn stall_puts_after(&self, bytes: u64) {
+        let gate = std::sync::Arc::new(tokio::sync::watch::channel(false).0);
+        self.inner().stall_after = Some((bytes, gate));
+    }
+
+    pub fn resume_puts(&self) {
+        if let Some((_, gate)) = self.inner().stall_after.as_ref() {
+            gate.send_replace(true);
+        }
+    }
+
     /// Release every call held by [`close_gate`](MemoryStorage::close_gate).
     pub fn open_gate(&self, op: Op) {
         if let Some(gate) = self.inner().gates[op as usize].as_ref() {
@@ -348,8 +433,25 @@ impl MemoryStorage {
         }
     }
 
+    /// Make every existence check wait, already counted, until
+    /// [`open_check_gate`](MemoryStorage::open_check_gate): a check the remote holds back.
+    pub fn close_check_gate(&self) {
+        self.inner().check_gate = Some(std::sync::Arc::new(tokio::sync::watch::channel(false).0));
+    }
+
+    pub fn open_check_gate(&self) {
+        if let Some(gate) = self.inner().check_gate.take() {
+            gate.send_replace(true);
+        }
+    }
+
     pub fn calls(&self, op: Op) -> u64 {
         self.inner().calls[op as usize]
+    }
+
+    /// Existence-check requests made so far.
+    pub fn check_requests(&self) -> u64 {
+        self.inner().check_requests
     }
 
     pub fn part_count(&self) -> usize {
@@ -432,6 +534,22 @@ impl MemoryStorage {
 }
 
 impl RemoteStorage for MemoryStorage {
+    fn upload_chunks_per_part(&self) -> usize {
+        self.inner()
+            .upload_chunks
+            .map_or(1, |(per_part, _)| per_part)
+    }
+
+    fn upload_chunk_size(&self) -> u64 {
+        self.inner()
+            .upload_chunks
+            .map_or(u64::MAX, |(_, size)| size)
+    }
+
+    fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
+        true // one namespace
+    }
+
     fn max_part_size(&self) -> u64 {
         self.inner().max_part_size.unwrap_or(u64::MAX)
     }
@@ -469,11 +587,20 @@ impl RemoteStorage for MemoryStorage {
     ) -> Result<RemoteRef, StorageError> {
         self.enter(Op::Put).await?;
         let mut buf = Vec::new();
-        let n = data
-            .take(len)
-            .read_to_end(&mut buf)
+        let mut data = data.take(len);
+        let stall = self.inner().stall_after.clone();
+        if let Some((bytes, gate)) = stall {
+            (&mut data)
+                .take(bytes)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| StorageError::transient(e.to_string()))?;
+            let _ = gate.subscribe().wait_for(|open| *open).await;
+        }
+        data.read_to_end(&mut buf)
             .await
             .map_err(|e| StorageError::transient(e.to_string()))?;
+        let n = buf.len();
         if n as u64 != len {
             return Err(StorageError::permanent(
                 "stream shorter than announced length",
@@ -535,6 +662,38 @@ impl RemoteStorage for MemoryStorage {
             }
         }
         Ok(out)
+    }
+
+    async fn check_part(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.inner().check_requests += 1;
+        if self.contains(r) {
+            Ok(())
+        } else {
+            Err(StorageError::permanent("part not found"))
+        }
+    }
+
+    async fn check_parts(&self, refs: &[RemoteRef]) -> Vec<Result<(), StorageError>> {
+        // Telegram takes 100 messages per request
+        let gate = {
+            let mut i = self.inner();
+            i.check_requests += refs.len().div_ceil(100) as u64;
+            // nothing to ask about is no request, as on Telegram: it is never held
+            let held = i.check_gate.as_ref().filter(|_| !refs.is_empty());
+            held.map(|gate| gate.subscribe())
+        };
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|open| *open).await;
+        }
+        refs.iter()
+            .map(|r| {
+                if self.contains(r) {
+                    Ok(())
+                } else {
+                    Err(StorageError::permanent("part not found"))
+                }
+            })
+            .collect()
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {

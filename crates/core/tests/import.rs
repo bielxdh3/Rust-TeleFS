@@ -379,22 +379,15 @@ async fn an_import_that_dies_with_the_process_leaves_nothing_published_and_nothi
     let _ = task.await;
     fx.storage.open_gate(Op::Put);
     fx.reopen();
-    let node = fx.vol.stat("/x.bin").unwrap();
-    assert_eq!((node.size, node.version), (0, 0), "nothing was published");
+    assert!(fx.vol.stat("/x.bin").is_err(), "nothing was published");
     // the journal reconciles whatever the remote accepted, then everything is deleted
     for _ in 0..3 {
         fx.vol.process_deletions(100).await.unwrap();
     }
     assert_eq!(fx.storage.part_count(), 0);
+    // the retry needs no `replace`: no empty file holds the name
     fx.vol
-        .import_file(
-            &src,
-            "/x.bin",
-            &ImportOptions {
-                replace: true,
-                ..Default::default()
-            },
-        )
+        .import_file(&src, "/x.bin", &ImportOptions::default())
         .await
         .unwrap();
     assert_eq!(read_back(&fx, "/x.bin", 4000).await, pattern(4000));

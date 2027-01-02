@@ -347,6 +347,16 @@ fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     .optional()?)
 }
 
+/// Read on every write of every file: the bytes of all the entries but `?1`'s.
+const OTHERS_BYTES: &str = "SELECT bytes - COALESCE(
+    (SELECT bytes FROM cache_entries WHERE node = ?1), 0) FROM cache_totals WHERE id = 1";
+const OTHERS_DIRTY_BYTES: &str = "SELECT dirty - COALESCE(
+    (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 1), 0)
+    FROM cache_totals WHERE id = 1";
+const OTHERS_CLEAN_BYTES: &str = "SELECT bytes - dirty - COALESCE(
+    (SELECT bytes FROM cache_entries WHERE node = ?1 AND dirty = 0), 0)
+    FROM cache_totals WHERE id = 1";
+
 impl Cache {
     /// Open the cache directory, dropping stray files and clean entries whose file is gone.
     pub fn open(db: Db, dir: PathBuf, limit: u64) -> Result<Self> {
@@ -382,7 +392,7 @@ impl Cache {
                 .map(|(n, _)| cache.file_name(*n as u64))
                 .collect();
             for stray in on_disk.difference(&known) {
-                if stray != QUARANTINE {
+                if stray != QUARANTINE && stray != crate::volume::PREVIEW_DIR {
                     let _ = cache.quarantine(stray); // best effort: retried at the next open
                 }
             }
@@ -784,6 +794,27 @@ impl Cache {
         })
     }
 
+    /// Drop clean entries last opened before `cutoff_ms` and return the bytes freed. Dirty data
+    /// is never touched.
+    pub fn expire_clean(&self, cutoff_ms: i64) -> Result<u64> {
+        self.db.with(|c| {
+            let victims = c
+                .prepare(
+                    "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND last_access < ?1",
+                )?
+                .query_map([cutoff_ms], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut freed = 0;
+            for (node, bytes) in victims {
+                self.drop_entry(c, node)?;
+                freed += bytes;
+            }
+            Ok(freed)
+        })
+    }
+
     fn touch(c: &Connection, node: NodeId) -> Result<()> {
         c.execute(
             "UPDATE cache_entries SET last_access = ?1 WHERE node = ?2",
@@ -792,7 +823,10 @@ impl Cache {
         Ok(())
     }
 
-    fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
+    /// The file goes at once, even inside a transaction that may still roll back and bring the
+    /// rows of a clean entry back. A clean entry without its file is therefore obsolete as a
+    /// whole, and its file must never be recreated around those rows (they would read as zeros).
+    pub(crate) fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
@@ -819,24 +853,21 @@ impl Cache {
         dirty: bool,
         bytes: u64,
     ) -> Result<()> {
-        let others: i64 = c.query_row(
-            "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE node <> ?1",
-            [node as i64],
-            |r| r.get(0),
-        )?;
+        let others: i64 = c.query_row(OTHERS_BYTES, [node as i64], |r| r.get(0))?;
         let staging_limit = self.staging_limit();
         if dirty && staging_limit != u64::MAX {
-            let others_dirty: i64 = c.query_row(
-                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1 AND node <> ?1",
-                [node as i64],
-                |r| r.get(0),
-            )?;
+            let others_dirty: i64 = c.query_row(OTHERS_DIRTY_BYTES, [node as i64], |r| r.get(0))?;
             if others_dirty as u64 + bytes > staging_limit {
                 return Err(CoreError::NoSpace);
             }
         }
-        if dirty
-            && self.memory_staging.is_none()
+        // Dirty data on disk must leave the reserve free. With no size limit the reserve also
+        // bounds clean data, and clean files make way for either before anyone has to wait.
+        let unlimited = self.limit == u64::MAX;
+        let on_disk = !dirty || self.memory_staging.is_none();
+        let mut short_of_reserve = 0;
+        if on_disk
+            && (dirty || unlimited)
             && let Some((percent, space)) = &self.disk_reserve
             && let Some((free, total_disk)) = space.get()
         {
@@ -849,15 +880,23 @@ impl Cache {
                 .unwrap_or(0);
             let growth = bytes.saturating_sub(current.max(0) as u64);
             let reserve = total_disk / 100 * u64::from(*percent);
-            let blocked = free < reserve.saturating_add(growth);
-            self.reserve_blocked.store(blocked, Ordering::Relaxed);
-            if blocked {
-                return Err(CoreError::NoSpace);
+            short_of_reserve = reserve.saturating_add(growth).saturating_sub(free);
+            if dirty {
+                let reclaimable: i64 = if unlimited {
+                    c.query_row(OTHERS_CLEAN_BYTES, [node as i64], |r| r.get(0))?
+                } else {
+                    0
+                };
+                let blocked = short_of_reserve > reclaimable as u64;
+                self.reserve_blocked.store(blocked, Ordering::Relaxed);
+                if blocked {
+                    return Err(CoreError::NoSpace);
+                }
             }
         }
-        let total = others as u64 + bytes;
-        if total > self.limit {
-            let mut need = total - self.limit;
+        let over_limit = (others as u64 + bytes).saturating_sub(self.limit);
+        let mut need = over_limit.max(short_of_reserve);
+        if need > 0 {
             let mut victims = Vec::new();
             let mut st = c.prepare(
                 "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND node <> ?1 ORDER BY last_access, node",
@@ -941,7 +980,7 @@ impl Cache {
             let file = match self.open_file(node, false) {
                 Ok(f) => f,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.forget_clean_block(c, node, off, end)?;
+                    self.drop_entry(c, node)?; // see `drop_entry`
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
@@ -1031,16 +1070,30 @@ impl Cache {
     ) -> Result<bool> {
         enum Plan {
             Done(bool),
-            Write,
+            Write(File),
         }
         if !self.read_cache {
             return Ok(false);
+        }
+        // An entry of another version, or whose file is gone, is obsolete. Its removal is committed
+        // durably on its own, before the file is created again: a failed COMMIT further down must
+        // not bring the old rows back next to an empty file, which would read as zeros.
+        let stale = |e: &CacheEntry| {
+            !e.dirty && (e.version != version || !self.dir.join(self.file_name(node)).exists())
+        };
+        if self.entry(node)?.as_ref().is_some_and(stale) {
+            self.db.tx_durable(|c| match entry(c, node)? {
+                Some(e) if stale(&e) => self.drop_entry(c, node),
+                _ => Ok(()),
+            })?;
         }
         let plan = self.db.tx(|c| {
             let mut bytes = 0;
             match entry(c, node)? {
                 Some(e) if e.dirty => return Ok(Plan::Done(false)),
-                Some(e) if e.version == version => {
+                // gone stale since the check above: leave it to the next fetch
+                Some(e) if stale(&e) => return Ok(Plan::Done(false)),
+                Some(e) => {
                     let known = c
                         .query_row(
                             "SELECT 1 FROM cache_blocks WHERE node = ?1 AND off = ?2",
@@ -1053,22 +1106,22 @@ impl Cache {
                     }
                     bytes = e.bytes;
                 }
-                Some(_) => self.drop_entry(c, node)?,
                 None => {}
             }
             match self.account(c, node, version, false, bytes + data.len() as u64) {
-                Ok(()) => Ok(Plan::Write),
+                // opened under the database lock, so that nothing can delete the file between
+                // this check and its creation: the write never creates it later
+                Ok(()) => Ok(Plan::Write(self.open_file(node, true)?)),
                 Err(CoreError::NoSpace) => Ok(Plan::Done(false)),
                 Err(e) => Err(e),
             }
         })?;
-        if let Plan::Done(cached) = plan {
-            return Ok(cached);
-        }
-        let written = self
-            .open_file(node, true)
-            .and_then(|f| write_all_at(&f, data, offset));
-        if let Err(e) = written {
+        let file = match plan {
+            Plan::Done(cached) => return Ok(cached),
+            Plan::Write(file) => file,
+        };
+        self.test_hook("put.planned");
+        if let Err(e) = write_all_at(&file, data, offset) {
             // give back the space reserved for a block that never made it to disk
             let len = data.len() as i64;
             self.db.with(|c| {
@@ -1274,6 +1327,28 @@ impl Cache {
         Ok(())
     }
 
+    /// The catalog refused a new length: take back what was accounted and held in RAM for it,
+    /// leaving the entry as it is for `size`. Never fails for lack of space: it only gives back.
+    pub(crate) fn uncount(&self, node: NodeId, size: u64) -> Result<()> {
+        if self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && entry.volatile)
+        {
+            self.shrink_file(node, size)?;
+        }
+        self.db.tx(|c| {
+            let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
+                return Ok(());
+            };
+            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+            c.execute(
+                "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2",
+                (bytes as i64, node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Match RAM blocks to the accounted residency set. Newly resident blocks start at zero;
     /// blocks that were previously staged on disk are copied into RAM before a partial rewrite.
     fn sync_memory_blocks(
@@ -1357,24 +1432,57 @@ impl Cache {
             st.execute((node as i64, *b as i64))?;
         }
         drop(st);
+        self.reaccount_released(c, node, &e, size)
+    }
+
+    /// Re-account a dirty entry that gave blocks or length back. Giving back never needs room, so
+    /// neither the disk reserve nor a lowered limit can refuse it.
+    fn reaccount_released(
+        &self,
+        c: &Connection,
+        node: NodeId,
+        e: &CacheEntry,
+        size: u64,
+    ) -> Result<()> {
         let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
-        self.account(c, node, e.version, true, bytes)
+        if bytes > e.bytes {
+            return self.account(c, node, e.version, true, bytes);
+        }
+        c.execute(
+            "UPDATE cache_entries SET bytes = ?1, last_access = ?2 WHERE node = ?3",
+            (bytes as i64, now_ms(), node as i64),
+        )?;
+        Ok(())
     }
 
     /// The file got shorter: blocks starting at or after block `first_gone` are no longer
     /// resident (and their bytes are not wanted any more); re-account for length `size`.
     pub fn truncate_resident(&self, node: NodeId, first_gone: u64, size: u64) -> Result<()> {
-        self.db.tx(|c| {
-            c.execute(
-                "DELETE FROM dirty_blocks WHERE node = ?1 AND blk >= ?2",
-                (node as i64, first_gone as i64),
-            )?;
-            let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
-                return Ok(());
-            };
-            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
-            self.account(c, node, e.version, true, bytes)
-        })
+        self.db
+            .tx(|c| self.truncate_resident_tx(c, node, first_gone, size))
+    }
+
+    /// [`Cache::truncate_resident`] inside a caller's transaction. The published content below
+    /// the new end stays the base: nothing of it past `size` may come back.
+    pub(crate) fn truncate_resident_tx(
+        &self,
+        c: &Connection,
+        node: NodeId,
+        first_gone: u64,
+        size: u64,
+    ) -> Result<()> {
+        c.execute(
+            "DELETE FROM dirty_blocks WHERE node = ?1 AND blk >= ?2",
+            (node as i64, first_gone as i64),
+        )?;
+        c.execute(
+            "UPDATE cache_entries SET base_len = MIN(base_len, ?1) WHERE node = ?2",
+            (size as i64, node as i64),
+        )?;
+        let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
+            return Ok(());
+        };
+        self.reaccount_released(c, node, &e, size)
     }
 
     /// Dirty entries written by an older build had every byte of the file resident: turn them
@@ -1424,6 +1532,32 @@ impl Cache {
                     |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
                 )?;
                 if !deleted {
+                    // nothing was ever published: the node left behind is not an empty file
+                    c.execute(
+                        "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND version = 0 AND size > 0",
+                        [node],
+                    )?;
+                    // named for the user: a new file with bytes, or an edit of a sent one
+                    let mut path = String::new();
+                    let mut at = node;
+                    while let Some((parent, name)) = c
+                        .query_row(
+                            "SELECT parent, name FROM nodes
+                             WHERE id = ?1 AND parent IS NOT NULL AND (?2 > 0 OR size > 0 OR ?1 <> ?3)",
+                            (at, version, node),
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                    {
+                        path = format!("/{name}{path}");
+                        at = parent;
+                    }
+                    if !path.is_empty() {
+                        c.execute(
+                            "INSERT OR REPLACE INTO lost_files(node, path) VALUES (?1, ?2)",
+                            (node, path),
+                        )?;
+                    }
                     let size: i64 = c.query_row(
                         "SELECT COALESCE(SUM(len), 0) FROM parts
                          WHERE node = ?1 AND version = ?2 AND state = 'live'",
@@ -1456,11 +1590,9 @@ impl Cache {
         Ok(recovered)
     }
 
-    /// Persist RAM-only dirty blocks before a normal unmount or shutdown. Each cache file is
-    /// synced before its durable index flips `volatile` off, so a failure leaves the RAM copy
-    /// authoritative and safe to retry.
-    pub(crate) fn spill_volatile_entries_to_disk(&self) -> Result<u64> {
-        let nodes: Vec<NodeId> = self.db.with(|c| {
+    /// RAM-only dirty entries, which a normal unmount or shutdown has to persist.
+    pub(crate) fn volatile_dirty_nodes(&self) -> Result<Vec<NodeId>> {
+        self.db.with(|c| {
             let mut rows = c.prepare(
                 "SELECT e.node FROM cache_entries e JOIN nodes n ON n.id = e.node
                  WHERE e.dirty = 1 AND e.volatile = 1 AND n.deleted = 0 ORDER BY e.node",
@@ -1471,12 +1603,7 @@ impl Cache {
                 .into_iter()
                 .map(|node| node as u64)
                 .collect())
-        })?;
-        let mut spilled = 0;
-        for node in nodes {
-            spilled += self.spill_volatile_entry_to_disk(node)?;
-        }
-        Ok(spilled)
+        })
     }
 
     /// Persist one RAM-only dirty entry. The volume holds the node guard when callers may be
@@ -1519,6 +1646,7 @@ impl Cache {
         file.set_len(size)?;
         file.sync_all()?;
         self.fsyncs.fetch_add(1, Ordering::Relaxed);
+        self.test_hook("persist.copied");
         self.db.tx_durable(|c| {
             let changed = c.execute(
                 "UPDATE cache_entries SET volatile = 0, unsynced = 0
@@ -1541,9 +1669,9 @@ impl Cache {
         Ok(spilled)
     }
 
-    /// Fsync dirty entries already backed by disk and durably clear their unsynced marker.
-    pub(crate) fn sync_unsynced_dirty_files(&self) -> Result<()> {
-        let nodes: Vec<NodeId> = self.db.with(|c| {
+    /// Dirty entries backed by disk that hold bytes written since their last fsync.
+    pub(crate) fn unsynced_dirty_nodes(&self) -> Result<Vec<NodeId>> {
+        self.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT node FROM cache_entries
                  WHERE dirty = 1 AND volatile = 0 AND unsynced = 1 ORDER BY node",
@@ -1554,31 +1682,23 @@ impl Cache {
                 .into_iter()
                 .map(|node| node as u64)
                 .collect())
-        })?;
-        for node in nodes {
-            let file = self.open_read(node)?;
-            file.sync_all()?;
-            self.fsyncs.fetch_add(1, Ordering::Relaxed);
-        }
-        self.db.tx_durable(|c| {
-            c.execute(
-                "UPDATE cache_entries SET unsynced = 0
-                 WHERE dirty = 1 AND volatile = 0 AND unsynced = 1",
-                [],
-            )?;
-            Ok(())
         })
     }
 
-    /// Lower the length up to which the published content stays visible.
-    pub fn set_base_len(&self, node: NodeId, base_len: u64) -> Result<()> {
-        self.db.with(|c| {
-            c.execute(
-                "UPDATE cache_entries SET base_len = ?1 WHERE node = ?2 AND dirty = 1",
-                (base_len as i64, node as i64),
-            )?;
-            Ok(())
-        })
+    /// Fsync one such entry and durably clear its unsynced marker. The volume holds the node
+    /// guard, so no write can land between the two.
+    pub(crate) fn sync_unsynced_dirty_file(&self, node: NodeId) -> Result<()> {
+        if !self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && !entry.volatile && entry.unsynced)
+        {
+            return Ok(());
+        }
+        let file = self.open_read(node)?;
+        file.sync_all()?;
+        self.fsyncs.fetch_add(1, Ordering::Relaxed);
+        self.test_hook("persist.synced");
+        self.mark_synced(node)
     }
 
     /// Give the disk space of `[off, off + len)` of the node's file back. Best effort: the
@@ -1589,15 +1709,13 @@ impl Cache {
             && let Ok(Some(entry)) = self.entry(node)
             && entry.dirty
             && entry.volatile
+            // after a failed query nothing is known to be released: keep every block
+            && let Ok(resident) = self.resident_all(node)
         {
             let block_size = entry.res_block.max(1);
             // The volume holds this node's guard through punch, so this residency snapshot
             // stays valid while RAM reclamation runs. Query the DB before taking staging.
-            let resident: HashSet<_> = self
-                .resident_all(node)
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            let resident: HashSet<_> = resident.into_iter().collect();
             let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
             self.test_hook("punch.staging_locked");
             let first = off / block_size;
@@ -1825,6 +1943,41 @@ impl Cache {
         })
     }
 
+    /// A handle is writing this file: until the application closes it (or flushes), the content
+    /// is not known to be complete, and recovery must not upload it.
+    pub(crate) fn mark_open_write(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE cache_entries SET open_write = 1 WHERE node = ?1 AND open_write = 0",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn clear_open_write(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE cache_entries SET open_write = 0 WHERE node = ?1 AND open_write = 1",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn open_write(&self, node: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            let open: Option<bool> = c
+                .query_row(
+                    "SELECT open_write FROM cache_entries WHERE node = ?1 AND dirty = 1",
+                    [node as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(open.unwrap_or(false))
+        })
+    }
+
     pub(crate) fn write_pending(&self, node: NodeId) -> Result<bool> {
         self.db.with(|c| {
             let pending: Option<i64> = c
@@ -1890,10 +2043,17 @@ impl Cache {
         Ok(())
     }
 
-    /// Delete the file of an entry already forgotten by a committed transaction. If it cannot
-    /// be deleted it is moved to quarantine; a file left behind by a crash is quarantined as a
-    /// stray at the next open. Either way it is never read as the node's data again.
+    /// Drop the RAM blocks and delete the file of an entry already forgotten by a committed
+    /// transaction. If the file cannot be deleted it is moved to quarantine; a file left behind
+    /// by a crash is quarantined as a stray at the next open. Either way it is never read as the
+    /// node's data again.
     pub(crate) fn discard_file(&self, node: NodeId) -> Result<()> {
+        if let Some(staging) = &self.memory_staging {
+            staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_node(node);
+        }
         let name = self.file_name(node);
         match std::fs::remove_file(self.dir.join(&name)) {
             Err(e) if e.kind() != ErrorKind::NotFound && !self.quarantine(&name) => Err(e.into()),
@@ -1912,7 +2072,7 @@ impl Cache {
     ) -> Result<()> {
         let bytes: u64 = blocks.iter().map(|b| b.1).sum();
         c.execute(
-            "UPDATE cache_entries SET dirty = 0, unsynced = 0, write_pending = 0, version = ?1, bytes = ?2, last_access = ?3,
+            "UPDATE cache_entries SET dirty = 0, unsynced = 0, write_pending = 0, open_write = 0, version = ?1, bytes = ?2, last_access = ?3,
                  base_len = 0, res_block = 0, volatile = 0, base_mtime = 0 WHERE node = ?4",
             (version as i64, bytes as i64, now_ms(), node as i64),
         )?;

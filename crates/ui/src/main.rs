@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use telefs_ipc::pipe::default_pipe_name;
-    use telefs_ipc::protocol::{MAX_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB, WriteMode};
+    use telefs_ipc::protocol::WriteMode;
     use telefs_ui::{
         fonts,
         i18n::Lang,
@@ -61,7 +61,9 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                         "the per-user settings directory is unavailable",
                     )
                 })?;
-                std::fs::write(&args[1], prefs.load().write_buffer_mb.to_string())?;
+                // fails the installer's read instead of handing it another size to save
+                let prefs = prefs.try_load()?;
+                std::fs::write(&args[1], prefs.write_buffer_mb.to_string())?;
                 return Ok(());
             }
             "--get-effective-write-buffer-mb" => {
@@ -71,7 +73,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            "--set-installer-preferences" if args.len() == 3 || args.len() == 5 => {
+            "--set-installer-preferences" if args.len() == 3 || args.len() == 4 => {
                 let Some(language) = args[1].to_str().and_then(Lang::from_code) else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -96,7 +98,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                         "the per-user settings directory is unavailable",
                     )
                 })?;
-                if args.len() == 5 {
+                if args.len() == 4 {
                     let mode = match args[3].to_str() {
                         Some("save_ssd") => WriteMode::SaveSsd,
                         Some("safer_power_loss") => WriteMode::SaferPowerLoss,
@@ -108,24 +110,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                             .into());
                         }
                     };
-                    let buffer_limit_mb = args[4]
-                        .to_str()
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .filter(|mb| (MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(mb))
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!(
-                                    "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB"
-                                ),
-                            )
-                        })?;
-                    prefs.set_installer_preferences(
-                        language,
-                        start_with_windows,
-                        mode,
-                        buffer_limit_mb,
-                    )?;
+                    prefs.set_installer_preferences(language, start_with_windows, mode)?;
                 } else {
                     prefs.set_distribution_preferences(language, start_with_windows)?;
                 }
@@ -172,9 +157,14 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             fonts::install(&creation.egui_ctx);
+            creation
+                .egui_ctx
+                .add_plugin(telefs_ui::copy::CopySelected::new(
+                    telefs_ui::platform::copy_to_system_clipboard,
+                ));
             let platform = PlatformRuntime::new(creation.egui_ctx.clone(), instance)
                 .map_err(std::io::Error::other)?;
-            let prefs = platform.load_prefs();
+            let prefs = platform.load_prefs()?;
             let environment = platform.environment();
             let wake_context = creation.egui_ctx.clone();
             let backend = WorkerBackend::spawn(
@@ -186,6 +176,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64);
             let mut model = Model::new(prefs, environment, now, unix_now);
+            model.group_small_files = platform.group_small_files();
             model.set_window_visible(!background);
             Ok(Box::new(DesktopApp::new(
                 model,

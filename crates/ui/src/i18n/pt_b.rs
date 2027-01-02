@@ -1,20 +1,56 @@
 //! pt-BR translations, part 2 (settings, diagnostics, dialogs, forms, toasts, tray, first run).
 
 pub static PT_B: &[(&str, &str)] = &[
-    ("Settings", "Configurações"),
     (
-        "Choose how TeleFS starts and how the window looks and behaves.",
-        "Escolha como o TeleFS inicia e como a janela se parece e se comporta.",
+        "A release version is required.",
+        "A versão da publicação é obrigatória.",
     ),
+    ("Settings", "Configurações"),
+    ("Agent log lines", "Linhas do log do agente"),
     ("Appearance", "Aparência"),
     ("Theme", "Tema"),
     ("System", "Sistema"),
     ("Light", "Claro"),
     ("Dark", "Escuro"),
     ("Interface size", "Tamanho da interface"),
+    ("Software updates", "Atualizações do TeleFS"),
     (
-        "Windows display scaling is applied automatically; this slider adjusts the interface on top of it.",
-        "A escala de tela do Windows é aplicada sozinha; este controle ajusta a interface por cima dela.",
+        "Check for updates manually. TeleFS does not check in the background.",
+        "Verifique atualizações quando quiser. O TeleFS não procura em segundo plano.",
+    ),
+    ("Check for updates", "Verificar atualizações"),
+    ("Checking for updates…", "Verificando atualizações…"),
+    ("Current version: {}", "Versão atual: {}"),
+    (
+        "You're using the latest version.",
+        "Você está usando a versão mais recente.",
+    ),
+    ("Version {} is available.", "A versão {} está disponível."),
+    ("Release notes", "Notas da versão"),
+    ("Download and install", "Baixar e instalar"),
+    (
+        "Downloading and verifying the installer…",
+        "Baixando e verificando o instalador…",
+    ),
+    (
+        "Could not check for updates. Check your connection and try again.",
+        "Não foi possível verificar atualizações. Confira a conexão e tente de novo.",
+    ),
+    (
+        "Could not verify or download this installer. Check your connection and try again.",
+        "Não foi possível baixar ou verificar o instalador. Confira a conexão e tente de novo.",
+    ),
+    (
+        "The agent returned an update response that this window cannot use.",
+        "O agente enviou uma resposta de atualização que esta janela não reconhece.",
+    ),
+    (
+        "The prepared installer did not match the checked release.",
+        "O instalador preparado não corresponde à versão verificada.",
+    ),
+    (
+        "The agent returned an installer response that this window cannot use.",
+        "O agente enviou uma resposta de instalador que esta janela não reconhece.",
     ),
     ("Language", "Idioma"),
     ("English (US) · en-US", "English (US) · en-US"),
@@ -25,16 +61,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "Manter o TeleFS na área de notificação",
     ),
     (
-        "Closing the window hides it while transfers and mounts continue.",
-        "Fechar a janela só a esconde; as transferências e os drives montados continuam.",
-    ),
-    (
         "Start the agent when it is unavailable",
         "Iniciar o agente quando ele não estiver disponível",
-    ),
-    (
-        "The agent runs in the background and is not stopped when this window closes.",
-        "O agente roda em segundo plano e não para quando esta janela fecha.",
     ),
     (
         "Start TeleFS when I sign in to Windows",
@@ -43,10 +71,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "On by default. Turning it off removes every startup entry TeleFS uses.",
         "Ligado por padrão. Ao desligar, o TeleFS remove todas as entradas de inicialização que usa.",
-    ),
-    (
-        "On by default. Choose whether TeleFS starts for this Windows user at sign-in; turning it off removes every startup entry TeleFS uses.",
-        "Ativado por padrão. Escolha se o TeleFS deve iniciar quando este usuário do Windows entrar; desativar essa opção remove todas as entradas de inicialização do TeleFS.",
     ),
     (
         "Drive cache and encryption",
@@ -68,10 +92,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("WinFsp ready", "WinFsp pronto"),
     ("WinFsp not found", "WinFsp não encontrado"),
-    (
-        "Install the required driver before mounting a drive.",
-        "Instale o driver necessário antes de montar um drive.",
-    ),
     ("Download WinFsp", "Baixar o WinFsp"),
     (
         "Checking whether the required driver is installed…",
@@ -79,16 +99,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Check now", "Verificar agora"),
     ("Account", "Conta"),
-    (
-        "Sign out removes this agent's authenticated Telegram session. It does not remove drive contents or remote messages.",
-        "Sair da conta remove a sessão do Telegram deste agente. Não apaga o conteúdo dos drives nem as mensagens remotas.",
-    ),
     ("Stop agent…", "Parar o agente…"),
     ("Diagnostics", "Diagnóstico"),
-    (
-        "Check local components and copy a redacted agent log when you need support.",
-        "Confira os componentes locais e copie um log do agente, sem segredos, quando precisar de suporte.",
-    ),
     ("System status", "Estado do sistema"),
     ("Waiting for agent", "Esperando o agente"),
     ("Agent", "Agente"),
@@ -102,17 +114,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "Written for the read cache (estimate)",
         "Gravado para o cache de leitura (estimativa)",
     ),
-    (
-        "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
-        "Estimativa do que o TeleFS pediu ao Windows para gravar nos envios e no cache de leitura. Não mede o desgaste real do SSD.",
-    ),
     ("{} of {} drives", "{} de {} drives"),
     ("{} · protocol {}", "{} · protocolo {}"),
     ("WinFsp", "WinFsp"),
     ("Installed", "Instalado"),
     ("Missing", "Ausente"),
     ("Not checked", "Não verificado"),
-    ("Refresh system checks", "Atualizar as verificações"),
     (
         "Open WinFsp download page",
         "Abrir a página de download do WinFsp",
@@ -147,13 +154,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
     ),
     (
-        "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
-        "O agente devolve no máximo 200 linhas recentes. Os segredos são ocultados pelo agente antes de chegarem a esta janela.",
+        "the log files could not be cleared",
+        "n\u{00e3}o foi poss\u{00ed}vel apagar os arquivos de log",
     ),
-    (
-        "No log lines loaded. Select Refresh to request diagnostics from the agent.",
-        "Nenhuma linha de log carregada. Use Atualizar para pedir o diagnóstico ao agente.",
-    ),
+    ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
     (
         "Remove {} from this computer?",
@@ -161,7 +165,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     (
         "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.",
-        "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
+        "Só este computador é afetado: o drive sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o drive de novo.",
     ),
     ("Clear cache", "Limpar cache"),
     ("Clear the cache of {}?", "Limpar o cache de {}?"),
@@ -169,22 +173,18 @@ pub static PT_B: &[(&str, &str)] = &[
         "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.",
         "Os arquivos que já estão no Telegram saem deste computador e são baixados de novo quando abertos. Os arquivos que ainda vão subir ficam guardados.",
     ),
-    (
-        "Frees the files kept for reading. Files still waiting to upload are kept.",
-        "Libera os arquivos guardados para leitura. Os arquivos que ainda vão subir ficam guardados.",
-    ),
     ("Freed {}", "Liberado {}"),
     (
         "files are still waiting to upload; mount the drive and let them finish first",
-        "Ainda há arquivos esperando para subir. Monte o disco e deixe terminar primeiro.",
+        "Ainda há arquivos esperando para subir. Monte o drive e deixe terminar primeiro.",
     ),
     (
         "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
-        "A lista mais recente de arquivos do disco ainda não está salva no Telegram. Monte o disco e salve um snapshot primeiro.",
+        "A lista mais recente de arquivos do drive ainda não está salva no Telegram. Monte o drive e salve um snapshot primeiro.",
     ),
     (
         "mount the drive first to clear its cache",
-        "Monte o disco primeiro para limpar o cache dele.",
+        "Monte o drive primeiro para limpar o cache dele.",
     ),
     (
         "Mount {} before clearing its cache.",
@@ -195,21 +195,9 @@ pub static PT_B: &[(&str, &str)] = &[
         "Choose the maximum local staging cache for this drive.",
         "Escolha o tamanho máximo do cache local deste drive.",
     ),
-    (
-        "Dirty data waiting for remote confirmation is never evicted silently.",
-        "Dados que aguardam confirmação remota nunca são descartados em silêncio.",
-    ),
     ("Save cache limit", "Salvar o limite do cache"),
-    (
-        "Enter the password for this drive's encryption key.",
-        "Digite a senha da chave de criptografia deste drive.",
-    ),
     ("Drive password", "Senha do drive"),
     ("Unlock drive", "Desbloquear o drive"),
-    (
-        "Protect new uploaded blocks with an encryption key derived from your password.",
-        "Proteja os novos blocos enviados com uma chave de criptografia derivada da sua senha.",
-    ),
     ("Keep this password safe", "Guarde bem esta senha"),
     (
         "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.",
@@ -227,39 +215,46 @@ pub static PT_B: &[(&str, &str)] = &[
         "New uploads will no longer be encrypted. Existing encrypted blocks remain encrypted and are not rewritten.",
         "Os novos envios deixam de ser criptografados. Os blocos já criptografados continuam assim e não são reescritos.",
     ),
-    (
-        "Change the password that unlocks this drive's encryption key.",
-        "Troque a senha que desbloqueia a chave de criptografia deste drive.",
-    ),
     ("Current password", "Senha atual"),
     ("New password", "Nova senha"),
     ("Confirm new password", "Confirmar a nova senha"),
     (
-        "Restore the newest remote catalog snapshot into {}?",
-        "Restaurar em {} o instantâneo de catálogo remoto mais recente?",
+        "Restore the latest backup of {}?",
+        "Restaurar o backup mais recente de {}?",
     ),
     (
-        "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.",
-        "O drive precisa estar parado. Isto substitui o estado local do catálogo; arquivos locais não confirmados ficam guardados para recuperação.",
+        "This replaces the saved file list on this PC. Files waiting to upload are kept for recovery.",
+        "Isto substitui a lista de arquivos salva neste PC. Os arquivos que ainda vão ser enviados ficam guardados para recuperação.",
     ),
     ("Retry restore", "Tentar restaurar de novo"),
-    ("Restore catalog", "Restaurar o catálogo"),
+    ("Restore backup", "Restaurar o backup"),
+    ("Restore from a backup?", "Restaurar de um backup?"),
     (
-        "Route files inside one top-level folder to a Telegram channel you can access.",
-        "Direcione os arquivos de uma pasta de primeiro nível para um canal do Telegram que você acessa.",
+        "To restore the latest backup, {} must be unmounted first.",
+        "Para restaurar o backup mais recente, {} precisa ser desmontado primeiro.",
+    ),
+    ("Unmount before restore?", "Desmontar antes de restaurar?"),
+    ("Unmount drive", "Desmontar drive"),
+    (
+        "{} is unmounted. Review the restore details to continue.",
+        "{} está desmontado. Confira os detalhes da restauração para continuar.",
     ),
     (
-        "Top-level folder path",
-        "Caminho da pasta de primeiro nível",
+        "Unlock {} before restoring its backup.",
+        "Desbloqueie {} antes de restaurar o backup.",
+    ),
+    (
+        "Fix the issue with {} before restoring its backup.",
+        "Resolva o problema de {} antes de restaurar o backup.",
+    ),
+    (
+        "Folder to send to another channel",
+        "Pasta para enviar a outro canal",
     ),
     ("Unavailable channel {}", "Canal indisponível {}"),
     ("Drive primary channel", "Canal principal do drive"),
     ("Upload channel", "Canal de envio"),
-    (
-        "Only broadcast channels are accepted. Choosing the primary channel removes this extra route.",
-        "Só canais de transmissão são aceitos. Escolher o canal principal remove esta rota extra.",
-    ),
-    ("Save route", "Salvar a rota"),
+    ("Save destination", "Salvar destino"),
     (
         "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.",
         "Sair do Telegram neste agente? Você precisará entrar de novo antes de montar drives.",
@@ -284,15 +279,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "Fechar esta janela mantém o TeleFS na área de notificação. O agente e as transferências continuam.",
     ),
     ("Hide window", "Esconder a janela"),
-    (
-        "Create a new volume with its own private Telegram storage channel.",
-        "Crie um novo volume com seu próprio canal privado de armazenamento no Telegram.",
-    ),
     ("Drive name", "Nome do drive"),
-    (
-        "Drive names may use up to {} UTF-8 bytes.",
-        "Nomes de drive podem ter até {} bytes em UTF-8.",
-    ),
     ("Explorer label", "Nome no Explorer"),
     ("Mount location", "Onde montar"),
     ("Drive letter", "Letra de unidade"),
@@ -301,10 +288,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "No unused drive letters were found. Choose an empty folder instead.",
         "Nenhuma letra de unidade livre foi encontrada. Escolha uma pasta vazia.",
-    ),
-    (
-        "Letters currently in use are excluded from this list.",
-        "As letras em uso ficam fora desta lista.",
     ),
     (
         "{}: is already in use by another drive or device, so {}: is suggested instead.",
@@ -347,8 +330,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "A montagem automática está desligada. Depois de cada reinício o drive fica desconectado até você montá-lo na mão.",
     ),
     (
-        "Advanced: use an existing marked channel",
-        "Avançado: usar um canal marcado já existente",
+        "Use an existing marked channel",
+        "Usar um canal marcado já existente",
     ),
     ("Channel ID", "ID do canal"),
     ("Create drive", "Criar o drive"),
@@ -359,8 +342,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Restore catalog?", "Restaurar o catálogo?"),
     (
-        "Route a folder to a channel",
-        "Direcionar uma pasta para um canal",
+        "Choose a channel for a folder",
+        "Escolher um canal para uma pasta",
     ),
     ("Sign out?", "Sair da conta?"),
     ("Stop the agent?", "Parar o agente?"),
@@ -371,6 +354,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Cancel", "Cancelar"),
     ("Working…", "Trabalhando…"),
     ("Dismiss notification", "Dispensar o aviso"),
+    ("Dismiss", "Dispensar"),
     ("{} pending", "{} pendentes"),
     (
         "{} pending · {} dirty cache data",
@@ -381,18 +365,14 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Welcome to TeleFS", "Bem-vindo ao TeleFS"),
     ("Choose your language", "Escolha o idioma"),
     (
-        "You can change this later in Settings.",
-        "Você pode mudar isso depois em Configurações.",
-    ),
-    (
-        "TeleFS starts with Windows by default, so your drives are ready when you sign in.",
-        "O TeleFS inicia com o Windows por padrão, para seus drives estarem prontos quando você entrar.",
-    ),
-    (
         "Don't start with Windows",
         "Não quero iniciar com o Windows",
     ),
     ("Start with Windows", "Iniciar com o Windows"),
+    ("Sign in to Telegram", "Entre no Telegram"),
+    ("Step {} of 4: {} · {}", "Etapa {} de 4: {} · {}"),
+    ("Completed", "Concluída"),
+    ("Next", "Próxima"),
     (
         "TeleFS will start with Windows.",
         "O TeleFS vai iniciar com o Windows.",
@@ -404,10 +384,6 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "Starting with Windows is still on: {}",
         "A inicialização com o Windows continua ligada: {}",
-    ),
-    (
-        "Starting with Windows is off. TeleFS will not turn it on again by itself.",
-        "A inicialização com o Windows está desligada. O TeleFS não vai ligá-la de novo sozinho.",
     ),
     ("Get started", "Começar"),
     (
@@ -479,6 +455,14 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Unmount {}", "Desmontar {}"),
     ("Mount {}", "Montar {}"),
     ("Unlock {}\u{2026}", "Desbloquear {}\u{2026}"),
+    (
+        "Remember the password on this PC",
+        "Lembrar a senha neste PC",
+    ),
+    (
+        "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
+        "Quem usar esta conta do Windows poderá abrir o drive. A senha é salva na próxima vez que você desbloquear.",
+    ),
     ("Quit TeleFS", "Sair do TeleFS"),
     (
         "Enter the code Telegram sent you.",
@@ -504,8 +488,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "O intervalo dos instantâneos precisa ficar entre 5 minutos e 24 horas.",
     ),
     (
-        "Log into Telegram before changing folder routes.",
-        "Entre no Telegram antes de mudar as rotas de pastas.",
+        "Log into Telegram before changing folder destinations.",
+        "Entre no Telegram antes de mudar os destinos de pastas.",
     ),
     ("Could not {}: {}", "Não foi possível {}: {}"),
     (
@@ -514,7 +498,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Unmount {} before {}.", "Desmonte {} antes de {}."),
     ("removing it", "removê-lo"),
-    ("changing encryption", "mudar a criptografia"),
     ("restoring its catalog", "restaurar o catálogo"),
     (
         "{} is ready. Mount it to use it.",
@@ -530,12 +513,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "Agenda dos instantâneos definida para {}.",
     ),
     (
-        "Catalog of {} saved to Telegram ({}).",
-        "Catálogo de {} salvo no Telegram ({}).",
+        "Automatic backup frequency set to {}.",
+        "Frequência do backup automático definida para {}.",
     ),
     (
-        "{} was restored from its latest snapshot.",
-        "{} foi restaurado a partir do último instantâneo.",
+        "{} was restored from its latest backup.",
+        "{} foi restaurado a partir do último backup.",
     ),
     (
         "The result of restoring {} is unknown. Check the drive before trying again.",
@@ -708,7 +691,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "Could not query the scheduled task {}",
         "Não foi possível consultar a tarefa agendada {}",
     ),
-    ("Snapshot failed: {}", "Falha ao criar o instantâneo: {}"),
+    ("Backup failed: {}", "Falha no backup: {}"),
     ("QR sign-in failed: {}", "Falha no login por QR: {}"),
     (
         "Remote snapshot head {} changed; the local catalog was kept as a conflict copy at {}",
@@ -842,6 +825,19 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("agent is shutting down", "O agente está sendo encerrado"),
     (
+        "the drive is partly unmounted; unmount again, mount it, then turn sync on",
+        "O drive está parcialmente desmontado; desmonte novamente, monte-o e então ative a sincronização",
+    ),
+    ("Partly unmounted", "Parcialmente desmontado"),
+    (
+        "Everything is uploaded. Unmount this drive again to finish.",
+        "Tudo foi enviado. Desmonte este drive novamente para concluir.",
+    ),
+    (
+        "Syncing and backups are stopped. Unmount this drive again to finish, then mount it.",
+        "Sincronização e backups estão parados. Desmonte este drive novamente para concluir e depois monte-o.",
+    ),
+    (
         "a drive is still unmounting; retry shutdown after it finishes",
         "Um drive ainda está sendo desmontado; tente encerrar novamente depois que terminar",
     ),
@@ -878,13 +874,45 @@ pub static PT_B: &[(&str, &str)] = &[
         "an import needs a source path and a destination starting with /",
         "A importação precisa de um caminho de origem e um destino iniciado por /",
     ),
-    ("Enable read cache", "Ativar cache de leitura"),
-    ("Local cache size", "Tamanho do cache local"),
+    ("Use cache", "Usar cache"),
     (
-        "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.",
-        "O cache guarda no disco os arquivos que você já abriu, para não baixar de novo. Ele só cresce conforme você abre arquivos, até esse tamanho. Ele grava no disco: para poupar um SSD, escolha uma pasta num HD ou desligue o cache de leitura em \"Configurar o cache\" do disco.",
+        "Without the cache, opening files, even frequent ones, is slower.",
+        "Sem o cache, abrir arquivos, mesmo os usados com frequência, fica mais lento.",
     ),
+    (
+        "Cache for opening files (on disk)",
+        "Cache para abrir arquivos (no disco)",
+    ),
+    (
+        "Not the RAM used to copy files to the drive.",
+        "Não é a memória RAM usada para copiar arquivos para o drive.",
+    ),
+    ("Written to SSD", "Gravado no SSD"),
+    ("Hours", "Horas"),
+    ("Day", "Dia"),
+    ("Week", "Semana"),
+    ("Days", "Dias"),
+    ("Weeks", "Semanas"),
     ("Cache folder", "Pasta do cache"),
+    ("Every so often", "De tempos em tempos"),
+    ("Once a day at a set time", "Uma vez por dia em um horário"),
+    ("Hour", "Hora"),
+    ("Minute", "Minuto"),
+    ("daily at {}", "todo dia às {}"),
+    (
+        "the sync time must be within one day",
+        "o horário da sincronização precisa estar dentro de um dia",
+    ),
+    ("Use a size limit", "Usar um limite de tamanho"),
+    ("Don't use a size limit", "Não usar limite de tamanho"),
+    (
+        "Remove from cache what has not been opened in",
+        "Tirar do cache o que não é aberto há",
+    ),
+    ("days", "dias"),
+    ("weeks", "semanas"),
+    ("months", "meses"),
+    ("{} used, no size limit", "{} em uso, sem limite de tamanho"),
     ("English (US)", "English (US)"),
     ("Português (Brasil)", "Português (Brasil)"),
     (
@@ -904,63 +932,34 @@ pub static PT_B: &[(&str, &str)] = &[
         "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
     ),
     (
-        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
-        "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.",
+        "Above 20% of this PC's memory: the computer may get slow or freeze.",
+        "Acima de 20% da memória deste PC: o computador pode ficar lento ou travar.",
     ),
+    ("RAM buffer for this drive", "Memória de cópia deste drive"),
+    ("Automatic ({} MB)", "Automático ({} MB)"),
     ("Safer if power fails", "Mais seguro contra queda de luz"),
-    (
-        "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
-        "As alterações vão primeiro para o disco e gastam mais o SSD. Após um desligamento repentino, talvez você precise manter ou refazer a cópia.",
-    ),
-    (
-        "Uses up to 1 MB of memory per active upload.",
-        "Usa até 1 MB de memória por envio ativo.",
-    ),
-    (
-        "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
-        "Vale quando você montar o drive novamente. Envios pendentes mantêm o modo atual.",
-    ),
     ("RAM buffer limit", "Limite de memória"),
-    (
-        "This uses {} GB of memory. If the computer gets slow, pick a smaller limit.",
-        "Isso usa {} GB de memória. Se o computador ficar lento, escolha um limite menor.",
-    ),
-    (
-        "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)",
-        "Usuários com HD podem usar: não gasta a vida útil do disco, o único problema possível seria a lentidão :)",
-    ),
     (
         "The write-mode setting applies the next time a drive is mounted.",
         "A configuração do modo de gravação vale na próxima vez que o drive for montado.",
     ),
     (
-        "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
-        "Defina o cache de leitura, o tamanho e o local de cada drive, além da criptografia, nas configurações do drive.",
-    ),
-    (
         "Add a drive to configure its read cache, cache location and encryption key.",
         "Adicione um drive para configurar o cache de leitura, o local do cache e a chave de criptografia.",
     ),
+    ("Save settings", "Salvar configurações"),
+    ("Thumbnail and icon cache", "Cache de miniaturas e ícones"),
     (
-        "Choose the maximum local cache size for this drive.",
-        "Escolha o tamanho máximo do cache local deste drive.",
-    ),
-    ("Save cache settings", "Salvar configurações do cache"),
-    (
-        "Each drive keeps its cache in a separate subfolder here.",
-        "Cada drive guarda o próprio cache em uma subpasta separada deste local.",
+        "The thumbnail cache can use at most 10 GB.",
+        "O cache de miniaturas pode usar no máximo 10 GB.",
     ),
     (
-        "Leave blank to use this drive's default cache folder.",
-        "Deixe em branco para usar a pasta de cache padrão deste drive.",
+        "Drive size shown by Windows",
+        "Tamanho do drive exibido pelo Windows",
     ),
     (
-        "The drive must be unmounted before changing read-cache settings.",
-        "Desmonte o drive antes de alterar as configurações do cache de leitura.",
-    ),
-    (
-        "The cache settings apply the next time the drive is mounted.",
-        "As configurações do cache serão aplicadas quando o drive for montado novamente.",
+        "The drive size must be between 1 GB and 8 PB.",
+        "O tamanho do drive deve ficar entre 1 GB e 8 PB.",
     ),
     (
         "Use a full path for the cache folder.",
@@ -971,12 +970,328 @@ pub static PT_B: &[(&str, &str)] = &[
         "O local do cache precisa ser uma pasta.",
     ),
     (
-        "Unmount the drive before changing read-cache settings.",
-        "Desmonte o drive antes de alterar as configurações do cache de leitura.",
-    ),
-    (
         "The cache has unconfirmed data. Let uploads finish before changing its location.",
         "O cache contém dados sem confirmação remota. Aguarde o envio terminar antes de mudar o local.",
     ),
     ("cache folder is empty", "a pasta do cache está vazia"),
+    (
+        "The sync setting of this drive is damaged. Turn sync off here, then you can turn it on again.",
+        "A configuração de sincronização deste drive está danificada. Desligue a sincronização aqui; depois você pode ligá-la de novo.",
+    ),
+    (
+        "Keep this drive in step with my other PCs",
+        "Manter este drive em sincronia com meus outros PCs",
+    ),
+    (
+        "Turn it on here first, then on the other PC.",
+        "Ligue primeiro aqui e depois no outro PC.",
+    ),
+    ("Up to date", "Em dia"),
+    ("Uploads are paused", "Os envios estão pausados"),
+    (
+        "Checking for changes from other PCs…",
+        "Verificando alterações de outros PCs…",
+    ),
+    (
+        "Could not check changes from other PCs",
+        "Não foi possível verificar alterações de outros PCs",
+    ),
+    ("Changes still to send: {}", "Alterações a enviar: {}"),
+    (
+        "Files waiting to upload: {}",
+        "Arquivos aguardando envio: {}",
+    ),
+    (
+        "Conflicting copies to review: {}",
+        "Cópias em conflito para revisar: {}",
+    ),
+    ("Remove {}", "Remover {}"),
+    ("Remove {} for good", "Remover {} de vez"),
+    ("Keep it", "Manter"),
+    (
+        "Only for a PC that will not come back: files it has not caught up with may stop opening there.",
+        "Só para um PC que não vai voltar: arquivos que ele ainda não recebeu podem parar de abrir lá.",
+    ),
+    (
+        "Telegram did not finish listing this chat; the previous folder was kept",
+        "O Telegram não terminou de listar esta conversa; a pasta anterior foi mantida",
+    ),
+    (
+        "the wait for Telegram was cancelled",
+        "a espera pelo Telegram foi cancelada",
+    ),
+    (
+        "the drive is busy sending files; try again later",
+        "o drive está ocupado enviando arquivos; tente novamente mais tarde",
+    ),
+    (
+        "remote snapshot changed during publication",
+        "o instantâneo remoto mudou durante a publicação",
+    ),
+    (
+        "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files",
+        "backup adiado até as alterações deste PC serem enviadas e informadas aos outros PCs; confira em Envios se há arquivos pausados ou com falha",
+    ),
+    (
+        "published snapshot head is missing",
+        "o cabeçalho do instantâneo publicado não foi encontrado",
+    ),
+    (
+        "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.",
+        "As alterações ainda não enviadas existem somente na memória. Mantenha o TeleFS aberto até o envio terminar e tente desmontar de novo.",
+    ),
+    (
+        "authentication request cancelled by logout or shutdown",
+        "a autenticação foi cancelada pela saída da conta ou pelo encerramento",
+    ),
+    (
+        "TeleFS is signing out or closing",
+        "O TeleFS está saindo da conta ou encerrando",
+    ),
+    (
+        "this chat is not imported",
+        "esta conversa não está importada",
+    ),
+    (
+        "a sync message is still being sent; try disabling sync again",
+        "uma mensagem de sincronização ainda está sendo enviada; tente desativar a sincronização de novo",
+    ),
+    (
+        "Paused or failed uploads exist only in memory. Resume or cancel the paused ones and copy failed files elsewhere, then retry unmount.",
+        "Há envios pausados ou com falha que existem somente na memória. Retome ou cancele os pausados, copie os arquivos com falha para outro lugar e tente desmontar de novo.",
+    ),
+    (
+        "the local drive data is incomplete; its registration and files were kept",
+        "os dados locais do drive estão incompletos; o cadastro e os arquivos foram mantidos",
+    ),
+    (
+        "Checking for updates took too long. Try again.",
+        "A verificação de atualizações demorou demais. Tente novamente.",
+    ),
+    (
+        "Preparing the update took too long. Try again.",
+        "A preparação da atualização demorou demais. Tente novamente.",
+    ),
+    (
+        "The selected upload has changed; refresh the upload list before cancelling.",
+        "O envio selecionado mudou; atualize a lista de envios antes de cancelar.",
+    ),
+    (
+        "The selected upload has changed or finished; refresh the upload list.",
+        "O envio selecionado mudou ou terminou; atualize a lista de envios.",
+    ),
+    (
+        "mount the drive before turning this on",
+        "monte o drive antes de ligar esta opção",
+    ),
+    (
+        "no free folder name for the channel",
+        "não há nome de pasta livre para o canal",
+    ),
+    (
+        "the drive has an invalid folder name",
+        "o drive tem um nome de pasta inválido",
+    ),
+    (
+        "the cache folder is not a safe place to delete from",
+        "não é seguro apagar arquivos da pasta do cache",
+    ),
+    ("mount failed: {}", "Falha ao montar: {}"),
+    (
+        "cannot inspect the mount folder {}",
+        "não foi possível examinar a pasta de montagem {}",
+    ),
+    (
+        "the mount point {} is a file, not a folder",
+        "o ponto de montagem {} é um arquivo, não uma pasta",
+    ),
+    (
+        "the mount point {} is a link to another place; choose an empty folder",
+        "o ponto de montagem {} é um atalho para outro lugar; escolha uma pasta vazia",
+    ),
+    (
+        "cannot remove the old link in the mount folder {}",
+        "não foi possível remover o atalho antigo da pasta de montagem {}",
+    ),
+    (
+        "the mount folder {} is not empty; choose an empty folder",
+        "a pasta de montagem {} não está vazia; escolha uma pasta vazia",
+    ),
+    (
+        "the drive is not upgraded yet; free disk space and restart TeleFS to remove it",
+        "o drive ainda não foi atualizado; libere espaço em disco e reinicie o TeleFS para removê-lo",
+    ),
+    (
+        "the drive is not upgraded yet: free disk space and restart TeleFS",
+        "o drive ainda não foi atualizado: libere espaço em disco e reinicie o TeleFS",
+    ),
+    (
+        "copy your files with the older TeleFS version, delete this folder, then remove the drive: {}",
+        "copie seus arquivos com a versão antiga do TeleFS, apague esta pasta e depois remova o drive: {}",
+    ),
+    (
+        "the drive could not be upgraded, nothing was changed: {}",
+        "não foi possível atualizar o drive, nada foi alterado: {}",
+    ),
+    (
+        "an older TeleFS version added files after the upgrade; they are not shown here and stay in {}",
+        "uma versão antiga do TeleFS adicionou arquivos depois da atualização; eles não aparecem aqui e continuam em {}",
+    ),
+    (
+        "catalog restore needs recovery before mounting: {}",
+        "A restauração do catálogo precisa ser recuperada antes de montar: {}",
+    ),
+    (
+        "could not install the remote catalog: {}",
+        "Não foi possível instalar o catálogo remoto: {}",
+    ),
+    (
+        "could not install the restored catalog (the current one is kept): {}",
+        "Não foi possível instalar o catálogo restaurado (o atual foi mantido): {}",
+    ),
+    (
+        "Could not refresh imported chat {}",
+        "Não foi possível atualizar a conversa importada {}",
+    ),
+    (
+        "a drive is still unmounting; retry sign-out after it finishes",
+        "Um drive ainda está sendo desmontado; tente sair da conta de novo quando terminar",
+    ),
+    (
+        "could not delete the local files of the removed drive: {}",
+        "Não foi possível apagar os arquivos locais do drive removido: {}",
+    ),
+    ("Cancel all", "Cancelar tudo"),
+    ("Package {} of {}", "Pacote {} de {}"),
+    ("{} of {} files sent", "{} de {} arquivos enviados"),
+    ("Windows is still copying", "O Windows ainda está copiando"),
+    ("Sent since the start", "Enviado desde o início"),
+    ("{} \u{b7} now", "{} \u{b7} agora"),
+    ("{} \u{b7} {} s ago", "{} \u{b7} há {} s"),
+    ("{} \u{b7} {} min {} s ago", "{} \u{b7} há {} min {} s"),
+    (
+        "Received from Windows: {} files · {}",
+        "Recebido do Windows: {} arquivos · {}",
+    ),
+    ("Sent: {} files · {}", "Enviado: {} arquivos · {}"),
+    ("All packages", "Todos os pacotes"),
+    ("Previous package", "Pacote anterior"),
+    ("Next package", "Próximo pacote"),
+    ("Package {}", "Pacote {}"),
+    (
+        "1 package so far · Windows is still copying",
+        "1 pacote até agora · o Windows ainda está copiando",
+    ),
+    (
+        "{} packages so far · Windows is still copying",
+        "{} pacotes até agora · o Windows ainda está copiando",
+    ),
+    (
+        "{} files sent, {} waiting so far",
+        "{} arquivos enviados, {} na fila até agora",
+    ),
+    ("Previous", "Anterior"),
+    ("Cancel all uploads?", "Cancelar todos os envios?"),
+    ("Cancel all uploads", "Cancelar todos os envios"),
+    ("Keep uploading", "Continuar enviando"),
+    ("Files to cancel: {}", "Arquivos a cancelar: {}"),
+    (
+        "What was not sent leaves the drive. Files already sent stay.",
+        "O que não foi enviado sai do drive. Os arquivos já enviados ficam.",
+    ),
+    ("Copy", "Copiar"),
+    (
+        "The cache is full of files that are not uploaded yet. Let uploads finish, then try again.",
+        "O cache está cheio de arquivos que ainda não foram enviados. Espere os envios terminarem e tente de novo.",
+    ),
+    (
+        "This PC's disk is full. Free some space and try again.",
+        "O disco deste PC está cheio. Libere espaço e tente de novo.",
+    ),
+    (
+        "TeleFS could not read or write a file on this PC: {}",
+        "O TeleFS não conseguiu ler ou gravar um arquivo neste PC: {}",
+    ),
+    (
+        "TeleFS could not read or save the drive's file list: {}",
+        "O TeleFS não conseguiu ler ou salvar a lista de arquivos do drive: {}",
+    ),
+    (
+        "Could not reach Telegram. Check the connection and try again.",
+        "Não foi possível falar com o Telegram. Verifique a conexão e tente de novo.",
+    ),
+    (
+        "The copy of this file on this PC is damaged: {}",
+        "A cópia deste arquivo neste PC está danificada: {}",
+    ),
+    ("Failed: {}", "Com falha: {}"),
+    (
+        "Telegram asked to wait {} before trying again.",
+        "O Telegram pediu para esperar {} antes de tentar de novo.",
+    ),
+    (
+        "transient storage error: flood wait of ",
+        "erro temporário do Telegram: espera pedida de ",
+    ),
+    (
+        "Telegram refused the operation: {}",
+        "O Telegram recusou a operação: {}",
+    ),
+    // As the drive engine words them; `engine_message` explains them.
+    (
+        "cache is full of unconfirmed data",
+        "o cache está cheio de dados não confirmados",
+    ),
+    ("i/o error: ", "erro de leitura ou gravação: "),
+    ("database error: ", "erro no banco de dados: "),
+    ("transient storage error: ", "erro temporário do Telegram: "),
+    ("permanent storage error: ", "erro do Telegram: "),
+    (
+        "integrity check failed: ",
+        "falha na verificação de integridade: ",
+    ),
+    ("Clear logs", "Limpar logs"),
+    (
+        "nothing was chosen to import",
+        "nada foi escolhido para importar",
+    ),
+    ("What to bring", "O que trazer"),
+    ("Photos", "Fotos"),
+    ("Videos", "Vídeos"),
+    ("Other files", "Outros arquivos"),
+    ("From:", "A partir de:"),
+    ("Always", "Sempre"),
+    ("Last 30 days", "Últimos 30 dias"),
+    ("Last year", "Último ano"),
+    ("A date", "Uma data"),
+    ("Date", "Data"),
+    ("yyyy-mm-dd", "dd/mm/aaaa"),
+    ("Drive settings saved.", "Configurações do drive salvas."),
+    (
+        "Delete these files and turn encryption off",
+        "Apagar esses arquivos e desativar a criptografia",
+    ),
+    (
+        "Files encrypted with this key: {}. Only this key can open them; delete them to turn encryption off.",
+        "Arquivos criptografados com esta chave: {}. Só esta chave abre esses arquivos; apague-os para desativar a criptografia.",
+    ),
+    (
+        "Uploads are still running from memory; change this after they finish.",
+        "Ainda há envios saindo da memória; mude isto depois que terminarem.",
+    ),
+    (
+        "{} files are only in memory. Wait for TeleFS to upload them.",
+        "{} arquivos estão só na memória. Espere o TeleFS enviá-los.",
+    ),
+    (
+        "{} files are only in memory and are lost if the PC shuts down. Wait for the upload to finish.",
+        "{} arquivos estão só na memória e serão perdidos se o PC desligar. Espere o envio terminar.",
+    ),
+    ("Copy these files again", "Copie estes arquivos novamente"),
+    (
+        "{}: {} files were only in memory when TeleFS stopped.",
+        "{}: {} arquivos estavam só na memória quando o TeleFS parou.",
+    ),
+    ("and {} more", "e mais {}"),
+    ("ask Windows to wait", "pedir ao Windows para esperar"),
 ];

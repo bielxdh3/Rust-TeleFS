@@ -11,6 +11,65 @@ fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
 }
 
+/// Regression: every refresh rewrote every entry of an imported chat, holding the catalog's
+/// writer for as long as that took.
+#[test]
+fn applying_an_unchanged_remote_tree_writes_nothing() {
+    let (_d, cat, db) = setup();
+    let files = [RemoteViewFile {
+        path: "Documents/a.pdf".into(),
+        size: 3,
+        remote: RemoteRef("r1".into()),
+    }];
+    let apply = || {
+        cat.replace_readonly_remote_tree("/Channels/c", &["Documents".into()], &files)
+            .unwrap();
+    };
+    let changes = || {
+        db.with(|c| Ok(c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?))
+            .unwrap()
+    };
+    apply();
+    let before = changes();
+    apply();
+    assert_eq!(changes(), before);
+}
+
+/// Regression: Explorer asks this for every entry it lists, and waited behind a refresh.
+#[test]
+fn a_remote_view_is_recognised_while_a_write_is_in_progress() {
+    let (_d, cat, db) = setup();
+    cat.replace_readonly_remote_tree("/Channels/c", &[], &[])
+        .unwrap();
+    let node = cat
+        .lookup(cat.lookup(ROOT_ID, "Channels").unwrap().id, "c")
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    db.tx(|_| {
+        let cat = cat.clone();
+        std::thread::spawn(move || tx.send(cat.in_remote_view(&node).unwrap()));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_used_size_is_answered_while_a_write_is_in_progress() {
+    let (_d, cat, db) = setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    db.tx(|_| {
+        let cat = cat.clone();
+        std::thread::spawn(move || tx.send(cat.used_bytes().unwrap()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(0));
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn mkdir_create_lookup_list_stat() {
     let (_d, cat, _) = setup();
@@ -35,6 +94,29 @@ fn mkdir_create_lookup_list_stat() {
     let (parent, leaf) = cat.resolve_parent(&p).unwrap();
     assert_eq!((parent.id, leaf.as_str()), (docs.id, "a.txt"));
     assert_eq!(cat.resolve(&VPath::root()).unwrap().id, ROOT_ID);
+}
+
+#[test]
+fn every_node_gets_its_own_uid_that_survives_a_rename() {
+    let (_d, cat, _) = setup();
+    let dir = cat.mkdir(ROOT_ID, "d").unwrap();
+    let f = cat.create(ROOT_ID, "f").unwrap();
+    let uid = cat.uid(f.id).unwrap();
+    assert_eq!(uid.len(), 32);
+    assert_ne!(uid, cat.uid(dir.id).unwrap());
+    // ids and creation times can match across PCs, so a new uid must not depend on them
+    let (_d2, other, _) = setup();
+    other.mkdir(ROOT_ID, "d").unwrap();
+    let twin = other.create(ROOT_ID, "f").unwrap();
+    assert_eq!(twin.id, f.id);
+    assert_ne!(other.uid(twin.id).unwrap(), uid);
+
+    cat.rename(f.id, dir.id, "g", false).unwrap();
+
+    assert_eq!(cat.uid(f.id).unwrap(), uid);
+    assert_eq!(cat.by_uid(&uid).unwrap().id, f.id);
+    cat.delete(f.id).unwrap();
+    assert_eq!(kind(cat.by_uid(&uid)), ErrorKind::NotFound);
 }
 
 #[test]
@@ -236,4 +318,29 @@ fn rename_reports_the_node_it_actually_replaced() {
     let c = cat.create(ROOT_ID, "c").unwrap();
     let (_, replaced) = cat.rename_replacing(c.id, ROOT_ID, "d", false).unwrap();
     assert_eq!(replaced, None);
+}
+
+#[test]
+fn used_bytes_follows_every_change_of_the_stored_files() {
+    let (_d, cat, db) = setup();
+    assert_eq!(cat.used_bytes().unwrap(), 0);
+    let docs = cat.mkdir(ROOT_ID, "Docs").unwrap();
+    let a = cat.create(docs.id, "a").unwrap();
+    let b = cat.create(docs.id, "b").unwrap();
+    cat.set_size(a.id, 700).unwrap();
+    cat.set_size(b.id, 5 << 40).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 700 + (5 << 40));
+    cat.set_size(a.id, 100).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 100 + (5 << 40));
+    cat.rename(a.id, docs.id, "b", true).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 100, "the replaced file is gone");
+    cat.delete(a.id).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 0);
+    // The counter is read, not recomputed from the nodes.
+    db.with(|c| {
+        c.execute("UPDATE usage SET bytes = 42", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 42);
 }

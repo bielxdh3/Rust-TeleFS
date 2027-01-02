@@ -12,4 +12,7 @@ pub mod path;
 pub mod queue;
 pub mod storage;
 mod stream;
+pub mod upgrade;
 pub mod volume;
+
+pub use fsio::write_synced;

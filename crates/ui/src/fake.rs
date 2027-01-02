@@ -19,8 +19,12 @@ pub struct FakeAgent {
     events: broadcast::Sender<Event>,
     /// How long a mount takes (to exercise busy states).
     pub mount_delay: Duration,
+    /// How long an unmount takes.
+    pub unmount_delay: Duration,
     /// How long listing an imported chat's files takes (it walks the whole history).
     pub listing_delay: Duration,
+    /// How long checking for or preparing an update takes (both ask GitHub).
+    pub update_delay: Duration,
 }
 
 struct State {
@@ -59,13 +63,24 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             label: name.into(),
             cache_limit: 10 * GB,
             read_cache: true,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+            preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            write_buffer_mb: None,
+            remember_password: false,
         },
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        snapshot_daily_at: None,
+        last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
+        partly_unmounted: false,
+        lost: Default::default(),
+        sync_setting_damaged: false,
     }
 }
 
@@ -75,7 +90,9 @@ impl FakeAgent {
             state: Mutex::new(state),
             events: broadcast::channel(64).0,
             mount_delay: Duration::ZERO,
+            unmount_delay: Duration::ZERO,
             listing_delay: Duration::ZERO,
+            update_delay: Duration::ZERO,
         }
     }
 
@@ -207,6 +224,17 @@ impl FakeAgent {
         let mut s = self.lock();
         let logged_in = s.auth == AuthInfo::LoggedIn;
         match body {
+            CheckForUpdates => Ok(ResponseBody::UpdateCheck(UpdateInfo {
+                current_version: env!("CARGO_PKG_VERSION").into(),
+                available: None,
+            })),
+            PrepareUpdate { version } => Ok(ResponseBody::UpdatePrepared {
+                version,
+                installer_path: std::env::temp_dir()
+                    .join("TeleFS-fake-verified-installer.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
             Status => Ok(ResponseBody::Status(StatusInfo {
                 protocol: PROTOCOL_VERSION,
                 agent_version: "0.1.0 (fake)".into(),
@@ -261,8 +289,13 @@ impl FakeAgent {
                     options: a.options,
                     encrypted: false,
                     snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+                    snapshot_daily_at: None,
+                    last_snapshot_at_ms: None,
                     mounted_at: None,
                     last_error: None,
+                    partly_unmounted: false,
+                    lost: Default::default(),
+                    sync_setting_damaged: false,
                 };
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
@@ -367,6 +400,33 @@ impl FakeAgent {
                     .collect(),
             }),
             UploadProgress { .. } => Ok(ResponseBody::UploadProgress { drives: vec![] }),
+            UploadPackFiles { pack, offset, .. } => Ok(ResponseBody::UploadPackFiles {
+                pack,
+                offset,
+                total: 0,
+                files: vec![],
+            }),
+            SetUploadPaused { drive, .. } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::Ack)
+            }
+            CancelAllUploads { drive } => {
+                if let Some(drive) = drive {
+                    Self::find(&mut s, &drive)?;
+                }
+                Ok(ResponseBody::Ack)
+            }
+            ResumeUploadPack { drive, .. } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::Ack)
+            }
+            DismissLostFiles { .. } => Ok(ResponseBody::Ack),
+            PauseAllUploads { drive } | ResumeAllUploads { drive } => {
+                if let Some(drive) = drive {
+                    Self::find(&mut s, &drive)?;
+                }
+                Ok(ResponseBody::Ack)
+            }
             CancelUpload { drive, .. } => {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::Ack)
@@ -423,27 +483,51 @@ impl FakeAgent {
                 drive,
                 cache_limit,
                 read_cache,
+                cache_unlimited,
+                cache_retention,
                 cache_dir,
+                size_bytes,
+                preview_limit,
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.cache_limit = cache_limit;
                 s.drives[i].options.read_cache = read_cache;
                 s.drives[i].options.cache_dir = cache_dir;
+                s.drives[i].options.cache_unlimited = cache_unlimited;
+                s.drives[i].options.cache_retention = cache_retention;
+                if let Some(size) = size_bytes {
+                    s.drives[i].options.size_bytes = size;
+                }
+                if let Some(limit) = preview_limit {
+                    s.drives[i].options.preview_limit = limit;
+                }
+                Ok(ResponseBody::Ack)
+            }
+            SetDriveWriteBuffer {
+                drive,
+                write_buffer_mb,
+            } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].options.write_buffer_mb = write_buffer_mb;
+                Ok(ResponseBody::Ack)
+            }
+            SetRememberPassword { drive, remember } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].options.remember_password = remember;
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),
+            RemoveEncryptedFiles { drive } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].encrypted = false;
+                Ok(ResponseBody::Drive(s.drives[i].clone()))
+            }
             SetEncryption {
                 drive,
                 enabled,
                 password,
             } => {
                 let i = Self::find(&mut s, &drive)?;
-                if s.drives[i].state == DriveState::Mounted {
-                    return Err(err(
-                        ErrorCode::Conflict,
-                        "unmount the drive before changing encryption",
-                    ));
-                }
                 if enabled {
                     if password.expose().is_empty() {
                         return Err(err(ErrorCode::BadRequest, "a password is required"));
@@ -495,6 +579,7 @@ impl FakeAgent {
                 Ok(ResponseBody::Snapshot(SnapshotInfo {
                     message_id: s.next_message,
                     size: 182_272,
+                    published_at_ms: unix_now().saturating_mul(1_000),
                 }))
             }
             RestoreCatalog { drive } => {
@@ -507,9 +592,11 @@ impl FakeAgent {
                 }
                 Ok(ResponseBody::Ack)
             }
+            SetDriveSync { .. } | ForgetSyncDevice { .. } => Ok(ResponseBody::Ack),
             SetSnapshotInterval {
                 drive,
                 interval_secs,
+                daily_at,
             } => {
                 if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS)
                     .contains(&interval_secs)
@@ -521,6 +608,7 @@ impl FakeAgent {
                 }
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].snapshot_interval_secs = interval_secs;
+                s.drives[i].snapshot_daily_at = daily_at;
                 let d = s.drives[i].clone();
                 Ok(self.changed(&d))
             }
@@ -532,7 +620,7 @@ impl FakeAgent {
                     chats: s.available_chats.clone(),
                 })
             }
-            ImportChat { chat_id } => {
+            ImportChat { chat_id, options } => {
                 if !logged_in {
                     return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
                 }
@@ -548,9 +636,17 @@ impl FakeAgent {
                     id: chat.id,
                     title: chat.title.clone(),
                     kind: chat.kind,
+                    options,
                 };
                 s.imported_chats.insert(chat_id, imported.clone());
                 Ok(ResponseBody::ImportedChat(imported))
+            }
+            RemoveImportedChat { chat_id } => {
+                if s.imported_chats.remove(&chat_id).is_some() {
+                    Ok(ResponseBody::Ack)
+                } else {
+                    Err(err(ErrorCode::NotFound, "this chat is not imported"))
+                }
             }
             ListImportedChats => {
                 if !logged_in {
@@ -605,6 +701,8 @@ impl FakeAgent {
                         folder,
                         chat_id,
                         channel_id: chat_id,
+                        remote_file_count: 0,
+                        sync_state: FolderSyncState::Synced,
                     });
                 } else if let Some(mappings) = s.folder_channels.get_mut(&drive) {
                     mappings.retain(|mapping| !mapping.folder.eq_ignore_ascii_case(&folder));
@@ -618,6 +716,10 @@ impl FakeAgent {
                     mappings: s.folder_channels.get(&drive).cloned().unwrap_or_default(),
                     drive,
                 })
+            }
+            ClearLogs => {
+                s.logs.clear();
+                Ok(ResponseBody::Ack)
             }
             Diagnostics { max_lines } => {
                 let n = s.logs.len().saturating_sub(max_lines as usize);
@@ -640,10 +742,22 @@ impl Handler for FakeAgent {
         if matches!(body, RequestBody::Mount { .. }) && !self.mount_delay.is_zero() {
             tokio::time::sleep(self.mount_delay).await;
         }
-        if matches!(body, RequestBody::ListImportedChatDocuments { .. })
-            && !self.listing_delay.is_zero()
+        if matches!(body, RequestBody::Unmount { .. }) && !self.unmount_delay.is_zero() {
+            tokio::time::sleep(self.unmount_delay).await;
+        }
+        if matches!(
+            body,
+            RequestBody::ListAvailableChats | RequestBody::ListImportedChatDocuments { .. }
+        ) && !self.listing_delay.is_zero()
         {
             tokio::time::sleep(self.listing_delay).await;
+        }
+        if matches!(
+            body,
+            RequestBody::CheckForUpdates | RequestBody::PrepareUpdate { .. }
+        ) && !self.update_delay.is_zero()
+        {
+            tokio::time::sleep(self.update_delay).await;
         }
         self.handle_now(body)
     }

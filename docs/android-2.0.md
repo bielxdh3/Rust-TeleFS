@@ -1,0 +1,83 @@
+# Android 2.0 Feasibility Study
+
+**Status:** feasibility study and implementation plan; no Android code has been added.
+
+## Outcome
+
+An Android client is feasible as a new platform app that reuses the Rust domain and Telegram layers. It is not a direct port of the Windows desktop app: this workspace has no Android app module, JNI boundary, Android storage adapter, or Android build configuration, and the desktop agent, tray UI, named-pipe IPC, WinFsp adapter, and Windows secret store cannot be used unchanged.
+
+Rust provides supported Android standard-library targets and cross-compiles them with the Android NDK. That establishes a viable toolchain path, not compatibility of this workspace's full dependency graph. No Android target build was run for this study. [Rust Android targets](https://doc.rust-lang.org/rustc/platform-support/android.html)
+
+The first technical gate should be a small Android build of the shared core, followed by a device proof of Telegram login and a streamed file transfer. The 1.2 multi-device sync design is a likely dependency for a useful Android client, but its current design document still marks the protocol as design work; 2.0 should depend on the completed, tested sync contract rather than assume it is ready.
+
+## What can be reused
+
+| Existing component | Reusable work | Android work still needed |
+| --- | --- | --- |
+| `telefs-core` | Catalog, volume operations, upload queue, streaming, integrity checks, cache policy, encryption, and storage traits. Its interfaces separate the volume from the Telegram backend. | Point the catalog, journal, and cache at app-private storage. Set phone-appropriate cache and write-buffer budgets. Cross-compile SQLite and all dependencies for the chosen Android ABIs. |
+| `telefs-telegram` | Telegram auth state machine, channel/storage logic, range planning, snapshots, retry classification, and `grammers` transport. `SecretStore` is already an interface; the existing DPAPI implementation is Windows-only. | Add an Android secret-store implementation, host the async runtime, and verify the pinned `grammers` dependency graph against the NDK. Preserve QR, phone/code, 2FA, FloodWait, cancellation, and logout behavior. |
+| Platform-independent tests and fakes | Core volume and fake Telegram storage tests can continue to exercise most domain behavior without a live account. | Add Android-target build checks and platform tests for lifecycle, SAF permissions, Keystore behavior, and process interruption. |
+| `telefs-agent`, `telefs-ui`, `telefs-fs`, `telefs-sparse`, `telefs-ipc` | Some domain models and protocol ideas may inform an Android facade. | These are not reusable as an Android app as-is: they include desktop lifecycle, Win32/WinFsp, Windows paths, tray UI, or local pipe assumptions. |
+
+The existing core stores its catalog and cache through local files and SQLite, so those files should live in the app's private data directory. Android's app-specific internal storage is designed for private app data. Use the Storage Access Framework (SAF) for user-selected files and folders, not as a replacement for the core's local database directory. [Android app-specific storage](https://developer.android.com/training/data-storage/app-specific)
+
+## Android integration boundary to evaluate
+
+Keep Android lifecycle and framework APIs at the Android edge, with a narrow Rust facade for volume operations, Telegram state, progress, and cancellation. The owner still needs to choose the UI stack and binding approach; JNI or generated bindings such as UniFFI should be compared in a small build spike rather than selected from this study alone.
+
+SAF has two distinct uses:
+
+1. **Import and export:** call the system picker to let the user choose a local document or tree, then stream bytes into or out of TeleFS. Persist the URI grant only when the product needs to reuse that location later. Grants can be revoked, so every operation must handle lost access as an ordinary recoverable error. [Open files with SAF](https://developer.android.com/guide/topics/providers/document-provider)
+2. **Expose TeleFS to other Android apps:** implement a custom `DocumentsProvider`. A picker intent alone does not make a Telegram-backed drive appear as a browsable system storage provider. This is a separate integration surface with its own list, open, create, rename, delete, and permission contracts. [Create a custom document provider](https://developer.android.com/guide/topics/providers/create-document-provider)
+
+Do not model a SAF URI as a filesystem `Path`. `ContentResolver` may return a pipe or socket for a file descriptor, and provider read/write behavior varies. The adapter must support streaming, cancellation, and provider errors without assuming random access, seek, or truncate semantics. [ContentResolver file access](https://developer.android.com/reference/android/content/ContentResolver)
+
+## Main risks and constraints
+
+- **Native build and dependency compatibility.** Rust supports Android targets such as `aarch64-linux-android` and `x86_64-linux-android` with an NDK, but the app must still build every native dependency for each selected ABI. `rusqlite` uses bundled SQLite in this workspace; `grammers`, Tokio, and `getrandom` also need a real NDK-target check. Start with 64-bit ARM and add other ABIs only if the owner requires them. [Android NDK ABIs](https://developer.android.com/ndk/guides/abis)
+- **Memory and local storage.** When memory staging is enabled, the core's default limit is 1 GiB and its hard cap is 4 GiB. Neither is a safe phone default. The Android profile needs an explicit, conservative, configurable budget and clear backpressure when storage or RAM is low. Do not drop unconfirmed data when Android stops the process or reclaims space.
+- **Background transfers and process death.** Android may stop the app while it is backgrounded. Current platform guidance distinguishes deferrable work from user-started long transfers; user-initiated data-transfer jobs require an ongoing notification, while foreground-service and job quotas vary by Android and target SDK. Android 15 adds a limit for `dataSync` foreground services when targeting API 35, and Android 16 applies job quotas to work started from foreground services. The app must persist transfer state, resume safely, and avoid promising desktop-style always-on uploads. [Background transfer options](https://developer.android.com/develop/background-work/background-tasks/data-transfer-options), [user-initiated transfer jobs](https://developer.android.com/develop/background-work/background-tasks/uidt), [foreground-service limits](https://developer.android.com/develop/background-work/services/fgs/timeout)
+- **SAF provider differences.** Local storage, cloud providers, and removable storage can have different latency, seek support, failure modes, and grant lifetimes. Large-file transfer must remain streamed; the app must not load whole files into RAM as a workaround.
+- **Credentials and encryption.** Telegram session bytes and application credentials need an Android-specific store. Android Keystore can keep key material non-exportable; use it to protect a key that seals app-private session data, and define recovery behavior for key invalidation, device restore, and uninstall. Keep this separate from the existing password-wrapped TeleFS data key. Never log login tokens, session bytes, API hashes, or passwords. [Android Keystore](https://developer.android.com/privacy-and-security/keystore)
+- **KDF and battery cost.** The current default Argon2id parameters use 64 MiB of memory. Measure unlock time and memory pressure on the minimum supported device; do not weaken encryption solely to improve startup time.
+- **Shared-drive compatibility.** Android must use the same catalog schema, encryption format, confirmed-upload rules, and conflict handling as desktop clients. Cross-device sync must preserve confirmed data and keep conflicting edits as recoverable copies. Enable mobile writes only after the final sync protocol is implemented and verified across clients.
+
+## Implementation plan
+
+1. **Set the product boundary.** Decide whether 2.0 is an in-app drive browser with import/export, or also a system-wide `DocumentsProvider`. Define the first-release operations and offline expectations.
+2. **Prove the native build.** Add a minimal Android host and Rust library facade on a temporary spike branch. Build `telefs-core` for the selected NDK target, resolve SQLite and other native dependencies, and exercise a catalog open/write/migration in app-private storage.
+3. **Prove the platform security seam.** Implement a small Android-backed `SecretStore` prototype with Keystore-protected session data. Verify logout, app restart, device lock/unlock, key invalidation, backup/restore, and uninstall behavior without using real Telegram credentials.
+4. **Prove Telegram on-device.** Reuse the existing auth and storage layers against a test account and channel. Cover login, QR refresh or phone/code/2FA, upload/download streaming, FloodWait, network loss, cancellation, and process restart.
+5. **Prove SAF behavior.** Implement import/export through the system picker, persisted grants, and revocation handling. Test local and cloud document providers, large streams, user cancellation, and out-of-space failures. If system-wide access is required, prototype a `DocumentsProvider` as a separate gate.
+6. **Build the app experience.** Add browse/search, file operations, transfer progress, pause/resume, conflict reporting, and accessible Android UI. Keep UI actions and Rust work cancelable and safe across activity recreation.
+7. **Integrate background work and sync.** Choose the appropriate Android job API for each transfer type. Verify notification, metered-network policy, retry, pause/resume, and process-death behavior. Integrate only with the completed shared-drive sync protocol.
+8. **Run the compatibility gate.** Test the chosen Android versions and ABIs on an emulator and physical devices. Check migration from a desktop-created drive, simultaneous clients, conflicting edits, low memory/storage, permission revocation, and encrypted data recovery before calling the 2.0 app ready.
+
+## Decisions for the owner
+
+This study deliberately leaves these product decisions open:
+
+1. Is the first 2.0 app only a drive browser, or must other Android apps browse and open the drive through a `DocumentsProvider`?
+2. What are the minimum Android version, target SDK, supported device classes, and native ABIs?
+3. Should the UI be native Kotlin/Compose, a port of the current Rust UI, or another approach? Which Rust/Kotlin binding should the prototype compare?
+4. Which Telegram login flows are required at launch: QR, phone/code, 2FA, or a subset? How will Android app credentials be provisioned and protected?
+5. Which operations are writable in the first release, and what is the expected behavior when the phone is offline or two devices edit the same file?
+6. What should be the default read-cache and write-staging budgets, and may the user place cache data on removable or SAF-backed storage?
+7. Which transfers may continue after the user leaves the app? What notification, network-metering, pause, and cancellation behavior is acceptable?
+8. How should the app protect session data and catalog keys across device lock, Android backup/restore, uninstall, and device replacement?
+9. What is the distribution channel and signing/upgrade policy: Play Store, direct APK, or both?
+10. What devices, provider types, and real-account scenarios are required for the 2.0 acceptance gate?
+
+## References
+
+- [Rust Android targets and NDK requirements](https://doc.rust-lang.org/rustc/platform-support/android.html)
+- [Android NDK ABIs](https://developer.android.com/ndk/guides/abis)
+- [SAF document access](https://developer.android.com/guide/topics/providers/document-provider)
+- [Custom `DocumentsProvider`](https://developer.android.com/guide/topics/providers/create-document-provider)
+- [Android Keystore](https://developer.android.com/privacy-and-security/keystore)
+- [Background transfer options](https://developer.android.com/develop/background-work/background-tasks/data-transfer-options)
+- [User-initiated data-transfer jobs](https://developer.android.com/develop/background-work/background-tasks/uidt)
+- [Foreground-service limits](https://developer.android.com/develop/background-work/services/fgs/timeout)
+- [`grammers-client` 0.12.0](https://docs.rs/grammers-client/0.12.0/grammers_client/)
+
+Platform references checked on 22 December 2026. Android target compatibility, dependency builds, login, SAF interoperability, and on-device performance remain unvalidated.

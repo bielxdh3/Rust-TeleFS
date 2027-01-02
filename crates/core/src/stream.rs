@@ -100,6 +100,8 @@ impl NodeState {
 pub(crate) struct PartHashes {
     pub blocks: Vec<[u8; 32]>,
     pub whole: [u8; 32],
+    /// Hash of the plaintext; equals `whole` when the part is not encrypted.
+    pub content: [u8; 32],
     pub read: u64,
 }
 
@@ -229,6 +231,7 @@ pub(crate) struct PartReader {
     end: u64,
     block_size: u64,
     whole: blake3::Hasher,
+    content: blake3::Hasher,
     blocks: Vec<[u8; 32]>,
     state: Arc<Mutex<NodeState>>,
     epoch: u64,
@@ -287,6 +290,7 @@ impl PartReader {
             end: start + len,
             block_size,
             whole: blake3::Hasher::new(),
+            content: blake3::Hasher::new(),
             blocks: Vec::new(),
             state,
             epoch,
@@ -373,6 +377,9 @@ impl PartReader {
         };
         self.pos += n as u64;
         let transformed = Instant::now();
+        if self.crypt.is_some() {
+            self.content.update(&plain);
+        }
         let stored = match &self.crypt {
             Some(c) => {
                 let meta = BlockMeta {
@@ -391,6 +398,8 @@ impl PartReader {
         self.blocks.push(*blake3::hash(&stored).as_bytes());
         self.whole.update(&stored);
         self.produced += stored.len() as u64;
+        // as it goes, so progress can tell how far into the part the upload is
+        self.out.lock().unwrap_or_else(PoisonError::into_inner).read = self.produced;
         self.cur = stored;
         self.current_buffer_bytes = self.cur.capacity() as u64;
         if let Some(stats) = &self.buffer_stats {
@@ -401,7 +410,10 @@ impl PartReader {
             let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
             out.blocks = std::mem::take(&mut self.blocks);
             out.whole = *self.whole.finalize().as_bytes();
-            out.read = self.produced;
+            out.content = match &self.crypt {
+                Some(_) => *self.content.finalize().as_bytes(),
+                None => out.whole,
+            };
         }
         if let Some(stats) = &self.buffer_stats {
             stats.add_hash_encrypt(transformed.elapsed());

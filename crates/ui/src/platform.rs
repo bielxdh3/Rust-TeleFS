@@ -155,6 +155,20 @@ impl Drop for GlobalMemoryLock {
     }
 }
 
+/// For text selected on screen; a clipboard held by another program just misses this copy.
+pub fn copy_to_system_clipboard(text: &str) {
+    #[cfg(windows)]
+    {
+        let mut clipboard = WindowsClipboardWriter {
+            // SAFETY: called on the UI thread while its TeleFS window is active.
+            owner: unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() },
+        };
+        let _ = clipboard.write_text(text);
+    }
+    #[cfg(not(windows))]
+    let _ = text;
+}
+
 #[cfg(windows)]
 struct WindowsClipboardWriter {
     owner: windows_sys::Win32::Foundation::HWND,
@@ -480,6 +494,126 @@ impl Drop for DesktopInstance {
     }
 }
 
+/// Make `window` refuse a shutdown or sign-out, giving Windows `reason`; `None` allows it.
+#[cfg(windows)]
+fn set_shutdown_block(window: windows_sys::Win32::Foundation::HWND, reason: Option<&str>) {
+    use windows_sys::Win32::System::Shutdown::{
+        ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy,
+    };
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+
+    // SAFETY: the window belongs to this thread; the text is NUL-terminated and copied by Windows.
+    unsafe {
+        // Setting the same subclass again only replaces its data: whether to refuse.
+        SetWindowSubclass(
+            window,
+            Some(refuse_shutdown),
+            1,
+            usize::from(reason.is_some()),
+        );
+        match reason {
+            Some(reason) => {
+                let text: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
+                ShutdownBlockReasonDestroy(window);
+                ShutdownBlockReasonCreate(window, text.as_ptr());
+            }
+            None => {
+                ShutdownBlockReasonDestroy(window);
+            }
+        }
+    }
+}
+
+/// Set when the TeleFS window should come up: a refused shutdown, or a close sent to the guard.
+#[cfg(windows)]
+static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe extern "system" fn refuse_shutdown(
+    window: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _id: usize,
+    refuse: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_QUERYENDSESSION};
+
+    // The window stays alive; a close sent to it (`taskkill`, say) shows TeleFS instead.
+    if refuse != 0 && matches!(message, WM_QUERYENDSESSION | WM_CLOSE) {
+        SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        return 0;
+    }
+    // SAFETY: the arguments are the ones Windows handed this procedure.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+/// Windows ignores a refusal from an app with no visible window, so while there is a reason to
+/// wait TeleFS keeps one titled with it; `window` is null without one. It is visible to Windows
+/// only: a tool window (no taskbar button or Alt+Tab entry) that never takes the focus, off every
+/// screen. Never minimize it: a minimized tool window is drawn on the desktop. Its title must not
+/// be `TeleFS`, which [`reveal_existing_desktop_window`] looks for.
+#[cfg(windows)]
+fn sync_block_window(
+    window: &mut windows_sys::Win32::Foundation::HWND,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::Shell::RemoveWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_SHOWNA, SetWindowTextW, ShowWindow, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    let Some(reason) = reason else {
+        if !window.is_null() {
+            set_shutdown_block(*window, None);
+            // SAFETY: the window made below, on this thread.
+            unsafe {
+                RemoveWindowSubclass(*window, Some(refuse_shutdown), 1);
+                DestroyWindow(*window);
+            }
+            *window = std::ptr::null_mut();
+        }
+        return Ok(());
+    };
+    let title: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
+    if !window.is_null() {
+        // SAFETY: a live window of this thread; the title is NUL-terminated.
+        unsafe { SetWindowTextW(*window, title.as_ptr()) };
+        set_shutdown_block(*window, Some(reason));
+        return Ok(());
+    }
+    let class: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a predefined class and NUL-terminated strings; no parent, so it is top-level.
+    *window = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if window.is_null() {
+        // SAFETY: read the thread-local error immediately after CreateWindowExW.
+        let code = unsafe { GetLastError() };
+        return Err(format!("Windows could not create a window ({code})"));
+    }
+    set_shutdown_block(*window, Some(reason));
+    // SAFETY: the window just made.
+    unsafe { ShowWindow(*window, SW_SHOWNA) };
+    Ok(())
+}
+
 pub struct PlatformRuntime {
     prefs_file: Option<PrefsFile>,
     ctx: Context,
@@ -487,6 +621,9 @@ pub struct PlatformRuntime {
     _instance: DesktopInstance,
     #[cfg(windows)]
     tray: tray_support::Tray,
+    /// See [`sync_block_window`].
+    #[cfg(windows)]
+    block_window: windows_sys::Win32::Foundation::HWND,
 }
 
 impl PlatformRuntime {
@@ -498,6 +635,7 @@ impl PlatformRuntime {
             ctx,
             _instance: instance,
             tray,
+            block_window: std::ptr::null_mut(),
         })
     }
 
@@ -509,17 +647,25 @@ impl PlatformRuntime {
         })
     }
 
-    pub fn load_prefs(&self) -> UiPrefs {
-        let prefs = self
-            .prefs_file
-            .as_ref()
-            .map_or_else(UiPrefs::default, PrefsFile::load);
+    /// An error stops the window: started with other settings, its next save would replace the
+    /// person's own.
+    pub fn load_prefs(&self) -> std::io::Result<UiPrefs> {
+        let prefs = match &self.prefs_file {
+            Some(file) => file.try_load()?,
+            None => UiPrefs::default(),
+        };
         #[cfg(windows)]
         let prefs = {
             let startup = startup();
             prefs.seeded_from_installer(startup.stored_language().as_deref(), startup.opted_out())
         };
-        prefs
+        Ok(prefs)
+    }
+
+    pub fn group_small_files(&self) -> bool {
+        self.prefs_file
+            .as_ref()
+            .is_some_and(PrefsFile::group_small_files)
     }
 
     pub fn environment(&self) -> Environment {
@@ -548,6 +694,18 @@ impl PlatformRuntime {
         }
     }
 
+    /// Whether the window should come up since the last call, see [`SHOW_REQUESTED`].
+    pub fn show_requested(&self) -> bool {
+        #[cfg(windows)]
+        {
+            SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn sync_tray(&mut self, entries: &[TrayEntry]) -> Result<(), String> {
         #[cfg(windows)]
         {
@@ -558,6 +716,17 @@ impl PlatformRuntime {
             let _ = entries;
             Ok(())
         }
+    }
+
+    /// Ask Windows to wait at shutdown or sign-out, giving it `reason`; `None` stops asking.
+    pub fn sync_shutdown_block(&mut self, reason: Option<&str>) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            sync_block_window(&mut self.block_window, reason)?;
+        }
+        #[cfg(not(windows))]
+        let _ = reason;
+        Ok(())
     }
 
     /// Carry out a window/Windows effect. A fresh environment is returned for a check request.
@@ -590,6 +759,15 @@ impl PlatformRuntime {
             Effect::EnableAutostartByDefault => self
                 .autostart_by_default()
                 .map(|env| env.map(PlatformOutput::Environment)),
+            Effect::SaveGroupSmallFiles(on) => self
+                .prefs_file
+                .as_ref()
+                .ok_or_else(|| {
+                    crate::i18n::tr("The per-user settings directory is unavailable").into_owned()
+                })?
+                .set_group_small_files(on)
+                .map(|()| None)
+                .map_err(|e| e.to_string()),
             Effect::SaveSettings(prefs) => {
                 #[cfg(windows)]
                 if let Some(lang) = prefs.lang {
@@ -1169,5 +1347,188 @@ mod tray_support {
             let event = click(MouseButton::Middle, MouseButtonState::Up);
             assert_eq!(window_command_for_tray_event(&event), None);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shutdown_block_tests {
+    use crate::model::{Connection, Effect, Model};
+    use crate::view::DesktopApp;
+    use crate::worker::WorkerBackend;
+    use eframe::App as _;
+    use std::sync::Arc;
+    use telefs_ipc::protocol::{AuthInfo, TransferInfo};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, EnumThreadWindows, GWL_EXSTYLE, GetSystemMetrics,
+        GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendMessageW, WM_CLOSE,
+        WM_QUERYENDSESSION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    };
+    use windows_sys::core::BOOL;
+
+    #[test]
+    fn a_shutdown_is_refused_only_while_files_are_only_in_memory() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a predefined class, NUL-terminated; the window is destroyed below.
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!window.is_null());
+        // SAFETY: a live window of this thread, so the call runs its procedure here.
+        let allows = || unsafe { SendMessageW(window, WM_QUERYENDSESSION, 0, 0) } != 0;
+        super::set_shutdown_block(window, Some("3 files are only in memory"));
+        assert!(
+            !allows(),
+            "files only in memory: Windows must be told to wait"
+        );
+        super::set_shutdown_block(window, None);
+        assert!(allows(), "nothing left in memory: the shutdown goes on");
+        // SAFETY: the window made above.
+        unsafe { DestroyWindow(window) };
+    }
+
+    /// Never answers, so no message from the agent changes the model under test.
+    struct NoAgent;
+
+    impl crate::worker::Connector for NoAgent {
+        type Stream = tokio::io::DuplexStream;
+
+        fn connect(&self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send {
+            std::future::pending()
+        }
+    }
+
+    /// This thread's windows that Windows would let cancel a shutdown: visible ones that refuse.
+    fn blockers() -> Vec<HWND> {
+        unsafe extern "system" fn collect(window: HWND, found: isize) -> BOOL {
+            // SAFETY: `found` is the vector below, borrowed only for the enumeration.
+            unsafe {
+                if IsWindowVisible(window) != 0
+                    && SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == 0
+                {
+                    (*(found as *mut Vec<HWND>)).push(window);
+                }
+            }
+            1
+        }
+        let mut found: Vec<HWND> = Vec::new();
+        // SAFETY: the callback and the vector outlive this synchronous call.
+        unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(collect), &raw mut found as isize) };
+        found
+    }
+
+    /// Nothing of `window` can reach the person: no taskbar button, no Alt+Tab entry, no focus by
+    /// clicking, not minimized (which draws a title bar on the desktop), and no part on a screen.
+    fn assert_out_of_reach(window: HWND) {
+        // SAFETY: a live window of this thread; `rect` is valid for the call.
+        let (style, minimized, rect) = unsafe {
+            let mut rect: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(window, &mut rect), 0);
+            (
+                GetWindowLongW(window, GWL_EXSTYLE) as u32,
+                IsIconic(window) != 0,
+                rect,
+            )
+        };
+        assert_eq!(
+            style & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | WS_EX_NOACTIVATE),
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            "the window must have no taskbar button, Alt+Tab entry or focus"
+        );
+        assert!(!minimized, "the window must not be minimized");
+        // SAFETY: no pointers.
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        assert!(
+            rect.right <= left
+                || rect.bottom <= top
+                || rect.left >= left + width
+                || rect.top >= top + height,
+            "the window must be off every screen"
+        );
+    }
+
+    // Windows ignores a refusal from an app with no visible window (`WS_VISIBLE`), which the
+    // person need not be able to see.
+    #[test]
+    fn pending_files_are_guarded_by_a_window_out_of_reach_while_telefs_is_in_the_tray() {
+        let nonce = format!("telefs-block-test-{}", std::process::id());
+        let instance = super::claim_named_instance(
+            &format!(r"Local\{nonce}"),
+            &format!(r"Local\{nonce}.stop"),
+        )
+        .unwrap()
+        .unwrap();
+        let ctx = egui::Context::default();
+        let platform = super::PlatformRuntime::new(ctx.clone(), instance).unwrap();
+        let mut model = Model::new(
+            crate::settings::UiPrefs::default(),
+            Default::default(),
+            std::time::Instant::now(),
+            1_800_000_000,
+        );
+        model.connection = Connection::Online;
+        model.auth = Some(AuthInfo::LoggedIn);
+        model.set_window_visible(false);
+        let backend = WorkerBackend::spawn(NoAgent, Arc::new(|| {})).unwrap();
+        let mut app = DesktopApp::new(model, backend, platform, false);
+        let mut frame = eframe::Frame::_new_kittest();
+
+        app.logic(&ctx, &mut frame);
+        assert!(blockers().is_empty(), "nothing pending: nothing is shown");
+
+        app.controller.model.transfers.insert(
+            "drive-1".into(),
+            TransferInfo {
+                ram_only_files: 3,
+                ..TransferInfo::default()
+            },
+        );
+        app.logic(&ctx, &mut frame);
+        let shown = blockers();
+        assert_eq!(shown.len(), 1, "files only in memory need a visible window");
+        assert_out_of_reach(shown[0]);
+
+        // `blockers` asked about a shutdown, which brings TeleFS up: take that first.
+        app.logic(&ctx, &mut frame);
+        app.controller.model.take_effects();
+        // A stray close (`taskkill`, say) must not drop the block; it opens TeleFS instead.
+        // SAFETY: a live window of this thread.
+        unsafe { SendMessageW(shown[0], WM_CLOSE, 0, 0) };
+        app.logic(&ctx, &mut frame);
+        assert!(
+            app.controller
+                .model
+                .take_effects()
+                .contains(&Effect::ShowWindow),
+            "closing it shows the TeleFS window"
+        );
+        assert_eq!(blockers(), shown);
+
+        app.controller.model.transfers.clear();
+        app.logic(&ctx, &mut frame);
+        // SAFETY: asking about a handle is allowed after the window is gone.
+        assert_eq!(unsafe { IsWindow(shown[0]) }, 0, "the window goes away");
     }
 }

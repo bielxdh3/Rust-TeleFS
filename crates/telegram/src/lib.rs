@@ -15,5 +15,6 @@ pub mod ranges;
 pub mod secrets;
 pub mod snapshot;
 pub mod storage;
+pub mod sync_log;
 pub mod testing;
 pub mod transport;

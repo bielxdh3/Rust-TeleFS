@@ -62,7 +62,15 @@ pub fn write<S: RemoteStorage>(
         return Ok(0);
     };
     if n > 0 {
-        rt.block_on(vol.write(h, off, &data[..n]))?;
+        rt.block_on(async {
+            vol.write(h, off, &data[..n]).await?;
+            // a cancel waits for this call: keep the upload ahead of the buffer
+            // The bytes are applied: reporting an error would make an append be repeated.
+            if let Err(e) = vol.start_ready_parts(h, off, n as u64).await {
+                tracing::warn!("could not start an early part upload: {e}");
+            }
+            Result::Ok(())
+        })?;
     }
     Ok(n)
 }
@@ -438,6 +446,58 @@ mod tests {
             let n = data.iter().filter(|&&b| b == b'a' + t).count();
             assert_eq!(n, RECORDS * 16, "records of handle {t} were lost");
         }
+    }
+
+    #[test]
+    fn a_failed_early_upload_does_not_turn_an_applied_write_into_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let vol = Volume::open(
+            &dir.path().join("v"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig {
+                cache_limit: 16 * MIB,
+                staging_limit: Some(8 * MIB),
+                memory_staging: true,
+                part_size: 2 * MIB,
+                block_size: MIB,
+                ram_budget: Some(RamBudget::new(8 * MIB)),
+                ..VolumeConfig::default()
+            },
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let h = vol.create("/big").unwrap();
+        let locks = AppendLocks::default();
+        let data = vec![7u8; 3 * MIB as usize];
+        let append = |len: usize| {
+            write(
+                &vol,
+                rt.handle(),
+                &locks,
+                h,
+                &data[..len],
+                WriteReq {
+                    offset: 0,
+                    to_end: true,
+                    constrained: false,
+                },
+            )
+        };
+        assert_eq!(append(MIB as usize).unwrap(), MIB as usize);
+        // The next write rotates the upload identity: break it, so planning the part fails.
+        rusqlite::Connection::open(dir.path().join("v").join("catalog.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER broken_identity AFTER UPDATE OF upload_id ON upload_jobs
+                 BEGIN UPDATE upload_jobs SET upload_id = NULL WHERE node = new.node; END;",
+            )
+            .unwrap();
+        assert_eq!(append(3 * MIB as usize).unwrap(), 3 * MIB as usize);
+        assert_eq!(vol.fstat(h).unwrap().size, 4 * MIB);
     }
 
     #[test]

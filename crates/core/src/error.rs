@@ -1,6 +1,7 @@
 //! Error types with stable kinds so an agent can map them to NTSTATUS later.
 
 use std::fmt;
+use std::time::Duration;
 
 /// Failure reported by a [`crate::storage::RemoteStorage`] backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,6 +9,8 @@ pub struct StorageError {
     /// Transient errors may succeed when retried (network drop, flood wait).
     pub transient: bool,
     pub message: String,
+    /// Minimum time before retrying when the remote server requests a wait.
+    pub retry_after: Option<Duration>,
 }
 
 impl StorageError {
@@ -15,6 +18,15 @@ impl StorageError {
         Self {
             transient: true,
             message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    pub fn transient_after(message: impl Into<String>, retry_after: Duration) -> Self {
+        Self {
+            transient: true,
+            message: message.into(),
+            retry_after: Some(retry_after),
         }
     }
 
@@ -22,6 +34,7 @@ impl StorageError {
         Self {
             transient: false,
             message: message.into(),
+            retry_after: None,
         }
     }
 }
@@ -49,6 +62,7 @@ pub enum ErrorKind {
     IsADirectory,
     NotADirectory,
     NoSpace,
+    ReadOnly,
     Integrity,
     StorageTransient,
     StoragePermanent,
@@ -81,6 +95,8 @@ pub enum CoreError {
     NotADirectory,
     #[error("cache is full of unconfirmed data")]
     NoSpace,
+    #[error("the drive is read-only until the login is confirmed")]
+    ReadOnly,
     #[error("integrity check failed: {0}")]
     Integrity(String),
     #[error(transparent)]
@@ -119,6 +135,7 @@ impl CoreError {
             Self::IsADirectory => ErrorKind::IsADirectory,
             Self::NotADirectory => ErrorKind::NotADirectory,
             Self::NoSpace => ErrorKind::NoSpace,
+            Self::ReadOnly => ErrorKind::ReadOnly,
             Self::Integrity(_) => ErrorKind::Integrity,
             Self::Storage(e) if e.transient => ErrorKind::StorageTransient,
             Self::Storage(_) => ErrorKind::StoragePermanent,

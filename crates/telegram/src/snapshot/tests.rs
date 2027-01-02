@@ -285,6 +285,7 @@ async fn encrypted_legacy_snapshot_refuses_untrusted_head_routes() {
         seq: 1,
         time: 1,
         snapshot,
+        sync_position: None,
         encrypted: true,
         prev: None,
         routing: routed_to("tampered", 99),
@@ -310,6 +311,7 @@ async fn encrypted_legacy_snapshot_does_not_trust_a_plaintext_head_flag() {
         seq: 1,
         time: 1,
         snapshot,
+        sync_position: None,
         encrypted: false,
         prev: None,
         routing: routed_to("tampered", 99),
@@ -346,6 +348,7 @@ async fn encrypted_legacy_fallback_refuses_untrusted_previous_routes() {
             b3: "wrong-hash".into(),
             taken_ms: 0,
         },
+        sync_position: None,
         encrypted: true,
         prev: Some((123, previous)),
         routing: RemoteRouting::default(),
@@ -382,6 +385,7 @@ async fn encrypted_legacy_fallback_uses_document_encryption_not_head_flag() {
             b3: "wrong-hash".into(),
             taken_ms: 0,
         },
+        sync_position: None,
         encrypted: false,
         prev: Some((123, previous)),
         routing: RemoteRouting::default(),
@@ -525,9 +529,14 @@ async fn concurrent_publishers_detect_a_fork_from_the_same_head() {
         first.publish_if_head(&first_catalog, 1, RemoteRouting::default(), Some(base_id)),
         second.publish_if_head(&second_catalog, 1, RemoteRouting::default(), Some(base_id)),
     );
+    let head_changed = |result: &Result<Head, SnapshotError>| {
+        matches!(
+            result,
+            Err(SnapshotError::HeadChanged | SnapshotError::HeadChangedAfterPin)
+        )
+    };
     assert!(
-        matches!(a, Err(SnapshotError::HeadChanged))
-            || matches!(b, Err(SnapshotError::HeadChanged)),
+        head_changed(&a) || head_changed(&b),
         "one concurrent publisher must observe the competing head: {a:?}, {b:?}"
     );
 }
@@ -556,6 +565,7 @@ async fn a_forked_snapshot_head_is_not_selected_as_the_writable_base() {
                 b3: hex(&hash),
                 taken_ms: 0,
             },
+            sync_position: None,
             encrypted: false,
             prev: Some((parent_id, parent.snapshot.clone())),
             routing: RemoteRouting::default(),
@@ -808,6 +818,7 @@ fn the_retention_floor_is_the_oldest_retained_snapshot() {
         seq: 2,
         time: 0,
         snapshot,
+        sync_position: None,
         encrypted: false,
         prev,
         routing: RemoteRouting::default(),

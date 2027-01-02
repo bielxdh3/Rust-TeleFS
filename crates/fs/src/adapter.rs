@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use telefs_core::catalog::{Node, NodeKind};
-use telefs_core::error::{CoreError, ErrorKind};
+use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{Handle, Volume};
 use winfsp_sys as w;
@@ -29,10 +29,13 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub api: Api,
     pub sd: Vec<u8>,
     pub created_filetime: u64,
-    pub capacity: u64,
+    /// The drive size Windows is told; it can change while mounted.
+    pub capacity: AtomicU64,
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
+    /// Whole directory listings built so far: the cost that grows with the folder.
+    pub listings: AtomicU64,
     /// Owns callback contexts until Close or dispatcher shutdown.
     pub contexts: ContextRegistry,
     /// Makes write-to-end-of-file atomic per file.
@@ -44,6 +47,9 @@ pub(crate) struct Shared<S: RemoteStorage> {
 pub(crate) struct FileCtx {
     handle: Handle,
     is_dir: bool,
+    /// This handle created the file as read-only. As on NTFS, the attribute is checked when a
+    /// file is opened, so its creator still writes the content (a copy of a read-only file).
+    made_read_only: bool,
     dirbuf: AtomicPtr<c_void>,
 }
 
@@ -96,6 +102,25 @@ pub(crate) fn release_ctx<S: RemoteStorage>(
     delete_directory_buffer: impl FnOnce(&mut *mut c_void),
 ) {
     let _ = vol.close(context.handle);
+    drop_ctx(open_count, context, delete_directory_buffer);
+}
+
+/// [`release_ctx`] for a handle the application never closed: the drive is being unmounted.
+pub(crate) fn abandon_ctx<S: RemoteStorage>(
+    vol: &Volume<S>,
+    open_count: &AtomicUsize,
+    context: Box<FileCtx>,
+    delete_directory_buffer: impl FnOnce(&mut *mut c_void),
+) {
+    let _ = vol.abandon(context.handle);
+    drop_ctx(open_count, context, delete_directory_buffer);
+}
+
+fn drop_ctx(
+    open_count: &AtomicUsize,
+    context: Box<FileCtx>,
+    delete_directory_buffer: impl FnOnce(&mut *mut c_void),
+) {
     let mut dirbuf = context.dirbuf.load(Ordering::Acquire);
     delete_directory_buffer(&mut dirbuf);
     drop(context);
@@ -109,26 +134,35 @@ fn run(f: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
 }
 
 fn st(e: &CoreError) -> NTSTATUS {
-    if e.kind() == ErrorKind::NoSpace {
-        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
-    }
-    status::status_of(e.kind())
+    logged(e, status::status_of(e.kind()))
+}
+
+fn st_on_open_file(e: &CoreError) -> NTSTATUS {
+    logged(e, status::status_of_open_file(e.kind()))
 }
 
 fn st_for_create(e: &CoreError) -> NTSTATUS {
-    if e.kind() == ErrorKind::NoSpace {
-        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
-    }
-    status::status_of_for_create(e.kind())
+    logged(e, status::status_of_for_create(e.kind()))
 }
 
+fn logged(e: &CoreError, status: NTSTATUS) -> NTSTATUS {
+    if status::is_fault(e.kind()) {
+        let status_hex = format_args!("{status:#010x}");
+        tracing::warn!(reason = %e, status = %status_hex, "returning an error to Windows");
+    }
+    status
+}
+
+const DELETE: u32 = 0x0001_0000;
+
+/// Access that changes a file's bytes. DELETE is not in it: as on NTFS, a read-only file opens
+/// for delete and rename, which is how Explorer deletes it without asking for an administrator.
 fn requests_write_access(access: u32) -> bool {
     const FILE_WRITE_DATA: u32 = 0x0000_0002;
     const FILE_APPEND_DATA: u32 = 0x0000_0004;
-    const DELETE: u32 = 0x0001_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const GENERIC_ALL: u32 = 0x1000_0000;
-    access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | GENERIC_WRITE | GENERIC_ALL) != 0
+    access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0
 }
 
 /// SAFETY (all four): WinFsp passes the pointers it received from us / the kernel and keeps
@@ -151,11 +185,21 @@ unsafe fn pwstr(p: PWSTR) -> String {
     }
 }
 
-fn info_of(n: &Node) -> FileInfo {
+fn attributes_of<S: RemoteStorage>(vol: &Volume<S>, n: &Node) -> u32 {
+    let attributes = translate::attributes(n.kind, n.readonly);
+    let remote = n.kind == NodeKind::File && n.readonly;
+    if remote && vol.is_remote_view(n).unwrap_or(false) {
+        translate::remote_view(attributes)
+    } else {
+        attributes
+    }
+}
+
+fn info_of<S: RemoteStorage>(vol: &Volume<S>, n: &Node) -> FileInfo {
     let t = translate::ms_to_filetime;
     let dir = n.kind == NodeKind::Dir;
     FileInfo {
-        FileAttributes: translate::attributes(n.kind, n.readonly),
+        FileAttributes: attributes_of(vol, n),
         AllocationSize: if dir {
             0
         } else {
@@ -172,10 +216,20 @@ fn info_of(n: &Node) -> FileInfo {
 }
 
 fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *mut c_void {
+    insert_ctx(sh, handle, is_dir, false)
+}
+
+fn insert_ctx<S: RemoteStorage>(
+    sh: &Shared<S>,
+    handle: Handle,
+    is_dir: bool,
+    made_read_only: bool,
+) -> *mut c_void {
     sh.open_count.fetch_add(1, Ordering::AcqRel);
     sh.contexts.insert(FileCtx {
         handle,
         is_dir,
+        made_read_only,
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
     })
 }
@@ -218,17 +272,17 @@ fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInf
     } else {
         sh.vol.fstat(c.handle)?
     };
-    Ok(info_of(&node))
+    Ok(info_of(&sh.vol, &node))
 }
 
 fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(), NTSTATUS> {
-    if c.is_dir {
+    if c.is_dir || c.made_read_only {
         return Ok(());
     }
     match sh.vol.fstat(c.handle) {
         Ok(node) if node.readonly => Err(w::STATUS_ACCESS_DENIED),
         Ok(_) => Ok(()),
-        Err(e) => Err(st(&e)),
+        Err(e) => Err(st_on_open_file(&e)),
     }
 }
 
@@ -240,9 +294,9 @@ unsafe extern "C" fn get_volume_info<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
-        let used = sh.vol.stats().map(|s| s.cache.used).unwrap_or(0);
-        (*vi).TotalSize = sh.capacity;
-        (*vi).FreeSize = sh.capacity.saturating_sub(used);
+        let used = sh.vol.used_bytes().unwrap_or(0);
+        ((*vi).TotalSize, (*vi).FreeSize) =
+            translate::volume_space(sh.capacity.load(Ordering::Relaxed), used);
         let n = sh.label.len().min(32);
         (*vi).VolumeLabelLength = (n * 2) as u16;
         std::ptr::copy_nonoverlapping(sh.label.as_ptr(), (*vi).VolumeLabel.as_mut_ptr(), n);
@@ -286,7 +340,7 @@ unsafe extern "C" fn get_security_by_name<S: RemoteStorage>(
             Err(e) => return st(&e),
         };
         if !attrs.is_null() {
-            *attrs = translate::attributes(node.kind, node.readonly);
+            *attrs = attributes_of(&sh.vol, &node);
         }
         copy_sd(sh, sd, sd_len)
     })
@@ -315,11 +369,14 @@ unsafe extern "C" fn create<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let path = pwstr(name);
+        if let Err(e) = sh.vol.admit_arrival() {
+            return st_for_create(&e);
+        }
         if translate::want(options) == translate::Want::Dir {
             match sh.vol.mkdir(&path) {
                 Ok(n) => match sh.vol.open_dir(&path) {
                     Ok(h) => {
-                        *fi = info_of(&n);
+                        *fi = info_of(&sh.vol, &n);
                         *out_ctx = new_ctx(sh, h, true);
                         w::STATUS_SUCCESS
                     }
@@ -354,8 +411,9 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                             return st(&e);
                         }
                     };
-                    *fi = info_of(&n);
-                    *out_ctx = new_ctx(sh, h, false);
+                    *fi = info_of(&sh.vol, &n);
+                    let read_only = attrs & translate::FILE_ATTRIBUTE_READONLY != 0;
+                    *out_ctx = insert_ctx(sh, h, false, read_only);
                     w::STATUS_SUCCESS
                 }
                 Err(e) => st_for_create(&e),
@@ -395,14 +453,16 @@ unsafe extern "C" fn open<S: RemoteStorage>(
                     return st(&e);
                 }
             };
-            *fi = info_of(&node);
+            *fi = info_of(&sh.vol, &node);
             *out_ctx = new_ctx(sh, h, true);
             return w::STATUS_SUCCESS;
         }
         if want == translate::Want::Dir {
             return w::STATUS_NOT_A_DIRECTORY;
         }
-        if node.readonly && requests_write_access(access) {
+        // a remote view is read-only because the app keeps it so: it cannot be deleted either
+        let protected_delete = access & DELETE != 0 && sh.vol.is_remote_view(&node).unwrap_or(true);
+        if node.readonly && (requests_write_access(access) || protected_delete) {
             return w::STATUS_ACCESS_DENIED;
         }
         match open_with_node(
@@ -413,7 +473,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
             },
         ) {
             Ok((h, n)) => {
-                *fi = info_of(&n);
+                *fi = info_of(&sh.vol, &n);
                 *out_ctx = new_ctx(sh, h, false);
                 w::STATUS_SUCCESS
             }
@@ -438,6 +498,9 @@ unsafe extern "C" fn overwrite<S: RemoteStorage>(
         }
         if let Err(s) = deny_readonly_file(sh, c) {
             return s;
+        }
+        if let Err(e) = sh.vol.admit_arrival() {
+            return st_for_create(&e);
         }
         let r = sh
             .rt
@@ -464,12 +527,18 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
         let c = ctx(c);
         if flags & w::CLEANUP_DELETE != 0 && !name.is_null() {
             let path = pwstr(name);
-            if sh.vol.stat(&path).is_ok_and(|node| !node.readonly) {
-                let _ = sh.vol.delete(&path);
+            let deleted = match sh.vol.stat(&path) {
+                Ok(node) if !node.readonly => sh.vol.delete(&path),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = deleted {
+                // the kind only: an error's text may carry file names
+                tracing::warn!(kind = ?e.kind(), "could not delete");
             }
         } else if !c.is_dir() {
             // Make staged data durable and queue it for upload as soon as the last user handle closes.
-            let _ = sh.vol.flush(c.handle);
+            let _ = sh.vol.settle_writes(c.handle);
         }
         w::STATUS_SUCCESS
     });
@@ -544,14 +613,14 @@ unsafe extern "C" fn write<S: RemoteStorage>(
         };
         match append::write(&sh.vol, &sh.rt, &sh.append_locks, c.handle, data, req) {
             Ok(n) => *done = n as u32,
-            Err(e) => return st(&e),
+            Err(e) => return st_on_open_file(&e),
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
@@ -570,14 +639,14 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
         if !c.is_dir()
             && let Err(e) = sh.vol.flush(c.handle)
         {
-            return st(&e);
+            return st_on_open_file(&e);
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
@@ -656,7 +725,7 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
         let target = if set_allocation != 0 {
             match sh.vol.fstat(c.handle) {
                 Ok(n) => translate::allocation_truncates(new_size, n.size),
-                Err(e) => return st(&e),
+                Err(e) => return st_on_open_file(&e),
             }
         } else {
             Some(new_size)
@@ -664,14 +733,14 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
         if let Some(t) = target
             && let Err(e) = sh.rt.block_on(sh.vol.truncate(c.handle, t))
         {
-            return st(&e);
+            return st_on_open_file(&e);
         }
         match current_info(sh, c) {
             Ok(i) => {
                 *fi = i;
                 w::STATUS_SUCCESS
             }
-            Err(e) => st(&e),
+            Err(e) => st_on_open_file(&e),
         }
     })
 }
@@ -693,6 +762,10 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
         }
         if node.readonly {
             return w::STATUS_ACCESS_DENIED;
+        }
+        // `cleanup` cannot report a failure: a delete that would fail is refused here
+        if let Err(e) = sh.vol.require_writable() {
+            return st(&e);
         }
         if node.kind == NodeKind::Dir {
             match sh.vol.list(&path) {
@@ -771,6 +844,7 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
         if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status)
             != 0
         {
+            sh.listings.fetch_add(1, Ordering::Relaxed);
             match sh
                 .vol
                 .node_id(c.handle)
@@ -781,15 +855,21 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
                     if let Some(parent_id) = dir.parent {
                         match sh.vol.stat_id(parent_id) {
                             Ok(parent) => {
-                                fill_entry(sh, dirbuf, ".", &info_of(&dir), &mut status);
-                                fill_entry(sh, dirbuf, "..", &info_of(&parent), &mut status);
+                                fill_entry(sh, dirbuf, ".", &info_of(&sh.vol, &dir), &mut status);
+                                fill_entry(
+                                    sh,
+                                    dirbuf,
+                                    "..",
+                                    &info_of(&sh.vol, &parent),
+                                    &mut status,
+                                );
                             }
                             Err(e) => status = st(&e),
                         }
                     }
                     if status >= 0 {
                         for n in &children {
-                            if !fill_entry(sh, dirbuf, &n.name, &info_of(n), &mut status) {
+                            if !fill_entry(sh, dirbuf, &n.name, &info_of(&sh.vol, n), &mut status) {
                                 break;
                             }
                         }
@@ -803,6 +883,35 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
             return status;
         }
         (sh.api.FspFileSystemReadDirectoryBuffer)(dirbuf, marker, buf, len, done);
+        w::STATUS_SUCCESS
+    })
+}
+
+/// Answers a directory query that names one file. Without it WinFsp asks `read_directory` for the
+/// whole folder each time, so every such lookup gets slower as the folder gets larger.
+unsafe extern "C" fn get_dir_info_by_name<S: RemoteStorage>(
+    fs: *mut FspFileSystem,
+    c: *mut c_void,
+    name: PWSTR,
+    out: *mut DirInfoHeader,
+) -> NTSTATUS {
+    run(|| unsafe {
+        let sh = shared::<S>(fs);
+        let c = ctx(c);
+        let node = match sh.vol.lookup_handle(c.handle, &pwstr(name)) {
+            Ok(n) => n,
+            Err(e) => return st(&e),
+        };
+        // the stored name, which may differ in case from the one asked for
+        let name16: Vec<u16> = node.name.encode_utf16().collect();
+        // WinFsp's buffer holds names up to `MaxComponentLength`
+        if name16.len() > 255 {
+            return w::STATUS_INTERNAL_ERROR;
+        }
+        out.write_bytes(0, 1);
+        (*out).Size = (size_of::<DirInfoHeader>() + name16.len() * 2) as u16;
+        (*out).FileInfo = info_of(&sh.vol, &node);
+        std::ptr::copy_nonoverlapping(name16.as_ptr(), out.add(1).cast::<u16>(), name16.len());
         w::STATUS_SUCCESS
     })
 }
@@ -826,6 +935,7 @@ pub(crate) fn interface<S: RemoteStorage>() -> FsInterface {
     i.Rename = Some(rename::<S>);
     i.GetSecurity = Some(get_security::<S>);
     i.ReadDirectory = Some(read_directory::<S>);
+    i.GetDirInfoByName = Some(get_dir_info_by_name::<S>);
     i
 }
 
@@ -854,6 +964,7 @@ mod tests {
         contexts.insert(FileCtx {
             handle,
             is_dir: true,
+            made_read_only: false,
             dirbuf: AtomicPtr::new(directory_buffer),
         });
         let deleted_buffers = AtomicUsize::new(0);
@@ -872,6 +983,34 @@ mod tests {
         assert!(volume.fstat(handle).is_err());
         assert_eq!(open_count.load(Ordering::SeqCst), 0);
         assert_eq!(deleted_buffers.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_forced_release_does_not_queue_a_file_still_being_written() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        let handle = volume.create("/copy.bin").unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(volume.write(handle, 0, b"partial"))
+            .unwrap();
+        let open_count = AtomicUsize::new(1);
+        let context = Box::new(FileCtx {
+            handle,
+            is_dir: false,
+            made_read_only: false,
+            dirbuf: AtomicPtr::new(std::ptr::null_mut()),
+        });
+
+        abandon_ctx(&volume, &open_count, context, |_| {});
+
+        assert_eq!(volume.unverified().unwrap().len(), 1);
+        assert_eq!(open_count.load(Ordering::SeqCst), 0);
     }
 
     #[test]

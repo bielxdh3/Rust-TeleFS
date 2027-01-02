@@ -91,6 +91,45 @@ fn staged_job_is_not_claimable_until_promoted() {
 }
 
 #[test]
+fn upload_jobs_default_to_not_paused() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 10);
+
+    let paused =
+        f.db.with(|c| {
+            Ok(
+                c.query_row("SELECT paused FROM upload_jobs WHERE node = ?1", [n], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap();
+
+    assert_eq!(
+        paused, 0,
+        "new uploads are eligible until explicitly paused"
+    );
+}
+
+#[test]
+fn paused_jobs_are_not_claimed_after_recovery() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 10);
+    f.db.with(|c| {
+        c.execute("UPDATE upload_jobs SET paused = 1 WHERE node = ?1", [n])?;
+        Ok(())
+    })
+    .unwrap();
+    f.q.recover(false).unwrap();
+
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "recovery must keep a paused upload out of the queue"
+    );
+}
+
+#[test]
 fn staging_twice_keeps_one_job_and_does_not_disturb_active_ones() {
     let f = fx(Duration::ZERO, 3);
     let n = f.queued("a", 5);
@@ -173,6 +212,33 @@ fn transient_failures_back_off_then_fail_after_max_attempts() {
     );
     let s = f.q.stats().unwrap();
     assert_eq!((s.failed, s.retries, s.queued), (1, 2, 0));
+}
+
+#[test]
+fn server_retry_after_uses_the_requested_delay_without_spending_attempts() {
+    let f = fx(Duration::from_secs(2), 2);
+    let n = f.queued("flooded", 1);
+    f.q.claim_next().unwrap();
+    let wait = Duration::from_secs(2 * 60 * 60);
+    let before = now_ms();
+
+    assert_eq!(
+        f.q.fail_attempt(n, &StorageError::transient_after("flood wait", wait))
+            .unwrap(),
+        JobState::Queued
+    );
+
+    let job = f.q.job(n).unwrap().unwrap();
+    assert_eq!(job.attempts, 0, "a server wait is not a failed retry");
+    assert!(
+        job.next_attempt_at >= before + wait.as_millis() as i64,
+        "the retry must not run before Telegram's wait ends: {job:?}"
+    );
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "the server wait is not elapsed"
+    );
 }
 
 #[test]
@@ -308,4 +374,156 @@ fn without_a_reboot_unsynced_data_is_still_queued() {
     f.db.with(|c| Ok(c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced) VALUES (?1, 1, 1, 0, 0, 1)", [n as i64])?)).unwrap();
     f.q.recover(false).unwrap();
     assert_eq!(f.state(n), JobState::Queued);
+}
+
+#[test]
+fn claiming_the_next_upload_does_not_read_the_whole_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("q.db")).unwrap();
+    let plan: Vec<String> = db
+        .with(|c| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_NEXT}"))?;
+            let rows = st.query_map([0, i64::MAX], |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN") || step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn claiming_past_many_blocked_jobs_does_not_walk_them() {
+    let f = fx(Duration::ZERO, 3);
+    f.db.tx(|c| {
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 5099)
+             INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                 SELECT i, 1, 'b' || i, 'b' || i, 1, 0, 0 FROM n;
+             INSERT INTO cache_entries(node, dirty, bytes, version, last_access, write_pending)
+                 SELECT id, 1, 1, 0, 0, 1 FROM nodes WHERE id >= 100;
+             INSERT INTO upload_jobs(node, state, updated_at)
+                 SELECT id, 'queued', 0 FROM nodes WHERE id >= 100;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let ready = f.queued("ready", 1);
+    let claim = || {
+        f.db.with(|c| {
+            let mut st = c.prepare(CLAIM_NEXT)?;
+            let node: i64 = st.query_row([now_ms(), i64::MAX], |r| r.get(0))?;
+            Ok((
+                node as u64,
+                st.get_status(rusqlite::StatementStatus::VmStep),
+            ))
+        })
+        .unwrap()
+    };
+
+    let (node, steps) = claim();
+    assert_eq!(node, ready);
+    assert!(
+        steps < 1000,
+        "{steps} steps to claim one job past 5000 blocked ones"
+    );
+
+    // a finished write makes its job claimable again
+    f.db.with(|c| {
+        c.execute(
+            "UPDATE cache_entries SET write_pending = 0 WHERE node = 4000",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(claim().0, 4000);
+}
+
+#[test]
+fn an_upload_in_flight_cannot_take_a_job_out_of_unverified() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 5);
+    f.q.claim_next().unwrap();
+    f.q.mark_unverified(n).unwrap();
+    f.q.requeue(n).unwrap();
+    assert_eq!(f.state(n), JobState::Unverified);
+}
+
+/// The package of a job and the first package of its copy.
+fn pack_of(f: &Fx, n: u64) -> (Option<i64>, Option<i64>) {
+    f.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT pack, pack_first FROM upload_jobs WHERE node = ?1",
+            [n as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn small_files_are_packaged_by_the_thousand_in_the_order_they_are_queued() {
+    let f = fx(Duration::ZERO, 3);
+    let large = f.queued("large", (1 << 20) + 1);
+    let small: Vec<u64> = (0..1_001).map(|i| f.queued(&format!("{i}"), 10)).collect();
+    assert_eq!(pack_of(&f, large), (None, None), "large files stay alone");
+    assert_eq!(pack_of(&f, small[0]), (Some(1), Some(1)));
+    assert_eq!(pack_of(&f, small[999]), (Some(1), Some(1)));
+    assert_eq!(pack_of(&f, small[1_000]), (Some(2), Some(1)));
+}
+
+#[test]
+fn a_copy_made_after_everything_was_sent_counts_its_packages_from_one() {
+    let f = fx(Duration::ZERO, 3);
+    let first = f.queued("a", 10);
+    f.db.tx(|c| {
+        // sent an hour ago
+        c.execute(
+            "UPDATE upload_jobs SET state = 'remote_confirmed', updated_at = updated_at - 3600000",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let second = f.queued("b", 10);
+    assert_eq!(pack_of(&f, first), (Some(1), Some(1)));
+    assert_eq!(pack_of(&f, second), (Some(2), Some(2)));
+}
+
+#[test]
+fn packaged_files_are_sent_first_then_the_others_largest_first() {
+    let f = fx(Duration::ZERO, 3);
+    let two = f.queued("two", 2 << 20);
+    let small = f.queued("small", 10);
+    let five = f.queued("five", 5 << 20);
+    let edge = f.queued("edge", 1 << 20);
+    let three = f.queued("three", 3 << 20);
+    let order: Vec<u64> = std::iter::from_fn(|| f.q.claim_next().unwrap()).collect();
+    assert_eq!(order, [small, edge, five, three, two]);
+}
+
+/// Regression: uploads that caught up with a copy still going restarted its package numbering.
+#[test]
+fn a_queue_drained_in_the_middle_of_a_copy_keeps_its_package_numbering() {
+    let f = fx(Duration::ZERO, 3);
+    f.queued("a", 10);
+    f.q.claim_next().unwrap();
+    f.db.tx(|c| {
+        c.execute(
+            "UPDATE upload_jobs SET state = 'remote_confirmed', updated_at = ?1",
+            [telefs_now_ms()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let next = f.queued("b", 10);
+    assert_eq!(pack_of(&f, next), (Some(1), Some(1)));
+}
+
+fn telefs_now_ms() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64
 }

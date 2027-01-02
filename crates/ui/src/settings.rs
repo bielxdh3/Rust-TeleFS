@@ -8,7 +8,7 @@
 use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use telefs_ipc::protocol::{DEFAULT_UPLOAD_PART_SIZE_MB, UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode};
+use telefs_ipc::protocol::WriteMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -25,11 +25,12 @@ pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=2.0;
 pub const WRITE_BUFFER_MB_RANGE: std::ops::RangeInclusive<u16> =
     telefs_ipc::protocol::MIN_WRITE_BUFFER_MB..=telefs_ipc::protocol::MAX_WRITE_BUFFER_MB;
 
-/// The RAM buffer sizes offered in settings: the usual steps up to the PC's cap, which is always
-/// the last choice (20% of the memory, at most 4 GiB).
+/// The RAM buffer sizes offered in settings: the usual steps up to the PC's memory, which is
+/// always the last choice.
 pub fn write_buffer_choices(cap_mb: u16) -> Vec<u16> {
-    const STEPS: [u16; 16] = [
-        8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
+    const STEPS: [u16; 23] = [
+        8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+        12288, 16384, 24576, 32768, 49152,
     ];
     let mut choices: Vec<u16> = STEPS.into_iter().filter(|mb| *mb < cap_mb).collect();
     choices.push(cap_mb.max(*WRITE_BUFFER_MB_RANGE.start()));
@@ -46,8 +47,6 @@ pub struct UiPrefs {
     pub close_to_tray: bool,
     /// The "still running in the notification area" note was shown once.
     pub tray_hint_shown: bool,
-    /// The upload warning about local saves was dismissed.
-    pub upload_notice_dismissed: bool,
     /// Start the agent when the window cannot reach it.
     pub start_agent: bool,
     /// Interface language; `None` follows the Windows display language.
@@ -59,12 +58,12 @@ pub struct UiPrefs {
     /// The first-run screen (language, start with Windows) was completed. Files written by
     /// earlier versions have no such field and count as done.
     pub setup_done: bool,
+    /// The first drive has been found or created. Missing values belong to existing installs.
+    pub first_drive_created: bool,
     /// How Explorer writes stay local until the agent confirms their upload.
     pub write_mode: WriteMode,
-    /// RAM limit for `SaveSsd`; clamped to 20% of the PC's memory and to 4096 MiB.
+    /// RAM buffer for `SaveSsd` of each drive without its own value; at most the PC's memory.
     pub write_buffer_mb: u16,
-    /// Part size for uploads started after the next drive mount.
-    pub upload_part_size_mb: u16,
 }
 
 impl Default for UiPrefs {
@@ -74,16 +73,16 @@ impl Default for UiPrefs {
             zoom: 1.0,
             close_to_tray: true,
             tray_hint_shown: false,
-            upload_notice_dismissed: false,
             start_agent: true,
             lang: None,
             start_with_windows: true,
             setup_done: true,
+            first_drive_created: true,
             write_mode: WriteMode::SaveSsd,
             write_buffer_mb: telefs_ipc::write_buffer::default_mb(
                 telefs_ipc::write_buffer::machine_cap_mb(),
+                1,
             ),
-            upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
         }
     }
 }
@@ -93,8 +92,18 @@ impl UiPrefs {
     pub fn first_run() -> Self {
         Self {
             setup_done: false,
+            first_drive_created: false,
             ..Self::default()
         }
+    }
+
+    /// [`Self::first_run`] on a PC whose RAM buffer may be at most `cap_mb`.
+    fn first_run_for(cap_mb: u16) -> Self {
+        Self {
+            write_buffer_mb: telefs_ipc::write_buffer::default_mb(cap_mb, 1),
+            ..Self::first_run()
+        }
+        .sanitized_with_cap(cap_mb)
     }
 
     /// On a first run, what the installer stored (its language page, an unchecked start-with-
@@ -113,7 +122,7 @@ impl UiPrefs {
     }
 
     /// Values a hand-edited file could put out of range are brought back into it. The RAM buffer
-    /// never exceeds 20% of this PC's memory.
+    /// never exceeds this PC's memory.
     pub fn sanitized(self) -> Self {
         self.sanitized_with_cap(telefs_ipc::write_buffer::machine_cap_mb())
     }
@@ -129,9 +138,6 @@ impl UiPrefs {
             .write_buffer_mb
             .clamp(*WRITE_BUFFER_MB_RANGE.start(), *WRITE_BUFFER_MB_RANGE.end())
             .min(cap_mb.max(*WRITE_BUFFER_MB_RANGE.start()));
-        if !UPLOAD_PART_SIZE_MB_OPTIONS.contains(&self.upload_part_size_mb) {
-            self.upload_part_size_mb = DEFAULT_UPLOAD_PART_SIZE_MB;
-        }
         self
     }
 }
@@ -156,13 +162,37 @@ impl PrefsFile {
         &self.path
     }
 
+    /// Whether small files are grouped into one upload (on unless turned off).
+    pub fn group_small_files(&self) -> bool {
+        !self.group_small_files_off_file().is_file()
+    }
+
+    pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
+        let file = self.group_small_files_off_file();
+        if !on {
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            return std::fs::write(file, []);
+        }
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn group_small_files_off_file(&self) -> PathBuf {
+        self.path
+            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_OFF_FILE)
+    }
+
     /// Store installer choices under the same keys as the UI while preserving other preferences.
     pub fn set_distribution_preferences(
         &self,
         language: Lang,
         start_with_windows: bool,
     ) -> std::io::Result<()> {
-        let mut prefs = self.load();
+        let mut prefs = self.try_load()?;
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         self.save(&prefs)
@@ -173,13 +203,11 @@ impl PrefsFile {
         language: Lang,
         start_with_windows: bool,
         write_mode: WriteMode,
-        write_buffer_mb: u16,
     ) -> std::io::Result<()> {
-        let mut prefs = self.load();
+        let mut prefs = self.try_load()?;
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         prefs.write_mode = write_mode;
-        prefs.write_buffer_mb = write_buffer_mb;
         self.save(&prefs.sanitized())
     }
 
@@ -187,29 +215,52 @@ impl PrefsFile {
         self.path.with_extension("json.bak")
     }
 
-    /// The saved preferences; the backup if the main file is unreadable; the first-run state if
-    /// there is none.
+    /// The saved preferences for a reader: ones that cannot be read show as the first-run state.
     pub fn load(&self) -> UiPrefs {
         self.load_for(telefs_ipc::write_buffer::machine_cap_mb())
     }
 
-    /// [`PrefsFile::load`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
-    /// default moves up to the new one until a save leaves the migration marker.
+    /// [`PrefsFile::load`] for a PC whose RAM buffer may be at most `cap_mb`.
     pub fn load_for(&self, cap_mb: u16) -> UiPrefs {
-        let found = [self.path.clone(), self.backup()].iter().find_map(|p| {
-            let bytes = std::fs::read(p).ok()?;
-            serde_json::from_slice::<UiPrefs>(&bytes).ok()
-        });
-        let Some(mut prefs) = found else {
-            return UiPrefs::first_run().sanitized_with_cap(cap_mb);
+        self.try_load_for(cap_mb)
+            .unwrap_or_else(|_| UiPrefs::first_run_for(cap_mb))
+    }
+
+    /// [`PrefsFile::load`] for a caller that saves what it read back, or acts on the write mode.
+    pub fn try_load(&self) -> std::io::Result<UiPrefs> {
+        self.try_load_for(telefs_ipc::write_buffer::machine_cap_mb())
+    }
+
+    /// The saved preferences; the backup if the main file is missing or damaged; the first-run
+    /// state if there is none. A failed read is an error: the backup holds the settings from
+    /// before the last save. The old 256 MiB default moves up to the new one until a save leaves
+    /// the migration marker.
+    pub fn try_load_for(&self, cap_mb: u16) -> std::io::Result<UiPrefs> {
+        let cannot_read = |file: &Path, e: std::io::Error| {
+            std::io::Error::new(e.kind(), format!("cannot read {}: {e}", file.display()))
         };
-        let migrated = self
-            .path
-            .parent()
-            .is_some_and(|d| d.join(telefs_ipc::write_buffer::MIGRATION_MARKER).exists());
+        let read = |file: &Path| match std::fs::read(file) {
+            Ok(bytes) => Ok(serde_json::from_slice::<UiPrefs>(&bytes).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(cannot_read(file, e)),
+        };
+        let found = match read(&self.path)? {
+            Some(prefs) => Some(prefs),
+            None => read(&self.backup())?,
+        };
+        let Some(mut prefs) = found else {
+            return Ok(UiPrefs::first_run_for(cap_mb));
+        };
+        let migrated = match self.path.parent() {
+            Some(dir) => {
+                let marker = dir.join(telefs_ipc::write_buffer::MIGRATION_MARKER);
+                marker.try_exists().map_err(|e| cannot_read(&marker, e))?
+            }
+            None => false,
+        };
         prefs.write_buffer_mb =
             telefs_ipc::write_buffer::effective_mb(prefs.write_buffer_mb, migrated, cap_mb);
-        prefs.sanitized_with_cap(cap_mb)
+        Ok(prefs.sanitized_with_cap(cap_mb))
     }
 
     /// Write atomically: temp file, flush, keep the current file as `.bak`, rename into place.
@@ -259,30 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn new_upload_part_size_defaults_to_32_mib() {
-        let saved = serde_json::to_value(UiPrefs::default()).unwrap();
-        assert_eq!(saved["upload_part_size_mb"], 32);
-    }
-
-    #[test]
-    fn selected_upload_part_size_round_trips_and_invalid_values_use_the_default() {
-        let (_dir, prefs_file) = file();
-        let selected = UiPrefs {
-            upload_part_size_mb: 64,
-            ..UiPrefs::default()
-        };
-        prefs_file.save(&selected).unwrap();
-        assert_eq!(prefs_file.load().upload_part_size_mb, 64);
-
-        let invalid = UiPrefs {
-            upload_part_size_mb: 48,
-            ..UiPrefs::default()
-        }
-        .sanitized();
-        assert_eq!(invalid.upload_part_size_mb, 32);
-    }
-
-    #[test]
     fn missing_file_gives_defaults_and_a_save_round_trips() {
         let (_d, f) = file();
         assert_eq!(f.load(), UiPrefs::first_run());
@@ -292,35 +319,31 @@ mod tests {
             zoom: 1.25,
             close_to_tray: false,
             tray_hint_shown: true,
-            upload_notice_dismissed: false,
             start_agent: false,
             lang: Some(Lang::PtBr),
             start_with_windows: false,
             setup_done: true,
+            first_drive_created: true,
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
-            upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
     }
 
     #[test]
-    fn upload_notice_dismissal_round_trips_and_old_settings_show_it() {
-        let dismissed: UiPrefs = serde_json::from_value(serde_json::json!({
-            "upload_notice_dismissed": true
+    fn old_settings_with_the_removed_upload_notice_key_still_load() {
+        let old: UiPrefs = serde_json::from_value(serde_json::json!({
+            "upload_notice_dismissed": true,
+            "close_to_tray": false
         }))
         .unwrap();
-        assert_eq!(
-            serde_json::to_value(dismissed).unwrap()["upload_notice_dismissed"],
-            true
-        );
-
-        let old: UiPrefs = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(
-            serde_json::to_value(old).unwrap()["upload_notice_dismissed"],
-            false,
-            "old settings keep the notice visible until it is dismissed"
+        assert!(!old.close_to_tray);
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("upload_notice_dismissed")
+                .is_none()
         );
     }
 
@@ -359,6 +382,21 @@ mod tests {
             ..UiPrefs::default()
         };
         assert_eq!(nan.sanitized().zoom, 1.0);
+    }
+
+    #[test]
+    fn only_a_new_install_enters_first_drive_setup() {
+        let first_run = serde_json::to_value(UiPrefs::first_run()).unwrap();
+        assert_eq!(first_run["first_drive_created"], false);
+
+        let mut legacy = serde_json::to_value(UiPrefs::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("first_drive_created");
+        let loaded =
+            serde_json::to_value(serde_json::from_value::<UiPrefs>(legacy).unwrap()).unwrap();
+        assert_eq!(loaded["first_drive_created"], true);
     }
 
     #[test]
@@ -409,15 +447,16 @@ mod tests {
     }
 
     #[test]
-    fn installer_write_choice_and_ram_limit_share_the_ui_settings_file() {
+    fn installer_write_choice_keeps_the_ram_limit_the_user_set() {
         let (_d, f) = file();
         f.save(&UiPrefs {
             theme: ThemeChoice::Dark,
+            write_buffer_mb: 96,
             ..UiPrefs::default()
         })
         .unwrap();
 
-        f.set_installer_preferences(Lang::PtBr, false, WriteMode::SaveSsd, 96)
+        f.set_installer_preferences(Lang::PtBr, false, WriteMode::SaveSsd)
             .unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
@@ -426,6 +465,20 @@ mod tests {
         assert_eq!(saved["write_buffer_mb"], 96);
         assert_eq!(saved["theme"], "dark");
         assert!(!saved["start_with_windows"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn installer_choices_on_a_fresh_install_leave_the_apps_default_ram_limit() {
+        let (_d, f) = file();
+
+        f.set_installer_preferences(Lang::PtBr, false, WriteMode::SaveSsd)
+            .unwrap();
+
+        let cap_mb = telefs_ipc::write_buffer::machine_cap_mb();
+        assert_eq!(
+            f.load().write_buffer_mb,
+            telefs_ipc::write_buffer::default_mb(cap_mb, 1)
+        );
     }
 
     #[test]
@@ -460,5 +513,20 @@ mod tests {
             "an existing settings file is never overridden"
         );
         assert!(later.start_with_windows);
+    }
+
+    #[test]
+    fn grouping_small_files_is_on_until_turned_off_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(file.group_small_files());
+        file.set_group_small_files(true).unwrap();
+
+        file.set_group_small_files(false).unwrap();
+        file.save(&UiPrefs::default()).unwrap();
+
+        assert!(!PrefsFile::new(file.path()).group_small_files());
+        file.set_group_small_files(true).unwrap();
+        assert!(file.group_small_files());
     }
 }

@@ -29,6 +29,11 @@ pub enum Command {
     Uploads,
     /// Answer `PUTS <n>`: how many part uploads the remote has seen so far.
     Puts,
+    /// Answer `LISTINGS <n>`: how many whole directory listings the mount has built so far.
+    Listings,
+    /// Refuse every change from now on, as a drive whose login is not confirmed yet does;
+    /// answer `BLOCKED`.
+    Block,
     /// Unmount and exit; answer `BYE drained=<bool> left=<n>`.
     Quit,
     Unknown(String),
@@ -38,6 +43,8 @@ pub fn parse_command(line: &str) -> Command {
     match line.trim() {
         "uploads" => Command::Uploads,
         "puts" => Command::Puts,
+        "listings" => Command::Listings,
+        "block" => Command::Block,
         "quit" => Command::Quit,
         other => Command::Unknown(other.to_owned()),
     }

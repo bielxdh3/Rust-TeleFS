@@ -108,6 +108,51 @@ async fn folder_routes_store_and_read_parts_in_only_configured_channels() {
 }
 
 #[tokio::test]
+async fn an_imported_group_document_is_read_by_dialog_and_message_id() {
+    let (transport, storage) = setup();
+    let dialog = transport.seed_group("Shared files");
+    storage.configure_dialog_views(&[dialog.id]);
+    let bytes = b"download the existing Telegram file".to_vec();
+    let (message_id, size) = transport.seed_document(dialog.id, "notes.txt", bytes.clone());
+    let remote = RemoteRef(format!("tg-dialog1:{}:{message_id}", dialog.id));
+
+    assert_eq!(storage.get_range(&remote, 0, size).await.unwrap(), bytes);
+    assert_eq!(transport.calls("save_file_part"), 0);
+    assert_eq!(transport.calls("send_document"), 0);
+}
+
+#[tokio::test]
+async fn deleting_a_local_routed_part_keeps_the_selected_channel_copy() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (transport, storage) = setup();
+    let archive = transport
+        .seed_channel("Archive", "user-owned channel")
+        .channel;
+    let route = ChannelRoute {
+        dialog_id: archive.id,
+        channel: archive,
+        node_id: None,
+    };
+    storage.configure_routes(&BTreeMap::from([("Archive".into(), route)]), &[archive]);
+    let bytes = b"preserve the channel backup";
+    let remote = storage
+        .put_part_to(Some("Archive".into()), bytes.len() as u64, &bytes[..])
+        .await
+        .unwrap();
+    let (_, message) = decode_ref(&remote).unwrap();
+
+    storage.delete(&remote).await.unwrap();
+
+    assert_eq!(
+        transport.document_bytes(archive.id, message),
+        Some(bytes.to_vec())
+    );
+    assert_eq!(transport.calls("delete_messages"), 0);
+}
+
+#[tokio::test]
 async fn limits_and_bad_streams_are_permanent_errors() {
     let (t, s) = setup();
     assert_eq!(s.max_part_size(), 2_097_152_000);
@@ -400,7 +445,7 @@ async fn a_wait_that_does_not_fit_the_remaining_budget_is_sat_out_and_the_budget
 
     let result: Result<(), StorageError> = s
         .inner
-        .call_with_timeout("get_message", Some(Duration::from_secs(30)), {
+        .call_with_timeout("get_message", Some(Duration::from_secs(30)), None, {
             let attempts = attempts.clone();
             move || {
                 let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -733,6 +778,36 @@ async fn ranged_reads_use_valid_aligned_requests_and_trim() {
     assert!(!oob.transient && oob.message.contains("out of bounds"));
 }
 
+#[tokio::test]
+async fn ranged_download_writes_each_cell_into_adjacent_output_slices() {
+    let (t, s) = setup();
+    let d = data(4 * 512 * 1024 + 200);
+    let remote = put(&s, &d).await;
+    let offset = 7usize;
+    let len = 2 * 512 * 1024 + 20;
+
+    let output = s
+        .get_range(&remote, offset as u64, len as u64)
+        .await
+        .unwrap();
+
+    assert_eq!(output, d[offset..offset + len]);
+    let mut ranges = t.file_output_ranges();
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    assert_eq!(ranges.len(), 3, "one output slice per fetched cell");
+    assert_eq!(
+        ranges.iter().map(|(_, len)| *len).sum::<usize>(),
+        output.len()
+    );
+    for pair in ranges.windows(2) {
+        assert_eq!(
+            pair[0].0 + pair[0].1,
+            pair[1].0,
+            "each fetch writes directly into a disjoint, adjacent slice of the final output"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn any_range_reads_back_exactly(size in 1usize..(2 * MIB as usize + 7), a in 0usize..4_000_000, b in 0usize..1_500_000) {
@@ -912,6 +987,60 @@ async fn stalls_are_logged_with_what_stalled() {
     assert!(text.contains("get_message got no answer"), "{text}");
 }
 
+/// A wait Telegram asks for can hold every upload for the better part of an hour with no chunk
+/// in flight and nothing else to see, so it is written down when it starts.
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_on_a_publication_is_logged_before_it_is_slept() {
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(2100)),
+    );
+
+    let _scope = tracing::subscriber::set_default(subscriber);
+    let upload = s.clone();
+    let put = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let text =
+        String::from_utf8(log.0.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap();
+    assert!(text.contains("Telegram asked to wait 2100 s"), "{text}");
+    put.await.unwrap().unwrap();
+}
+
+/// The time left of a flood wait is what the upload screen shows; it is gone once it is over.
+#[tokio::test(start_paused = true)]
+async fn the_time_left_of_a_flood_wait_is_reported_until_it_ends() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(2100)),
+    );
+    assert_eq!(s.wait_remaining(), None);
+
+    let upload = s.clone();
+    let put = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    tokio::time::sleep(Duration::from_secs(100)).await;
+
+    let left = s.wait_remaining().expect("a wait is in progress");
+    assert!(
+        left > Duration::from_secs(1990) && left <= Duration::from_secs(2000),
+        "{left:?}"
+    );
+    put.await.unwrap().unwrap();
+    assert_eq!(s.wait_remaining(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_accepted_publication_whose_answer_never_came_is_confirmed_once() {
     let (t, s, _) = setup_with(StorageConfig::default());
@@ -1076,7 +1205,7 @@ async fn alternating_timeouts_and_flood_waits_end_at_one_active_time_deadline() 
 
     let result: Result<(), StorageError> = s
         .inner
-        .call_with_timeout("get_message", Some(cfg.call_timeout), {
+        .call_with_timeout("get_message", Some(cfg.call_timeout), None, {
             let calls = calls.clone();
             move || {
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1293,6 +1422,26 @@ async fn a_45_second_flood_wait_on_publish_is_waited_out_without_a_stall() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_flood_wait_over_one_hour_is_returned_for_the_upload_queue() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3601)),
+    );
+
+    let error = s.put_part(100, &data(100)[..]).await.unwrap_err();
+
+    assert!(error.transient, "{error:?}");
+    assert_eq!(
+        error.retry_after,
+        Some(Duration::from_secs(3602)),
+        "queue retry time must include Telegram's full wait"
+    );
+    assert_eq!(t.calls("send_document"), 1, "do not retry before the wait");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_uplink_with_64_chunks_in_flight_makes_progress_without_stalls() {
     // 2 Mbit/s shared by eight connections, eight parts of eight chunks each: the last chunk
     // waits ~130 s behind the others, but an answer arrives every couple of seconds.
@@ -1440,4 +1589,155 @@ async fn premium_detection_that_never_answers_gives_up_instead_of_blocking_the_m
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn checking_a_part_sees_that_its_message_was_deleted() {
+    let (t, s) = setup();
+    let remote = put(&s, b"gone soon").await;
+    let (channel, message) = decode_ref(&remote).unwrap();
+    s.get_range(&remote, 0, 4).await.unwrap(); // its document is now cached
+    s.check_part(&remote).await.unwrap();
+
+    t.delete_messages(channel, &[message]).await.unwrap();
+
+    assert!(s.check_part(&remote).await.is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_failed_read_of_the_synced_channels_never_overwrites_them() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("synced-channels.json");
+    let channel = |id| ChannelRef { id, access_hash: 1 };
+
+    let (_t, first) = setup();
+    first.remember_synced_channels(file.clone()).unwrap();
+    first.learn_channels([channel(-1001)]).unwrap();
+
+    // Another program holds the file while the drive mounts, then lets it go.
+    let (_t, second) = setup();
+    let busy = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    assert!(second.remember_synced_channels(file.clone()).is_err());
+    drop(busy);
+    second.learn_channels([channel(-1002)]).unwrap();
+
+    let (_t, third) = setup();
+    third.remember_synced_channels(file).unwrap();
+    assert!(third.synced_channels().contains(&channel(-1001)));
+}
+
+/// Copying a folder again checks thousands of parts: one request each floods the account.
+#[tokio::test]
+async fn many_parts_are_checked_a_hundred_per_request() {
+    let (t, s) = setup();
+    let mut refs = Vec::new();
+    for i in 0..250u32 {
+        refs.push(put(&s, &i.to_le_bytes()).await);
+    }
+    let (channel, message) = decode_ref(&refs[7]).unwrap();
+    t.delete_messages(channel, &[message]).await.unwrap();
+
+    let checked = s.check_parts(&refs).await;
+
+    assert_eq!(t.calls("get_messages"), 3);
+    assert_eq!(t.calls("get_message"), 0);
+    assert_eq!(checked.len(), 250);
+    for (i, answer) in checked.iter().enumerate() {
+        assert_eq!(answer.is_err(), i == 7, "part {i}: {answer:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_on_a_copy_check_is_counted() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let remote = s.put_part(100, &data(100)[..]).await.unwrap();
+    t.fail_next("get_messages", 1, TgError::rpc(420, "FLOOD_WAIT", Some(30)));
+
+    let checked = s.check_parts(std::slice::from_ref(&remote)).await;
+
+    assert!(checked[0].is_ok(), "{checked:?}");
+    assert_eq!(t.upload_stats().flood_waits, 1);
+}
+
+fn flood(secs: u32) -> TgError {
+    TgError::rpc(420, "FLOOD_WAIT", Some(secs))
+}
+
+/// Nothing is spaced until Telegram asks to wait; after that the documents that follow are, so
+/// the account is not driven into longer waits.
+#[tokio::test(start_paused = true)]
+async fn publications_are_spaced_only_after_telegram_asks_to_wait() {
+    let (t, s) = setup();
+    let start = tokio::time::Instant::now();
+    for _ in 0..200 {
+        put(&s, &data(1000)).await;
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    t.fail_next("send_document", 1, flood(5));
+    let start = tokio::time::Instant::now();
+    for _ in 0..41 {
+        put(&s, &data(1000)).await;
+    }
+    let took = start.elapsed();
+    assert!(
+        took > Duration::from_secs(24) && took < Duration::from_secs(40),
+        "{took:?}"
+    );
+}
+
+/// A wait as long as the quiet spell that ends the spacing: the spell counts from the end of the
+/// wait, so what was held does not go out all at once.
+#[tokio::test(start_paused = true)]
+async fn publications_stay_spaced_after_a_long_wait() {
+    let (t, s) = setup();
+    t.fail_next("send_document", 1, flood(900));
+    let start = tokio::time::Instant::now();
+    for _ in 0..41 {
+        put(&s, &data(1000)).await;
+    }
+    let took = start.elapsed();
+    assert!(
+        took > Duration::from_secs(909) && took < Duration::from_secs(940),
+        "{took:?}"
+    );
+}
+
+/// The wait one publication is told about holds the others too, and shows in the numbers the
+/// diagnostics log.
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_on_a_publication_holds_the_others_and_is_counted() {
+    let (t, s) = setup();
+    t.fail_next("send_document", 1, flood(30));
+    let s = Arc::new(s);
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { put(&s, &data(1000)).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stats = t.upload_stats();
+    assert_eq!(stats.flood_waits, 1);
+    assert!(
+        stats.flood_wait_remaining > Duration::from_secs(20),
+        "{:?}",
+        stats.flood_wait_remaining
+    );
+    let second = tokio::spawn({
+        let s = s.clone();
+        async move { put(&s, &data(1000)).await }
+    });
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(t.calls("send_document"), 1, "sent during the wait");
+    first.await.unwrap();
+    second.await.unwrap();
 }

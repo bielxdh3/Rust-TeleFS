@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(windows)]
 use std::process::{Command, Stdio};
@@ -7,9 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
+use std::time::Instant;
 #[cfg(windows)]
 use std::{hash::Hash, hash::Hasher};
-use telefs_agent::distribution::{UpdateCheck, check_for_updates, user_install_paths};
+use telefs_agent::distribution::{
+    ReleaseHttp, UpdateCheck, check_for_updates_with, prepare_installer_with, user_install_paths,
+};
 #[cfg(windows)]
 use telefs_ipc::conn::{Handler, serve_connection};
 #[cfg(windows)]
@@ -40,14 +45,227 @@ fn install_and_data_paths_stay_in_the_current_users_profile() {
     );
 }
 
+const RELEASE_API: &str = "https://api.github.com/repos/bielxdh3/Rust-TeleFS/releases/latest";
+
+struct FakeReleaseHttp {
+    responses: BTreeMap<String, Vec<u8>>,
+}
+
+impl ReleaseHttp for FakeReleaseHttp {
+    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let body = self
+            .responses
+            .get(url)
+            .cloned()
+            .ok_or_else(|| format!("unexpected request: {url}"))?;
+        if body.len() > max_bytes {
+            return Err("fake response exceeded its size limit".into());
+        }
+        Ok(body)
+    }
+}
+
+fn release_http(
+    version: &str,
+    checksum: Option<&str>,
+    installer: Option<&[u8]>,
+) -> FakeReleaseHttp {
+    let tag = format!("v{version}");
+    let installer_name = format!("TeleFS-Setup-x64-{version}-unsigned.exe");
+    let base = format!("https://github.com/bielxdh3/Rust-TeleFS/releases/download/{tag}");
+    let mut responses = BTreeMap::new();
+    let mut assets = vec![format!(
+        r#"{{"name":"SHA256SUMS.txt","browser_download_url":"{base}/SHA256SUMS.txt"}}"#
+    )];
+    if let Some(checksum) = checksum {
+        responses.insert(
+            format!("{base}/SHA256SUMS.txt"),
+            checksum.as_bytes().to_vec(),
+        );
+    }
+    assets.push(format!(
+        r#"{{"name":"{installer_name}","browser_download_url":"{base}/{installer_name}"}}"#
+    ));
+    if let Some(installer) = installer {
+        responses.insert(format!("{base}/{installer_name}"), installer.to_vec());
+    }
+    let api = format!(
+        r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"body":"Release notes","assets":[{}]}}"#,
+        assets.join(",")
+    );
+    responses.insert(RELEASE_API.into(), api.into_bytes());
+    FakeReleaseHttp { responses }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[test]
-fn update_check_reports_the_stub_without_contacting_a_service() {
+fn update_check_reports_a_new_stable_release_from_fake_http() {
+    let http = release_http("1.0.2", None, None);
     assert_eq!(
-        check_for_updates(),
-        UpdateCheck::NotConfigured {
-            current_version: env!("CARGO_PKG_VERSION")
+        check_for_updates_with(&http, "1.0.1").unwrap(),
+        UpdateCheck::Available {
+            current_version: "1.0.1".into(),
+            latest_version: "1.0.2".into(),
+            release_notes: "Release notes".into(),
         }
     );
+}
+
+#[test]
+fn update_check_reports_up_to_date_and_rejects_untrusted_release_metadata() {
+    let same_release = release_http("1.0.2", None, None);
+    assert_eq!(
+        check_for_updates_with(&same_release, "1.0.2").unwrap(),
+        UpdateCheck::UpToDate {
+            current_version: "1.0.2".into(),
+        }
+    );
+
+    let mut wrong_asset_host = release_http("1.0.2", None, None);
+    let api = wrong_asset_host.responses.get_mut(RELEASE_API).unwrap();
+    let api = String::from_utf8(std::mem::take(api)).unwrap().replace(
+        "https://github.com/bielxdh3/Rust-TeleFS/releases/download/v1.0.2/TeleFS-Setup-x64-1.0.2-unsigned.exe",
+        "https://example.com/TeleFS-Setup-x64-1.0.2-unsigned.exe",
+    );
+    wrong_asset_host
+        .responses
+        .insert(RELEASE_API.into(), api.into_bytes());
+    assert!(check_for_updates_with(&wrong_asset_host, "1.0.1").is_err());
+
+    let mut prerelease = release_http("1.0.2", None, None);
+    let api = prerelease.responses.get_mut(RELEASE_API).unwrap();
+    let api = String::from_utf8(std::mem::take(api))
+        .unwrap()
+        .replace("v1.0.2", "v1.0.2-rc.1");
+    prerelease
+        .responses
+        .insert(RELEASE_API.into(), api.into_bytes());
+    assert!(check_for_updates_with(&prerelease, "1.0.1").is_err());
+}
+
+#[test]
+fn installer_is_written_only_after_matching_the_release_checksum() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+
+    let path = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).unwrap();
+
+    assert!(
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(name.trim_end_matches(".exe"))
+    );
+    assert_eq!(path.extension().unwrap(), "exe");
+    assert_eq!(std::fs::read(path).unwrap(), installer);
+}
+
+#[test]
+fn a_mismatched_installer_checksum_leaves_no_executable_file() {
+    let expected = b"correct installer";
+    let returned = b"different installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(expected));
+    let http = release_http("1.0.2", Some(&checksum), Some(returned));
+    let temp = tempfile::tempdir().unwrap();
+
+    assert!(prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).is_err());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+fn far_off() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
+
+#[test]
+fn a_preparation_that_outlives_its_budget_writes_no_installer() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+
+    let result = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), Instant::now());
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_new_installer_replaces_the_ones_left_in_temp() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+    let updates = temp.path().join("TeleFS-updates");
+    std::fs::create_dir(&updates).unwrap();
+    // left by earlier preparations, here and straight in TEMP by earlier releases
+    let stale = [
+        updates.join("TeleFS-Setup-x64-1.0.1-unsigned-41-1.exe"),
+        temp.path().join("TeleFS-Setup-x64-1.0.0-unsigned-7-2.exe"),
+    ];
+    // not ours to delete
+    let kept = [
+        temp.path().join("TeleFS-Setup-x64-1.0.0-unsigned.exe"),
+        temp.path().join("notes-unsigned-1-1.exe"),
+    ];
+    for path in stale.iter().chain(&kept) {
+        std::fs::write(path, b"old").unwrap();
+    }
+
+    let path = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).unwrap();
+
+    assert_eq!(path.parent(), Some(updates.as_path()));
+    assert_eq!(std::fs::read(&path).unwrap(), installer);
+    for old in &stale {
+        assert!(!old.exists(), "{}", old.display());
+    }
+    for other in &kept {
+        assert!(other.exists(), "{}", other.display());
+    }
+}
+
+#[test]
+fn a_second_preparation_keeps_the_installer_the_first_one_delivered() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+    let prepare =
+        || prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).unwrap();
+
+    let first = prepare();
+    // one of this agent's own, delivered long ago
+    let finished = first.with_file_name(format!(
+        "TeleFS-Setup-x64-1.0.1-unsigned-{}-999.exe",
+        std::process::id()
+    ));
+    std::fs::write(&finished, b"old").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&finished)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+
+    let second = prepare();
+
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(&first).unwrap(), installer);
+    assert_eq!(std::fs::read(&second).unwrap(), installer);
+    assert!(!finished.exists());
 }
 
 #[test]
@@ -433,7 +651,7 @@ fn silent_install_defaults_to_ssd_saving_and_accepts_a_mode_override() {
     assert!(on_init.contains("StrCpy $WriteMode \"save_ssd\""));
     assert!(on_init.contains("StrCmp $WriteMode \"safer_power_loss\" write_mode_ready"));
     assert!(installer.contains(
-        r#"ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode" "$WriteBufferMb"' $3"#
+        r#"ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode"' $3"#
     ));
 }
 
@@ -456,7 +674,11 @@ fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
     assert!(on_init.contains("File /oname=telefs-preferences.exe"));
     assert!(!installer.contains("Function ReadWriteBufferPreference"));
     assert!(ui_main.contains("--get-effective-write-buffer-mb"));
-    assert!(ui_main.contains("prefs.load().write_buffer_mb.to_string()"));
+    // one read: the size written is the one the checked read returned
+    let main = compact_rust_formatting(ui_main);
+    assert!(main.contains("letprefs=prefs.try_load()?;"));
+    assert!(main.contains("std::fs::write(&args[1],prefs.write_buffer_mb.to_string())"));
+    assert!(!main.contains("prefs.load()"));
     assert!(ui_settings.contains("default_mb("));
     assert!(ui_settings.contains("effective_mb(prefs.write_buffer_mb, migrated, cap_mb)"));
 }
@@ -526,6 +748,10 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
         assert!(installer.contains(&format!(
             "LangString {key} ${{LANG_PORTUGUESEBR}} \"{portuguese}\""
         )));
+        // the app no longer prints the installer's explanations, only the choices and the warning
+        if matches!(key, "WM_SAFE_DETAILS" | "WM_SAFE_RAM" | "WM_APPLIES") {
+            continue;
+        }
         let expected_pair = compact_rust_formatting(&format!("(\"{english}\", \"{portuguese}\")"));
         // rustfmt keeps a trailing tuple comma on multi-line pairs and omits it on one-line pairs.
         let expected_pair_with_comma =
@@ -537,25 +763,38 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
         );
     }
 
-    let english_ram_copy =
-        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.";
-    let portuguese_ram_copy = "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.";
-    let ram_copy_pair = compact_rust_formatting(&format!(
-        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\")"
-    ));
-    let ram_copy_pair_with_comma = compact_rust_formatting(&format!(
-        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\",)"
-    ));
-    assert!(
-        compact_settings.contains(&ram_copy_pair)
-            || compact_settings.contains(&ram_copy_pair_with_comma)
-    );
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory at most (never more than 20% of this PC memory; change it in the app), plus 1 MB per upload.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory per drive (change it in the app's Settings), plus 1 MB per upload.\""
     ));
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória no máximo (nunca mais de 20% da memória do PC; muda no app), mais 1 MB por envio.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória por drive (muda nas Configurações do app), mais 1 MB por envio.\""
     ));
+}
+
+#[test]
+fn installer_has_no_copy_memory_page() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    for gone in [
+        "BufferPage",
+        "BUF_",
+        "GetPhysicallyInstalledSystemMemory",
+        "PcMemoryMb",
+        "WriteBufferInput",
+    ] {
+        assert!(!installer.contains(gone), "the installer still has {gone}");
+    }
+}
+
+/// The size is changed only in the app's Settings: an update keeps it and a fresh install gets
+/// the app's default.
+#[test]
+fn installer_does_not_write_the_buffer_value() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let save = installer_function(installer, "SaveInstallerPreferences");
+    assert!(save.contains("--set-installer-preferences"));
+    assert!(!save.contains("$WriteBufferMb"));
+    let main = compact_rust_formatting(include_str!("../../ui/src/main.rs"));
+    assert!(main.contains(r#""--set-installer-preferences"ifargs.len()==3||args.len()==4=>"#));
 }
 
 #[test]
@@ -1391,6 +1630,17 @@ fn release_build_embeds_the_project_telegram_credentials() {
 }
 
 #[test]
+fn installers_are_built_only_on_request_or_for_a_tag() {
+    let workflow =
+        include_str!("../../../.github/workflows/release-artifacts.yml").replace('\r', "");
+    let triggers = workflow.split("permissions:").next().unwrap();
+    assert!(triggers.contains("workflow_dispatch:"));
+    assert!(triggers.contains("tags: [\"v*\"]"));
+    assert!(!triggers.contains("pull_request"));
+    assert!(!triggers.contains("branches:"));
+}
+
+#[test]
 fn the_desktop_app_reports_start_failures_instead_of_closing_silently() {
     let main = include_str!("../../ui/src/main.rs");
     // Panics and start errors both go through `fail`, which reports unless it restarts on OpenGL.
@@ -1461,4 +1711,63 @@ fn only_the_portable_zip_carries_the_portable_marker() {
         "the installer must not know the marker"
     );
     assert!(readme.contains("TeleFS-data"));
+}
+
+#[test]
+fn installer_offers_drives_to_administrator_programs_as_an_opt_in_choice() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    // Off unless the person ticks it, with what it costs said in both languages before it is done.
+    assert!(installer.contains("Section /o \"$(SEC_ADMIN_APPS)\" SecAdminApps"));
+    for language in ["ENGLISH", "PORTUGUESEBR"] {
+        assert!(installer.contains(&format!("LangString SEC_ADMIN_APPS ${{LANG_{language}}}")));
+        assert!(installer.contains(&format!(
+            "LangString MSG_ADMIN_APPS_WARNING ${{LANG_{language}}}"
+        )));
+    }
+    assert!(
+        installer.contains("MessageBox MB_ICONEXCLAMATION|MB_YESNO \"$(MSG_ADMIN_APPS_WARNING)\"")
+    );
+    // The WinFsp value lives in the 32-bit view and only an administrator may write it.
+    assert!(installer.contains(
+        "add HKLM\\SOFTWARE\\WinFsp /v MountUseMountmgrFromFSD /t REG_DWORD /d 1 /f /reg:32"
+    ));
+    assert!(installer.contains("ExecShellWait \"runas\" \"$SYSDIR\\reg.exe\""));
+    // Only what TeleFS set is taken away again.
+    assert!(installer.contains("MountManagerSetByTeleFS"));
+}
+
+#[test]
+fn the_installer_can_always_turn_the_administrator_drives_option_back_off() {
+    let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
+    // The value from before is remembered, so turning the option off puts it back.
+    assert!(installer.contains(
+        "WriteRegDWORD HKCU \"Software\\TeleFS\\Installer\" \"MountManagerPrevious\" $2"
+    ));
+    assert!(installer.contains("/v MountUseMountmgrFromFSD /t REG_DWORD /d $2 /f /reg:32"));
+    // The mark that TeleFS turned it on is forgotten only after reading that it is really off.
+    let restore = installer
+        .split("Function ${un}RestoreMountManagerValue")
+        .nth(1)
+        .and_then(|rest| rest.split("FunctionEnd").next())
+        .expect("one restore routine for setup and uninstall");
+    let delete = restore.find("reg.exe\" \"delete ").expect("removes it");
+    let check = restore[delete..]
+        .find("StrCmp $0 1 restore_failed")
+        .expect("reads the value again after removing it");
+    let forget = restore
+        .find("DeleteRegValue HKCU \"Software\\TeleFS\\Installer\" \"MountManagerSetByTeleFS\"")
+        .expect("forgets the mark");
+    assert!(forget > delete + check);
+    assert!(restore.contains("MessageBox MB_ICONEXCLAMATION|MB_OK \"$(MSG_ADMIN_APPS_STILL_ON)\""));
+    for language in ["ENGLISH", "PORTUGUESEBR"] {
+        assert!(installer.contains(&format!(
+            "LangString MSG_ADMIN_APPS_STILL_ON ${{LANG_{language}}}"
+        )));
+    }
+    // Setup and uninstall both use it, and uninstall keeps the mark if it could not restore.
+    assert!(installer.contains("Call RestoreMountManagerValue"));
+    let uninstall = installer.split("Section \"Uninstall\"").nth(1).unwrap();
+    assert!(uninstall.contains("Call un.RestoreMountManagerValue"));
+    assert!(!uninstall.contains("DeleteRegKey HKCU \"Software\\TeleFS\\Installer\""));
+    assert!(uninstall.contains("DeleteRegKey /ifempty HKCU \"Software\\TeleFS\\Installer\""));
 }

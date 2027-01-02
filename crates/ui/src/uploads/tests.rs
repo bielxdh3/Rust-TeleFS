@@ -1,14 +1,18 @@
 use super::*;
+use crate::backend::Incoming;
 use crate::i18n::{Lang, set_lang};
-use crate::model::{Action, Connection, Model};
+use crate::model::{Action, Connection, Model, Page};
 use crate::settings::UiPrefs;
 use egui::{accesskit::Role, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT as _, Queryable as _},
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use telefs_ipc::protocol::{
-    DriveUploadProgress, TransferInfo, UploadFileProgress, UploadFileState, UploadThroughputSample,
+    DriveUploadProgress, ResponseBody, TransferInfo, UploadFileProgress, UploadFileState,
+    UploadPack, UploadThroughputSample, UploadTotals, WriteMode,
 };
 
 const MINUTE_MS: i64 = 60_000;
@@ -29,6 +33,7 @@ fn file(state: UploadFileState) -> UploadFileProgress {
         bytes_sent: 375,
         state,
         retries: 0,
+        error: None,
     }
 }
 
@@ -55,6 +60,7 @@ fn parts(
         bytes_sent: 0,
         state,
         retries: 0,
+        error: None,
     }
 }
 
@@ -72,6 +78,10 @@ fn drive(id: &str, files: Vec<UploadFileProgress>) -> DriveUploadProgress {
         files,
         sample: sample(0, 0),
         confirmed_today: 0,
+        telegram_wait_secs: 0,
+        omitted: Default::default(),
+        transfer_since_ms: None,
+        packs: Vec::new(),
     }
 }
 
@@ -88,14 +98,22 @@ fn sample_state() -> UploadsState {
 }
 
 fn harness_with(width: f32, state: UploadsState) -> Harness<'static, UploadsState> {
+    harness_with_mode(width, state, WriteMode::SaveSsd)
+}
+
+fn harness_with_mode(
+    width: f32,
+    state: UploadsState,
+    write_mode: WriteMode,
+) -> Harness<'static, UploadsState> {
     let mut harness = Harness::builder()
         .with_size(vec2(width, 1_000.0))
         .with_context_setup(|ctx| {
             crate::fonts::install(ctx);
         })
         .build_ui_state(
-            |ui, state: &mut UploadsState| {
-                let _ = render(ui, state, &[], 120_000, 0, 0);
+            move |ui, state: &mut UploadsState| {
+                let _ = render(ui, state, &[], 120_000, 0, 0, write_mode);
             },
             state,
         );
@@ -116,7 +134,15 @@ fn timed_uploads_harness(state: UploadsState, now_ms: i64) -> Harness<'static, T
         })
         .build_ui_state(
             |ui, state: &mut TimedUploads| {
-                let _ = render(ui, &mut state.uploads, &[], state.now_ms, 0, 0);
+                let _ = render(
+                    ui,
+                    &mut state.uploads,
+                    &[],
+                    state.now_ms,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                );
             },
             TimedUploads {
                 uploads: state,
@@ -129,6 +155,160 @@ fn timed_uploads_harness(state: UploadsState, now_ms: i64) -> Harness<'static, T
 
 fn uploads_harness(width: f32) -> Harness<'static, UploadsState> {
     harness_with(width, sample_state())
+}
+
+#[test]
+fn upload_details_show_pause_or_resume_and_pause_all_controls() {
+    let active = uploads_harness(1_280.0);
+    let buttons = |harness: &Harness<'static, UploadsState>, label: &str| {
+        harness
+            .query_all_by_label(label)
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .count()
+    };
+    assert_eq!(buttons(&active, "Pause upload"), 1);
+    assert_eq!(buttons(&active, "Pause all"), 1);
+
+    let mut paused_state = sample_state();
+    paused_state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+    let paused = harness_with(1_280.0, paused_state);
+    assert_eq!(buttons(&paused, "Resume upload"), 1);
+    assert_eq!(buttons(&paused, "Pause upload"), 0);
+}
+
+#[test]
+fn an_unverified_upload_asks_for_a_decision_instead_of_offering_controls() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Unverified;
+    let harness = harness_with(1_280.0, state);
+    for label in [
+        "Pause upload",
+        "Resume upload",
+        "Pause all",
+        "Cancel upload",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_none(),
+            "{label} must not be offered"
+        );
+    }
+    assert!(
+        harness
+            .query_by_label(
+                "Open Drives and choose Check recovered files to queue or discard them."
+            )
+            .is_some()
+    );
+}
+
+#[test]
+fn an_unverified_upload_sends_no_cancel_request() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model
+        .uploads
+        .files
+        .insert(("d1".into(), 7), file(UploadFileState::Unverified));
+
+    model.act(Action::CancelUpload {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+    });
+    model.act(Action::CancelUploadExact {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: file(UploadFileState::Unverified).publication_id,
+    });
+
+    assert!(model.take_requests().is_empty());
+}
+
+#[test]
+fn pending_pause_and_resume_buttons_show_the_pending_action_and_disable_input() {
+    let mut pausing_state = sample_state();
+    pausing_state.pausing.insert(("d1".into(), 7));
+    let pausing = harness_with(1_280.0, pausing_state);
+    let button = pausing.get_by_role_and_label(Role::Button, "Pausing...");
+    assert!(button.accesskit_node().is_disabled());
+
+    let mut resuming_state = sample_state();
+    resuming_state
+        .files
+        .get_mut(&("d1".into(), 7))
+        .unwrap()
+        .state = UploadFileState::Paused;
+    resuming_state.pausing.insert(("d1".into(), 7));
+    let resuming = harness_with(1_280.0, resuming_state);
+    let button = resuming.get_by_role_and_label(Role::Button, "Resuming...");
+    assert!(button.accesskit_node().is_disabled());
+}
+
+#[test]
+fn upload_pause_buttons_emit_ui_actions() {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                captured.borrow_mut().extend(render(
+                    ui,
+                    state,
+                    &[],
+                    120_000,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                ));
+            },
+            sample_state(),
+        );
+    harness.run_steps(10);
+
+    harness
+        .get_by_role_and_label(Role::Button, "Pause all")
+        .click();
+    harness.run();
+    assert_eq!(
+        actions.borrow().as_slice(),
+        [Action::PauseAllUploads { drive: None }]
+    );
+
+    actions.borrow_mut().clear();
+    let pause_button = harness.get_by_role_and_label(Role::Button, "Pause upload");
+    let pause = pause_button.rect();
+    let cancel = harness
+        .get_by_role_and_label(Role::Button, "Cancel upload")
+        .rect();
+    assert!(
+        !pause.intersects(cancel),
+        "pause {pause:?} overlaps cancel {cancel:?}"
+    );
+    assert!(
+        !pause_button.accesskit_node().is_disabled(),
+        "pause button is disabled at {pause:?}"
+    );
+    pause_button.click();
+    harness.run();
+    assert!(
+        actions.borrow().as_slice()
+            == [Action::SetUploadPaused {
+                drive: "d1".into(),
+                node: 7,
+                path: "/notes.txt".into(),
+                publication_id: [1; 16],
+                paused: true,
+            }],
+        "pause click at {pause:?} emitted {:?}",
+        actions.borrow()
+    );
 }
 
 fn click_at(harness: &mut Harness<'static, UploadsState>, pos: egui::Pos2) {
@@ -177,38 +357,6 @@ fn speed_is_a_moving_average_that_stays_bounded_for_spiky_input() {
         "the 15 s average of bursts and idle time: {smoothed}"
     );
     assert!(smoothed < 40_000_000, "a burst is never shown as the speed");
-}
-
-#[test]
-fn eta_comes_from_the_average_rate_and_waits_for_fifteen_seconds_of_history() {
-    assert_eq!(eta_secs(3_500_000_000, 40_000_000), Some(88));
-    assert_eq!(eta_secs(0, 0), Some(0));
-    assert_eq!(eta_secs(1_000, 0), None, "no speed, no estimate");
-
-    let mut history = SpeedHistory::default();
-    for second in 0..10_i64 {
-        history.push(sample(second * 1_000, 40_000_000), second * 1_000);
-    }
-    assert_eq!(
-        eta_from_history(&history, 9_000, 3_500_000_000),
-        None,
-        "less than 15 s of history"
-    );
-    for second in 10..20_i64 {
-        history.push(sample(second * 1_000, 40_000_000), second * 1_000);
-    }
-    assert_eq!(eta_from_history(&history, 19_000, 3_500_000_000), Some(88));
-}
-
-#[test]
-fn the_eta_sentence_is_left_out_instead_of_saying_unknown() {
-    assert_eq!(eta_text(None), None);
-    assert_eq!(eta_text(Some(0)), None, "nothing left, nothing to estimate");
-    set_lang(Lang::EnUs);
-    assert_eq!(eta_text(Some(88)).as_deref(), Some("About 2 min left"));
-    set_lang(Lang::PtBr);
-    assert_eq!(eta_text(Some(88)).as_deref(), Some("Faltam cerca de 2 min"));
-    set_lang(Lang::EnUs);
 }
 
 #[test]
@@ -557,6 +705,7 @@ fn state_labels_and_icons_distinguish_each_upload_outcome() {
     let states = [
         UploadFileState::Queued,
         UploadFileState::Sending,
+        UploadFileState::Paused,
         UploadFileState::Confirmed,
         UploadFileState::Failed,
         UploadFileState::Cancelled,
@@ -568,6 +717,7 @@ fn state_labels_and_icons_distinguish_each_upload_outcome() {
         [
             "Queued",
             "Sending",
+            "Paused",
             "Confirmed",
             "Failed",
             "Cancelled by you"
@@ -580,12 +730,61 @@ fn state_labels_and_icons_distinguish_each_upload_outcome() {
 fn upload_labels_follow_the_selected_language() {
     crate::i18n::set_lang(Lang::PtBr);
     assert_eq!(state_label(UploadFileState::Sending), "Enviando");
+    assert_eq!(state_label(UploadFileState::Paused), "Pausado");
     assert_eq!(
         state_label(UploadFileState::Cancelled),
         "Cancelado por você"
     );
     crate::i18n::set_lang(Lang::EnUs);
     assert_eq!(state_label(UploadFileState::Sending), "Sending");
+}
+
+#[test]
+fn paused_uploads_remain_in_the_list_and_overall_batch() {
+    let mut paused = file(UploadFileState::Paused);
+    paused.in_flight_parts = 0;
+    let mut state = UploadsState::default();
+    state.update(vec![drive("d1", vec![paused])], 120_000);
+
+    let paused = state.files.get(&(String::from("d1"), 7)).unwrap();
+    assert_eq!(status_line(paused, 120_000), "Paused");
+    let batch = current_batch(state.files.values(), 120_000);
+    assert_eq!(batch.active, 1);
+    assert_eq!(batch.total_bytes, paused.size);
+}
+
+#[test]
+fn paused_upload_explains_when_a_ram_mode_copy_must_wait() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+
+    let harness = harness_with(1_280.0, state);
+
+    assert_eq!(
+        harness
+            .query_all_by_label(
+                "If Explorer is still copying in RAM mode, it waits when the buffer is full."
+            )
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn paused_upload_does_not_show_the_ram_buffer_note_in_disk_mode() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+
+    let harness = harness_with_mode(1_280.0, state, WriteMode::SaferPowerLoss);
+
+    assert_eq!(
+        harness
+            .query_all_by_label(
+                "If Explorer is still copying in RAM mode, it waits when the buffer is full."
+            )
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -604,55 +803,59 @@ fn parts_grid_counts_confirmed_sending_and_queued_parts() {
 }
 
 #[test]
-fn speed_and_eta_use_compact_values() {
-    assert_eq!(format_speed(1_572_864), "1.6 MB/s");
-    assert_eq!(format_duration(220), "3 min 40 s");
-    assert_eq!(eta_text(None), None);
+fn upload_activity_shows_one_thousand_queued_parts_two_in_flight_and_the_speed() {
+    let mut files: Vec<_> = (0..1_000)
+        .map(|node| {
+            let mut file = parts(
+                node,
+                &format!("small-{node}.txt"),
+                UploadFileState::Queued,
+                1,
+                0,
+                0,
+            );
+            file.size = 8_192;
+            file.part_size_bytes = 8_192;
+            file
+        })
+        .collect();
+    files.push(parts(
+        1_000,
+        "uploading-small-file.txt",
+        UploadFileState::Queued,
+        2,
+        0,
+        2,
+    ));
+    let mut drive_status = drive("d1", files);
+    drive_status.sample = sample(120_000, 2_000_000);
+    let mut state = UploadsState::default();
+    state.update(vec![drive_status], 120_000);
+    let harness = harness_with(1_280.0, state);
+
+    assert_eq!(
+        harness.query_all_by_label("In flight parts").count(),
+        1,
+        "the activity card labels its in-flight part count"
+    );
+    assert_eq!(
+        harness.query_all_by_label("Queued parts").count(),
+        1,
+        "the activity card labels its queued part count"
+    );
+    assert_eq!(
+        harness.query_all_by_label("2.0 MB/s").count(),
+        1,
+        "the speed figure remains visible with queued work"
+    );
+    assert_eq!(harness.query_all_by_label("2").count(), 1);
+    assert_eq!(harness.query_all_by_label("1000").count(), 1);
 }
 
 #[test]
-fn eta_stays_bounded_when_a_burst_is_followed_by_a_long_idle_gap() {
-    let mut state = UploadsState::default();
-    let mut moving = file(UploadFileState::Sending);
-    moving.size = 3_500_000_000;
-    moving.bytes_sent = 0;
-    state.files.insert(("d1".into(), moving.node), moving);
-    state.selected = Some(("d1".into(), 7));
-    for second in 0..=15_i64 {
-        state
-            .history
-            .push(sample(second * 1_000, 40_000_000), 15_000);
-    }
-    let mut harness = timed_uploads_harness(state, 15_000);
-
-    assert!(
-        harness.query_all_by_label("About 2 min left").count() > 0,
-        "the warmed 40 MB/s series starts near two minutes"
-    );
-
-    let history = &mut harness.state_mut().uploads.history;
-    *history = SpeedHistory::default();
-    for second in 16..=31_i64 {
-        history.push(sample(second * 1_000, 5_000_000), 31_000);
-    }
-    harness.state_mut().now_ms = 31_000;
-    harness.run();
-    assert!(
-        harness.query_all_by_label("About 2 min left").count() > 0,
-        "one abrupt rate shift is damped instead of jumping to its raw estimate"
-    );
-
-    let history = &mut harness.state_mut().uploads.history;
-    *history = SpeedHistory::default();
-    for second in 32..=47_i64 {
-        history.push(sample(second * 1_000, 0), 47_000);
-    }
-    harness.state_mut().now_ms = 47_000;
-    harness.run();
-    assert!(
-        harness.query_all_by_label("About 2 min left").count() > 0,
-        "an idle gap does not erase the last stable estimate"
-    );
+fn speed_and_duration_use_compact_values() {
+    assert_eq!(format_speed(1_572_864), "1.6 MB/s");
+    assert_eq!(format_duration(220), "3 min 40 s");
 }
 
 #[test]
@@ -818,6 +1021,37 @@ fn the_cancel_button_draws_a_focus_ring_when_the_keyboard_reaches_it() {
 }
 
 #[test]
+fn the_pause_button_draws_a_focus_ring_when_the_keyboard_reaches_it() {
+    let mut harness = uploads_harness(1_280.0);
+    for _ in 0..60 {
+        if harness
+            .get_by_role_and_label(Role::Button, "Pause upload")
+            .is_focused()
+        {
+            break;
+        }
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+    }
+    let pause = harness.get_by_role_and_label(Role::Button, "Pause upload");
+    assert!(pause.is_focused(), "Tab must reach the Pause button");
+    assert!(
+        pause.rect().height() >= 44.0,
+        "target too small: {:?}",
+        pause.rect()
+    );
+    let ring = pause.rect().expand(2.0);
+    let color = Tones::for_theme(harness.ctx.theme()).focus;
+    let drawn = outlines_in(&harness, color).into_iter().any(|found| {
+        (found.min - ring.min).length() < 0.5 && (found.max - ring.max).length() < 0.5
+    });
+    assert!(
+        drawn,
+        "the focused Pause button draws no focus ring around {ring:?}"
+    );
+}
+
+#[test]
 fn a_long_file_name_stays_on_one_line_with_the_full_name_on_hover() {
     let long =
         "Relatorio-anual-completo-com-todos-os-dados-das-filiais-e-anexos-revisados-2026.pdf";
@@ -890,6 +1124,52 @@ fn a_scrolling_file_list_keeps_a_gutter_between_names_and_its_scrollbar() {
         row_name.right() <= heading.left() + LIST_WIDTH - 38.0,
         "the long name leaves no gutter before the list scrollbar: {row_name:?}"
     );
+}
+
+#[test]
+fn a_long_file_list_draws_only_the_rows_near_the_viewport_and_still_reaches_the_last() {
+    let mut state = sample_state();
+    for node in 8..3_008 {
+        let name = format!("queued-{node}.txt");
+        let file = parts(node, &name, UploadFileState::Queued, 2, 0, 0);
+        state.files.insert(("d1".into(), node), file);
+    }
+    let mut harness = harness_with(1_280.0, state);
+    let drawn = |harness: &Harness<'static, UploadsState>| {
+        harness
+            .query_all_by_label_contains("queued-")
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .count()
+    };
+    let near_top = drawn(&harness);
+    assert!(
+        (1..40).contains(&near_top),
+        "{near_top} of 3000 rows were drawn"
+    );
+
+    // the row itself: its name label is inside it under the same text
+    let over_list = harness
+        .get_by_role_and_label(Role::Button, "queued-8.txt")
+        .rect()
+        .center();
+    harness.event(egui::Event::PointerMoved(over_list));
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -1_000_000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Default::default(),
+    });
+    harness.run_steps(120);
+    assert!(drawn(&harness) < 40);
+    let last = harness
+        .query_all_by_label("queued-3007.txt")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("the last row is drawn after scrolling to the end")
+        .rect()
+        .center();
+    click_at(&mut harness, last);
+    assert_eq!(harness.state().selected, Some(("d1".into(), 3_007)));
 }
 
 #[test]
@@ -1474,6 +1754,186 @@ fn cancel_upload_request_carries_the_selected_node_and_publication() {
 }
 
 #[test]
+fn canceling_a_paused_upload_sends_the_exact_ipc_request() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let publication_id = [0x2A; 16];
+    let mut upload = file(UploadFileState::Paused);
+    upload.publication_id = publication_id;
+    model.uploads.files.insert(("d1".into(), 7), upload);
+
+    model.act(Action::CancelUploadExact {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id,
+    });
+
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::CancelUploadExact {
+            drive, path, node, publication_id: sent_id
+        } if drive == "d1" && path == "/notes.txt" && *node == 7 && *sent_id == publication_id
+    )));
+}
+
+#[test]
+fn clicking_cancel_during_pausing_sends_the_selected_publication() {
+    let publication_id = [0x2A; 16];
+    let mut state = sample_state();
+    let upload = state.files.get_mut(&("d1".into(), 7)).unwrap();
+    upload.state = UploadFileState::Pausing;
+    upload.publication_id = publication_id;
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                captured.borrow_mut().extend(render(
+                    ui,
+                    state,
+                    &[],
+                    120_000,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                ));
+            },
+            state,
+        );
+    harness.run_steps(10);
+    harness
+        .get_by_role_and_label(Role::Button, "Cancel upload")
+        .click();
+    harness.run();
+
+    let action = actions.borrow_mut().pop().expect("cancel button action");
+    assert!(matches!(
+        &action,
+        Action::CancelUploadExact {
+            drive,
+            node,
+            path,
+            publication_id: sent_id,
+        } if drive == "d1" && *node == 7 && path == "/notes.txt" && *sent_id == publication_id
+    ));
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let mut upload = file(UploadFileState::Pausing);
+    upload.publication_id = publication_id;
+    model.uploads.files.insert(("d1".into(), 7), upload);
+    model.act(action);
+
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::CancelUploadExact {
+            drive, path, node, publication_id: sent_id
+        } if drive == "d1" && path == "/notes.txt" && *node == 7 && *sent_id == publication_id
+    )));
+}
+
+#[test]
+fn pause_upload_actions_send_identity_scoped_ipc_requests() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let publication_id = [0x2A; 16];
+    let mut upload = file(UploadFileState::Sending);
+    upload.publication_id = publication_id;
+    model.uploads.files.insert(("d1".into(), 7), upload);
+
+    model.act(Action::SetUploadPaused {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id,
+        paused: true,
+    });
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::SetUploadPaused {
+            drive, path, node, publication_id: sent_id, paused: true
+        } if drive == "d1" && path == "/notes.txt" && *node == 7 && *sent_id == publication_id
+    )));
+
+    model.act(Action::PauseAllUploads {
+        drive: Some("d1".into()),
+    });
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::PauseAllUploads { drive: Some(drive) }
+            if drive == "d1"
+    )));
+}
+
+#[test]
+fn reconnect_makes_a_paused_upload_resumable_after_a_lost_pause_reply() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model.page = Page::Uploads;
+
+    model
+        .uploads
+        .files
+        .insert(("d1".into(), 7), file(UploadFileState::Sending));
+
+    model.act(Action::SetUploadPaused {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: [1; 16],
+        paused: true,
+    });
+    let _ = model.take_requests();
+
+    model.handle(Incoming::Disconnected {
+        reason: "event pipe closed".into(),
+    });
+
+    model.handle(Incoming::Connected);
+    let upload_progress_tag = model
+        .take_requests()
+        .into_iter()
+        .find_map(|(tag, request)| {
+            matches!(
+                request,
+                telefs_ipc::protocol::RequestBody::UploadProgress { drive: None }
+            )
+            .then_some(tag)
+        })
+        .expect("reconnect should refresh upload progress");
+
+    let paused = file(UploadFileState::Paused);
+    model.handle(Incoming::Reply {
+        tag: upload_progress_tag,
+        result: Ok(ResponseBody::UploadProgress {
+            drives: vec![drive("d1", vec![paused])],
+        }),
+    });
+
+    let harness = harness_with(1_280.0, model.uploads);
+    let resume_buttons = harness
+        .query_all_by_label("Resume upload")
+        .filter(|node| node.accesskit_node().role() == Role::Button)
+        .count();
+    assert_eq!(
+        resume_buttons, 1,
+        "the refreshed paused upload should be resumable after its old request was dropped"
+    );
+}
+
+#[test]
 fn a_late_cancel_response_does_not_mark_a_new_publication_cancelled() {
     let mut state = super::UploadsState::default();
     let mut current = file(UploadFileState::Sending);
@@ -1605,7 +2065,12 @@ fn the_activity_tile_labels_show_every_line_of_their_text_in_portuguese() {
     crate::i18n::set_lang(Lang::PtBr);
     for width in [860.0, 1_160.0] {
         let harness = harness_with(width, UploadsState::default());
-        for label in ["Sending", "Queued", "Confirmed today", "Retrying"] {
+        for label in [
+            "In flight parts",
+            "Queued parts",
+            "Confirmed today",
+            "Retrying",
+        ] {
             let text = tr(label).into_owned();
             let rect = harness.get_by_label(&text).rect();
             let (natural, line) = harness.ctx.fonts_mut(|fonts| {
@@ -1643,8 +2108,8 @@ fn every_activity_tile_has_the_same_spacing_from_its_label_to_its_value() {
         let mut gaps = Vec::new();
         let mut below = Vec::new();
         for (tile, label) in tiles.iter().zip([
-            "Enviando",
-            "Na fila",
+            "Partes em envio",
+            "Partes na fila",
             "Confirmados hoje",
             "Tentando novamente",
         ]) {
@@ -2115,4 +2580,967 @@ fn a_wide_ring_card_centres_the_ring_and_its_text_side_to_side() {
         (left - right).abs() <= 3.0,
         "the ring and text sit {left} px from the left edge but {right} px from the right"
     );
+}
+
+#[test]
+fn pausing_a_large_part_shows_pausing_until_it_is_confirmed() {
+    let mut large = file(UploadFileState::Sending);
+    large.part_size_bytes = 64 << 20;
+    let mut state = UploadsState::default();
+    state.update(vec![drive("d1", vec![large])], 120_000);
+
+    state.mark_paused_if_current("d1", 7, [1; 16], true);
+    let pausing = state.files.get(&(String::from("d1"), 7)).unwrap().clone();
+    assert_eq!(pausing.state, UploadFileState::Pausing);
+    assert_eq!(status_line(&pausing, 120_000), "Pausing...");
+    assert_eq!(current_batch(state.files.values(), 120_000).active, 1);
+
+    let harness = harness_with(1_280.0, state);
+    assert_eq!(harness.query_all_by_label("Pause upload").count(), 0);
+    assert_eq!(harness.query_all_by_label("Resume upload").count(), 0);
+    assert!(harness.query_all_by_label("Pausing...").count() >= 1);
+}
+
+#[test]
+fn the_speed_chart_tells_a_screen_reader_what_it_shows() {
+    for (lang, expected, idle) in [
+        (
+            Lang::EnUs,
+            "Upload speed chart, last 5 minutes: now 30.0 MB/s, average 20.0 MB/s, peak 30.0 MB/s.",
+            "Upload speed chart, last 5 minutes: no uploads.",
+        ),
+        (
+            Lang::PtBr,
+            "Gráfico de velocidade de envio, últimos 5 minutos: agora 30,0 MB/s, média 20,0 MB/s, pico 30,0 MB/s.",
+            "Gráfico de velocidade de envio, últimos 5 minutos: nenhum envio.",
+        ),
+    ] {
+        set_lang(lang);
+        let mut state = sample_state();
+        state.history = SpeedHistory::default();
+        state.history.push(sample(60_000, 10_000_000), 60_000);
+        state.history.push(sample(120_000, 30_000_000), 120_000);
+        let harness = harness_with(1_280.0, state);
+        harness.get_by_role_and_label(egui::accesskit::Role::Image, expected);
+
+        let mut state = sample_state();
+        state.history = SpeedHistory::default();
+        let harness = harness_with(1_280.0, state);
+        harness.get_by_role_and_label(egui::accesskit::Role::Image, idle);
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn pause_all_is_not_offered_once_every_file_is_already_pausing() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Pausing;
+    let harness = harness_with(1_280.0, state);
+    assert!(harness.query_by_label("Pause all").is_none());
+}
+
+#[test]
+fn the_stacked_file_list_shows_several_rows() {
+    let mut state = sample_state();
+    for node in 8..14 {
+        let mut upload = file(UploadFileState::Queued);
+        upload.node = node;
+        state.files.insert(("d1".into(), node), upload);
+    }
+    let harness = harness_with(600.0, state);
+    let row = harness
+        .query_all_by_label("notes.txt")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("a file row")
+        .rect();
+    let cards = card_rects(&harness);
+    let list = cards
+        .iter()
+        .find(|card| card.contains_rect(row))
+        .expect("the file card");
+    assert!(
+        list.height() >= 4.0 * row.height(),
+        "barely any row is visible: card {list:?}, row {row:?}"
+    );
+}
+
+#[test]
+fn a_long_file_name_uses_the_width_of_the_details_panel() {
+    let name = "holiday-2026-beach-and-mountains-full-length-final-cut.mp4";
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().name = name.into();
+    let harness = harness_with(900.0, state);
+    let widest = harness
+        .query_all_by_label(name)
+        .filter(|node| node.accesskit_node().role() == Role::Label)
+        .map(|node| node.rect().width())
+        .fold(0.0_f32, f32::max);
+    assert!(widest > 300.0, "the name is cut early: {widest}");
+}
+
+#[test]
+fn sizes_use_one_decimal_mark_per_language() {
+    crate::i18n::set_lang(Lang::PtBr);
+    assert_eq!(crate::format::bytes(52_000_000_000), "52,0 GB");
+    crate::i18n::set_lang(Lang::EnUs);
+    assert_eq!(crate::format::bytes(52_000_000_000), "52.0 GB");
+}
+
+#[test]
+fn no_time_left_is_shown_however_steady_the_speed_is() {
+    let mut state = UploadsState::default();
+    let mut moving = file(UploadFileState::Sending);
+    moving.size = 3_500_000_000;
+    moving.bytes_sent = 0;
+    state.files.insert(("d1".into(), moving.node), moving);
+    state.selected = Some(("d1".into(), 7));
+    for second in 0..=60_i64 {
+        state
+            .history
+            .push(sample(second * 1_000, 10_000_000), 60_000);
+    }
+    let harness = timed_uploads_harness(state, 60_000);
+    assert_eq!(harness.query_all_by_label_contains("min left").count(), 0);
+}
+
+/// Cancelled or deleted in Explorer: the agent stops listing it, so the window must too.
+#[test]
+fn a_file_no_longer_listed_keeps_no_active_row() {
+    for active in [
+        UploadFileState::Queued,
+        UploadFileState::Sending,
+        UploadFileState::Paused,
+    ] {
+        let mut state = UploadsState::default();
+        state.update(vec![drive("d1", vec![file(active)])], 0);
+        state.update(vec![drive("d1", Vec::new())], 1_000);
+        assert!(state.files.is_empty(), "{active:?} stayed listed");
+    }
+}
+
+#[test]
+fn rows_cut_from_the_reply_still_count_in_the_overall_figures() {
+    let mut done = parts(2, "done.bin", UploadFileState::Confirmed, 4, 4, 0);
+    done.finished_at_ms = Some(0);
+    let sending = file(UploadFileState::Sending);
+    let mut state = UploadsState::default();
+    state.update(vec![drive("d1", vec![sending.clone(), done])], 0);
+
+    // the finished row, listed before, is now one of the rows cut
+    let mut cut = drive("d1", vec![sending]);
+    cut.omitted = UploadTotals {
+        files: 3,
+        active: 2,
+        total_bytes: 3_000,
+        sent_bytes: 1_100,
+        finished_files: 1,
+        finished_bytes: 1_000,
+        queued_parts: 5,
+        in_flight_parts: 3,
+        retrying: 1,
+    };
+    state.update(vec![cut], 0);
+
+    assert_eq!(
+        state.totals(0),
+        UploadTotals {
+            files: 4,
+            active: 3,
+            total_bytes: 4_000,
+            sent_bytes: 1_475,
+            finished_files: 1,
+            finished_bytes: 1_000,
+            queued_parts: 7,
+            in_flight_parts: 4,
+            retrying: 1,
+        }
+    );
+
+    state.drive_filter = Some("d2".into());
+    assert_eq!(state.totals(0), UploadTotals::default());
+}
+
+#[test]
+fn a_telegram_wait_is_shown_with_the_time_left_and_goes_when_it_ends() {
+    set_lang(Lang::EnUs);
+    let mut waiting = drive("d1", vec![]);
+    waiting.telegram_wait_secs = 125;
+    let mut state = UploadsState::default();
+    state.update(vec![waiting, drive("d2", vec![])], 120_000);
+    let line = "Telegram asked to wait: 2 min 5 s left";
+
+    let mut harness = harness_with(860.0, state);
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Status, line)
+            .is_some()
+    );
+
+    harness
+        .state_mut()
+        .update(vec![drive("d1", vec![])], 120_000);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_role_and_label(Role::Status, line)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_failed_upload_says_why_and_offers_another_try() {
+    set_lang(Lang::EnUs);
+    let mut state = sample_state();
+    let mut failed = file(UploadFileState::Failed);
+    failed.error = Some("permanent storage error: FILE_PART_INVALID".into());
+    state.files.insert(("d1".into(), 7), failed);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = actions.clone();
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                captured.borrow_mut().extend(render(
+                    ui,
+                    state,
+                    &[],
+                    120_000,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                ));
+            },
+            state,
+        );
+    harness.run_steps(10);
+
+    let reason = "Telegram refused the operation: FILE_PART_INVALID";
+    // once on the row, once in the details of the selected file
+    harness.get_by_label(&format!("Failed: {reason}"));
+    harness.get_by_label(reason);
+    harness
+        .get_by_role_and_label(Role::Button, "Try again")
+        .click();
+    harness.run();
+    assert_eq!(
+        actions.borrow().as_slice(),
+        [Action::SetUploadPaused {
+            drive: "d1".into(),
+            node: 7,
+            path: "/notes.txt".into(),
+            publication_id: [1; 16],
+            paused: false,
+        }]
+    );
+}
+
+#[test]
+fn trying_a_failed_upload_again_reaches_the_agent() {
+    let mut model = Model::new(
+        UiPrefs::default(),
+        Default::default(),
+        std::time::Instant::now(),
+        120,
+    );
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model
+        .uploads
+        .files
+        .insert(("d1".into(), 7), file(UploadFileState::Failed));
+    model.act(Action::SetUploadPaused {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: [1; 16],
+        paused: false,
+    });
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::SetUploadPaused { paused: false, .. }
+    )));
+}
+
+/// Two packages of small files, 2500 files copied so far, none of them listed one by one.
+fn packed_state() -> UploadsState {
+    let pack = |number: u64, sent_files: u64| UploadPack {
+        pack: number,
+        number,
+        of: 2,
+        files: 1_000,
+        bytes: 2_000_000,
+        sent_files,
+        sent_bytes: sent_files * 2_000,
+        sending: 1_000 - sent_files,
+        paused: 0,
+        rows: 0,
+    };
+    let mut reply = drive("d1", Vec::new());
+    reply.packs = vec![pack(1, 400), pack(2, 0)];
+    reply.omitted = UploadTotals {
+        files: 2_000,
+        active: 1_600,
+        total_bytes: 4_000_000,
+        sent_bytes: 800_000,
+        finished_files: 400,
+        finished_bytes: 800_000,
+        ..UploadTotals::default()
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    state
+}
+
+#[test]
+fn small_files_show_one_row_per_package_with_received_and_sent() {
+    let harness = uploads_harness_with(packed_state());
+    harness.get_by_label("Package 1 of 2");
+    harness.get_by_label("Package 2 of 2");
+    harness.get_by_label("400 of 1000 files sent");
+    harness.get_by_label("Received from Windows: 2000 files · 4.0 MB");
+    harness.get_by_label("Sent: 400 files · 800.0 KB");
+
+    set_lang(Lang::PtBr);
+    let harness = uploads_harness_with(packed_state());
+    harness.get_by_label("Pacote 1 de 2");
+    harness.get_by_label("400 de 1000 arquivos enviados");
+    harness.get_by_label("Recebido do Windows: 2000 arquivos · 4,0 MB");
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn packaged_files_can_be_paused_and_cancelled_all_at_once() {
+    let harness = uploads_harness_with(packed_state());
+    harness.get_by_label("Pause all");
+    harness.get_by_label("Cancel all");
+    assert_eq!(packed_state().unsent_count(), 1_600);
+}
+
+#[test]
+fn clicking_a_package_asks_for_its_files() {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                seen.borrow_mut()
+                    .extend(render(ui, state, &[], 120_000, 0, 0, WriteMode::SaveSsd));
+            },
+            packed_state(),
+        );
+    harness.run_steps(10);
+    let at = harness.get_by_label("Package 2 of 2").rect().center();
+    click_at(&mut harness, at);
+    assert!(
+        actions.borrow().contains(&Action::OpenPack {
+            drive: "d1".into(),
+            pack: 2,
+            offset: 0,
+        }),
+        "{:?}",
+        actions.borrow()
+    );
+}
+
+fn uploads_harness_with(state: UploadsState) -> Harness<'static, UploadsState> {
+    harness_with(1_280.0, state)
+}
+
+/// A window on `state` that keeps what the clicks ask for.
+fn acting_harness(
+    state: UploadsState,
+) -> (Harness<'static, UploadsState>, Rc<RefCell<Vec<Action>>>) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                seen.borrow_mut()
+                    .extend(render(ui, state, &[], 120_000, 0, 0, WriteMode::SaveSsd));
+            },
+            state,
+        );
+    harness.run_steps(10);
+    (harness, actions)
+}
+
+/// The requests the window sends for what was clicked over `state`.
+fn requests_for(state: UploadsState, actions: &[Action]) -> Vec<telefs_ipc::protocol::RequestBody> {
+    let mut model = Model::new(
+        UiPrefs::default(),
+        Default::default(),
+        std::time::Instant::now(),
+        120,
+    );
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model.uploads = state;
+    for action in actions {
+        model.act(action.clone());
+    }
+    model
+        .take_requests()
+        .into_iter()
+        .map(|(_, request)| request)
+        .collect()
+}
+
+/// The second package on screen, its one listed file paused.
+fn paused_pack_state() -> UploadsState {
+    let mut state = packed_state();
+    for pack in state.packs.get_mut("d1").unwrap() {
+        pack.paused = pack.sending;
+        pack.sending = 0;
+    }
+    state.open_pack = Some(OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 0,
+        total: 1,
+        files: vec![file(UploadFileState::Paused)],
+    });
+    state
+}
+
+#[test]
+fn a_paused_package_can_be_resumed() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(paused_pack_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Resume package")
+        .click();
+    harness.run();
+
+    let sent = requests_for(paused_pack_state(), &actions.borrow());
+    assert!(
+        matches!(
+            &sent[..],
+            [telefs_ipc::protocol::RequestBody::ResumeUploadPack { drive, pack: 2 }] if drive == "d1"
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_paused_file_of_a_package_can_be_resumed() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(paused_pack_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Resume upload")
+        .click();
+    harness.run();
+
+    let sent = requests_for(paused_pack_state(), &actions.borrow());
+    assert!(
+        matches!(
+            &sent[..],
+            [telefs_ipc::protocol::RequestBody::SetUploadPaused {
+                node: 7,
+                paused: false,
+                ..
+            }]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn pause_all_reaches_the_agent_when_there_are_only_packages() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(packed_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Pause all")
+        .click();
+    harness.run();
+
+    let sent = requests_for(packed_state(), &actions.borrow());
+    assert!(
+        matches!(
+            &sent[..],
+            [telefs_ipc::protocol::RequestBody::PauseAllUploads { drive: None }]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_failed_packaged_file_is_not_counted_twice_in_what_is_listed() {
+    set_lang(Lang::EnUs);
+    let mut reply = drive("d1", vec![file(UploadFileState::Failed)]);
+    reply.packs = vec![UploadPack {
+        pack: 1,
+        number: 1,
+        of: 1,
+        files: 3,
+        rows: 1,
+        ..UploadPack::default()
+    }];
+    // the other two files of the package, and five that are listed nowhere
+    reply.omitted = UploadTotals {
+        files: 7,
+        ..UploadTotals::default()
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+
+    let harness = uploads_harness_with(state);
+
+    harness.get_by_label("5 more not listed");
+}
+
+#[test]
+fn an_unmounted_drive_leaves_no_unsent_rows_behind() {
+    let mut done = file(UploadFileState::Confirmed);
+    done.node = 8;
+    done.finished_at_ms = Some(1_000);
+    let mut waiting = file(UploadFileState::Paused);
+    waiting.node = 9;
+    let mut state = UploadsState::default();
+    state.update(
+        vec![drive(
+            "d1",
+            vec![file(UploadFileState::Queued), done, waiting],
+        )],
+        2_000,
+    );
+    assert_eq!(state.unsent_count(), 2);
+
+    // the agent lists mounted drives only
+    state.update(vec![], 3_000);
+
+    assert_eq!(state.unsent_count(), 0);
+    assert_eq!(state.totals(3_000).active, 0);
+    assert_eq!(
+        state.files.keys().collect::<Vec<_>>(),
+        [&("d1".to_string(), 8)]
+    );
+}
+
+/// Every package paused, as after "Pause all".
+fn all_paused_state() -> UploadsState {
+    let mut state = packed_state();
+    for pack in state.packs.get_mut("d1").unwrap() {
+        pack.paused = pack.sending;
+        pack.sending = 0;
+    }
+    state
+}
+
+#[test]
+fn everything_paused_reads_paused_and_offers_to_resume() {
+    set_lang(Lang::EnUs);
+    let mut one_file = sample_state();
+    one_file.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+    for state in [one_file, all_paused_state()] {
+        let harness = uploads_harness_with(state);
+        assert!(harness.query_by_label("Idle").is_none(), "reads stopped");
+        assert!(harness.query_by_label("All in progress").is_none());
+        assert!(harness.query_all_by_label("Paused").count() >= 2);
+        harness.get_by_role_and_label(Role::Button, "Resume all");
+    }
+}
+
+#[test]
+fn resume_all_asks_the_agent_to_resume_every_drive() {
+    set_lang(Lang::EnUs);
+    let (mut harness, actions) = acting_harness(all_paused_state());
+    harness
+        .get_by_role_and_label(Role::Button, "Resume all")
+        .click();
+    harness.run();
+
+    let sent = requests_for(all_paused_state(), &actions.borrow());
+    assert_eq!(
+        serde_json::to_value(&sent).unwrap(),
+        serde_json::json!([{"type": "resume_all_uploads", "drive": null}])
+    );
+}
+
+/// Every row of text painted, the ring's percentage included.
+fn painted(harness: &Harness<'static, UploadsState>) -> Vec<String> {
+    let mut rows = Vec::new();
+    for clipped in &harness.output().shapes {
+        text_rows_in(&clipped.shape, &mut rows);
+    }
+    rows
+}
+
+/// The ring must not give a share of a total that is still growing.
+fn assert_no_overall_percent(state: UploadsState) {
+    let harness = uploads_harness_with(state);
+    let rows = painted(&harness);
+    assert!(!rows.iter().any(|row| row.ends_with('%')), "{rows:?}");
+    assert!(harness.query_by_label("All in progress").is_none());
+    harness.get_by_label("Windows is still copying");
+    harness.get_by_label("Received from Windows: 1 files · 1.0 KB");
+    harness.get_by_label("Sent: 0 files · 375 B");
+}
+
+#[test]
+fn no_overall_percent_while_windows_is_writing_a_file() {
+    set_lang(Lang::EnUs);
+    let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+    reply.stats.staged = 1;
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    assert_no_overall_percent(state);
+}
+
+#[test]
+fn no_overall_percent_while_new_files_keep_arriving() {
+    set_lang(Lang::EnUs);
+    // between two small files none is open: the growing count still says the copy goes on
+    let reply = |omitted: u64| {
+        let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+        reply.omitted.files = omitted;
+        reply
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply(0)], 100_000);
+    state.update(vec![reply(5)], 101_000);
+    state.update(vec![reply(5)], 103_000);
+    assert_no_overall_percent(state);
+}
+
+#[test]
+fn the_percent_returns_once_windows_hands_nothing_more() {
+    set_lang(Lang::EnUs);
+    let reply = |files| drive("d1", files);
+    let one = file(UploadFileState::Sending);
+    let two = parts(8, "b.bin", UploadFileState::Queued, 4, 0, 0);
+    let mut state = UploadsState::default();
+    state.update(vec![reply(vec![one.clone()])], 100_000);
+    state.update(vec![reply(vec![one.clone(), two.clone()])], 101_000);
+    state.update(vec![reply(vec![one, two])], 120_000);
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("All in progress");
+    assert!(painted(&harness).iter().any(|row| row.ends_with('%')));
+}
+
+#[test]
+fn a_package_bar_says_what_its_text_says() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    let pack = &mut state.packs.get_mut("d1").unwrap()[1];
+    (pack.sent_files, pack.sent_bytes) = (54, pack.bytes * 9 / 10);
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("54 of 1000 files sent");
+    let bars: Vec<_> = harness
+        .query_all_by_role(Role::ProgressIndicator)
+        .map(|bar| bar.accesskit_node().numeric_value())
+        .collect();
+    assert_eq!(bars, [Some(40.0), Some(5.0)]);
+}
+
+/// [`packed_state`] while Windows still has a file open: more files and packages may come.
+fn growing_state() -> UploadsState {
+    let reply = {
+        let state = packed_state();
+        let mut reply = drive("d1", Vec::new());
+        reply.packs = state.packs["d1"].clone();
+        reply.stats.staged = 1;
+        reply
+    };
+    let mut state = UploadsState::default();
+    state.update(vec![reply], 120_000);
+    state
+}
+
+#[test]
+fn no_package_total_while_windows_is_still_copying() {
+    set_lang(Lang::EnUs);
+    let harness = uploads_harness_with(growing_state());
+    harness.get_by_label("2 packages so far · Windows is still copying");
+    harness.get_by_label("Package 1");
+    harness.get_by_label("Package 2");
+    // a full package is final; the last one is still filling up
+    harness.get_by_label("400 of 1000 files sent");
+    harness.get_by_label("0 files sent, 1000 waiting so far");
+    assert!(harness.query_by_label("Package 2 of 2").is_none());
+    assert_eq!(
+        harness.query_all_by_role(Role::ProgressIndicator).count(),
+        1,
+        "no bar for a total that still grows"
+    );
+
+    set_lang(Lang::PtBr);
+    let harness = uploads_harness_with(growing_state());
+    harness.get_by_label("2 pacotes até agora · o Windows ainda está copiando");
+    harness.get_by_label("0 arquivos enviados, 1000 na fila até agora");
+    set_lang(Lang::EnUs);
+}
+
+/// The upload catching up with Windows starts the agent's numbering over.
+#[test]
+fn packages_are_numbered_in_the_order_listed() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    for pack in state.packs.get_mut("d1").unwrap() {
+        (pack.number, pack.of) = (1, 1);
+    }
+    let harness = uploads_harness_with(state);
+    harness.get_by_label("Package 1 of 2");
+    harness.get_by_label("Package 2 of 2");
+}
+
+#[test]
+fn an_open_package_goes_to_the_one_before_and_after() {
+    for (lang, previous, next) in [
+        (Lang::EnUs, "Previous package", "Next package"),
+        (Lang::PtBr, "Pacote anterior", "Próximo pacote"),
+    ] {
+        set_lang(lang);
+        for (open, button, target) in [(1, next, 2), (2, previous, 1)] {
+            let mut state = packed_state();
+            state.open_pack = Some(OpenPack {
+                drive: "d1".into(),
+                pack: open,
+                ..OpenPack::default()
+            });
+            let (mut harness, actions) = acting_harness(state);
+            harness.get_by_role_and_label(Role::Button, button).click();
+            harness.run();
+            assert_eq!(
+                *actions.borrow(),
+                [Action::OpenPack {
+                    drive: "d1".into(),
+                    pack: target,
+                    offset: 0,
+                }]
+            );
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn an_open_package_has_no_percentage_of_its_own() {
+    set_lang(Lang::EnUs);
+    let mut state = packed_state();
+    state.open_pack = Some(OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 0,
+        total: 1,
+        files: vec![file(UploadFileState::Sending)],
+    });
+    let rows = painted(&uploads_harness_with(state));
+    let shares = rows.iter().filter(|row| row.ends_with('%')).count();
+    assert_eq!(shares, 1, "only the whole transfer's: {rows:?}");
+}
+
+#[test]
+fn an_open_package_keeps_its_list_readable_and_its_buttons_on_one_line() {
+    for (lang, names) in [
+        (Lang::EnUs, ["All packages", "Previous", "Next"]),
+        (Lang::PtBr, ["Todos os pacotes", "Anterior", "Próxima"]),
+    ] {
+        set_lang(lang);
+        // the page's widths, from the least window up
+        for width in [620.0, 720.0, 800.0, 880.0, 1_280.0] {
+            let mut state = packed_state();
+            state.open_pack = Some(OpenPack {
+                drive: "d1".into(),
+                pack: 2,
+                offset: 100,
+                total: 300,
+                files: vec![file(UploadFileState::Sending)],
+            });
+            let harness = harness_with(width, state);
+            let buttons =
+                names.map(|name| harness.get_by_role_and_label(Role::Button, name).rect());
+            for button in &buttons {
+                assert!(
+                    (button.top() - buttons[0].top()).abs() < 1.0 && button.right() <= width,
+                    "{width}: {buttons:?}"
+                );
+            }
+            let row = harness
+                .query_all_by_label_contains("notes.txt")
+                .map(|node| node.rect().width())
+                .fold(0.0, f32::max);
+            assert!(row >= 340.0, "{width}: the file row is {row} wide");
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn hovering_anywhere_over_a_bar_gives_its_speed_and_age() {
+    for (lang, newest, older) in [
+        (
+            Lang::EnUs,
+            "40.0 MB/s \u{b7} now",
+            "1.0 MB/s \u{b7} 1 min 0 s ago",
+        ),
+        (
+            Lang::PtBr,
+            "40,0 MB/s \u{b7} agora",
+            "1,0 MB/s \u{b7} h\u{e1} 1 min 0 s",
+        ),
+    ] {
+        set_lang(lang);
+        // the older bar is below the chart's floor: it has no height at all
+        for (column, text) in [(BUCKETS - 1, newest), (BUCKETS - 13, older)] {
+            let mut state = UploadsState::default();
+            state.history.push(sample(60_000, 1_000_000), 60_000);
+            state.history.push(sample(120_000, 40_000_000), 120_000);
+            let mut harness = uploads_harness_with(state);
+            let chart = harness
+                .get_all_by_role(Role::Image)
+                .map(|node| node.rect())
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap();
+            let x = chart.left() + chart.width() * (column as f32 + 0.5) / BUCKETS as f32;
+            harness.hover_at(egui::pos2(x, chart.top() + 8.0));
+            harness.run_steps(10);
+            harness.get_by_label(text);
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn a_large_file_stays_in_the_totals_until_the_whole_transfer_ends() {
+    let mut sent = file(UploadFileState::Confirmed);
+    sent.node = 1;
+    sent.size = 5 << 20;
+    sent.finished_at_ms = Some(1_000);
+    let mut sending = file(UploadFileState::Sending);
+    sending.node = 2;
+    let now = 3 * RECENT_FINISHED_MS;
+    let mut reply = drive("d1", vec![sent, sending]);
+    reply.transfer_since_ms = Some(0);
+    let mut state = UploadsState::default();
+    state.update(vec![reply], now);
+
+    let totals = state.totals(now);
+    assert_eq!(totals.finished_files, 1);
+    assert_eq!(totals.finished_bytes, 5 << 20);
+}
+
+/// Old finished files used to sit on top, with the one being sent at the bottom.
+#[test]
+fn the_list_shows_what_is_being_sent_then_waiting_then_finished_largest_first() {
+    set_lang(Lang::EnUs);
+    let sized = |node, name, state, confirmed, size| {
+        let mut file = parts(node, name, state, 4, confirmed, 0);
+        file.size = size;
+        file.finished_at_ms = (state == UploadFileState::Confirmed).then_some(119_000);
+        file
+    };
+    let mut state = UploadsState::default();
+    state.update(
+        vec![drive(
+            "d1",
+            vec![
+                sized(1, "old-small", UploadFileState::Confirmed, 4, 5_000),
+                sized(2, "waiting-small", UploadFileState::Queued, 0, 10),
+                sized(3, "sending", UploadFileState::Sending, 1, 100),
+                sized(4, "waiting-large", UploadFileState::Queued, 0, 900),
+                sized(5, "old-large", UploadFileState::Confirmed, 4, 9_000),
+            ],
+        )],
+        120_000,
+    );
+    let harness = uploads_harness_with(state);
+    let top = |name| {
+        harness
+            .get_by_role_and_label(Role::Button, name)
+            .rect()
+            .top()
+    };
+    let tops = [
+        "sending",
+        "waiting-large",
+        "waiting-small",
+        "old-large",
+        "old-small",
+    ]
+    .map(top);
+    assert!(tops.is_sorted_by(|above, below| above < below), "{tops:?}");
+}
+
+/// The whole window while an upload runs: a new sample and a new second arrive while the
+/// pointer travels over the page and rests on the newest bar.
+#[test]
+fn hovering_a_bar_in_the_running_window_gives_its_speed() {
+    let mut missed = Vec::new();
+    for (width, height) in [(1_280.0, 900.0), (1_000.0, 700.0), (820.0, 640.0)] {
+        for moving in [false, true] {
+            let mut model = Model::new(
+                UiPrefs {
+                    setup_done: true,
+                    first_drive_created: true,
+                    lang: Some(Lang::EnUs),
+                    ..UiPrefs::default()
+                },
+                Default::default(),
+                std::time::Instant::now(),
+                120,
+            );
+            model.connection = Connection::Online;
+            model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+            model.page = Page::Uploads;
+            let feed = |model: &mut Model, second: i64| {
+                let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+                reply.sample = sample(second * 1_000, 1_270_000);
+                model.unix_now = second;
+                model.uploads.update(vec![reply], second * 1_000);
+            };
+            for second in 100..160 {
+                feed(&mut model, second);
+            }
+            let mut harness = Harness::builder()
+                .with_size(vec2(width, height))
+                .with_context_setup(|ctx| {
+                    crate::fonts::install(ctx);
+                })
+                .build_ui_state(
+                    |ui, (model, cache): &mut (Model, crate::view::ViewCache)| {
+                        let _ = crate::view::render(ui, model, cache);
+                    },
+                    (model, crate::view::ViewCache::default()),
+                );
+            harness.run_steps(10);
+            let chart = harness
+                .get_all_by_role(Role::Image)
+                .map(|node| node.rect())
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap();
+            let x = chart.right() - chart.width() / BUCKETS as f32 / 2.0;
+            let rest = egui::pos2(x, chart.bottom() - 12.0);
+            harness.hover_at(chart.center_top() - vec2(0.0, 40.0));
+            harness.run_steps(3);
+            harness.hover_at(rest);
+            for second in 160..168 {
+                feed(&mut harness.state_mut().0, second);
+                if moving {
+                    // a hand is never quite still
+                    harness.hover_at(rest + vec2((second % 2) as f32, 0.0));
+                }
+                harness.run_steps(4);
+            }
+            if harness
+                .query_all_by_label_contains("1.3 MB/s \u{b7}")
+                .next()
+                .is_none()
+            {
+                missed.push((width, height, moving, chart));
+            }
+        }
+    }
+    set_lang(Lang::EnUs);
+    assert!(missed.is_empty(), "no tooltip: {missed:?}");
 }

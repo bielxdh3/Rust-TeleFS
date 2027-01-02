@@ -2,9 +2,11 @@ use super::*;
 use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
-    CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions,
-    DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo, WriteMode,
+    AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatImportOptions, ChatInfo, ChatKind,
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, DriveTransfers, ErrorBody, FolderChannelInfo,
+    FolderSyncState, ImportedChatInfo, UpdateInfo, WriteMode,
 };
+use telefs_ipc::protocol::{CacheRetention, RetentionUnit};
 
 const UNIX0: i64 = 1_800_000_000;
 
@@ -40,13 +42,24 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             label: "TeleFS".into(),
             cache_limit: 10 * GB,
             read_cache: true,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+            preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            write_buffer_mb: None,
+            remember_password: false,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        snapshot_daily_at: None,
+        last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
+        partly_unmounted: false,
+        lost: Default::default(),
+        sync_setting_damaged: false,
     }
 }
 
@@ -329,6 +342,47 @@ fn periodic_refresh_is_slow_and_never_stacks() {
     // the previous refresh never came back: do not pile up another one
     r.advance(REFRESH_EVERY.as_secs_f64());
     assert!(r.sent().is_empty());
+}
+
+#[test]
+fn folder_sync_status_is_polled_while_its_page_is_open() {
+    let mapping = |count, sync_state| FolderChannelInfo {
+        folder: "/Archive".into(),
+        chat_id: -1001,
+        channel_id: 42,
+        remote_file_count: count,
+        sync_state,
+    };
+    let list = RequestBody::ListFolderChannels { drive: "d1".into() };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.c.model
+        .folder_channels
+        .insert("d1".into(), vec![mapping(0, FolderSyncState::Syncing)]);
+    r.advance(6.0);
+    assert!(!r.sent().contains(&list), "not while the page is closed");
+
+    r.act(Action::Navigate(Page::Backup));
+    r.take_sent();
+    r.advance(6.0);
+    assert_eq!(r.take_sent(), vec![list.clone()]);
+    // the previous poll never came back: do not pile up another one
+    r.advance(6.0);
+    assert!(r.sent().is_empty());
+
+    r.reply(
+        |body| *body == list,
+        Ok(ResponseBody::FolderChannels {
+            drive: "d1".into(),
+            mappings: vec![mapping(3, FolderSyncState::Synced)],
+        }),
+    );
+    assert_eq!(r.m().folder_channels["d1"][0].remote_file_count, 3);
+    r.advance(6.0);
+    assert_eq!(
+        r.take_sent(),
+        vec![list],
+        "counts keep changing after a sync"
+    );
 }
 
 // --- login ------------------------------------------------------------------------------------
@@ -775,6 +829,21 @@ fn drive_settings_change_the_cache_limit() {
     *cache_gb = 25;
     *read_cache = false;
     *cache_dir = r"D:\TeleFS\cache".into();
+    let weeks = CacheRetention {
+        amount: 2,
+        unit: RetentionUnit::Weeks,
+    };
+    if let Some(Dialog::DriveSettings {
+        unlimited,
+        retention,
+        ..
+    }) = &mut r.c.model.dialog
+    {
+        assert!(!*unlimited);
+        assert_eq!(*retention, CacheRetention::default());
+        *unlimited = true;
+        *retention = weeks;
+    }
     r.act(Action::SubmitDriveSettings);
     assert_eq!(
         r.sent(),
@@ -782,7 +851,11 @@ fn drive_settings_change_the_cache_limit() {
             drive: "d1".into(),
             cache_limit: 25 * GB,
             read_cache: false,
+            cache_unlimited: true,
+            cache_retention: weeks,
             cache_dir: Some(r"D:\TeleFS\cache".into()),
+            size_bytes: Some(100 << 40),
+            preview_limit: Some(0),
         }]
     );
     r.reply(
@@ -791,6 +864,8 @@ fn drive_settings_change_the_cache_limit() {
     );
     assert_eq!(r.m().dialog, None);
     assert_eq!(r.m().drives[0].options.cache_limit, 25 * GB);
+    assert!(r.m().drives[0].options.cache_unlimited);
+    assert_eq!(r.m().drives[0].options.cache_retention, weeks);
     assert!(!r.m().drives[0].options.read_cache);
     assert_eq!(
         r.m().drives[0].options.cache_dir.as_deref(),
@@ -814,6 +889,62 @@ fn drive_settings_change_the_cache_limit() {
         cache_used: 0,
         dirty_bytes: 0,
     };
+}
+
+#[test]
+fn drive_settings_change_the_size_windows_shows() {
+    use crate::forms::{DriveSize, SizeUnit};
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { size, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    assert_eq!(*size, DriveSize::from_bytes(100 << 40));
+    *size = DriveSize {
+        value: 3,
+        unit: SizeUnit::Pb,
+    };
+    r.act(Action::SubmitDriveSettings);
+    r.reply(
+        |b| {
+            matches!(b, RequestBody::SetStorageOptions { size_bytes: Some(s), .. } if *s == 3 << 50)
+        },
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().drives[0].options.size_bytes, 3 << 50);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { size, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    size.value = 9;
+    r.mark();
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().is_empty(), "out of range is refused locally");
+}
+
+#[test]
+fn drive_settings_turn_the_thumbnail_cache_off() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { preview_gb, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    assert_eq!(*preview_gb, 0);
+    *preview_gb = 0;
+    r.act(Action::SubmitDriveSettings);
+    r.reply(
+        |b| {
+            matches!(
+                b,
+                RequestBody::SetStorageOptions {
+                    preview_limit: Some(0),
+                    ..
+                }
+            )
+        },
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().drives[0].options.preview_limit, 0);
 }
 
 #[test]
@@ -882,11 +1013,11 @@ fn turning_encryption_on_needs_matching_passwords_and_an_acknowledgement() {
 }
 
 #[test]
-fn encryption_changes_need_the_drive_unmounted() {
+fn encryption_can_be_changed_while_the_drive_is_mounted() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
     r.act(Action::AskEnableEncryption("d1".into()));
-    assert_eq!(r.m().dialog, None);
-    assert_eq!(r.toast_texts()[0].0, ToastKind::Error);
+    assert!(r.m().dialog.is_some());
+    assert!(r.toast_texts().is_empty());
 }
 
 #[test]
@@ -1055,14 +1186,121 @@ fn notices_are_shown_and_stick_to_their_drive() {
     assert_eq!(r.toast_texts().len(), 2);
 }
 
+/// The agent repeats a failure that lasts; the toast is not repeated while its box is up.
+#[test]
+fn a_repeated_drive_notice_is_not_toasted_again() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    let notice = || Event::Notice {
+        drive: Some("d1".into()),
+        message: "Could not refresh imported chat Fotos".into(),
+    };
+    r.event(notice());
+    r.event(notice());
+    assert_eq!(r.toast_texts().len(), 1);
+}
+
+/// Regression: the box of a failed refresh stayed after a later one worked, and had no way out.
+#[test]
+fn a_drive_error_box_goes_away_when_it_is_over_or_closed() {
+    for lang in [crate::i18n::Lang::EnUs, crate::i18n::Lang::PtBr] {
+        crate::i18n::set_lang(lang);
+        let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+        let message = "Could not refresh imported chat Fotos";
+        let notice = || Event::Notice {
+            drive: Some("d1".into()),
+            message: message.into(),
+        };
+        let cleared = || Event::NoticeCleared {
+            drive: "d1".into(),
+            message: message.into(),
+        };
+
+        r.event(notice());
+        r.event(cleared());
+        assert_eq!(r.m().card_errors.get("d1"), None);
+
+        // another problem reported meanwhile is not cleared with it
+        r.event(notice());
+        r.event(Event::Notice {
+            drive: Some("d1".into()),
+            message: "upload of a.txt failed, retrying".into(),
+        });
+        r.event(cleared());
+        assert!(r.m().card_errors.contains_key("d1"));
+
+        r.act(Action::DismissCardError("d1".into()));
+        assert_eq!(r.m().card_errors.get("d1"), None);
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+/// The error box is not a dialog: closing the window works while it is shown.
+#[test]
+fn closing_the_window_works_while_a_drive_shows_an_error() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.c.model.prefs.tray_hint_shown = true;
+    r.event(Event::Notice {
+        drive: Some("d1".into()),
+        message: "Could not refresh imported chat Fotos".into(),
+    });
+    r.take_sent();
+    r.effects();
+    r.act(Action::CloseRequested);
+    assert_eq!(r.effects(), vec![Effect::HideWindow]);
+}
+
+/// Regression: the card went on saying the backup was postponed after the retry published it.
+#[test]
+fn a_published_backup_clears_only_the_backup_notice_of_the_card() {
+    for lang in [crate::i18n::Lang::EnUs, crate::i18n::Lang::PtBr] {
+        crate::i18n::set_lang(lang);
+        for message in [
+            "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files",
+            "snapshot failed: disk full",
+        ] {
+            let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+            let notice = |message: &str| Event::Notice {
+                drive: Some("d1".into()),
+                message: message.into(),
+            };
+            let published = || Event::BackupPublished { drive: "d1".into() };
+
+            r.event(notice(message));
+            assert!(r.m().card_errors.contains_key("d1"), "{message}");
+            r.event(published());
+            assert_eq!(r.m().card_errors.get("d1"), None, "{message}");
+
+            r.event(notice(message));
+            r.event(notice("upload of a.txt failed, retrying"));
+            r.event(published());
+            assert!(r.m().card_errors.contains_key("d1"), "{message}");
+        }
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+/// The same for a backup asked for in this window and refused.
+#[test]
+fn a_published_backup_clears_a_refused_backup_request() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::SnapshotNow("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::SnapshotNow { .. }),
+        server(
+            ErrorCode::Conflict,
+            "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files",
+        ),
+    );
+    assert!(r.m().card_errors.contains_key("d1"));
+    r.event(Event::BackupPublished { drive: "d1".into() });
+    assert_eq!(r.m().card_errors.get("d1"), None);
+}
+
 #[test]
 fn agent_notice_templates_are_localized_before_they_reach_toasts() {
     crate::i18n::set_lang(crate::i18n::Lang::PtBr);
     let notices = [
-        (
-            "snapshot failed: disk full",
-            "Falha ao criar o instantâneo: disk full",
-        ),
+        ("snapshot failed: disk full", "Falha no backup: disk full"),
         ("QR login: timed out", "Falha no login por QR: timed out"),
         (
             "remote snapshot head 7 changed; the local catalog was kept as a conflict copy at D:\\TeleFS\\drive",
@@ -1081,6 +1319,60 @@ fn agent_notice_templates_are_localized_before_they_reach_toasts() {
             message: message.into(),
         });
         assert_eq!(r.toast_texts()[0].1, expected, "{message}");
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+#[test]
+fn agent_messages_that_carry_a_value_are_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    for (message, expected) in [
+        (
+            "mount failed: the mount folder D:\\a is not empty; choose an empty folder",
+            "Falha ao montar: a pasta de montagem D:\\a não está vazia; escolha uma pasta vazia",
+        ),
+        (
+            "mount failed: the mount point D:\\a is a file, not a folder",
+            "Falha ao montar: o ponto de montagem D:\\a é um arquivo, não uma pasta",
+        ),
+        (
+            "mount failed: the mount point D:\\a is a link to another place; choose an empty folder",
+            "Falha ao montar: o ponto de montagem D:\\a é um atalho para outro lugar; escolha uma pasta vazia",
+        ),
+        (
+            "mount failed: cannot inspect the mount folder D:\\a: denied",
+            "Falha ao montar: não foi possível examinar a pasta de montagem D:\\a: denied",
+        ),
+        (
+            "catalog restore needs recovery before mounting: disk full",
+            "A restauração do catálogo precisa ser recuperada antes de montar: disk full",
+        ),
+        (
+            "could not install the remote catalog: disk full",
+            "Não foi possível instalar o catálogo remoto: disk full",
+        ),
+        (
+            "could not install the restored catalog (the current one is kept): disk full",
+            "Não foi possível instalar o catálogo restaurado (o atual foi mantido): disk full",
+        ),
+        (
+            "Could not refresh imported chat Fotos",
+            "Não foi possível atualizar a conversa importada Fotos",
+        ),
+        (
+            "a drive is still unmounting; retry shutdown after it finishes",
+            "Um drive ainda está sendo desmontado; tente encerrar novamente depois que terminar",
+        ),
+        (
+            "a drive is still unmounting; retry sign-out after it finishes",
+            "Um drive ainda está sendo desmontado; tente sair da conta de novo quando terminar",
+        ),
+        (
+            "could not delete the local files of the removed drive: denied",
+            "Não foi possível apagar os arquivos locais do drive removido: denied",
+        ),
+    ] {
+        assert_eq!(super::localized_message(message), expected, "{message}");
     }
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
 }
@@ -1135,13 +1427,38 @@ fn snapshot_now_and_restore_with_confirmation() {
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: 77,
             size: 2048,
+            published_at_ms: 1_700_000_000_000,
         })),
     );
     assert_eq!(r.m().snapshots["d1"].message_id, 77);
+    assert_eq!(
+        r.m().drive("d1").unwrap().last_snapshot_at_ms,
+        Some(1_700_000_000_000)
+    );
     assert!(!r.m().is_busy(&Busy::Snapshot("d1".into())));
-    // restoring replaces the local catalog: only on a stopped drive, only after a confirmation
+    // A mounted drive is unmounted first, then the separate restore confirmation is shown.
+    r.mark();
     r.act(Action::AskRestore("d1".into()));
-    assert_eq!(r.m().dialog, None);
+    assert!(matches!(
+        r.m().dialog,
+        Some(Dialog::UnmountBeforeRestore { ref drive, .. }) if drive == "d1"
+    ));
+    r.act(Action::ConfirmUnmountForRestore);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::Unmount { drive: "d1".into() }]
+    );
+    let mut stopped_d1 = drive("d1", DriveState::Stopped);
+    stopped_d1.last_snapshot_at_ms = Some(1_700_000_000_000);
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { drive } if drive == "d1"),
+        Ok(ResponseBody::Drive(stopped_d1)),
+    );
+    assert!(matches!(
+        r.m().dialog,
+        Some(Dialog::Restore { ref drive, .. }) if drive == "d1"
+    ));
+    r.act(Action::CloseDialog);
     r.act(Action::AskRestore("d2".into()));
     assert!(matches!(r.m().dialog, Some(Dialog::Restore { .. })));
     r.mark();
@@ -1156,6 +1473,97 @@ fn snapshot_now_and_restore_with_confirmation() {
     );
     assert_eq!(r.m().dialog, None);
     assert_eq!(r.toast_texts().last().unwrap().0, ToastKind::Success);
+    assert!(
+        r.toast_texts()
+            .last()
+            .unwrap()
+            .1
+            .contains("was restored from its latest backup")
+    );
+}
+
+#[test]
+fn update_checks_are_manual_and_only_a_prepared_release_opens() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::Navigate(Page::Settings));
+    assert!(
+        r.take_sent().is_empty(),
+        "opening Settings must not check online"
+    );
+
+    r.act(Action::CheckForUpdates);
+    assert_eq!(r.take_sent(), vec![RequestBody::CheckForUpdates]);
+    r.reply(
+        |body| *body == RequestBody::CheckForUpdates,
+        Ok(ResponseBody::UpdateCheck(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        })),
+    );
+    assert_eq!(
+        r.m().update_info,
+        Some(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        })
+    );
+
+    r.act(Action::PrepareUpdate("1.0.2".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::PrepareUpdate {
+            version: "1.0.2".into(),
+        }]
+    );
+    r.reply(
+        |body| matches!(body, RequestBody::PrepareUpdate { .. }),
+        Ok(ResponseBody::UpdatePrepared {
+            version: "1.0.2".into(),
+            installer_path: r"D:\Temp\verified-setup.exe".into(),
+        }),
+    );
+    assert_eq!(
+        r.effects(),
+        vec![Effect::OpenPath(r"D:\Temp\verified-setup.exe".into())]
+    );
+}
+
+#[test]
+fn a_prepared_installer_for_a_different_release_is_not_opened() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::CheckForUpdates);
+    r.take_sent();
+    r.reply(
+        |body| *body == RequestBody::CheckForUpdates,
+        Ok(ResponseBody::UpdateCheck(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: String::new(),
+            }),
+        })),
+    );
+    r.act(Action::PrepareUpdate("1.0.2".into()));
+    r.take_sent();
+    r.reply(
+        |body| matches!(body, RequestBody::PrepareUpdate { .. }),
+        Ok(ResponseBody::UpdatePrepared {
+            version: "1.0.3".into(),
+            installer_path: r"D:\Temp\wrong-version.exe".into(),
+        }),
+    );
+
+    assert!(r.effects().is_empty());
+    assert_eq!(
+        r.m().update_error.as_deref(),
+        Some("The prepared installer did not match the checked release.")
+    );
 }
 
 #[test]
@@ -1191,6 +1599,7 @@ fn opening_sync_page_loads_chat_choices_and_folder_routes() {
                 id: -1002,
                 title: "Reference group".into(),
                 kind: ChatKind::Group,
+                options: Default::default(),
             }],
         }),
     );
@@ -1203,6 +1612,8 @@ fn opening_sync_page_loads_chat_choices_and_folder_routes() {
                 folder: "/Archive".into(),
                 chat_id: -1001,
                 channel_id: 42,
+                remote_file_count: 0,
+                sync_state: FolderSyncState::Syncing,
             }],
         }),
     );
@@ -1265,6 +1676,7 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
         id: -1005,
         title: "Saved messages".into(),
         kind: ChatKind::SavedMessages,
+        options: Default::default(),
     }];
     r.mark();
 
@@ -1296,8 +1708,14 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     assert_eq!(
         r.take_sent(),
         vec![
-            RequestBody::ImportChat { chat_id: -1003 },
-            RequestBody::ImportChat { chat_id: -1001 },
+            RequestBody::ImportChat {
+                chat_id: -1003,
+                options: Default::default()
+            },
+            RequestBody::ImportChat {
+                chat_id: -1001,
+                options: Default::default()
+            },
         ]
     );
     assert!(r.m().is_busy(&Busy::ChatImport(-1003)));
@@ -1307,21 +1725,23 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     assert!(r.sent().is_empty(), "in-flight imports are not duplicated");
 
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1003 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1003, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1003,
             title: "Project group".into(),
             kind: ChatKind::Group,
+            options: Default::default(),
         })),
     );
     assert!(!r.m().selected_import_chats.contains(&-1003));
     assert!(r.m().selected_import_chats.contains(&-1001));
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         })),
     );
     assert!(r.m().selected_import_chats.is_empty());
@@ -1335,24 +1755,26 @@ fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() 
 
     r.act(Action::SetSnapshotInterval {
         drive: "d1".into(),
-        interval_secs: 3_333,
+        interval_secs: 7_333,
+        daily_at: None,
     });
 
     assert_eq!(
         r.take_sent(),
         vec![RequestBody::SetSnapshotInterval {
             drive: "d1".into(),
-            interval_secs: 3_333,
+            interval_secs: 7_333,
+            daily_at: None,
         }]
     );
     assert!(r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
     let mut updated = drive("d1", DriveState::Stopped);
-    updated.snapshot_interval_secs = 3_333;
+    updated.snapshot_interval_secs = 7_333;
     r.reply(
         |body| matches!(body, RequestBody::SetSnapshotInterval { .. }),
         Ok(ResponseBody::Drive(updated)),
     );
-    assert_eq!(r.m().drive("d1").unwrap().snapshot_interval_secs, 3_333);
+    assert_eq!(r.m().drive("d1").unwrap().snapshot_interval_secs, 7_333);
     assert!(!r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
 }
 
@@ -1365,15 +1787,19 @@ fn selected_chat_import_and_document_listing_use_agent_replies() {
 
     assert_eq!(
         r.take_sent(),
-        vec![RequestBody::ImportChat { chat_id: -1001 }]
+        vec![RequestBody::ImportChat {
+            chat_id: -1001,
+            options: Default::default()
+        }]
     );
     assert!(r.m().is_busy(&Busy::ChatImport(-1001)));
     r.reply(
-        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001, .. }),
         Ok(ResponseBody::ImportedChat(ImportedChatInfo {
             id: -1001,
             title: "Archive channel".into(),
             kind: ChatKind::Channel,
+            options: Default::default(),
         })),
     );
     assert_eq!(r.m().imported_chats[0].id, -1001);
@@ -1409,8 +1835,39 @@ fn rig_with_imported_chat() -> Rig {
         id: -1001,
         title: "Archive channel".into(),
         kind: ChatKind::Channel,
+        options: Default::default(),
     }];
     r
+}
+
+#[test]
+fn removing_an_import_clears_its_local_listing_after_the_agent_confirms() {
+    let mut r = rig_with_imported_chat();
+    r.c.model.chat_documents.insert(
+        -1001,
+        vec![ChatDocumentInfo {
+            message_id: 4,
+            name: "notes.txt".into(),
+            size: 12,
+        }],
+    );
+    r.c.model.chat_documents_truncated.insert(-1001);
+    r.c.model
+        .chat_documents_error
+        .insert(-1001, "offline".into());
+
+    r.act(Action::RemoveImportedChat(-1001));
+    assert!(r.m().is_busy(&Busy::ChatRemoval(-1001)));
+    r.reply(
+        |body| matches!(body, RequestBody::RemoveImportedChat { chat_id: -1001 }),
+        Ok(ResponseBody::Ack),
+    );
+
+    assert!(!r.m().is_busy(&Busy::ChatRemoval(-1001)));
+    assert!(r.m().imported_chats.is_empty());
+    assert!(!r.m().chat_documents.contains_key(&-1001));
+    assert!(!r.m().chat_documents_truncated.contains(&-1001));
+    assert!(!r.m().chat_documents_error.contains_key(&-1001));
 }
 
 fn listing(body: &RequestBody) -> bool {
@@ -1560,6 +2017,8 @@ fn folder_channel_selection_sends_the_mapping_and_shows_the_saved_reply() {
                 folder: "/Archive".into(),
                 chat_id: -1001,
                 channel_id: 42,
+                remote_file_count: 0,
+                sync_state: FolderSyncState::Syncing,
             }],
         }),
     );
@@ -1576,6 +2035,8 @@ fn editing_a_folder_route_preselects_its_saved_channel() {
             folder: "/Archive".into(),
             chat_id: -1001,
             channel_id: 42,
+            remote_file_count: 0,
+            sync_state: FolderSyncState::Syncing,
         }],
     );
 
@@ -1653,7 +2114,7 @@ fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: previous_buffer_limit,
-            upload_part_size_mb: r.m().prefs.upload_part_size_mb,
+            upload_part_size_mb: None,
         }]
     );
     r.reply(
@@ -1679,7 +2140,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            upload_part_size_mb: None,
         }]
     );
     assert!(r.effects().is_empty());
@@ -1705,49 +2166,18 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
-            buffer_limit_mb: telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            buffer_limit_mb: 9999,
+            upload_part_size_mb: None,
         }]
     );
     r.reply(
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         Ok(ResponseBody::Ack),
     );
-    assert_eq!(
-        r.m().prefs.write_buffer_mb,
-        telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
-    );
+    assert_eq!(r.m().prefs.write_buffer_mb, 9999);
     assert!(matches!(
         r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
-    ));
-}
-
-#[test]
-fn upload_part_size_change_is_sent_and_persisted_after_ack() {
-    let mut r = Rig::logged_in(vec![]);
-    r.act(Action::SetUploadPartSizeMb(64));
-    let request = r.sent().remove(0);
-    assert!(matches!(
-        request,
-        RequestBody::SetWriteMode {
-            upload_part_size_mb: 64,
-            ..
-        }
-    ));
-    assert_eq!(
-        r.m().prefs.upload_part_size_mb,
-        telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB
-    );
-
-    r.reply(
-        |body| matches!(body, RequestBody::SetWriteMode { .. }),
-        Ok(ResponseBody::Ack),
-    );
-    assert_eq!(r.m().prefs.upload_part_size_mb, 64);
-    assert!(matches!(
-        r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.upload_part_size_mb == 64
+        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == 9999
     ));
 }
 
@@ -1821,6 +2251,7 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
         id: -1001,
         title: "Old account source".into(),
         kind: ChatKind::Channel,
+        options: Default::default(),
     }];
     r.c.model.chat_documents.insert(-1001, vec![]);
     r.c.model
@@ -1832,6 +2263,8 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
             folder: "/Archive".into(),
             chat_id: -1001,
             channel_id: 42,
+            remote_file_count: 0,
+            sync_state: FolderSyncState::Syncing,
         }],
     );
     r.c.model.conversation_filter = "old account".into();
@@ -1923,7 +2356,7 @@ fn diagnostics_fetch_and_copy_the_log() {
     assert_eq!(
         r.sent(),
         vec![RequestBody::Diagnostics {
-            max_lines: LOG_LINES
+            max_lines: LOG_LINES,
         }]
     );
     r.reply(
@@ -1935,6 +2368,27 @@ fn diagnostics_fetch_and_copy_the_log() {
     assert_eq!(r.m().logs, vec!["one".to_string(), "two".to_string()]);
     r.act(Action::CopyLogs);
     assert_eq!(r.effects(), vec![Effect::CopyText("one\ntwo".into())]);
+}
+
+#[test]
+fn clearing_the_log_asks_the_agent_and_copy_takes_what_is_shown() {
+    let mut r = Rig::logged_in(vec![]);
+    load_logs(&mut r, &["old"]);
+    r.mark();
+    r.effects();
+
+    r.act(Action::ClearLogs);
+    assert!(r.m().logs.is_empty());
+    assert_eq!(r.sent(), vec![RequestBody::ClearLogs]);
+    assert!(r.effects().is_empty(), "nothing to remember");
+
+    load_logs(&mut r, &["new", "  trace of new"]);
+    assert_eq!(r.m().logs, ["new", "  trace of new"]);
+    r.act(Action::CopyLogs);
+    assert_eq!(
+        r.effects(),
+        vec![Effect::CopyText("new\n  trace of new".into())]
+    );
 }
 
 #[test]
@@ -2023,7 +2477,7 @@ fn tray_menu_follows_the_drive_states() {
 
 #[test]
 fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
-    // 20% of 16 GiB is 3276 MB. The expected value comes from the environment the model is given,
+    // All of 16 GiB is 16384 MB. The expected value comes from the environment the model is given,
     // so it holds on any machine that runs the test.
     let mut r = Rig::logged_in(vec![]);
     r.c.model.set_environment(Environment {
@@ -2037,8 +2491,8 @@ fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
-            buffer_limit_mb: 3276,
-            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+            buffer_limit_mb: 16384,
+            upload_part_size_mb: None,
         }]
     );
 }
@@ -2269,5 +2723,673 @@ fn the_freed_space_toast_follows_the_selected_language() {
     );
     let text = r.toast_texts().last().unwrap().1.clone();
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
-    assert_eq!(text, "Liberado 1.5 KB");
+    assert_eq!(text, "Liberado 1,5 KB");
+}
+
+fn synced(on: bool) -> Event {
+    Event::Sync(telefs_ipc::protocol::SyncStatus {
+        drive: "d1".into(),
+        on,
+        remote_check_succeeded: true,
+        pending: 0,
+        waiting: 0,
+        conflicts: 0,
+        devices: Vec::new(),
+    })
+}
+
+#[test]
+fn turning_sync_on_does_not_count_the_check_made_while_it_was_off() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(synced(false));
+    r.act(Action::SetDriveSync {
+        drive: "d1".into(),
+        enabled: true,
+    });
+    r.reply(
+        |b| matches!(b, RequestBody::SetDriveSync { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert!(r.m().sync["d1"].on);
+    assert!(r.m().sync_unchecked.contains("d1"));
+    r.event(synced(true));
+    assert!(!r.m().sync_unchecked.contains("d1"));
+}
+
+#[test]
+fn a_drive_that_stops_being_mounted_forgets_where_its_sync_stood() {
+    let mounted = || Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.event(Event::Drive(drive("d1", DriveState::Stopped)));
+    assert!(r.m().sync.is_empty(), "unmount");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.incoming(Incoming::Disconnected {
+        reason: "pipe closed".into(),
+    });
+    assert!(r.m().sync.is_empty(), "agent gone");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.event(Event::Auth(AuthInfo::LoggedOut));
+    assert!(r.m().sync.is_empty(), "sign out");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.c.model.refresh();
+    r.c.pump();
+    r.reply(
+        |b| *b == RequestBody::ListDrives,
+        Ok(ResponseBody::Drives {
+            drives: vec![drive("d1", DriveState::Stopped)],
+        }),
+    );
+    assert!(r.m().sync.is_empty(), "drive list");
+}
+
+#[test]
+fn the_unmounted_for_restore_toast_is_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskRestore("d1".into()));
+    r.act(Action::ConfirmUnmountForRestore);
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { .. }),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
+    );
+    let text = r.toast_texts().last().unwrap().1.clone();
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    assert_eq!(
+        text,
+        "Drive d1 está desmontado. Confira os detalhes da restauração para continuar."
+    );
+}
+
+/// Nothing sends transfer or drive events for a partly unmounted drive, while its uploads go on.
+#[test]
+fn a_partly_unmounted_drive_is_asked_about_every_second() {
+    for (partly, asked) in [(true, true), (false, false)] {
+        let mut d = drive("d1", DriveState::Mounted);
+        d.partly_unmounted = partly;
+        let mut r = Rig::logged_in(vec![d]);
+        r.take_sent();
+        r.advance(1.0);
+        let sent = r.take_sent();
+        assert_eq!(
+            sent.iter()
+                .any(|b| matches!(b, RequestBody::Transfers { drive: None })),
+            asked,
+            "{sent:?}"
+        );
+        assert_eq!(
+            sent.iter().any(|b| matches!(b, RequestBody::ListDrives)),
+            asked,
+            "{sent:?}"
+        );
+    }
+}
+
+#[test]
+fn the_tray_offers_to_unmount_a_partly_unmounted_drive_again() {
+    let mut partly = drive("d1", DriveState::Error);
+    partly.partly_unmounted = true;
+    let r = Rig::logged_in(vec![partly]);
+    let menu = r.m().tray_menu();
+    assert!(
+        menu.iter()
+            .any(|e| e.command == TrayCommand::Unmount("d1".into())),
+        "{menu:?}"
+    );
+    assert!(
+        !menu
+            .iter()
+            .any(|e| e.command == TrayCommand::Mount("d1".into())),
+        "{menu:?}"
+    );
+}
+
+/// The agent still calls it mounted while the letter is there, but nothing syncs any more.
+#[test]
+fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(Event::Sync(telefs_ipc::protocol::SyncStatus {
+        drive: "d1".into(),
+        on: true,
+        remote_check_succeeded: true,
+        pending: 0,
+        waiting: 0,
+        conflicts: 0,
+        devices: Vec::new(),
+    }));
+    assert!(r.m().sync.contains_key("d1"));
+    let mut partly = drive("d1", DriveState::Mounted);
+    partly.partly_unmounted = true;
+    r.event(Event::Drive(partly));
+    assert_eq!(r.m().drive("d1").unwrap().state, DriveState::Error);
+    assert_eq!(r.m().drive_counts(), (0, 1));
+    assert!(!r.m().sync.contains_key("d1"));
+}
+
+#[test]
+fn turning_off_a_damaged_sync_setting_updates_the_drive() {
+    let off = RequestBody::SetDriveSync {
+        drive: "d1".into(),
+        enabled: false,
+    };
+    let mut damaged = drive("d1", DriveState::Stopped);
+    damaged.sync_setting_damaged = true;
+    let mut r = Rig::logged_in(vec![damaged]);
+    r.act(Action::SetDriveSync {
+        drive: "d1".into(),
+        enabled: false,
+    });
+    r.reply(
+        |body| *body == off,
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
+    );
+    assert!(!r.m().drives[0].sync_setting_damaged);
+}
+
+#[test]
+fn drive_settings_set_the_drives_own_ram_buffer_above_4_gib() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings {
+        write_buffer_mb, ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    assert_eq!(*write_buffer_mb, None);
+    *write_buffer_mb = Some(8192);
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().contains(&RequestBody::SetDriveWriteBuffer {
+        drive: "d1".into(),
+        write_buffer_mb: Some(8192),
+    }));
+    r.reply(
+        |b| matches!(b, RequestBody::SetDriveWriteBuffer { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetStorageOptions { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().drives[0].options.write_buffer_mb, Some(8192));
+}
+
+#[test]
+fn the_import_choice_goes_with_the_request() {
+    let choice = |period, date: &str| ImportChoice {
+        photos: false,
+        period,
+        date: date.into(),
+        ..ImportChoice::default()
+    };
+    let since = |period, date: &str, lang| {
+        choice(period, date)
+            .options(100_000_000, lang)
+            .map(|options| options.since)
+    };
+    assert_eq!(since(ImportPeriod::All, "", Lang::EnUs), Some(None));
+    assert_eq!(
+        since(ImportPeriod::LastMonth, "", Lang::EnUs),
+        Some(Some(100_000_000 - 30 * 86_400))
+    );
+    assert_eq!(
+        since(ImportPeriod::LastYear, "", Lang::EnUs),
+        Some(Some(100_000_000 - 365 * 86_400))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "2024-03-01", Lang::EnUs),
+        Some(Some(1_709_251_200))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "01/03/2024", Lang::PtBr),
+        Some(Some(1_709_251_200))
+    );
+    assert_eq!(
+        since(ImportPeriod::FromDate, "31/02/2024", Lang::PtBr),
+        None
+    );
+    assert_eq!(since(ImportPeriod::FromDate, "", Lang::EnUs), None);
+    let nothing = ImportChoice {
+        photos: false,
+        videos: false,
+        other: false,
+        ..ImportChoice::default()
+    };
+    assert_eq!(nothing.options(0, Lang::EnUs), None);
+
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::SetImportChoice(nothing));
+    r.act(Action::ImportChat(-1001));
+    assert!(r.sent().is_empty(), "at least one kind is required");
+    r.act(Action::SetImportChoice(choice(ImportPeriod::All, "")));
+    r.act(Action::ImportChat(-1001));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ImportChat {
+            chat_id: -1001,
+            options: ChatImportOptions {
+                photos: false,
+                ..ChatImportOptions::default()
+            },
+        }]
+    );
+}
+
+#[test]
+fn cancel_all_asks_first_and_then_sends_one_request() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::AskCancelAll {
+        drive: None,
+        files: 30_000,
+    });
+    assert!(r.sent().is_empty(), "nothing before the confirmation");
+    r.act(Action::ConfirmCancelAll);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::CancelAllUploads { drive: None }]
+    );
+}
+
+#[test]
+fn opening_a_package_asks_for_its_page_and_closing_forgets_it() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+    r.act(Action::OpenPack {
+        drive: "d1".into(),
+        pack: 2,
+        offset: 100,
+    });
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::UploadPackFiles {
+            drive: "d1".into(),
+            pack: 2,
+            offset: 100,
+        }]
+    );
+    r.act(Action::ClosePack);
+    assert!(r.m().uploads.open_pack.is_none());
+}
+
+#[test]
+fn errors_from_the_drive_engine_are_explained_in_both_languages() {
+    use crate::i18n::{Lang, set_lang};
+    let cases = [
+        (
+            "cache is full of unconfirmed data",
+            "The cache is full of files that are not uploaded yet. Let uploads finish, then try again.",
+            "O cache está cheio de arquivos que ainda não foram enviados. Espere os envios terminarem e tente de novo.",
+        ),
+        (
+            "i/o error: There is not enough space on the disk. (os error 112)",
+            "This PC's disk is full. Free some space and try again.",
+            "O disco deste PC está cheio. Libere espaço e tente de novo.",
+        ),
+        (
+            "i/o error: Access is denied. (os error 5)",
+            "TeleFS could not read or write a file on this PC: Access is denied. (os error 5)",
+            "O TeleFS não conseguiu ler ou gravar um arquivo neste PC: Access is denied. (os error 5)",
+        ),
+        (
+            "database error: database is locked",
+            "TeleFS could not read or save the drive's file list: database is locked",
+            "O TeleFS não conseguiu ler ou salvar a lista de arquivos do drive: database is locked",
+        ),
+        (
+            "transient storage error: connection reset",
+            "Could not reach Telegram. Check the connection and try again.",
+            "Não foi possível falar com o Telegram. Verifique a conexão e tente de novo.",
+        ),
+        (
+            "permanent storage error: FILE_PART_INVALID",
+            "Telegram refused the operation: FILE_PART_INVALID",
+            "O Telegram recusou a operação: FILE_PART_INVALID",
+        ),
+        (
+            "snapshot failed: cache is full of unconfirmed data",
+            "Backup failed: The cache is full of files that are not uploaded yet. Let uploads finish, then try again.",
+            "Falha no backup: O cache está cheio de arquivos que ainda não foram enviados. Espere os envios terminarem e tente de novo.",
+        ),
+    ];
+    for (raw, en, pt) in cases {
+        set_lang(Lang::EnUs);
+        assert_eq!(super::localized_message(raw), en);
+        set_lang(Lang::PtBr);
+        assert_eq!(super::localized_message(raw), pt);
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn local_failures_are_not_blamed_on_telegram() {
+    use crate::i18n::{Lang, set_lang};
+    let cases = [
+        (
+            "transient storage error: i/o error: There is not enough space on the disk. (os error 112)",
+            "This PC's disk is full. Free some space and try again.",
+            "O disco deste PC está cheio. Libere espaço e tente de novo.",
+        ),
+        (
+            "transient storage error: database error: database is locked",
+            "TeleFS could not read or save the drive's file list: database is locked",
+            "O TeleFS não conseguiu ler ou salvar a lista de arquivos do drive: database is locked",
+        ),
+        (
+            "permanent storage error: integrity check failed: part 0 is missing",
+            "The copy of this file on this PC is damaged: part 0 is missing",
+            "A cópia deste arquivo neste PC está danificada: part 0 is missing",
+        ),
+    ];
+    for (raw, en, pt) in cases {
+        set_lang(Lang::EnUs);
+        assert_eq!(super::localized_message(raw), en);
+        set_lang(Lang::PtBr);
+        assert_eq!(super::localized_message(raw), pt);
+    }
+}
+
+#[test]
+fn a_flood_wait_says_how_long_instead_of_blaming_the_connection() {
+    use crate::i18n::{Lang, set_lang};
+    let raw = "transient storage error: flood wait of 125 s: rpc error 420 FLOOD_WAIT (125)";
+    set_lang(Lang::EnUs);
+    assert_eq!(
+        super::localized_message(raw),
+        "Telegram asked to wait 2 min 5 s before trying again."
+    );
+    set_lang(Lang::PtBr);
+    assert_eq!(
+        super::localized_message(raw),
+        "O Telegram pediu para esperar 2 min 5 s antes de tentar de novo."
+    );
+}
+
+/// A signed-in window whose X quits, with a stop the agent has been asked for.
+fn stop_asked_from_the_window() -> Rig {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.prefs.close_to_tray = false;
+    r.act(Action::CloseRequested);
+    r.act(Action::ConfirmStopAgent);
+    let _ = r.effects();
+    r
+}
+
+#[track_caller]
+fn assert_window_closed(r: &mut Rig) {
+    assert!(r.m().quitting);
+    assert_eq!(r.effects(), vec![Effect::Quit]);
+    assert!(r.m().dialog.is_none());
+}
+
+#[test]
+fn a_second_x_closes_at_once_while_the_agent_has_not_answered_the_stop() {
+    let mut r = stop_asked_from_the_window();
+    r.act(Action::CloseRequested);
+    assert_window_closed(&mut r);
+}
+
+#[test]
+fn x_closes_after_the_agent_failed_to_stop() {
+    let mut r = stop_asked_from_the_window();
+    r.reply(
+        |body| *body == RequestBody::Shutdown,
+        Err(ReplyError::Transport("request timed out".into())),
+    );
+    let _ = r.effects();
+    r.act(Action::CloseRequested);
+    assert_window_closed(&mut r);
+}
+
+#[test]
+fn a_second_x_closes_instead_of_asking_about_the_agent_again() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.prefs.close_to_tray = false;
+    r.act(Action::CloseRequested);
+    r.act(Action::CloseRequested);
+    assert_window_closed(&mut r);
+    assert!(!r.sent().contains(&RequestBody::Shutdown), "not confirmed");
+}
+
+#[test]
+fn a_second_x_hides_the_window_instead_of_repeating_the_tray_hint() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::CloseRequested);
+    r.act(Action::CloseRequested);
+    assert!(r.effects().contains(&Effect::HideWindow));
+    assert!(r.m().dialog.is_none());
+}
+
+#[test]
+fn tray_quit_shows_the_window_with_its_confirmation() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.set_window_visible(false);
+
+    r.act(Action::Tray(TrayCommand::Quit));
+
+    assert!(matches!(r.m().dialog, Some(Dialog::StopAgent { .. })));
+    assert!(r.m().window_visible);
+    assert!(r.effects().contains(&Effect::ShowWindow));
+}
+
+fn load_logs(r: &mut Rig, lines: &[&str]) {
+    r.act(Action::LoadLogs);
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+        }),
+    );
+}
+
+/// Ask for the log and answer with what the agent would read from `dir`.
+fn load_from_files(r: &mut Rig, dir: &std::path::Path) {
+    r.mark();
+    r.act(Action::LoadLogs);
+    let request = r
+        .sent()
+        .into_iter()
+        .find(|b| matches!(b, RequestBody::Diagnostics { .. }))
+        .expect("the log is asked for");
+    let lines = telefs_agent::logging::diagnostics(dir, &request);
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs { lines }),
+    );
+}
+
+/// "Clear logs", carried out on `dir` as the agent does it.
+fn clear_on_agent(r: &mut Rig, dir: &std::path::Path) {
+    r.mark();
+    r.act(Action::ClearLogs);
+    assert_eq!(r.sent(), vec![RequestBody::ClearLogs]);
+    telefs_agent::logging::clear(dir).unwrap();
+    r.reply(|b| *b == RequestBody::ClearLogs, Ok(ResponseBody::Ack));
+}
+
+/// Regression (owner, 1.2): "Clear logs" only hid the lines on screen, and "Refresh" brought back
+/// the older ones that had not fitted on it.
+#[test]
+fn clearing_deletes_every_logged_line_not_only_those_on_screen() {
+    let line = |day: &str, n: usize| {
+        format!(
+            "{day}T10:{:02}:{:02}.000000Z  INFO line {n}",
+            n / 60,
+            n % 60
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // as the agent writes: at the end of the day's file
+    let append = |day: &str, lines: &[String]| {
+        use std::io::Write;
+        let text = lines.join("\n") + "\n";
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.path().join(format!("agent.log.{day}")))
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    };
+    let mut yesterday: Vec<String> = (0..100).map(|n| line("2026-12-30", n)).collect();
+    yesterday.insert(51, "  a line without a time".into());
+    let today: Vec<String> = (0..250).map(|n| line("2026-12-31", n)).collect();
+    append("2026-12-30", &yesterday);
+    append("2026-12-31", &today);
+
+    let mut r = Rig::logged_in(vec![]);
+    load_from_files(&mut r, dir.path());
+    assert_eq!(r.m().logs, today[50..]);
+    clear_on_agent(&mut r, dir.path());
+    load_from_files(&mut r, dir.path());
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // what is written afterwards shows, in the same file and in the next day's
+    let later = [line("2026-12-31", 250)];
+    append("2026-12-31", &later);
+    load_from_files(&mut r, dir.path());
+    assert_eq!(r.m().logs, later);
+    let tomorrow = [line("2027-01-01", 0)];
+    append("2027-01-01", &tomorrow);
+    load_from_files(&mut r, dir.path());
+    assert_eq!(r.m().logs, [&later[..], &tomorrow[..]].concat());
+}
+
+#[test]
+fn a_clear_the_agent_could_not_do_is_reported_and_the_log_comes_back() {
+    let mut r = Rig::logged_in(vec![]);
+    load_logs(&mut r, &["kept"]);
+    r.act(Action::ClearLogs);
+    r.reply(
+        |b| *b == RequestBody::ClearLogs,
+        Err(ReplyError::Server(ErrorBody::new(
+            ErrorCode::Internal,
+            "the log files could not be cleared",
+        ))),
+    );
+    assert_eq!(r.m().toasts.len(), 1);
+    // the next automatic update, with no "Refresh" and no reopening of the page
+    r.c.model.page = Page::About;
+    r.mark();
+    r.advance(10.0);
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: vec!["kept".into()],
+        }),
+    );
+    assert_eq!(r.m().logs, ["kept"]);
+}
+
+#[test]
+fn the_open_log_updates_by_itself() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.page = Page::About;
+    r.mark();
+    r.advance(10.0);
+    assert!(
+        r.sent()
+            .iter()
+            .any(|b| matches!(b, RequestBody::Diagnostics { .. })),
+        "{:?}",
+        r.sent()
+    );
+}
+
+/// Owner decision: after "Clear logs" the panel stays empty until the user asks again.
+#[test]
+fn a_cleared_log_stays_empty_until_the_user_asks() {
+    let older = "2000-01-01T00:00:00.000000Z  INFO never shown";
+    let shown = "2000-01-01T00:00:01.000000Z  INFO shown";
+    let asked = |r: &mut Rig| {
+        r.sent()
+            .iter()
+            .any(|b| matches!(b, RequestBody::Diagnostics { .. }))
+    };
+    let answer = |r: &mut Rig| {
+        r.reply(
+            |b| matches!(b, RequestBody::Diagnostics { .. }),
+            Ok(ResponseBody::Logs {
+                lines: vec![older.into(), shown.into()],
+            }),
+        );
+    };
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::Navigate(Page::About));
+    load_logs(&mut r, &[shown]);
+
+    // the automatic update was already on its way at the click
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    r.act(Action::ClearLogs);
+    answer(&mut r);
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // nor do the next ones fill it
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    answer(&mut r);
+    assert!(r.m().logs.is_empty(), "{:?}", r.m().logs);
+
+    // "Refresh": what the agent has is shown, and the log updates by itself again
+    r.act(Action::LoadLogs);
+    answer(&mut r);
+    assert_eq!(r.m().logs, vec![older.to_string(), shown.to_string()]);
+    r.mark();
+    r.advance(10.0);
+    assert!(asked(&mut r));
+    answer(&mut r);
+
+    // opening the page again does the same
+    r.act(Action::ClearLogs);
+    r.act(Action::Navigate(Page::Drives));
+    r.act(Action::Navigate(Page::About));
+    r.mark();
+    r.advance(10.0);
+    let fresh = "2000-01-01T00:00:02.000000Z  INFO fresh";
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: vec![fresh.into()],
+        }),
+    );
+    assert_eq!(r.m().logs, vec![fresh.to_string()]);
+}
+
+#[test]
+fn windows_is_told_how_many_files_are_only_in_memory() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    let mut count = |ram_only_files| {
+        r.event(Event::Transfers(DriveTransfers {
+            drive: "d1".into(),
+            stats: TransferInfo {
+                ram_only_files,
+                ..TransferInfo::default()
+            },
+        }));
+        r.m().shutdown_block_reason()
+    };
+    assert!(count(3).unwrap().contains('3'));
+    assert_eq!(count(0), None);
+}
+
+#[test]
+fn dismissing_the_lost_files_tells_the_agent() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.mark();
+    r.act(Action::DismissLostFiles("d1".into()));
+    assert!(
+        r.sent()
+            .contains(&RequestBody::DismissLostFiles { drive: "d1".into() })
+    );
 }

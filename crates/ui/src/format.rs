@@ -1,5 +1,14 @@
 //! Human-readable numbers for the UI.
 
+/// Decimal numbers use a comma in Portuguese.
+pub fn localized(text: &str) -> String {
+    if crate::i18n::lang() == crate::i18n::Lang::PtBr {
+        text.replace('.', ",")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// `1536` -> `"1.5 KB"`. Decimal units (what Explorer shows as "KB" is binary, but the
 /// difference does not matter for status text; we keep one convention everywhere).
 pub fn bytes(n: u64) -> String {
@@ -13,7 +22,12 @@ pub fn bytes(n: u64) -> String {
         v /= 1_000.0;
         unit += 1;
     }
-    format!("{v:.1} {}", UNITS[unit])
+    localized(&format!("{v:.1} {}", UNITS[unit]))
+}
+
+/// Minutes after midnight as `"HH:MM"`.
+pub fn time_of_day(minute: u16) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
 }
 
 /// `95` -> `"1 min 35 s"`.

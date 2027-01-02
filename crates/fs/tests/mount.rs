@@ -16,11 +16,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use telefs_fs::host::parse_bye;
 use telefs_fs::winfsp_available;
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryRestartInfo,
-    GetFileInformationByHandleEx, SetFileTime,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryRestartInfo, FindClose,
+    FindFirstFileW, GetFileInformationByHandleEx, SetFileTime, WIN32_FIND_DATAW,
 };
+use windows_sys::Win32::UI::Shell::{FO_COPY, FO_DELETE, SHFILEOPSTRUCTW, SHFileOperationW};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -366,6 +367,23 @@ fn rename_replace_and_case_only() {
 }
 
 #[test]
+fn a_write_blocked_drive_refuses_a_delete_instead_of_reporting_success() {
+    let mut fx = fx!(mount(1 << 20));
+    let (file, dir) = (fx.p("kept.txt"), fx.p("kept-dir"));
+    fs::write(&file, b"kept").unwrap();
+    fs::create_dir(&dir).unwrap();
+    fx.send("block");
+    fx.wait_line("BLOCKED", 10);
+
+    // ERROR_WRITE_PROTECT: what Explorer shows as a write-protected drive
+    assert_eq!(fs::remove_file(&file).unwrap_err().raw_os_error(), Some(19));
+    assert_eq!(fs::remove_dir(&dir).unwrap_err().raw_os_error(), Some(19));
+    assert_eq!(fs::read(&file).unwrap(), b"kept");
+    assert!(dir.is_dir());
+    assert!(fx.finish().0);
+}
+
+#[test]
 fn delete_files_and_directories() {
     let fx = fx!(mount(1 << 20));
     fs::create_dir_all(fx.p("dir").join("sub")).unwrap();
@@ -589,6 +607,47 @@ fn directory_listing_of_many_entries() {
     assert_eq!(names.len(), 60);
     assert_eq!(names[0], "file_0000.txt");
     assert_eq!(names[59], "file_0059.txt");
+}
+
+/// Explorer asks for files one at a time by name. Building the whole listing for each of those
+/// makes deleting from a large folder slower the larger the folder is.
+#[test]
+fn a_lookup_by_name_does_not_list_the_whole_folder() {
+    let mut fx = fx!(mount(1 << 20));
+    fs::create_dir(fx.p("many")).unwrap();
+    for i in 0..60 {
+        fs::File::create(fx.p("many").join(format!("File_{i:04}.txt"))).unwrap();
+    }
+    fn built(fx: &mut Fx) -> u64 {
+        fx.send("listings");
+        let line = fx.wait_line("LISTINGS ", 10);
+        line["LISTINGS ".len()..].parse().unwrap()
+    }
+    let before = built(&mut fx);
+    for i in 0..20 {
+        let asked = fx.p("many").join(format!("file_{i:04}.TXT"));
+        assert_eq!(found_name(&asked), Some(format!("File_{i:04}.txt")));
+    }
+    assert_eq!(found_name(&fx.p("many").join("missing.txt")), None);
+    assert_eq!(built(&mut fx), before);
+    assert_eq!(fs::read_dir(fx.p("many")).unwrap().count(), 60);
+    assert!(built(&mut fx) > before);
+}
+
+/// The name `FindFirstFileW` reports for exactly this path.
+fn found_name(path: &std::path::Path) -> Option<String> {
+    let path: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated path, zeroed out-struct, the handle is closed right away.
+    unsafe {
+        let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+        let handle = FindFirstFileW(path.as_ptr(), &mut data);
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        FindClose(handle);
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap();
+        Some(String::from_utf16_lossy(&data.cFileName[..len]))
+    }
 }
 
 #[test]
@@ -1225,4 +1284,151 @@ fn cancelled_copy(fx: Fx) {
         "the cancelled copy left a {}-byte partial file",
         fs::metadata(&target).map_or(0, |m| m.len())
     );
+}
+
+/// NTFS checks the read-only attribute when a file is opened, not on the handle that created it.
+#[test]
+fn a_file_created_read_only_takes_its_content_through_that_handle() {
+    let mut fx = fx!(mount(1 << 20));
+    let path = fx.p("sealed.txt");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .attributes(1) // FILE_ATTRIBUTE_READONLY
+        .open(&path)
+        .unwrap();
+
+    file.write_all(b"content").unwrap();
+    file.set_len(4).unwrap();
+    drop(file);
+
+    assert_eq!(fs::read(&path).unwrap(), b"cont");
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    // Every later open is still refused.
+    assert_eq!(
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(fx.finish().0);
+}
+
+/// The shell's own copy of a folder shaped like "3D Objects": a read-only folder, here also with
+/// a desktop.ini and a read-only file. An "access denied" here is what makes Explorer ask for
+/// administrator rights.
+#[test]
+fn the_shell_copies_a_read_only_folder_onto_the_drive() {
+    let mut fx = fx!(mount(1 << 20));
+    let source = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = source.path().join("3D Objects");
+    fs::create_dir_all(folder.join("models")).unwrap();
+    fs::write(folder.join("models").join("part.bin"), pattern(1 << 16)).unwrap();
+    fs::write(folder.join("sealed.txt"), b"sealed").unwrap();
+    fs::write(folder.join("desktop.ini"), b"[.ShellClassInfo]\r\n").unwrap();
+    for (name, flags) in [("sealed.txt", "+r"), ("desktop.ini", "+h +s"), ("", "+r")] {
+        let status = Command::new("attrib")
+            .args(flags.split(' '))
+            .arg(folder.join(name).to_str().unwrap().trim_end_matches('\\'))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let code = shell_copy(&folder, &fx.root);
+
+    assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
+    let copied = fx.p("3D Objects");
+    assert_eq!(fs::read(copied.join("sealed.txt")).unwrap(), b"sealed");
+    assert_eq!(
+        fs::read(copied.join("models").join("part.bin")).unwrap(),
+        pattern(1 << 16)
+    );
+    assert!(fx.finish().0);
+}
+
+/// The folder as found on the PC that asked for permission: read-only itself, nothing else special.
+#[test]
+fn the_shell_copies_a_read_only_folder_of_ordinary_files() {
+    let mut fx = fx!(mount(1 << 20));
+    let source = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let folder = source.path().join("3D Objects");
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    fs::write(folder.join("nested").join("part.bin"), pattern(1 << 16)).unwrap();
+    fs::write(folder.join("tool.exe"), b"tool").unwrap();
+    let status = Command::new("attrib")
+        .arg("+r")
+        .arg(&folder)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let code = shell_copy(&folder, &fx.root);
+
+    assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
+    assert_eq!(
+        fs::read(fx.p("3D Objects").join("tool.exe")).unwrap(),
+        b"tool"
+    );
+    assert!(fx.finish().0);
+}
+
+fn shell_copy(from: &std::path::Path, into: &std::path::Path) -> i32 {
+    // Both lists end with two NULs.
+    let wide = |p: &std::path::Path| -> Vec<u16> {
+        p.to_str().unwrap().encode_utf16().chain([0, 0]).collect()
+    };
+    let (from, into) = (wide(from), wide(into));
+    // SAFETY: a zeroed SHFILEOPSTRUCTW is valid, and both lists outlive the call.
+    unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_COPY;
+        op.pFrom = from.as_ptr();
+        op.pTo = into.as_ptr();
+        // Silent, no confirmations, no error boxes.
+        op.fFlags = 0x614;
+        SHFileOperationW(&mut op)
+    }
+}
+
+/// As on NTFS: a read-only file can be opened to be deleted, so Explorer can warn about the
+/// attribute and clear it instead of asking for an administrator.
+#[test]
+fn a_folder_with_a_read_only_file_is_deleted_by_the_shell() {
+    const DELETE: u32 = 0x0001_0000;
+    let mut fx = fx!(mount(1 << 20));
+    let folder = fx.p("repo");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("pack.idx");
+    fs::write(&path, b"index").unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .open(&path)
+        .expect("a read-only file opens for delete");
+
+    // ends with two NULs
+    let from: Vec<u16> = folder
+        .to_str()
+        .unwrap()
+        .encode_utf16()
+        .chain([0, 0])
+        .collect();
+    // SAFETY: a zeroed SHFILEOPSTRUCTW is valid, and the list outlives the call.
+    let code = unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        // Silent, no confirmations, no error boxes.
+        op.fFlags = 0x614;
+        SHFileOperationW(&mut op)
+    };
+    assert_eq!(code, 0, "SHFileOperationW failed with {code:#x}");
+    assert!(!folder.exists());
+    assert!(fx.finish().0);
 }

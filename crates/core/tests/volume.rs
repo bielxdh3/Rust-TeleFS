@@ -8,11 +8,200 @@ use telefs_core::error::ErrorKind;
 use telefs_core::error::StorageError;
 use telefs_core::queue::JobState;
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
-use telefs_core::volume::{UploadOutcome, Volume};
+use telefs_core::volume::{RemoteViewFile, UploadOutcome, Volume};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 fn kind<T: std::fmt::Debug>(r: telefs_core::error::Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
+}
+
+#[tokio::test]
+async fn remote_view_files_stream_without_upload_and_refuse_mutation() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes = b"stored in Telegram already";
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap();
+    let puts_before_view = fx.storage.calls(Op::Put);
+
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Canais/Archive",
+            &["Photos".into(), "Documents".into()],
+            &[RemoteViewFile {
+                path: "Documents/notes.txt".into(),
+                size: bytes.len() as u64,
+                remote: remote.clone(),
+            }],
+        )
+        .unwrap();
+
+    let file = fx.vol.stat("/Canais/Archive/Documents/notes.txt").unwrap();
+    assert!(file.readonly);
+    let handle = fx
+        .vol
+        .open_file("/Canais/Archive/Documents/notes.txt")
+        .unwrap();
+    assert_eq!(fx.vol.read(handle, 0, 100).await.unwrap(), bytes);
+    assert_eq!(fx.storage.calls(Op::Get), 1, "the read streams on demand");
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts_before_view,
+        "view creation never uploads"
+    );
+
+    assert_eq!(
+        kind(fx.vol.create("/Canais/Archive/Documents/new.txt")),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.write(handle, 0, b"changed").await),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(
+            fx.vol
+                .rename("/Canais/Archive/Documents/notes.txt", "/renamed.txt", false)
+        ),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.delete("/Canais/Archive/Documents/notes.txt")),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.delete("/Canais/Archive")),
+        ErrorKind::InvalidMove
+    );
+
+    fx.vol
+        .remove_readonly_remote_tree("/Canais/Archive")
+        .unwrap();
+    assert_eq!(kind(fx.vol.stat("/Canais/Archive")), ErrorKind::NotFound);
+    assert!(
+        fx.storage.contains(&remote),
+        "removing an import never deletes its Telegram file"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_view_refuses_new_timestamps() {
+    let fx = Fx::new(1024, 1 << 20);
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "notes.txt".into(),
+                size: 4,
+                remote: RemoteRef("tg-dialog1:1:1".into()),
+            }],
+        )
+        .unwrap();
+    for handle in [
+        fx.vol.open_file("/Archive/notes.txt").unwrap(),
+        fx.vol.open_dir("/Archive").unwrap(),
+    ] {
+        let before = fx.vol.fstat(handle).unwrap();
+        assert_eq!(
+            kind(fx.vol.set_times(handle, Some(1), Some(2), Some(3))),
+            ErrorKind::InvalidMove
+        );
+        assert_eq!(fx.vol.fstat(handle).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_to_another_document_never_feeds_it_to_an_open_handle() {
+    let fx = Fx::new(1024, 1 << 20);
+    let mut remotes = Vec::new();
+    for bytes in [b"AAAAAAAA", b"BBBBBBBB"] {
+        let remote = fx
+            .storage
+            .put_part(8, std::io::Cursor::new(bytes.to_vec()))
+            .await
+            .unwrap();
+        remotes.push(remote);
+    }
+    let refresh = |remote: &RemoteRef| {
+        fx.vol
+            .replace_readonly_remote_tree(
+                "/Archive",
+                &[],
+                &[RemoteViewFile {
+                    path: "notes.txt".into(),
+                    size: 8,
+                    remote: remote.clone(),
+                }],
+            )
+            .unwrap();
+    };
+
+    refresh(&remotes[0]);
+    let old = fx.vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(fx.vol.read(old, 0, 4).await.unwrap(), b"AAAA");
+    let first = fx.vol.stat("/Archive/notes.txt").unwrap().id;
+
+    // an unchanged document keeps its node and its handles
+    refresh(&remotes[0]);
+    assert_eq!(fx.vol.stat("/Archive/notes.txt").unwrap().id, first);
+    assert_eq!(fx.vol.read(old, 4, 4).await.unwrap(), b"AAAA");
+
+    refresh(&remotes[1]);
+    assert_eq!(kind(fx.vol.read(old, 4, 4).await), ErrorKind::NotFound);
+    assert_ne!(fx.vol.stat("/Archive/notes.txt").unwrap().id, first);
+    let new = fx.vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(fx.vol.read(new, 0, 8).await.unwrap(), b"BBBBBBBB");
+}
+
+#[tokio::test]
+async fn deleting_a_parent_detaches_remote_views_without_deleting_the_remote_file() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes = b"kept in the selected Telegram channel";
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap();
+    fx.vol.mkdir("/Archive").unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive/Telegram",
+            &["Documents".into()],
+            &[RemoteViewFile {
+                path: "Documents/notes.txt".into(),
+                size: bytes.len() as u64,
+                remote: remote.clone(),
+            }],
+        )
+        .unwrap();
+
+    fx.vol.delete("/Archive").unwrap();
+    assert_eq!(kind(fx.vol.stat("/Archive")), ErrorKind::NotFound);
+    assert!(fx.storage.contains(&remote));
+}
+
+#[tokio::test]
+async fn the_readonly_attribute_alone_does_not_make_a_remote_view() {
+    let fx = Fx::new(1024, 1 << 20);
+    let v = &fx.vol;
+    v.mkdir("/docs").unwrap();
+    let dir = v.open_dir("/docs").unwrap();
+    v.set_readonly(dir, true).unwrap();
+    let h = v.create("/docs/a.txt").unwrap();
+    // a file may be created with the attribute already set and filled afterwards
+    v.set_readonly(h, true).unwrap();
+    v.write(h, 0, b"hello").await.unwrap();
+    v.truncate(h, 4).await.unwrap();
+    assert_eq!(v.read(h, 0, 10).await.unwrap(), b"hell");
+    v.close(h).unwrap();
+    v.mkdir("/docs/sub").unwrap();
+    v.rename("/docs/a.txt", "/docs/b.txt", false).unwrap();
+    v.delete("/docs/b.txt").unwrap();
+    v.delete("/docs/sub").unwrap();
+    v.delete("/docs").unwrap();
 }
 
 // ---------- namespace and handles ----------
@@ -566,6 +755,7 @@ async fn unflushed_writes_are_not_lost_across_a_restart() {
     let mut fx = Fx::new(1000, 1 << 20);
     let h = fx.vol.create("/f").unwrap();
     fx.vol.write(h, 0, b"never flushed").await.unwrap();
+    fx.vol.close(h).unwrap(); // a file still open is not complete
     fx.reopen();
     assert_eq!(fx.vol.stat("/f").unwrap().size, 13);
     let h = fx.vol.open_file("/f").unwrap();
@@ -753,6 +943,133 @@ async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_an_in_flight_upload_keeps_local_bytes_and_resumes_after_reopen() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(6000);
+    let handle = fx.put_file("/paused.bin", &data).await;
+    let file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused.bin")
+        .unwrap();
+    fx.storage.set_latency(Duration::from_millis(100));
+    let volume = fx.vol.clone();
+    let upload = tokio::spawn(async move { volume.process_next().await });
+
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused.bin", file.node, file.publication_id, true)
+            .unwrap()
+    );
+    let report = upload.await.unwrap().unwrap().unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Superseded);
+    assert_eq!(fx.vol.active_upload_parts(), 0);
+    assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
+
+    fx.reopen();
+    let resumed_file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused.bin")
+        .unwrap();
+    assert_eq!(
+        resumed_file.state,
+        telefs_core::volume::UploadFileState::Paused
+    );
+    let reopened = fx.vol.open_file("/paused.bin").unwrap();
+    assert_eq!(fx.vol.read(reopened, 0, data.len()).await.unwrap(), data);
+    let puts_while_paused = fx.storage.calls(Op::Put);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+    assert_eq!(fx.storage.calls(Op::Put), puts_while_paused);
+
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused.bin", file.node, file.publication_id, false)
+            .unwrap()
+    );
+    fx.upload_all().await;
+}
+
+#[tokio::test]
+async fn pausing_a_ram_staged_upload_survives_a_graceful_restart() {
+    let mut cfg = config(1000, 1 << 20);
+    cfg.memory_staging = true;
+    let mut fx = Fx::with_config(cfg);
+    let data = pattern(6000);
+    let handle = fx.put_file("/paused-ram.bin", &data).await;
+    let file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused-ram.bin")
+        .unwrap();
+
+    assert!(fx.vol.memory_staging_stats().0 > 0);
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused-ram.bin", file.node, file.publication_id, true)
+            .unwrap()
+    );
+    assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
+    fx.vol.close(handle).unwrap(); // a graceful restart of a file still open would hold it
+
+    fx.vol.persist_pending_writes_to_disk().unwrap();
+    fx.reopen();
+    let resumed_file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused-ram.bin")
+        .unwrap();
+    assert_eq!(
+        resumed_file.state,
+        telefs_core::volume::UploadFileState::Paused
+    );
+    let reopened = fx.vol.open_file("/paused-ram.bin").unwrap();
+    assert_eq!(fx.vol.read(reopened, 0, data.len()).await.unwrap(), data);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused-ram.bin", file.node, file.publication_id, false)
+            .unwrap()
+    );
+    fx.upload_all().await;
+}
+
+#[tokio::test]
+async fn pause_all_keeps_each_upload_out_of_the_claim_queue() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/one.bin", &pattern(2000)).await;
+    fx.put_file("/two.bin", &pattern(3000)).await;
+
+    assert_eq!(fx.vol.pause_all_uploads().unwrap(), 2);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+    assert!(
+        fx.vol
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .all(|file| file.state == telefs_core::volume::UploadFileState::Paused)
+    );
+
+    assert_eq!(fx.vol.resume_all_uploads().unwrap(), 2);
+    assert_eq!(fx.vol.run_uploads(2).await.unwrap().len(), 2);
+}
+
 /// Regression (review 4901340564): cancellation while waiting for the upload slot must requeue
 /// the claimed job without waiting for the upload currently using that slot. (Uploads have
 /// their own slots, apart from reads: the holder is another file's upload.)
@@ -787,6 +1104,11 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        fx.storage.max_in_flight(Op::Put),
+        1,
+        "the byte budget must not admit another part past the count limit"
+    );
 
     token.cancel();
     // The worker must return while the other upload still holds the slot; the bound is only a
@@ -905,7 +1227,8 @@ async fn live_files_are_never_purged() {
 async fn parts_shared_with_a_live_file_are_not_deleted_remotely() {
     let fx = Fx::new(1024, 1 << 20);
     fx.put_file("/a", &pattern(100)).await;
-    fx.put_file("/b", &pattern(100)).await;
+    // different bytes, so that /b first has a part of its own
+    fx.put_file("/b", &[7; 100]).await;
     fx.upload_all().await;
     let (a, b) = (fx.vol.stat("/a").unwrap().id, fx.vol.stat("/b").unwrap().id);
     // make b reference a's remote part, as a future copy-on-write copy would
@@ -1895,6 +2218,34 @@ async fn unflushed_data_is_not_published_after_a_machine_reboot() {
 }
 
 #[tokio::test]
+async fn a_write_after_persisting_pending_data_is_unverified_after_a_reboot() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.put_file("/f", b"published data").await;
+    fx.upload_all().await;
+
+    fx.vol.write(h, 0, b"first edit").await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.vol.persist_pending_writes_to_disk().unwrap();
+
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(h, 0, b"second edit").await.unwrap();
+    fx.vol.close(h).unwrap();
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued,
+        "the reboot check must depend on the unsynced marker"
+    );
+
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Unverified,
+        "a later unsynced write must not inherit the earlier persistence"
+    );
+}
+
+#[tokio::test]
 async fn unverified_data_can_be_kept_or_discarded_by_the_user() {
     let mut fx = Fx::new(1000, 1 << 20);
     on_boot(&mut fx, "boot-A");
@@ -1950,6 +2301,7 @@ async fn unflushed_data_is_still_published_after_a_plain_process_restart() {
         .write(h, 0, b"survives a crash of the app")
         .await
         .unwrap();
+    fx.vol.close(h).unwrap(); // closed but never flushed; a file still open is not complete
     on_boot(&mut fx, "boot-A"); // same boot: the OS still has the data
     assert_eq!(
         fx.vol.upload_state("/f").unwrap().unwrap().state,
@@ -2039,7 +2391,7 @@ async fn remote_concurrency_is_bounded_by_the_configuration() {
     cfg.max_remote_concurrency = 2;
     let fx = Fx::with_config(cfg);
     for i in 0..6 {
-        fx.put_file(&format!("/f{i}"), &pattern(900)).await;
+        fx.put_file(&format!("/f{i}"), &pattern(900 + i)).await;
     }
     fx.storage.set_latency(Duration::from_millis(30));
     // Both permitted calls must be in flight together before the peak is read.
@@ -2082,15 +2434,20 @@ async fn a_copy_of_the_volume_taken_in_the_middle_of_an_upload_recovers() {
     let fx = Fx::new(1000, 1 << 20);
     let data = pattern(3500);
     fx.put_file("/f", &data).await;
-    fx.storage.set_latency(Duration::from_millis(5000));
+    fx.storage.hold_each(Op::Put);
     let vol = fx.vol.clone();
     let task = tokio::spawn(async move { vol.process_next().await });
-    wait_until(|| fx.storage.part_count() >= 2).await;
+    // These parts go out one at a time (1000 is no multiple of the 256 block). With the third
+    // one held, two are recorded and nothing writes the database. A copy beside a commit would
+    // hit SQLite's write lock (Windows error 33), which a crash does not leave behind.
+    fx.storage.let_through(Op::Put, 2);
+    wait_until(|| fx.storage.calls(Op::Put) == 3).await;
+    assert_eq!(fx.storage.part_count(), 2, "the upload is half done");
     let crashed = fx.dir.path().join("crashed");
     copy_dir(&fx.root(), &crashed);
     task.abort();
     let _ = task.await;
-    fx.storage.set_latency(Duration::ZERO);
+    fx.storage.let_through(Op::Put, 100);
     let vol = Volume::open(&crashed, fx.storage.clone(), fx.cfg.clone()).unwrap();
     let state = vol.upload_state("/f").unwrap().unwrap().state;
     assert_eq!(
@@ -2448,7 +2805,8 @@ async fn the_uploader_syncs_each_file_once_off_the_write_path() {
     let fx = Fx::new(1 << 20, 1 << 24);
     for i in 0..4 {
         let h = fx.vol.create(&format!("/f{i}")).unwrap();
-        fx.vol.write(h, 0, &pattern(1000)).await.unwrap();
+        // different bytes per file: identical ones would be one upload and three references
+        fx.vol.write(h, 0, &[i; 1000]).await.unwrap();
         fx.vol.close(h).unwrap();
     }
     let before = fx.vol.sync_counters();
@@ -2711,4 +3069,402 @@ async fn a_cache_file_that_lost_a_block_is_repaired_by_the_next_fetch() {
         gets,
         "the repaired blocks are read from the cache, not from the remote"
     );
+}
+
+/// A caller that gives up on a drain (a timeout, or another worker's error) must not leave the
+/// job claimed: nothing would ever pick it up again while the drive stays open.
+#[tokio::test]
+async fn a_drain_that_is_dropped_mid_upload_leaves_the_job_claimable() {
+    let fx = Fx::new(1024, 1 << 20);
+    let h = fx.put_file("/a.bin", &[7; 100]).await;
+    fx.vol.close(h).unwrap();
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let drain = tokio::spawn(async move { vol.run_uploads(1).await });
+    while fx.storage.calls(Op::Put) == 0 {
+        tokio::task::yield_now().await;
+    }
+    drain.abort();
+    assert!(drain.await.is_err(), "the drain was dropped");
+    fx.storage.open_gate(Op::Put);
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    let stats = fx.vol.stats().unwrap().queue;
+    assert_eq!((stats.uploading, stats.pending_bytes), (0, 0), "{stats:?}");
+}
+
+/// A dispatched part keeps its journaled size. Reopened with a smaller part size, that size is
+/// larger than the whole upload byte budget: it is sent alone instead of waiting for ever.
+#[tokio::test]
+async fn a_dispatched_part_larger_than_the_reopened_byte_budget_is_still_uploaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(MemoryStorage::new());
+    let mut before = config(4096, 1 << 20);
+    before.max_remote_concurrency = 1;
+    let vol = Volume::open(&root, storage.clone(), before.clone()).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &[7; 4096]).await.unwrap();
+    vol.flush(h).unwrap();
+    vol.close(h).unwrap();
+    storage.fail_next(Op::Put, 1, Fault::Transient);
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    drop(vol);
+
+    let mut after = before;
+    after.part_size = 1024;
+    let vol = Volume::open(&root, storage.clone(), after).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), vol.process_next())
+        .await
+        .expect("the dispatched part never got its byte permits")
+        .unwrap()
+        .expect("the job is due");
+
+    assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    let h = vol.open_file("/f").unwrap();
+    assert_eq!(vol.read(h, 0, 4096).await.unwrap(), [7; 4096]);
+}
+
+/// A folder channel's view is written while the person, or sync, may be renaming or deleting the
+/// folder: it must never bring the old folder back.
+#[test]
+fn a_folder_view_follows_its_folder_instead_of_the_name_it_had() {
+    let fx = Fx::new(1024, 1 << 20);
+    let folder = fx.vol.mkdir("/Phone").unwrap();
+    let root = || -> Vec<String> {
+        let nodes = fx.vol.list("/").unwrap();
+        nodes.into_iter().map(|node| node.name).collect()
+    };
+    fx.vol.rename("/Phone", "/Mobile", false).unwrap();
+
+    let name = fx
+        .vol
+        .replace_readonly_remote_view(folder.id, "Telegram", &[], &[])
+        .unwrap();
+
+    assert_eq!(name, "Mobile");
+    assert_eq!(root(), ["Mobile"]);
+    assert!(fx.vol.stat("/Mobile/Telegram").unwrap().readonly);
+
+    fx.vol
+        .remove_readonly_remote_tree("/Mobile/Telegram")
+        .unwrap();
+    fx.vol.delete("/Mobile").unwrap();
+    assert_eq!(
+        kind(
+            fx.vol
+                .replace_readonly_remote_view(folder.id, "Telegram", &[], &[])
+        ),
+        ErrorKind::NotFound
+    );
+    assert!(root().is_empty());
+}
+
+// ---------- copies interrupted before the application closed the file ----------
+
+fn assert_waits_for_the_user(fx: &Fx, path: &str) {
+    assert_eq!(
+        fx.vol.upload_state(path).unwrap().unwrap().state,
+        JobState::Unverified
+    );
+}
+
+#[tokio::test]
+async fn a_file_still_open_when_the_process_died_is_not_uploaded() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.truncate(h, 3000).await.unwrap(); // preallocated by the copy
+    fx.vol.write(h, 0, &pattern(100)).await.unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+    assert!(fx.vol.process_next().await.unwrap().is_none());
+    assert_eq!(fx.storage.calls(Op::Put), 0);
+    // nothing is lost, and the user may still publish what arrived
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 100).await.unwrap(), pattern(100));
+    fx.vol.resolve_unverified("/f", true).unwrap();
+    fx.upload_all().await;
+    fx.reopen();
+    assert!(fx.vol.unverified().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_file_only_preallocated_and_still_open_at_death_is_not_uploaded() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.truncate(h, 3000).await.unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+}
+
+#[tokio::test]
+async fn a_queued_file_reopened_and_half_rewritten_at_death_is_not_uploaded() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"first version").await;
+    fx.vol.close(h).unwrap();
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(h, 0, b"half").await.unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+}
+
+#[tokio::test]
+async fn closing_one_of_two_writers_does_not_clear_the_other() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let a = fx.vol.create("/f").unwrap();
+    let b = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(a, 0, b"aaaa").await.unwrap();
+    fx.vol.write(b, 4, b"bbbb").await.unwrap();
+    fx.vol.close(a).unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+}
+
+#[tokio::test]
+async fn a_forced_release_of_a_writer_leaves_the_file_waiting_for_the_user() {
+    for memory in [false, true] {
+        let mut cfg = common::config(1000, 1 << 20);
+        cfg.memory_staging = memory;
+        let fx = Fx::with_config(cfg);
+        let h = fx.vol.create("/f").unwrap();
+        fx.vol.write(h, 0, b"partial").await.unwrap();
+        fx.vol.abandon(h).unwrap();
+        assert_waits_for_the_user(&fx, "/f");
+        assert!(fx.vol.process_next().await.unwrap().is_none(), "{memory}");
+        assert_eq!(fx.storage.calls(Op::Put), 0);
+        let h = fx.vol.open_file("/f").unwrap();
+        assert_eq!(fx.vol.read(h, 0, 7).await.unwrap(), b"partial");
+    }
+}
+
+#[tokio::test]
+async fn files_the_application_closed_or_flushed_still_upload_after_a_restart_or_release() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let closed = fx.vol.create("/closed").unwrap();
+    fx.vol.write(closed, 0, b"done").await.unwrap();
+    fx.vol.close(closed).unwrap();
+    let flushed = fx.put_file("/flushed", b"done").await;
+    fx.vol.abandon(flushed).unwrap();
+    let cleaned = fx.vol.create("/cleaned").unwrap();
+    fx.vol.write(cleaned, 0, b"done").await.unwrap();
+    fx.vol.finish_writes(cleaned).unwrap(); // the application closed it
+    fx.vol.abandon(cleaned).unwrap();
+    let empty = fx.vol.create("/empty").unwrap();
+    fx.vol.truncate(empty, 10).await.unwrap();
+    fx.vol.truncate(empty, 0).await.unwrap();
+    fx.vol.close(empty).unwrap();
+    fx.reopen();
+    assert!(fx.vol.unverified().unwrap().is_empty());
+    fx.upload_all().await;
+    for path in ["/closed", "/flushed", "/cleaned", "/empty"] {
+        assert_eq!(fx.vol.stat(path).unwrap().version, 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn another_handle_does_not_queue_a_file_in_the_middle_of_a_copy() {
+    for memory in [false, true] {
+        let mut cfg = common::config(1000, 1 << 20);
+        cfg.memory_staging = memory;
+        let fx = Fx::with_config(cfg);
+        let writer = fx.vol.create("/f").unwrap();
+        fx.vol.write(writer, 0, b"half").await.unwrap();
+
+        let reader = fx.vol.open_file("/f").unwrap();
+        assert_eq!(fx.vol.flush(reader).is_err(), memory);
+        fx.vol.close(reader).unwrap();
+        let reader = fx.vol.open_file("/f").unwrap();
+        fx.vol.abandon(reader).unwrap();
+        let second = fx.vol.open_file("/f").unwrap();
+        fx.vol.write(second, 4, b"more").await.unwrap();
+        fx.vol.close(second).unwrap();
+
+        assert_eq!(
+            fx.vol.upload_state("/f").unwrap().unwrap().state,
+            JobState::Staged,
+            "{memory}"
+        );
+        assert!(fx.vol.process_next().await.unwrap().is_none());
+
+        fx.vol.close(writer).unwrap();
+        assert_eq!(
+            fx.vol.upload_state("/f").unwrap().unwrap().state,
+            JobState::Queued
+        );
+    }
+}
+
+#[tokio::test]
+async fn imported_chat_files_keep_their_size_through_an_export_and_restore() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes = b"stored in Telegram already";
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "notes.txt".into(),
+                size: bytes.len() as u64,
+                remote,
+            }],
+        )
+        .unwrap();
+
+    let restored = fx.dir.path().join("restored");
+    std::fs::create_dir(&restored).unwrap();
+    fx.vol.export_catalog(&restored.join("catalog.db")).unwrap();
+    let vol = Volume::open(&restored, fx.storage.clone(), fx.cfg.clone()).unwrap();
+
+    let file = vol.stat("/Archive/notes.txt").unwrap();
+    assert_eq!(file.size, bytes.len() as u64);
+    let handle = vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(vol.read(handle, 0, 100).await.unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn a_remote_view_read_is_cached_and_not_downloaded_again() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.clone()))
+        .await
+        .unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "photo.jpg".into(),
+                size: bytes.len() as u64,
+                remote,
+            }],
+        )
+        .unwrap();
+    let handle = fx.vol.open_file("/Archive/photo.jpg").unwrap();
+    assert_eq!(fx.vol.read(handle, 0, 1024).await.unwrap(), bytes[..1024]);
+    let first = fx.storage.calls(Op::Get);
+    assert_eq!(fx.vol.read(handle, 10, 100).await.unwrap(), bytes[10..110]);
+    assert_eq!(fx.vol.read(handle, 0, 1024).await.unwrap(), bytes[..1024]);
+    assert_eq!(fx.storage.calls(Op::Get), first, "downloaded again");
+    assert_eq!(fx.vol.read(handle, 0, 5000).await.unwrap(), bytes);
+}
+
+/// Small sequential reads of an imported file must not fetch the same block again when the read
+/// cache keeps nothing, whether it is turned off or has no room.
+#[tokio::test]
+async fn a_remote_view_read_without_cache_does_not_download_the_same_block_again() {
+    let mut off = config(1024, 1 << 20);
+    off.read_cache = false;
+    for (case, cfg) in [("cache off", off), ("cache full", config(1024, 1))] {
+        let fx = Fx::with_config(cfg);
+        let bytes: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        let remote = fx
+            .storage
+            .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.clone()))
+            .await
+            .unwrap();
+        fx.vol
+            .replace_readonly_remote_tree(
+                "/Archive",
+                &[],
+                &[RemoteViewFile {
+                    path: "photo.jpg".into(),
+                    size: bytes.len() as u64,
+                    remote,
+                }],
+            )
+            .unwrap();
+        let handle = fx.vol.open_file("/Archive/photo.jpg").unwrap();
+        for at in [0, 64, 128, 192] {
+            let read = fx.vol.read(handle, at as u64, 64).await.unwrap();
+            assert_eq!(read, bytes[at..at + 64], "{case}");
+        }
+        assert_eq!(fx.storage.calls(Op::Get), 1, "{case}: downloaded again");
+    }
+}
+
+#[tokio::test]
+async fn pause_all_also_holds_the_files_that_arrive_later() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/one.bin", &pattern(2000)).await;
+    assert_eq!(fx.vol.pause_all_uploads().unwrap(), 1);
+
+    fx.put_file("/two.bin", &pattern(3000)).await;
+    fx.reopen();
+    fx.put_file("/three.bin", &pattern(100)).await;
+    assert!(fx.vol.run_uploads(3).await.unwrap().is_empty());
+    assert!(
+        fx.vol
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .all(|file| file.state == telefs_core::volume::UploadFileState::Paused)
+    );
+
+    assert_eq!(fx.vol.resume_all_uploads().unwrap(), 3);
+    fx.put_file("/four.bin", &pattern(100)).await;
+    assert_eq!(fx.vol.run_uploads(4).await.unwrap().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_all_refuses_the_rest_of_an_arriving_copy_until_it_goes_quiet() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/sent.bin", &pattern(100)).await;
+    fx.upload_all().await;
+    fx.vol.admit_arrival().unwrap();
+    fx.put_file("/queued.bin", &pattern(100)).await;
+
+    assert_eq!(fx.vol.cancel_all_uploads().unwrap(), 1);
+
+    assert_eq!(kind(fx.vol.admit_arrival()), ErrorKind::Cancelled);
+    // every refused attempt keeps the copy refused
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert_eq!(kind(fx.vol.admit_arrival()), ErrorKind::Cancelled);
+    }
+    tokio::time::advance(Duration::from_secs(11)).await;
+    fx.vol.admit_arrival().unwrap();
+    fx.vol.stat("/sent.bin").unwrap();
+    assert_eq!(kind(fx.vol.stat("/queued.bin")), ErrorKind::NotFound);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_all_with_nothing_arriving_refuses_nothing() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.vol.admit_arrival().unwrap();
+    fx.put_file("/queued.bin", &pattern(100)).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    assert_eq!(fx.vol.cancel_all_uploads().unwrap(), 1);
+    fx.vol.admit_arrival().unwrap();
+}
+
+#[tokio::test]
+async fn cancel_all_drops_a_file_still_being_created_and_ends_the_pause() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/queued.bin", &pattern(100)).await;
+    fx.vol.pause_all_uploads().unwrap();
+    let arriving = fx.vol.create("/arriving.bin").unwrap();
+
+    fx.vol.cancel_all_uploads().unwrap();
+
+    assert_eq!(
+        kind(fx.vol.write(arriving, 0, &pattern(100)).await),
+        ErrorKind::NotFound
+    );
+    let _ = fx.vol.close(arriving);
+    assert_eq!(kind(fx.vol.stat("/arriving.bin")), ErrorKind::NotFound);
+    fx.put_file("/later.bin", &pattern(100)).await;
+    assert_eq!(fx.vol.run_uploads(2).await.unwrap().len(), 1);
 }
