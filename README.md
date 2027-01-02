@@ -40,6 +40,7 @@
 - See queued, uploading, retrying, confirmed, and failed items in the Transfers view.
 - Pause or resume one upload or all uploads. Paused state survives an app restart, confirmed parts are kept, and the local file remains readable while its upload is paused.
 - Upload many small files in parallel. File listings, lookups, and deletes stay responsive while a large upload queue is active.
+- Larger files go in 32 MB parts: if the connection drops, only the parts in progress are sent again (in the mode that saves to the SSD, this also holds if the app closes).
 
 ### Organize files around Telegram
 
@@ -58,6 +59,23 @@
 
 - Check for updates when you choose; the check sends no telemetry and verifies the installer with its published SHA-256 hash.
 - See Telegram connection status during startup, so a slow connection does not leave the window unavailable.
+
+## Why TeleFS
+
+**A real drive in File Explorer: light, ad-free, and easy on your SSD when uploading.**
+
+| | **TeleFS** | [Tele2Drive](https://github.com/dimzfrantic/Tele2Drive) | [Telegram Drive](https://github.com/caamer20/Telegram-Drive) |
+|---|---|---|---|
+| **Ads** | **None** | None found | **Yes:** sponsor ads in the free version; a US$ 5 license removes them |
+| Saves your SSD (TBW) while uploading | **Yes, by default:** the copy goes into RAM. It is fast while the file fits the buffer (1 GB, less on PCs with little RAM); beyond that it runs at upload speed. Until Telegram confirms, keep the PC on | Direct upload, no disk, but the copy is slower; the fast copy uses a disk cache | Uploads from the original files; no drive in File Explorer (WebDAV optional) |
+| Installer download | **about 13 MB** | about 138 MB | about 35 MB |
+| RAM at idle (Task Manager "Memory", before sign-in) | **about 14 MB** | about 32 MB | about 43 MB |
+| Built with | Rust, native interface | JavaScript, Electron, rclone | Rust and Tauri (web interface) |
+| Optional encryption | XChaCha20-Poly1305: a tampered file is detected | AES-256-CTR: file contents are not authenticated | XChaCha20-Poly1305 (beta, not audited) |
+| Drive in File Explorer | **Yes** | Yes | No (own window; WebDAV optional) |
+| Own Telegram API key | Not needed with the official installer | You create and enter one | You create and enter one |
+
+Based on the public pages and source code of each project on 31 December 2026. Speed was not compared. RAM: median of 3 runs on a GitHub-hosted Windows machine, TeleFS 1.0.1, Tele2Drive 0.11.3, Telegram Drive 4.7.2. In the same test, committed private memory (Private Bytes), which is not the same as RAM in use, was higher for TeleFS: 302 MB, against 139 MB for Tele2Drive and 123 MB for Telegram Drive.
 
 ## How files move
 
@@ -84,7 +102,7 @@ An upload remains pending until Telegram confirms it. The background agent can k
 | Item | Details |
 |---|---|
 | System | Windows 10 or 11, 64-bit |
-| Virtual drive | [WinFsp](https://winfsp.dev/) installed |
+| Virtual drive | [WinFsp](https://winfsp.dev/); install it before TeleFS |
 | Account | A Telegram account |
 
 ## Data safety and privacy
