@@ -681,7 +681,12 @@ impl<S: RemoteStorage> Volume<S> {
                     self.await_more_files(limit, room.min(largest)).await?;
                 }
                 let others = self.inner.queue.due_small(limit)?;
-                pending.extend(others.into_iter().map(|(id, _)| id).filter(|id| *id != first));
+                pending.extend(
+                    others
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .filter(|id| *id != first),
+                );
                 started = std::time::Instant::now();
             }
         }

@@ -6025,8 +6025,7 @@ mod tests {
     #[test]
     fn screens_without_panels_paint_the_theme_background() {
         use crate::settings::ThemeChoice;
-        let screen =
-            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_080.0, 800.0));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_080.0, 800.0));
         for (choice, palette) in [
             (ThemeChoice::Light, &theme::LIGHT),
             (ThemeChoice::Dark, &theme::DARK),
