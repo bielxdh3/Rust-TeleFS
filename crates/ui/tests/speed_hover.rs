@@ -38,12 +38,17 @@ struct Seen {
 
 struct Spy(Arc<Mutex<Seen>>);
 
-fn walk(shape: &egui::Shape, accent: egui::Color32, seen: &mut Seen) {
+fn walk(shape: &egui::Shape, visible: egui::Rect, accent: egui::Color32, seen: &mut Seen) {
     match shape {
-        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, accent, seen)),
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, visible, accent, seen)),
         egui::Shape::Rect(rect) => {
             let r = rect.rect;
-            if rect.fill == accent && r.width() < 16.0 && r.height() > 8.0 {
+            // a bar of the chart is narrow and tall; the part tiles are 10 by 10
+            if rect.fill == accent
+                && r.width() < 16.0
+                && r.height() > 30.0
+                && visible.contains_rect(r)
+            {
                 seen.bars.push(r);
             }
         }
@@ -65,7 +70,8 @@ impl egui::Plugin for Spy {
         seen.bars.clear();
         seen.tooltip = None;
         for clipped in &output.shapes {
-            walk(&clipped.shape, accent, &mut seen);
+            let visible = clipped.clip_rect.intersect(ctx.content_rect());
+            walk(&clipped.shape, visible, accent, &mut seen);
         }
         seen.frames += 1;
         seen.tooltip_frames += u64::from(seen.tooltip.is_some());
