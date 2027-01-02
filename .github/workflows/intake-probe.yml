@@ -6,6 +6,16 @@ on:
 permissions:
   contents: read
 jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --no-fail-fast -p telefs-core --test pending_copy
+      - run: cargo test -p telefs-telegram --lib publications
+        if: always()
   probe:
     runs-on: windows-latest
     timeout-minutes: 45

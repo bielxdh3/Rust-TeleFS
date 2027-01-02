@@ -90,11 +90,13 @@ mod probe {
                 "stats" => {
                     let s = vol.stats().unwrap();
                     say(format!(
-                        "queued={} uploading={} ram_mb={} puts={}",
+                        "queued={} uploading={} ram_mb={} puts={} durable={} fsync={}",
                         s.queue.queued,
                         s.queue.uploading,
                         vol.memory_staging_stats().0 >> 20,
-                        storage.calls(Op::Put)
+                        storage.calls(Op::Put),
+                        vol.sync_counters().durable_commits,
+                        vol.sync_counters().file_fsyncs
                     ));
                     continue;
                 }
@@ -163,11 +165,23 @@ mod probe {
             std::fs::write(extra.join(format!("more-{i:06}.bin")), data(FILES + i)).unwrap();
         }
 
+        // 0. a fresh drive: how fast does the buffer fill, and what does it cost in disk flushes
+        let first = mnt.join("first");
+        std::fs::create_dir(&first).unwrap();
+        say(format!("PROBE before: {}", ask("stats")));
+        let t = Instant::now();
+        let code = shell_copy(&src, &first);
+        say(format!(
+            "PROBE first shell copy: code={code} {} us/file; {}",
+            t.elapsed().as_micros() / FILES as u128,
+            ask("stats")
+        ));
+
         // 1. plain creates, to see how the cost per file grows with the folder and the queue
         let dir = mnt.join("raw");
         std::fs::create_dir(&dir).unwrap();
         let (mut create, mut write, mut close) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
-        for i in 0..6000 {
+        for i in 0..2000 {
             let t = Instant::now();
             let mut f = std::fs::File::create(dir.join(format!("r-{i:06}.bin"))).unwrap();
             create += t.elapsed();
