@@ -3504,7 +3504,9 @@ fn hovering_a_bar_in_the_running_window_gives_its_speed() {
             }
             let mut harness = Harness::builder()
                 .with_size(vec2(width, height))
-                .with_context_setup(|ctx| crate::fonts::install(ctx))
+                .with_context_setup(|ctx| {
+                    crate::fonts::install(ctx);
+                })
                 .build_ui_state(
                     |ui, (model, cache): &mut (Model, crate::view::ViewCache)| {
                         let _ = crate::view::render(ui, model, cache);
