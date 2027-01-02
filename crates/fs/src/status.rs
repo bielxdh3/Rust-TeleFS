@@ -91,9 +91,16 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
 /// which ends its copy instead of starting it again.
 pub fn status_of_open_file(kind: ErrorKind) -> NtStatus {
     match kind {
-        ErrorKind::NotFound => REQUEST_ABORTED,
+        ErrorKind::NotFound => probe("PROBE_WRITE"),
         other => status_of(other),
     }
+}
+
+fn probe(name: &str) -> NtStatus {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| u32::from_str_radix(&v, 16).ok())
+        .map_or(REQUEST_ABORTED, |v| v as i32)
 }
 
 /// Failures of the drive itself (not ordinary answers like "not found"): each one Windows gets
@@ -115,7 +122,7 @@ pub fn status_of_for_create(kind: ErrorKind) -> NtStatus {
     match kind {
         ErrorKind::NotFound => OBJECT_PATH_NOT_FOUND,
         // refused after "Cancel all": the copy ends instead of going on with the next file
-        ErrorKind::Cancelled => REQUEST_ABORTED,
+        ErrorKind::Cancelled => probe("PROBE_CREATE"),
         other => status_of(other),
     }
 }

@@ -1633,3 +1633,40 @@ fn a_folder_with_a_read_only_file_is_deleted_by_the_shell() {
     assert!(!folder.exists());
     assert!(fx.finish().0);
 }
+
+#[test]
+fn zz_probe_shell_codes() {
+    let mut codes = Vec::new();
+    for (write, create) in [
+        ("C0000240", "C0000240"),
+        ("C0000120", "C0000120"),
+        ("C0000120", "C0000240"),
+        ("C0000240", "C0000120"),
+        ("C0000022", "C0000022"),
+        ("C000007F", "C000007F"),
+    ] {
+        // SAFETY: temporary probe; the C runtime locks the environment on Windows.
+        unsafe {
+            std::env::set_var("PROBE_WRITE", write);
+            std::env::set_var("PROBE_CREATE", create);
+        }
+        let mut fx = fx!(slow_ram_drive());
+        let folder = fx._state.path().join("many");
+        fs::create_dir(&folder).unwrap();
+        for name in 0..6 {
+            fs::File::create(folder.join(format!("{name}.bin")))
+                .unwrap()
+                .set_len(16 << 20)
+                .unwrap();
+        }
+        let into = fx.root.clone();
+        let copy = std::thread::spawn(move || shell_copy(&folder, &into));
+        cancel_all_once_sending(&mut fx);
+        let code = copy.join().unwrap();
+        codes.push(format!(
+            "write {write} create {create}: code {code}, left {}",
+            files_under(&fx.p("many")).len()
+        ));
+    }
+    panic!("SHELLCODES {codes:#?}");
+}
