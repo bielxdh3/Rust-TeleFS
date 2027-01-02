@@ -16,7 +16,7 @@ use telefs_ipc::protocol::{
 };
 use telefs_ui::i18n::Lang;
 use telefs_ui::model::{Connection, Model, Page};
-use telefs_ui::settings::UiPrefs;
+use telefs_ui::settings::{ThemeChoice, UiPrefs};
 use telefs_ui::uploads::Tones;
 use telefs_ui::view::{ViewCache, render};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetCursorPos, SetForegroundWindow};
@@ -138,6 +138,8 @@ struct Window {
     model: Model,
     cache: ViewCache,
     receiving: Arc<AtomicBool>,
+    /// A window set up unlike the default one: Portuguese, light, scaled, with several files.
+    other_setup: Arc<AtomicBool>,
     fed: Instant,
 }
 
@@ -145,12 +147,25 @@ impl eframe::App for Window {
     // what the real window does: the clock, a reply each second, a repaint each second
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.model.unix_now = now().as_secs() as i64;
+        let other_setup = self.other_setup.load(Ordering::SeqCst);
+        if other_setup {
+            self.model.prefs.lang = Some(Lang::PtBr);
+            self.model.prefs.theme = ThemeChoice::Light;
+            self.model.prefs.zoom = 0.8;
+        }
         if self.fed.elapsed() >= Duration::from_secs(1) {
             self.fed = Instant::now();
-            let reply = reply(
+            let mut reply = reply(
                 now().as_millis() as i64,
                 self.receiving.load(Ordering::SeqCst),
             );
+            if other_setup {
+                let one = reply.files[0].clone();
+                reply.files.extend((8..20).map(|node| UploadFileProgress {
+                    node,
+                    ..one.clone()
+                }));
+            }
             self.model
                 .uploads
                 .update(vec![reply], self.model.unix_now * 1_000);
@@ -266,6 +281,8 @@ fn resting_the_pointer_on_a_speed_bar_paints_its_speed() {
         .with_always_on_top();
     options.event_loop_builder = Some(event_loop_builder);
     let app_receiving = receiving.clone();
+    let other_setup = Arc::new(AtomicBool::new(false));
+    let app_other_setup = other_setup.clone();
     eframe::run_native(
         "TeleFS speed hover probe",
         options,
@@ -278,8 +295,14 @@ fn resting_the_pointer_on_a_speed_bar_paints_its_speed() {
             let ctx = creation.egui_ctx.clone();
             std::thread::spawn(move || {
                 let mut failures = Vec::new();
-                for (arriving, tremor) in [(false, false), (true, false), (false, true)] {
+                for (arriving, tremor, other) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, false),
+                    (true, true, true),
+                ] {
                     receiving.store(arriving, Ordering::SeqCst);
+                    other_setup.store(other, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_secs(2));
                     let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
                     // SAFETY: the title is NUL-terminated and alive during the lookup, and the
@@ -294,7 +317,7 @@ fn resting_the_pointer_on_a_speed_bar_paints_its_speed() {
                     }
                     if let Some(failure) = rest_on_a_bar(&seen, tremor) {
                         failures.push(format!(
-                            "file arriving {arriving}, tremor {tremor}: {failure}"
+                            "file arriving {arriving}, tremor {tremor}, other setup {other}: {failure}"
                         ));
                     }
                 }
@@ -306,6 +329,7 @@ fn resting_the_pointer_on_a_speed_bar_paints_its_speed() {
                 model: window_model(),
                 cache: ViewCache::default(),
                 receiving: app_receiving,
+                other_setup: app_other_setup,
                 fed: Instant::now(),
             }))
         }),
