@@ -3471,3 +3471,76 @@ fn the_list_shows_what_is_being_sent_then_waiting_then_finished_largest_first() 
     .map(top);
     assert!(tops.is_sorted_by(|above, below| above < below), "{tops:?}");
 }
+
+/// The whole window while an upload runs: a new sample and a new second arrive while the
+/// pointer travels over the page and rests on the newest bar.
+#[test]
+fn hovering_a_bar_in_the_running_window_gives_its_speed() {
+    let mut missed = Vec::new();
+    for (width, height) in [(1_280.0, 900.0), (1_000.0, 700.0), (820.0, 640.0)] {
+        for moving in [false, true] {
+            let mut model = Model::new(
+                UiPrefs {
+                    setup_done: true,
+                    first_drive_created: true,
+                    lang: Some(Lang::EnUs),
+                    ..UiPrefs::default()
+                },
+                Default::default(),
+                std::time::Instant::now(),
+                120,
+            );
+            model.connection = Connection::Online;
+            model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+            model.page = Page::Uploads;
+            let feed = |model: &mut Model, second: i64| {
+                let mut reply = drive("d1", vec![file(UploadFileState::Sending)]);
+                reply.sample = sample(second * 1_000, 1_270_000);
+                model.unix_now = second;
+                model.uploads.update(vec![reply], second * 1_000);
+            };
+            for second in 100..160 {
+                feed(&mut model, second);
+            }
+            let mut harness = Harness::builder()
+                .with_size(vec2(width, height))
+                .with_context_setup(|ctx| {
+                    crate::fonts::install(ctx);
+                })
+                .build_ui_state(
+                    |ui, (model, cache): &mut (Model, crate::view::ViewCache)| {
+                        let _ = crate::view::render(ui, model, cache);
+                    },
+                    (model, crate::view::ViewCache::default()),
+                );
+            harness.run_steps(10);
+            let chart = harness
+                .get_all_by_role(Role::Image)
+                .map(|node| node.rect())
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap();
+            let x = chart.right() - chart.width() / BUCKETS as f32 / 2.0;
+            let rest = egui::pos2(x, chart.bottom() - 12.0);
+            harness.hover_at(chart.center_top() - vec2(0.0, 40.0));
+            harness.run_steps(3);
+            harness.hover_at(rest);
+            for second in 160..168 {
+                feed(&mut harness.state_mut().0, second);
+                if moving {
+                    // a hand is never quite still
+                    harness.hover_at(rest + vec2((second % 2) as f32, 0.0));
+                }
+                harness.run_steps(4);
+            }
+            if harness
+                .query_all_by_label_contains("1.3 MB/s \u{b7}")
+                .next()
+                .is_none()
+            {
+                missed.push((width, height, moving, chart));
+            }
+        }
+    }
+    set_lang(Lang::EnUs);
+    assert!(missed.is_empty(), "no tooltip: {missed:?}");
+}

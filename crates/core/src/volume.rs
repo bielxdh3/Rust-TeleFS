@@ -462,6 +462,9 @@ struct Inner<S> {
     copy_queue: bundle::CopyQueue,
     /// Files the gatherer found to be new content while grouping was off.
     not_copies: Mutex<HashSet<NodeId>>,
+    /// By content hash, held while a small file of those bytes is on its way: a second one
+    /// waits and then points at it.
+    arriving: Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -839,6 +842,7 @@ impl<S: RemoteStorage> Volume<S> {
                 copy_checks: Default::default(),
                 copy_queue: Default::default(),
                 not_copies: Mutex::default(),
+                arriving: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
@@ -1914,6 +1918,14 @@ impl<S: RemoteStorage> Volume<S> {
         map.entry(id).or_default().clone()
     }
 
+    fn content_lock(&self, content: [u8; 32]) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.inner.arriving);
+        if map.len() > 4096 {
+            map.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        map.entry(content).or_default().clone()
+    }
+
     fn write_lock(&self, id: NodeId) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = lock(&self.inner.write_locks);
         if map.len() > 4096 {
@@ -2693,6 +2705,8 @@ impl<S: RemoteStorage> Volume<S> {
             .into_iter()
             .map(|p| (p.idx, p))
             .collect();
+        // until the file is published, no second one of the same bytes is sent
+        let mut _arriving = None;
         for idx in 0..nparts {
             if token.is_cancelled() {
                 self.inner.queue.requeue(id)?;
@@ -2788,9 +2802,26 @@ impl<S: RemoteStorage> Volume<S> {
                     .resident_in(id, offset / r, (offset + len - 1) / r)?
                     .len() as u64
                     == (offset + len - 1) / r - offset / r + 1;
-            let reused = if resident && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+            let small = len == size && size <= bundle::COPY_BATCH_LIMIT;
+            let reused = if resident
+                && (small || self.has_reuse_candidate(idx, offset, len, bs, overhead)?)
+            {
                 match reader().and_then(|(r, _)| Ok(r.drain()?)) {
-                    Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                    Ok(h) => {
+                        if small {
+                            let turn = self.content_lock(h.content).lock_owned();
+                            _arriving = tokio::select! {
+                                biased;
+                                () = token.cancelled() => {
+                                    self.inner.queue.requeue(id)?;
+                                    return Ok(UploadOutcome::Cancelled);
+                                }
+                                () = node_cancel.cancelled() => return self.superseded(id),
+                                turn = turn => Some(turn),
+                            };
+                        }
+                        self.identical_part(idx, offset, len, bs, overhead, h.content)?
+                    }
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e),
                 }

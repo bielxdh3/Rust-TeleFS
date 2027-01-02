@@ -1665,3 +1665,62 @@ async fn a_flood_wait_on_a_copy_check_is_counted() {
     assert!(checked[0].is_ok(), "{checked:?}");
     assert_eq!(t.upload_stats().flood_waits, 1);
 }
+
+fn flood(secs: u32) -> TgError {
+    TgError::rpc(420, "FLOOD_WAIT", Some(secs))
+}
+
+/// Nothing is spaced until Telegram asks to wait; after that the documents that follow are, so
+/// the account is not driven into longer waits.
+#[tokio::test(start_paused = true)]
+async fn publications_are_spaced_only_after_telegram_asks_to_wait() {
+    let (t, s) = setup();
+    let start = tokio::time::Instant::now();
+    for _ in 0..200 {
+        put(&s, &data(1000)).await;
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    t.fail_next("send_document", 1, flood(5));
+    let start = tokio::time::Instant::now();
+    for _ in 0..41 {
+        put(&s, &data(1000)).await;
+    }
+    let took = start.elapsed();
+    assert!(
+        took > Duration::from_secs(24) && took < Duration::from_secs(40),
+        "{took:?}"
+    );
+}
+
+/// The wait one publication is told about holds the others too, and shows in the numbers the
+/// diagnostics log.
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_on_a_publication_holds_the_others_and_is_counted() {
+    let (t, s) = setup();
+    t.fail_next("send_document", 1, flood(30));
+    let s = Arc::new(s);
+    let first = tokio::spawn({
+        let s = s.clone();
+        async move { put(&s, &data(1000)).await }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stats = t.upload_stats();
+    assert_eq!(stats.flood_waits, 1);
+    assert!(
+        stats.flood_wait_remaining > Duration::from_secs(20),
+        "{:?}",
+        stats.flood_wait_remaining
+    );
+    let second = tokio::spawn({
+        let s = s.clone();
+        async move { put(&s, &data(1000)).await }
+    });
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(t.calls("send_document"), 1, "sent during the wait");
+    first.await.unwrap();
+    second.await.unwrap();
+}
