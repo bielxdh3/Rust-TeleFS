@@ -154,8 +154,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
     ),
     (
-        "cleared is too large",
-        "o hist\u{00f3}rico de limpeza \u{00e9} grande demais",
+        "the log files could not be cleared",
+        "n\u{00e3}o foi poss\u{00ed}vel apagar os arquivos de log",
     ),
     ("No log lines loaded.", "Nenhuma linha de log carregada."),
     ("Close dialog", "Fechar a janela"),
