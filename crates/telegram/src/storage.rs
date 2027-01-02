@@ -301,7 +301,7 @@ enum MessageSource {
 }
 
 /// The most documents a quiet spell saves up to send at once while publications are spaced.
-const PUBLISH_BURST: f64 = 20.0;
+const PUBLISH_BURST: u32 = 20;
 /// The spacing after the burst, once Telegram has asked to wait; before that nothing is spaced.
 /// Telegram does not document a limit. A real account publishing about 3.4 documents a second
 /// was told to wait every few seconds, then for a quarter of an hour, so this stays well under
@@ -314,8 +314,8 @@ const PUBLISH_CALM: Duration = Duration::from_secs(600);
 
 /// When the next document may be published. Shared by every upload of this storage.
 struct PublishPacer {
-    tokens: f64,
-    refilled: tokio::time::Instant,
+    /// Where the spacing has got to: a document may go while this is less than a burst ahead.
+    next: tokio::time::Instant,
     gap: Duration,
     held_until: tokio::time::Instant,
     flooded: Option<tokio::time::Instant>,
@@ -325,8 +325,7 @@ impl PublishPacer {
     fn new() -> Self {
         let now = tokio::time::Instant::now();
         Self {
-            tokens: PUBLISH_BURST,
-            refilled: now,
+            next: now,
             gap: PUBLISH_GAP,
             held_until: now,
             flooded: None,
@@ -343,15 +342,15 @@ impl PublishPacer {
             self.gap = PUBLISH_GAP;
         }
         self.flooded?;
-        let since = now.saturating_duration_since(self.refilled);
-        self.tokens =
-            (self.tokens + since.as_secs_f64() / self.gap.as_secs_f64()).min(PUBLISH_BURST);
-        self.refilled = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            return None;
+        // whole durations: a rounded fraction could ask for a wait of nothing, for ever
+        let saved = self.gap * (PUBLISH_BURST - 1);
+        self.next = self.next.max(now);
+        let ahead = self.next - now;
+        if ahead > saved {
+            return Some(ahead - saved);
         }
-        Some(self.gap.mul_f64(1.0 - self.tokens))
+        self.next += self.gap;
+        None
     }
 
     /// Telegram asked to wait: nobody publishes until then, and afterwards one at a time.
@@ -361,8 +360,7 @@ impl PublishPacer {
             self.gap = (self.gap * 2).min(PUBLISH_GAP_MAX);
         }
         self.held_until = self.held_until.max(now + wait);
-        self.tokens = 1.0;
-        self.refilled = self.held_until;
+        self.next = self.held_until + self.gap * (PUBLISH_BURST - 1);
         self.flooded = Some(now);
     }
 }
