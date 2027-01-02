@@ -3468,3 +3468,41 @@ async fn cancel_all_drops_a_file_still_being_created_and_ends_the_pause() {
     fx.put_file("/later.bin", &pattern(100)).await;
     assert_eq!(fx.vol.run_uploads(2).await.unwrap().len(), 1);
 }
+
+/// Regression: "confirmed today" was the number of finished upload jobs, and a job goes away with
+/// its file, or back to the queue when the file is edited.
+#[tokio::test]
+async fn deleting_sent_files_does_not_lower_the_confirmed_count() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/a.bin", &pattern(100)).await;
+    fx.put_file("/b.bin", &pattern(100)).await;
+    fx.upload_all().await;
+    assert_eq!(fx.vol.confirmed_since(0).unwrap(), 2);
+
+    fx.vol.delete("/a.bin").unwrap();
+    assert_eq!(fx.vol.confirmed_since(0).unwrap(), 2, "after a delete");
+    assert_eq!(
+        fx.vol.upload_progress(0).unwrap().1,
+        2,
+        "in the progress reply"
+    );
+
+    let handle = fx.vol.open_file("/b.bin").unwrap();
+    fx.vol.write(handle, 0, b"new").await.unwrap();
+    fx.vol.close(handle).unwrap();
+    assert_eq!(fx.vol.confirmed_since(0).unwrap(), 2, "while an edit waits");
+    fx.upload_all().await;
+    assert_eq!(
+        fx.vol.confirmed_since(0).unwrap(),
+        2,
+        "a file sent again counts once"
+    );
+    fx.vol.delete("/b.bin").unwrap();
+    assert_eq!(fx.vol.confirmed_since(0).unwrap(), 2, "everything deleted");
+
+    assert_eq!(
+        fx.vol.confirmed_since(i64::MAX).unwrap(),
+        0,
+        "what was sent before the day began is not today's"
+    );
+}
