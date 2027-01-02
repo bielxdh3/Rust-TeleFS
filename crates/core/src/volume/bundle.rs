@@ -22,15 +22,16 @@ const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
     SELECT 1 FROM nodes n WHERE n.id = p.node AND n.deleted = 1 AND n.deleted_at <= :cut)";
 /// Most times a small group waits for more files, however steadily they keep coming.
 const MAX_WAITS: u32 = 5;
-/// The least time between two questions about the messages of copies.
-const COPY_CHECK_SPACING: Duration = Duration::from_secs(1);
+/// The least time between two questions about the messages of copies: those of the files that
+/// arrive meanwhile share the next one.
+const COPY_CHECK_SPACING: Duration = Duration::from_secs(3);
 /// With grouping off, copies up to this size are still gathered to be checked together.
 pub(super) const COPY_BATCH_LIMIT: u64 = 1 << 20;
 /// How long a message the remote confirmed is not asked about again. Kept short: one removed
 /// meanwhile from outside this program would still be referenced by the next copy.
 const COPY_CHECK_VALID: Duration = Duration::from_secs(30);
-/// Uploads waiting for a copy check that do not count as upload jobs, at most.
-pub(super) const MAX_COPY_WAITERS: usize = 64;
+/// When a copy the remote could not answer about is tried again, if it named no time.
+const COPY_CHECK_RETRY: Duration = Duration::from_secs(30);
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
@@ -86,16 +87,56 @@ impl Drop for Claims<'_> {
 #[derive(Default)]
 pub(super) struct CopyChecks {
     asked: Option<tokio::time::Instant>,
-    /// Messages the remote confirmed, and when.
-    confirmed: HashMap<String, tokio::time::Instant>,
     /// Messages it did not confirm, for those that were waiting for that answer.
     refused: HashMap<String, (StorageError, tokio::time::Instant)>,
+}
+
+/// A question the remote could not answer yet: the part is there as far as anyone knows, so the
+/// copy is tried again instead of sent. A wait with a time uses up no attempt.
+pub(super) fn ask_later(error: &StorageError) -> StorageError {
+    let wait = error.retry_after.unwrap_or(COPY_CHECK_RETRY);
+    StorageError::transient_after(error.message.clone(), wait)
+}
+
+/// The messages one upload waits for, counted among those to ask about until it has its
+/// answer or gives up.
+struct Wanted<'a> {
+    all: &'a Mutex<HashMap<String, usize>>,
+    refs: &'a [RemoteRef],
+}
+
+impl<'a> Wanted<'a> {
+    fn on(all: &'a Mutex<HashMap<String, usize>>, refs: &'a [RemoteRef]) -> Self {
+        let mut wanted = lock(all);
+        for r in refs {
+            *wanted.entry(r.0.clone()).or_default() += 1;
+        }
+        drop(wanted);
+        Self { all, refs }
+    }
+}
+
+impl Drop for Wanted<'_> {
+    fn drop(&mut self) {
+        let mut wanted = lock(self.all);
+        for r in self.refs {
+            if let Some(count) = wanted.get_mut(&r.0) {
+                *count -= 1;
+                if *count == 0 {
+                    wanted.remove(&r.0);
+                }
+            }
+        }
+    }
 }
 
 /// The messages waiting to be asked about, and how many uploads wait for an answer.
 #[derive(Default)]
 pub(super) struct CopyQueue {
-    wanted: Mutex<HashSet<String>>,
+    wanted: Mutex<HashMap<String, usize>>,
+    /// Messages the remote confirmed, and when. Not in [`CopyChecks`], whose lock is held for
+    /// as long as a question takes: a deletion forgets its message without waiting.
+    pub(super) confirmed: Mutex<HashMap<String, tokio::time::Instant>>,
     pub(super) waiting: AtomicUsize,
     /// Upload jobs among them whose file is too large to share the chunk window.
     pub(super) large: AtomicUsize,
@@ -667,7 +708,8 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Reference the published parts that `copies` are identical to, asking the remote about
-    /// all of them together. Those it cannot confirm are left in `alone`, to be sent.
+    /// all of them together. Those whose original is gone are left in `alone`, to be sent;
+    /// those it cannot answer about yet are tried again later.
     async fn commit_copies(
         &self,
         namespace: Option<&str>,
@@ -707,19 +749,55 @@ impl<S: RemoteStorage> Volume<S> {
         // files of one bundled original share its document: ask about it once
         let mut asked = HashMap::new();
         let mut refs = Vec::new();
-        for (_, remote) in &held {
+        let mut waiting = Vec::new();
+        for (member, remote) in held {
+            // the token before the look: a deletion in between is then seen by one of the two
+            let dropped = self.node_cancel(member.node);
+            if !self.is_version_read(member.node, member.target, member.len)? {
+                let outcome = self.superseded(member.node)?;
+                claims.end(member.node);
+                reports.push(UploadReport {
+                    node: member.node,
+                    outcome,
+                });
+                continue;
+            }
             asked.entry(remote.0.clone()).or_insert_with(|| {
                 refs.push(remote.clone());
                 refs.len() - 1
             });
+            waiting.push((member, remote, dropped));
         }
-        let answers = self.check_copies(&refs).await;
-        for (member, remote) in held {
-            match &answers[asked[&remote.0]] {
-                Ok(()) => ready.push((member, remote, true)),
-                Err(error) => {
-                    tracing::warn!("could not confirm a published part, uploading it: {error}");
-                    alone.push(member.node);
+        // once every file was deleted or cancelled, there is nothing left to ask about
+        let answers = tokio::select! {
+            answers = self.check_copies(&refs) => Some(answers),
+            () = async {
+                for (.., dropped) in &waiting {
+                    dropped.cancelled().await;
+                }
+            } => None,
+        };
+        for (member, remote, dropped) in waiting {
+            match answers.as_ref().map(|all| &all[asked[&remote.0]]) {
+                Some(Ok(())) => ready.push((member, remote, true)),
+                Some(Err(error)) if !dropped.is_cancelled() => {
+                    if error.transient {
+                        tracing::warn!("could not confirm a published part yet: {error}");
+                        let later = ask_later(error).into();
+                        reports.push(self.finish_attempt(member.node, Err(later))?);
+                        claims.end(member.node);
+                    } else {
+                        tracing::warn!("a published part is gone, uploading it: {error}");
+                        alone.push(member.node);
+                    }
+                }
+                _ => {
+                    let outcome = self.superseded(member.node)?;
+                    claims.end(member.node);
+                    reports.push(UploadReport {
+                        node: member.node,
+                        outcome,
+                    });
                 }
             }
         }
@@ -766,46 +844,45 @@ impl<S: RemoteStorage> Volume<S> {
         let _waiting = Waiting::on(&queue.waiting);
         queue.started.notify_one();
         let since = tokio::time::Instant::now();
-        lock(&queue.wanted).extend(refs.iter().map(|r| r.0.clone()));
+        let _wanted = Wanted::on(&queue.wanted, refs);
         let mut checks = self.inner.copy_checks.lock().await;
-        checks
-            .confirmed
-            .retain(|_, at| at.elapsed() < COPY_CHECK_VALID);
+        lock(&queue.confirmed).retain(|_, at| at.elapsed() < COPY_CHECK_VALID);
         checks
             .refused
             .retain(|_, (_, at)| at.elapsed() < COPY_CHECK_VALID);
         // answered meanwhile: a refusal only counts for those already waiting for it
         let answered = |checks: &CopyChecks, r: &RemoteRef| {
-            checks.confirmed.contains_key(&r.0)
+            lock(&queue.confirmed).contains_key(&r.0)
                 || checks.refused.get(&r.0).is_some_and(|(_, at)| *at >= since)
         };
         if !refs.iter().all(|r| answered(&checks, r)) {
             // Explorer writes one file after another, so copies arrive one by one: spacing the
             // questions lets those that came meanwhile share the next one.
-            if let Some(last) = checks.asked {
-                tokio::time::sleep_until(last + COPY_CHECK_SPACING).await;
+            // Nor is it asked during a flood wait, such as one met by an upload whose files
+            // were deleted meanwhile.
+            let spaced = checks.asked.map(|last| last + COPY_CHECK_SPACING);
+            let flood = self.inner.storage.wait_remaining();
+            let flood = flood.map(|left| tokio::time::Instant::now() + left);
+            if let Some(until) = spaced.max(flood) {
+                tokio::time::sleep_until(until).await;
             }
             checks.asked = Some(tokio::time::Instant::now());
-            let asked: Vec<RemoteRef> = {
-                let mut wanted = lock(&queue.wanted);
-                wanted.retain(|r| !checks.confirmed.contains_key(r));
-                wanted.extend(
-                    refs.iter()
-                        .filter(|r| !answered(&checks, r))
-                        .map(|r| r.0.clone()),
-                );
-                wanted.iter().cloned().map(RemoteRef).collect()
-            };
+            let mut asked: Vec<String> = lock(&queue.wanted).keys().cloned().collect();
+            asked.retain(|r| {
+                !lock(&queue.confirmed).contains_key(r)
+                    && (!checks.refused.contains_key(r)
+                        || refs
+                            .iter()
+                            .any(|own| own.0 == *r && !answered(&checks, own)))
+            });
+            let asked: Vec<RemoteRef> = asked.into_iter().map(RemoteRef).collect();
             let mut answers = self.inner.storage.check_parts(&asked).await.into_iter();
             let now = tokio::time::Instant::now();
-            // taken off only now: a question given up half way is asked by the next one
-            let mut wanted = lock(&queue.wanted);
             for r in asked {
-                wanted.remove(&r.0);
                 match answers.next() {
                     Some(Ok(())) => {
                         checks.refused.remove(&r.0);
-                        checks.confirmed.insert(r.0, now);
+                        lock(&queue.confirmed).insert(r.0, now);
                     }
                     Some(Err(error)) => {
                         checks.refused.insert(r.0, (error, now));
@@ -814,9 +891,10 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         }
+        let confirmed = lock(&queue.confirmed);
         refs.iter()
             .map(|r| {
-                if checks.confirmed.contains_key(&r.0) {
+                if confirmed.contains_key(&r.0) {
                     return Ok(());
                 }
                 Err(checks.refused.get(&r.0).map_or_else(
