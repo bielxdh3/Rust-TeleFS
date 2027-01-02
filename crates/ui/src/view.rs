@@ -77,6 +77,9 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     }
     cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
     let mut actions = Vec::new();
+    // Not every screen is inside a panel, and the window itself is cleared to near-black.
+    let background = theme::Palette::current(&ctx).bg;
+    ui.painter().rect_filled(ui.max_rect(), 0.0, background);
 
     if let Some(current_step) = setup_progress_step(model) {
         setup_progress(ui, current_step);
