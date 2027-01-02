@@ -133,19 +133,24 @@ fn run(f: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(w::STATUS_INTERNAL_ERROR)
 }
 
+#[track_caller]
 fn st(e: &CoreError) -> NTSTATUS {
     logged(e, status::status_of(e.kind()))
 }
 
+#[track_caller]
 fn st_on_open_file(e: &CoreError) -> NTSTATUS {
     logged(e, status::status_of_open_file(e.kind()))
 }
 
+#[track_caller]
 fn st_for_create(e: &CoreError) -> NTSTATUS {
     logged(e, status::status_of_for_create(e.kind()))
 }
 
+#[track_caller]
 fn logged(e: &CoreError, status: NTSTATUS) -> NTSTATUS {
+    eprintln!("PROBE {} {status:#010x} {e}", std::panic::Location::caller());
     if status::is_fault(e.kind()) {
         let status_hex = format_args!("{status:#010x}");
         tracing::warn!(reason = %e, status = %status_hex, "returning an error to Windows");
