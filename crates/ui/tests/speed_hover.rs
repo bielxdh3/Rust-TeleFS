@@ -47,10 +47,8 @@ fn walk(shape: &egui::Shape, accent: egui::Color32, seen: &mut Seen) {
                 seen.bars.push(r);
             }
         }
-        egui::Shape::Text(text) => {
-            if text.galley.text().contains("B/s \u{b7}") {
-                seen.tooltip = Some(text.galley.text().to_owned());
-            }
+        egui::Shape::Text(text) if text.galley.text().contains("B/s \u{b7}") => {
+            seen.tooltip = Some(text.galley.text().to_owned());
         }
         _ => {}
     }
