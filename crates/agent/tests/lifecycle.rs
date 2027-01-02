@@ -7017,7 +7017,12 @@ async fn many_small_files_upload_side_by_side_with_telegram_limits() {
     })
     .await;
     for i in 0..32 {
-        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+        write_file(
+            &volume,
+            &format!("/small-{i}.txt"),
+            format!("tiny{i}").as_bytes(),
+        )
+        .await;
     }
     let widened = tokio::time::timeout(Duration::from_secs(10), async {
         while fx.transport.in_flight("send_document") < 8 {
@@ -7059,7 +7064,12 @@ async fn large_files_upload_two_at_a_time_and_let_small_files_pass() {
     assert_eq!(fx.transport.in_flight("send_document"), 2);
 
     for i in 0..16 {
-        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+        write_file(
+            &volume,
+            &format!("/small-{i}.txt"),
+            format!("tiny{i}").as_bytes(),
+        )
+        .await;
     }
     eventually("small files to fill the other slots", || async {
         fx.transport.in_flight("send_document") == 8
@@ -8836,10 +8846,12 @@ async fn a_busy_sync_pass_is_not_a_conflict() {
     write_file(&b, "/b0.txt", b"alone").await;
     lone.notified().await;
     for path in ["/b1.txt", "/b2.txt", "/b3.txt"] {
-        write_file(&b, path, b"from b").await;
+        write_file(&b, path, format!("from {path}").as_bytes()).await;
     }
     assert_eq!(b.stats().unwrap().queue.queued, 3);
-    let (reached, release) = first.transport.hold_upload_of(b"from bfrom bfrom b");
+    let (reached, release) = first
+        .transport
+        .hold_upload_of(b"from /b1.txtfrom /b2.txtfrom /b3.txt");
     release_lone.send_replace(true);
     reached.notified().await;
     assert_eq!(b.stats().unwrap().queue.uploading, 3);
