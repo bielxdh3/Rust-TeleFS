@@ -62,6 +62,10 @@ Page custom WriteModePageCreate WriteModePageLeave
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+; The finish page's second checkbox, ticked: NSIS calls it "show readme", here it adds the icon.
+!define MUI_FINISHPAGE_SHOWREADME ""
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "$(FINISH_DESKTOP)"
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateDesktopShortcut
 !define MUI_FINISHPAGE_RUN "$INSTDIR\telefs.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN)"
 !insertmacro MUI_PAGE_FINISH
@@ -81,8 +85,8 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 Gabri
 
 LangString SEC_CORE ${LANG_ENGLISH} "TeleFS desktop, agent, and filesystem host (required)"
 LangString SEC_CORE ${LANG_PORTUGUESEBR} "Aplicativo TeleFS, agente e host do sistema de arquivos (obrigatório)"
-LangString SEC_DESKTOP ${LANG_ENGLISH} "Desktop shortcut"
-LangString SEC_DESKTOP ${LANG_PORTUGUESEBR} "Atalho na área de trabalho"
+LangString FINISH_DESKTOP ${LANG_ENGLISH} "Add a desktop icon"
+LangString FINISH_DESKTOP ${LANG_PORTUGUESEBR} "Adicionar ícone na área de trabalho"
 LangString SEC_AUTOSTART ${LANG_ENGLISH} "Start TeleFS with Windows"
 LangString SEC_AUTOSTART ${LANG_PORTUGUESEBR} "Iniciar com o Windows"
 LangString SEC_ADMIN_APPS ${LANG_ENGLISH} "Show TeleFS drives to programs run as administrator"
@@ -228,9 +232,16 @@ install_agent_stopped:
 SectionEnd
 
 
-Section "$(SEC_DESKTOP)" SecDesktop
+Function CreateDesktopShortcut
   SetShellVarContext current
   CreateShortCut "$DESKTOP\TeleFS.lnk" "$INSTDIR\telefs.exe"
+FunctionEnd
+
+; A silent install has no finish page to ask on.
+Section -SilentDesktopShortcut
+  ${If} ${Silent}
+    Call CreateDesktopShortcut
+  ${EndIf}
 SectionEnd
 
 ; Off by default: it is a WinFsp setting of the whole PC.
