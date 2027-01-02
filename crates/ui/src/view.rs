@@ -6019,6 +6019,45 @@ mod tests {
         }
     }
 
+    /// Regression: eframe clears the window to near-black whatever the theme, and the first-run
+    /// and sign-in screens painted nothing of their own: dark titles on black in the light theme.
+    /// The harness of the other tests wraps the screen in a panel, so this one runs it bare.
+    #[test]
+    fn screens_without_panels_paint_the_theme_background() {
+        use crate::settings::ThemeChoice;
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_080.0, 800.0));
+        for (choice, palette) in [
+            (ThemeChoice::Light, &theme::LIGHT),
+            (ThemeChoice::Dark, &theme::DARK),
+        ] {
+            for first_run in [true, false] {
+                let mut state = logged_in_ui();
+                if first_run {
+                    state.model.prefs = crate::settings::UiPrefs::first_run();
+                } else {
+                    state.model.auth = Some(AuthInfo::LoggedOut);
+                }
+                state.model.prefs.theme = choice;
+                let ctx = egui::Context::default();
+                crate::fonts::install(&ctx);
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    render(ui, &mut state.model, &mut state.cache);
+                });
+                let painted = output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Rect(r)
+                        if r.fill == palette.bg && r.rect.contains_rect(screen))
+                });
+                output.drop_without_applying_deltas();
+                assert!(painted, "{choice:?}, first run: {first_run}");
+            }
+        }
+    }
+
     #[test]
     fn the_first_run_screen_offers_language_and_a_normal_size_opt_out_button() {
         let mut state = logged_in_ui();
