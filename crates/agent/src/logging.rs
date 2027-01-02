@@ -103,25 +103,46 @@ pub fn init(dir: &Path) -> std::io::Result<tracing_appender::non_blocking::Worke
 /// The agent's answer to `Diagnostics`.
 pub fn diagnostics(dir: &Path, request: &telefs_ipc::protocol::RequestBody) -> Vec<String> {
     match request {
-        telefs_ipc::protocol::RequestBody::Diagnostics { max_lines, cleared } => {
-            tail_uncleared(dir, *max_lines as usize, cleared)
+        telefs_ipc::protocol::RequestBody::Diagnostics { max_lines } => {
+            tail(dir, *max_lines as usize)
         }
         _ => Vec::new(),
     }
 }
 
-/// The last `max` lines of the log files (already redacted when written).
-pub fn tail(dir: &Path, max: usize) -> Vec<String> {
-    tail_uncleared(dir, max, &[])
+/// The log files in `dir`.
+fn log_files(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("agent.log") {
+            files.push(entry);
+        }
+    }
+    Ok(files)
 }
 
-/// [`tail`] without the `cleared` time ranges: newest file first, then older ones until `max`.
-fn tail_uncleared(dir: &Path, max: usize, cleared: &[(String, String)]) -> Vec<String> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flat_map(|d| d.flatten())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("agent.log"))
-        .collect();
+/// Empties every log file, today's and the rotated ones. They are truncated, not deleted: the
+/// logger holds today's open, and would go on writing into a deleted file until midnight.
+pub fn clear(dir: &Path) -> std::io::Result<()> {
+    let files = match log_files(dir) {
+        // nothing was ever logged
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    for file in files {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(file.path())?;
+    }
+    Ok(())
+}
+
+/// The last `max` lines of the log files (already redacted when written): newest file first,
+/// then older ones until `max`.
+pub fn tail(dir: &Path, max: usize) -> Vec<String> {
+    let mut files = log_files(dir).unwrap_or_default();
     files.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
     let mut newest_first = Vec::new();
     for file in files {
@@ -129,7 +150,7 @@ fn tail_uncleared(dir: &Path, max: usize, cleared: &[(String, String)]) -> Vec<S
             break;
         }
         // a file that cannot be read is left out
-        let _ = tail_file(&file.path(), max, cleared, &mut newest_first);
+        let _ = tail_file(&file.path(), max, &mut newest_first);
     }
     newest_first.reverse();
     newest_first
@@ -138,14 +159,9 @@ fn tail_uncleared(dir: &Path, max: usize, cleared: &[(String, String)]) -> Vec<S
 /// Smallest piece of a log file read at a time.
 const TAIL_BLOCK: u64 = 64 << 10;
 
-/// Adds the uncleared lines of `path` to `newest_first`, reading from its end only as far back as
-/// `max` asks.
-fn tail_file(
-    path: &Path,
-    max: usize,
-    cleared: &[(String, String)],
-    newest_first: &mut Vec<String>,
-) -> std::io::Result<()> {
+/// Adds the lines of `path` to `newest_first`, reading from its end only as far back as `max`
+/// asks.
+fn tail_file(path: &Path, max: usize, newest_first: &mut Vec<String>) -> std::io::Result<()> {
     let mut file = std::fs::File::open(path)?;
     let mut start = file.metadata()?.len();
     let mut pending = Vec::new();
@@ -157,16 +173,17 @@ fn tail_file(
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut block)?;
         block.append(&mut pending);
+        // the first line of a block is whole only at the start of the file
         let cut = if start == 0 {
             0
         } else {
-            first_whole_record(&block, !cleared.is_empty())
+            let first_end = block.iter().position(|&b| b == b'\n');
+            first_end.map_or(block.len(), |end| end + 1)
         };
         let text = std::str::from_utf8(&block[cut..])
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         newest_first.extend(
-            telefs_ipc::protocol::uncleared(text.lines(), cleared)
-                .into_iter()
+            text.lines()
                 .rev()
                 .take(max - newest_first.len())
                 .map(redact),
@@ -175,20 +192,6 @@ fn tail_file(
         pending = block;
     }
     Ok(())
-}
-
-/// Where the first line that can be judged on its own starts: a whole line, and with a time when
-/// cleared ranges matter, as a line without one goes with the one before.
-fn first_whole_record(block: &[u8], stamped: bool) -> usize {
-    let mut at = 0;
-    for (i, line) in block.split_inclusive(|&b| b == b'\n').enumerate() {
-        let text = String::from_utf8_lossy(line);
-        if i > 0 && (!stamped || telefs_ipc::protocol::line_stamp(&text).is_some()) {
-            return at;
-        }
-        at += line.len();
-    }
-    block.len()
 }
 
 #[cfg(test)]
@@ -259,20 +262,37 @@ mod tests {
 
     /// Reading backwards in blocks must give what reading the whole file gave.
     #[test]
-    fn a_tail_across_blocks_hides_the_cleared_ranges() {
+    fn a_tail_across_blocks_is_the_end_of_the_whole_file() {
         let d = tempfile::tempdir().unwrap();
         let mut text = String::from("before any time\n");
         for i in 0..6_000 {
             text.push_str(&format!("{}\n  continued {i} ü\n", stamped(i)));
         }
         std::fs::write(d.path().join("agent.log.2026-12-31"), &text).unwrap();
-        let from = stamped(100)[..27].to_owned();
-        let to = stamped(5_990)[..27].to_owned();
-        let cleared = [(from, to)];
-        let whole = telefs_ipc::protocol::uncleared(text.lines(), &cleared);
-        let expected = &whole[whole.len() - 150..];
-        assert_eq!(tail_uncleared(d.path(), 150, &cleared), expected);
-        assert_eq!(tail_uncleared(d.path(), 100_000, &cleared), whole);
+        let whole: Vec<&str> = text.lines().collect();
+        assert_eq!(tail(d.path(), 5_000), whole[whole.len() - 5_000..]);
+        assert_eq!(tail(d.path(), 100_000), whole);
+    }
+
+    /// The logger keeps today's file open across a clear, and what it writes next must show.
+    #[test]
+    fn clearing_empties_every_file_and_the_logger_goes_on() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("agent.log.2000-01-01"), "rotated\n").unwrap();
+        std::fs::write(d.path().join("other.txt"), "not a log\n").unwrap();
+        let mut log = tracing_appender::rolling::daily(d.path(), "agent.log");
+        log.write_all(b"before\n").unwrap();
+        log.flush().unwrap();
+
+        clear(&d.path().join("nope")).unwrap();
+        clear(d.path()).unwrap();
+        assert!(tail(d.path(), 10).is_empty(), "{:?}", tail(d.path(), 10));
+
+        log.write_all(b"after\n").unwrap();
+        log.flush().unwrap();
+        assert_eq!(tail(d.path(), 10), vec!["after"]);
+        let other = std::fs::read_to_string(d.path().join("other.txt")).unwrap();
+        assert_eq!(other, "not a log\n");
     }
 
     #[test]

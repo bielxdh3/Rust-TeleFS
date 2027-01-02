@@ -14,9 +14,9 @@ pub const PORTABLE_MARKER: &str = "portable";
 /// Present when the person switched the reading back of uploads off.
 pub const SKIP_UPLOAD_CHECK_FILE: &str = "skip-upload-check";
 /// The rule with its inputs given, so it can be tested. `exists` says whether a path exists.
-/// A file in the data folder whose presence turns on the experimental grouping of small files
-/// into one upload: the window writes it, the agent looks for it at every mount.
-pub const GROUP_SMALL_FILES_FILE: &str = "group-small-files";
+/// A file in the data folder whose presence turns off the grouping of small files into one
+/// upload, which is on otherwise: the window writes it, the agent watches for it.
+pub const GROUP_SMALL_FILES_OFF_FILE: &str = "group-small-files-off";
 
 /// Present when the person keeps the recycle bin only in the app, not as a folder in the drive.
 pub const HIDE_TRASH_FOLDER_FILE: &str = "hide-trash-folder";

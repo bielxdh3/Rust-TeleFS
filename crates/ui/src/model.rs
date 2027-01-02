@@ -25,7 +25,6 @@ use telefs_ipc::protocol::{
     ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, TrashItem, UploadFileState,
     WriteMode,
 };
-use telefs_ipc::protocol::{MAX_CLEARED_RANGES, line_stamp, uncleared};
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
 pub const WINFSP_URL: &str = "https://winfsp.dev/rel/";
@@ -651,6 +650,7 @@ enum Pending {
     Restore(DriveId),
     Logs,
     LogsPoll,
+    ClearLogs,
     Logout,
     Shutdown,
     UpdateCheck,
@@ -689,30 +689,6 @@ impl Pending {
                 | Self::Shutdown
         )
     }
-}
-
-/// `now` (since 1970) written the way the agent's log starts its lines, so the two compare as
-/// text.
-fn log_stamp(now: Duration) -> String {
-    let secs = now.as_secs() as i64;
-    let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // the civil date of a day number, with the year starting in March
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
-        of_day / 3600,
-        of_day / 60 % 60,
-        of_day % 60,
-        now.subsec_micros()
-    )
 }
 
 /// How far back an import reaches.
@@ -801,7 +777,7 @@ fn date_start(text: &str, lang: Lang) -> Option<i64> {
 
 #[derive(Debug)]
 pub struct Model {
-    /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
+    /// On unless turned off: see [`Action::SetGroupSmallFiles`].
     pub group_small_files: bool,
     /// Read every upload back before reporting it done.
     pub verify_uploads: bool,
@@ -1027,7 +1003,7 @@ fn engine_message(message: &str) -> Option<String> {
 impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
-            group_small_files: false,
+            group_small_files: true,
             verify_uploads: true,
             trash_folder: true,
             now,
@@ -1332,7 +1308,6 @@ impl Model {
             self.request(
                 RequestBody::Diagnostics {
                     max_lines: LOG_LINES,
-                    cleared: self.prefs.logs_cleared.clone(),
                 },
                 Pending::LogsPoll,
             );
@@ -2771,7 +2746,6 @@ impl Model {
                     self.request(
                         RequestBody::Diagnostics {
                             max_lines: LOG_LINES,
-                            cleared: self.prefs.logs_cleared.clone(),
                         },
                         Pending::Logs,
                     );
@@ -2783,34 +2757,9 @@ impl Model {
             }
             Action::HoldLogs(held) => self.logs_held = held,
             Action::ClearLogs => {
-                // only from the first to the last line shown: the others were never seen
-                let stamps = || self.logs.iter().filter_map(|line| line_stamp(line));
-                let (mut from, mut to) = match (stamps().min(), stamps().max()) {
-                    (Some(from), Some(to)) => (from.to_owned(), to.to_owned()),
-                    _ => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default();
-                        (String::new(), log_stamp(now))
-                    }
-                };
-                let ranges = &mut self.prefs.logs_cleared;
-                ranges.retain(|(a, b)| {
-                    let apart = *a > to || *b < from;
-                    if !apart {
-                        from = from.as_str().min(a).to_owned();
-                        to = to.as_str().max(b).to_owned();
-                    }
-                    apart
-                });
-                ranges.push((from, to));
-                // the oldest goes first: its lines come back, nothing unseen is lost
-                if ranges.len() > MAX_CLEARED_RANGES {
-                    ranges.remove(0);
-                }
                 self.logs.clear();
                 self.logs_emptied = true;
-                self.save_prefs();
+                self.request(RequestBody::ClearLogs, Pending::ClearLogs);
             }
             Action::CheckForUpdates => {
                 if self.busy.insert(Busy::UpdateCheck) {
@@ -3003,11 +2952,7 @@ impl Model {
         if self.logs_emptied {
             return;
         }
-        // a reply asked for before a clear still has what was cleared
-        self.logs = uncleared(lines.iter().map(String::as_str), &self.prefs.logs_cleared)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        self.logs = lines;
     }
 
     fn save_prefs(&mut self) {
@@ -3963,6 +3908,13 @@ impl Model {
                     Ok(ResponseBody::Logs { lines }) => self.show_logs(lines),
                     Ok(_) => {}
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                }
+            }
+            (Pending::ClearLogs, r) => {
+                if let Err(e) = r {
+                    // nothing was deleted: the panel shows the log again
+                    self.logs_emptied = false;
+                    self.toast(ToastKind::Error, e.message().to_owned());
                 }
             }
             (Pending::LogsPoll, r) => {

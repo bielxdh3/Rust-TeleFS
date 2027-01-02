@@ -1659,6 +1659,8 @@ async fn a_transfer_across_midnight_does_not_count_yesterday_as_confirmed_today(
     seed.flush(handle).unwrap();
     seed.close(handle).unwrap();
     drop(seed);
+    // the file is to be listed on its own, not in a package
+    std::fs::write(fx.agent.paths.root().join("group-small-files-off"), []).unwrap();
     fx.agent.do_mount(&fx.drive, true).await.unwrap();
     let volume = fx.drive.run.lock().await.volume.clone().unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {

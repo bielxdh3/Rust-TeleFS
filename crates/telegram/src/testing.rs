@@ -149,6 +149,7 @@ pub struct FakeTransport {
     chunk_permit_wait_count: AtomicU64,
     chunk_permit_wait_max_ns: AtomicU64,
     flood_waits: AtomicU64,
+    noted_wait: Mutex<Option<std::time::Instant>>,
     rate_limit: Mutex<Option<RateLimit>>,
 }
 
@@ -211,6 +212,7 @@ impl FakeTransport {
             chunk_permit_wait_count: AtomicU64::new(0),
             chunk_permit_wait_max_ns: AtomicU64::new(0),
             flood_waits: AtomicU64::new(0),
+            noted_wait: Mutex::default(),
             rate_limit: Mutex::default(),
         }
     }
@@ -929,8 +931,13 @@ impl Transport for FakeTransport {
         self.upload_stats().flood_wait_remaining
     }
 
-    fn note_flood_wait(&self) {
-        self.flood_waits.fetch_add(1, Ordering::Relaxed);
+    fn note_flood_wait(&self, wait: std::time::Duration) {
+        let now = crate::lanes::now();
+        let mut noted = self.noted_wait.lock().unwrap();
+        if noted.is_none_or(|until| until <= now) {
+            self.flood_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        *noted = (*noted).max(Some(now + wait));
     }
 
     fn upload_stats(&self) -> UploadTransportStats {
@@ -968,9 +975,17 @@ impl Transport for FakeTransport {
             median_chunk_rtt,
             p95_chunk_rtt,
             flood_wait_remaining: self
-                .lane_board
-                .pause_left(crate::lanes::now())
-                .unwrap_or_default(),
+                .noted_wait
+                .lock()
+                .unwrap()
+                .map_or(std::time::Duration::ZERO, |until| {
+                    until.saturating_duration_since(crate::lanes::now())
+                })
+                .max(
+                    self.lane_board
+                        .pause_left(crate::lanes::now())
+                        .unwrap_or_default(),
+                ),
             chunk_permit_wait_total: std::time::Duration::from_nanos(
                 self.chunk_permit_wait_ns.load(Ordering::Relaxed),
             ),
