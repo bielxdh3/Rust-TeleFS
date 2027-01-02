@@ -309,7 +309,8 @@ const PUBLISH_BURST: u32 = 20;
 const PUBLISH_GAP: Duration = Duration::from_millis(500);
 /// The spacing doubles on a flood wait, up to 20 a minute.
 const PUBLISH_GAP_MAX: Duration = Duration::from_secs(3);
-/// Without a flood wait for this long, the spacing is back to [`PUBLISH_GAP`].
+/// This long after the last flood wait ended, without another, nothing is spaced again and the
+/// next spacing starts from [`PUBLISH_GAP`].
 const PUBLISH_CALM: Duration = Duration::from_secs(600);
 
 /// When the next document may be published. Shared by every upload of this storage.
@@ -318,6 +319,7 @@ struct PublishPacer {
     next: tokio::time::Instant,
     gap: Duration,
     held_until: tokio::time::Instant,
+    /// Set from a flood wait until the calm after its end.
     flooded: Option<tokio::time::Instant>,
 }
 
@@ -361,7 +363,8 @@ impl PublishPacer {
         }
         self.held_until = self.held_until.max(now + wait);
         self.next = self.held_until + self.gap * (PUBLISH_BURST - 1);
-        self.flooded = Some(now);
+        // the calm counts from the end of the wait: a long one must not use it up
+        self.flooded = Some(self.held_until);
     }
 }
 
