@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use std::time::Duration;
-use telefs_core::storage::Op;
+use telefs_core::storage::{Fault, Op};
 
 const MIB: u64 = 1 << 20;
 
@@ -100,6 +100,84 @@ async fn a_copy_keeps_its_data_when_the_waiting_original_is_deleted() {
         upload_until_idle(&fx).await;
         assert_reads(&fx, "/b", 4).await;
     }
+}
+
+/// `/a/f0` is on its way and `/b/f0`, the same bytes, waits for it. Both uploads are running.
+async fn copy_waiting_for_its_original() -> (Fx, Vec<tokio::task::JoinHandle<()>>) {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.storage.close_gate(Op::Put);
+    let mut uploads = Vec::new();
+    for (waiting, dir) in ["/a", "/b"].into_iter().enumerate() {
+        fx.vol.mkdir(dir).unwrap();
+        let h = fx.put_file(&format!("{dir}/f0"), &content(0)).await;
+        fx.vol.close(h).unwrap();
+        let vol = fx.vol.clone();
+        uploads.push(tokio::spawn(async move {
+            vol.run_uploads(1).await.unwrap();
+        }));
+        wait_until(|| fx.vol.stats().unwrap().queue.uploading > waiting as u64).await;
+        wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+    }
+    // claimed is a step before waiting: give the copy the time to reach the wait
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fx.storage.calls(Op::Put), 1, "the copy did not wait");
+    (fx, uploads)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_sends_its_own_bytes_when_the_waiting_original_is_cancelled() {
+    let (fx, uploads) = copy_waiting_for_its_original().await;
+    let (rows, _) = fx.vol.upload_progress(0).unwrap();
+    let original = rows.iter().find(|f| f.path == "/a/f0").unwrap();
+    assert!(
+        fx.vol
+            .cancel_upload("/a/f0", original.node, original.publication_id)
+            .unwrap()
+    );
+    fx.storage.open_gate(Op::Put);
+    for upload in uploads {
+        upload.await.unwrap();
+    }
+    upload_until_idle(&fx).await;
+    assert_eq!(fx.storage.calls(Op::Put), 2);
+    assert_reads(&fx, "/b", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_sends_its_own_bytes_when_the_waiting_original_fails() {
+    // the first put is the original's: refused for good, once the gate lets it answer
+    let (fx, uploads) = {
+        let fx = Fx::new(32 * MIB, 1 << 30);
+        fx.storage.fail_nth(Op::Put, 1, Fault::Permanent);
+        fx.storage.set_latency(Duration::from_millis(200));
+        for dir in ["/a", "/b"] {
+            fx.vol.mkdir(dir).unwrap();
+            let h = fx.put_file(&format!("{dir}/f0"), &content(0)).await;
+            fx.vol.close(h).unwrap();
+        }
+        let vol = fx.vol.clone();
+        let upload = tokio::spawn(async move {
+            vol.run_uploads(8).await.unwrap();
+        });
+        (fx, upload)
+    };
+    uploads.await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        fx.vol.run_uploads(8).await.unwrap();
+        let q = fx.vol.stats().unwrap().queue;
+        if q.queued + q.uploading == 0 {
+            assert_eq!(q.failed, 1, "{q:?}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "still queued: {q:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fx.storage.calls(Op::Put), 2);
+    assert_eq!(fx.storage.stored_bytes(), 3000);
+    // the refused one keeps its local data, the other is on the remote
+    assert_reads(&fx, "/a", 1).await;
+    assert_reads(&fx, "/b", 1).await;
 }
 
 /// Uploads held by a wait on the remote must not hold up a copy over the same files.
